@@ -41,7 +41,7 @@ pub use muse_dflash::{MuseDraft, DFLASH_TAP_ROW};
 pub use qwen35::Qwen35Engine;
 pub use qwen35moe::Qwen35MoeEngine;
 pub use qwen4exp::{
-    gdn_step, mhc_combine, mhc_mix, moe_step, ple_embedding, ple_layer, ple_rows,
+    gdn_step, mhc_combine, mhc_head_mix, mhc_mix, moe_step, ple_embedding, ple_layer, ple_rows,
     ple_rows_for_tokens, qsa_attention_step, qsa_indexer_scores, qsa_query_rows,
     qsa_select_cells, qwen4exp_plan, qwen4exp_ple_sample, GdnShape, GdnState, GdnWeights, HcMix,
     MoeShape, MoeWeights, PleShape, PleWeights, QsaAttnShape, QsaAttnWeights, QsaKeyPool,
@@ -711,6 +711,51 @@ fn iq_ty_code(t: GgmlType) -> Option<u32> {
         GgmlType::IQ4_NL => Some(5),
         _ => None,
     }
+}
+
+/// Extra IQ types handled by `gemv_iq_extra` (packed extra tables).
+pub fn iq_extra_ty_code(t: GgmlType) -> Option<u32> {
+    match t {
+        GgmlType::IQ2_XXS => Some(0),
+        GgmlType::IQ2_XS => Some(1),
+        GgmlType::IQ1_M => Some(2),
+        _ => None,
+    }
+}
+
+/// Packed extra-table bytes for `gemv_iq_extra` (KSIGNS/KMASK/IQ2XXS/IQ2XS/
+/// IQ1S; 5666 u32 words = 22,664 bytes).
+pub fn extra_iq_table_bytes() -> Vec<u8> {
+    let mut out = Vec::with_capacity(5666 * 4);
+    for w in inferdna2_gguf::iq_tables::extra_table_words() {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+/// Dispatch `gemv_iq_extra` for IQ2_XXS/IQ2_XS/IQ1_M. `set` must be a
+/// descriptor set created with `kernels.gemv_iq_extra` (W, X, O, T); `code`
+/// comes from [`iq_extra_ty_code`]. `tab_word` is unused by this kernel (the
+/// table is a separate binding) and kept for call-site symmetry.
+pub fn dispatch_gemv_extra(
+    vk: &Vulkan,
+    kernels: &FwdKernels,
+    cmd: vk::CommandBuffer,
+    set: vk::DescriptorSet,
+    m: &MatRef,
+    code: u32,
+    _tab_word: u32,
+) -> Result<(), String> {
+    let gx = m.out_dim.min(2048).max(1);
+    let gy = m.out_dim.div_ceil(gx);
+    kernels.gemv_iq_extra.dispatch(
+        vk,
+        cmd,
+        set,
+        &push_u32s(&[m.off, m.in_dim, m.out_dim, code]),
+        [gx, gy, 1],
+    );
+    Ok(())
 }
 
 fn dispatch_gemv(

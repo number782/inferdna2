@@ -108,6 +108,69 @@ pub fn mhc_mix(
     HcMix { mixed, inject }
 }
 
+/// Output (head) mixer reference for `output_hc_norm` / `output_hc_down`
+/// [256, hc*hidden] / `output_hc_up` [hc*hidden, 256]: the same grouped
+/// RMSNorm -> 1/hc-scaled down -> SiLU -> up -> sigmoid gate -> mean-over-
+/// streams as `mhc_mix`, but with no inject rows and no combine output.
+/// (tandem `build_hc_mix` at the head passes `w_inject = nullptr`.)
+pub fn mhc_head_mix(
+    x: &[f32],
+    hc: usize,
+    hidden: usize,
+    w_norm: &[f32],
+    w_down: &[f32],
+    lo_rank: usize,
+    w_up: &[f32],
+    eps: f32,
+) -> Vec<f32> {
+    let dim = hc * hidden;
+    assert_eq!(x.len(), dim);
+    assert_eq!(w_norm.len(), dim);
+    assert_eq!(w_down.len(), lo_rank * dim);
+    assert_eq!(w_up.len(), dim * lo_rank);
+    let mut xn = vec![0f32; dim];
+    for s in 0..hc {
+        let off = s * hidden;
+        let mut ms = 0f32;
+        for i in 0..hidden {
+            let v = x[off + i];
+            ms += v * v;
+        }
+        let r = 1.0 / (ms / hidden as f32 + eps).sqrt();
+        for i in 0..hidden {
+            xn[off + i] = x[off + i] * r * w_norm[off + i];
+        }
+    }
+    let mut lo = vec![0f32; lo_rank];
+    for r in 0..lo_rank {
+        let mut acc = 0f32;
+        let wrow = &w_down[r * dim..(r + 1) * dim];
+        for j in 0..dim {
+            acc += wrow[j] * xn[j];
+        }
+        let v = acc / hc as f32;
+        lo[r] = v / (1.0 + (-v).exp());
+    }
+    let mut mixed = vec![0f32; hidden];
+    for s in 0..hc {
+        let off = s * hidden;
+        for i in 0..hidden {
+            let r = off + i;
+            let mut gate = 0f32;
+            let wrow = &w_up[r * lo_rank..(r + 1) * lo_rank];
+            for j in 0..lo_rank {
+                gate += wrow[j] * lo[j];
+            }
+            let sig = 1.0 / (1.0 + (-gate).exp());
+            mixed[i] += xn[r] * sig;
+        }
+    }
+    for v in &mut mixed {
+        *v /= hc as f32;
+    }
+    mixed
+}
+
 /// Reference mHC write (`build_hc_combine`): w[s] = 2*sigmoid(inject[s]);
 /// residual[s,i] += block_out[i] * w[s]. `residual` is `[hc][hidden]`.
 pub fn mhc_combine(
@@ -1484,6 +1547,22 @@ mod tests {
     }
 
     #[test]
+    fn mhc_head_mix_matches_mix_without_inject() {
+        let x = [1.0f32, 2.0, -1.0, 0.5, 0.25, 3.0, -0.5, 1.5];
+        let w_norm: Vec<f32> = (0..8).map(|i| 1.0 + 0.125 * i as f32).collect();
+        let w_down: Vec<f32> = (0..(2 * 8)).map(|i| ((i * 7) % 11) as f32 * 0.1 - 0.5).collect();
+        let w_up: Vec<f32> = (0..(8 * 2)).map(|i| ((i * 5) % 9) as f32 * 0.1 - 0.4).collect();
+        let head = mhc_head_mix(&x, 2, 4, &w_norm, &w_down, 2, &w_up, 1e-6);
+        // Same math as mhc_mix when the two inject rows are zero.
+        let mut w_di = w_down.clone();
+        w_di.extend(std::iter::repeat(0.0).take(2 * 8));
+        let mix = mhc_mix(&x, 2, 4, &w_norm, &w_di, 2, &w_up, 1e-6);
+        for i in 0..4 {
+            assert!((head[i] - mix.mixed[i]).abs() < 1e-6, "head {i}: {} vs {}", head[i], mix.mixed[i]);
+        }
+    }
+
+    #[test]
     fn bf16_gpu_gemv_and_dequant_match_cpu() {
         use inferdna2_kernels::FwdKernels;
         use inferdna2_vulkan::{push_u32s, Vulkan};
@@ -1567,6 +1646,15 @@ mod tests {
         for i in 0..n {
             assert_eq!(out[i], src[i], "deq_bf16 index {i}");
         }
+    }
+
+    #[test]
+    fn extra_iq_dispatch_table_size_and_codes() {
+        assert_eq!(crate::iq_extra_ty_code(GgmlType::IQ2_XXS), Some(0));
+        assert_eq!(crate::iq_extra_ty_code(GgmlType::IQ2_XS), Some(1));
+        assert_eq!(crate::iq_extra_ty_code(GgmlType::IQ1_M), Some(2));
+        assert_eq!(crate::iq_extra_ty_code(GgmlType::IQ3_XXS), None);
+        assert_eq!(crate::extra_iq_table_bytes().len(), 5666 * 4);
     }
 
     #[test]
@@ -1899,6 +1987,9 @@ mod tests {
             full_interval: 4,
             hc_count: 4,
             hc_low_rank: 256,
+            rope_dim: 64,
+            rope_sections: vec![11, 11, 10, 0],
+            kpool: 4,
             ssm_conv: 4,
             ssm_state: 128,
             ssm_groups: 16,

@@ -130,7 +130,7 @@ incl. IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S; QSA selection + sparse attention) plus wiring
 the existing primitives through the shared runtime and a recipe, rather than a
 third vertical engine.
 
-## 4b. Example: muse-glimmer (rounds 70-81, CPU backend)
+## 4b. Example: muse-glimmer (rounds 70-82, CPU backend)
 
 `inferdna2 flow S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf`:
 52 full layers, GQA 32/2x128, no GDN/MoE, vocab 202048; quant formats F32
@@ -244,6 +244,13 @@ Key recipe notes:
   0.45 tok/s). r/LocalLLaMA read via Wayback (`tools/ref/r81_reddit_scout.md`);
   repo at `github.com/number782/inferdna2` (SHA-256). M6 2.85 /
   `round81_handoff.md`.
+- Round 82 Qwen4 foundations: `Qwen4Config` rope_dim 64 / rope_sections
+  [11,11,10,0] / kpool 4; `mhc_head_mix` CPU ref (= mhc_mix without inject);
+  extra-IQ dispatch helpers (`iq_extra_ty_code`/`extra_iq_table_bytes`/
+  `dispatch_gemv_extra`); llama b13413 oracle `docs/QWEN4_ORACLE.md`
+  (`[11751,13,561,6511,314,9338,369,524]`, load 49.3 s, prompt 1255 ms/tok,
+  decode 140.6 ms/tok). Still no Qwen4 forward engine; tests engine 43 + 5
+  ignored; M6 2.86 / `round82_handoff.md`.
    - The flow's fast/missing split records the reusable capability pattern and
   the genuine gaps now closed for Muse (`flow`: gaps none). The vertical `muse_cpu.rs` is the
   current per-arch implementation before shared runtime extraction; a future

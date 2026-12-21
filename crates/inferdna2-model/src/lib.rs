@@ -52,6 +52,14 @@ pub struct Qwen4Config {
     pub full_interval: u32,
     pub hc_count: u32,
     pub hc_low_rank: u32,
+    /// Partial-RoPE dimensions (`rope.dimension_count`, 64 for qwen4exp).
+    pub rope_dim: u32,
+    /// IMRoPE section widths (`rope.dimension_sections`, [11,11,10,0]); for
+    /// text positions all sections share the same position.
+    pub rope_sections: Vec<u32>,
+    /// QSA pool/selection block size, derived from `attention.compress_ratios`
+    /// (first ratio > 1; 4 for qwen4exp).
+    pub kpool: u32,
     pub ssm_conv: u32,
     pub ssm_state: u32,
     pub ssm_groups: u32,
@@ -249,6 +257,9 @@ impl ModelConfig {
             };
             let full_interval = need_u32("full_attention_interval")?;
             let compress_ratios = arr_u32("attention.compress_ratios")?;
+            let rope_dim = need_u32("rope.dimension_count")?;
+            let rope_sections = arr_u32("rope.dimension_sections")?;
+            let kpool = compress_ratios.iter().copied().find(|&x| x > 1).unwrap_or(4);
             let recurrent_layers = g
                 .get_array(&key("attention.recurrent_layers"))
                 .ok_or_else(|| format!("missing metadata array '{}'", key("attention.recurrent_layers")))?
@@ -263,6 +274,9 @@ impl ModelConfig {
                 full_interval,
                 hc_count: need_u32("hyper_connection.count")?,
                 hc_low_rank: need_u32("hyper_connection.low_rank")?,
+                rope_dim,
+                rope_sections,
+                kpool,
                 ssm_conv: need_u32("ssm.conv_kernel")?,
                 ssm_state: need_u32("ssm.state_size")?,
                 ssm_groups: need_u32("ssm.group_count")?,
@@ -536,6 +550,7 @@ mod tests {
             ("ple.conv_kernel", 4),
             ("ple.eos_token_id", 248044),
             ("embedding_length_per_layer_input", 128),
+            ("rope.dimension_count", 64),
         ] {
             u32s.insert(k(name), v);
         }
@@ -550,6 +565,10 @@ mod tests {
         arrs.insert(
             k("attention.compress_ratios"),
             (0..41).map(|i| Value::U32(if i == 40 { 4 } else { 1 })).collect(),
+        );
+        arrs.insert(
+            k("rope.dimension_sections"),
+            vec![Value::U32(11), Value::U32(11), Value::U32(10), Value::U32(0)],
         );
         arrs.insert(
             k("attention.recurrent_layers"),
@@ -595,6 +614,9 @@ mod tests {
         let q4 = cfg.qwen4.as_ref().unwrap();
         assert_eq!(q4.hc_count, 4);
         assert_eq!(q4.hc_low_rank, 256);
+        assert_eq!(q4.rope_dim, 64);
+        assert_eq!(q4.rope_sections, vec![11, 11, 10, 0]);
+        assert_eq!(q4.kpool, 4);
         assert_eq!(q4.indexer_heads, 4);
         assert_eq!(q4.indexer_top_k, 2048);
         assert_eq!(q4.ple_layers, vec![1]);

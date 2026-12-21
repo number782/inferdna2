@@ -3312,3 +3312,19 @@ Round 81 (Muse 1.19x faster prompt; qwen35moe grouped MoE; Qwen4 scout; Reddit; 
   (r81_flow_muse.txt); qwen35moe flow still lists conservative gaps.
 - Git: remote SHA-256 required; init --object-format=sha256; commit f70ebe6
   pushed (588 files, 4.2 MB); Round 81 commit follows.
+
+Round 82 (Qwen4 foundations: config, head mixer, extra-IQ dispatch, oracle)
+- Qwen4Config: rope_dim=64, rope_sections=[11,11,10,0], kpool=4 (first compress
+  ratio>1); model metadata test updated/passes.
+- mhc_head_mix: equals mhc_mix with zero inject rows (test passes); output_hc
+  shapes 8192 / [256,8192] / [8192,256].
+- extra_iq_ty_code (IQ2_XXS=0, IQ2_XS=1, IQ1_M=2), extra_iq_table_bytes len
+  5666*4=22664, dispatch_gemv_extra (W/X/O/T set); size/code test passes.
+- Oracle (b13413 llama-server -c 512 -t 8 -ngl 99 --no-warmup, Qwen4 shard1):
+  ready 49.3 s; prompt 6277.23 ms/5 (1255.45 ms/tok, 0.80 t/s); eval 984.22
+  ms/8 (140.60 ms/tok, 7.11 t/s); text ' Paris. The capital of France is not';
+  ids [11751,13,561,6511,314,9338,369,524]; logprobs [-1.1066,-0.5572,-1.5937,
+  -0.1376,-0.0193,-1.3365,-0.0361,-0.7493]; blk.40 tensors ignored. Saved
+  tools/ref/r82_llama_q4_result.json + docs/QWEN4_ORACLE.md.
+- Tests: workspace exit 0; engine 43 passed + 5 ignored, gguf 7, model 1,
+  serve 6, tokenizer 2 (r82_workspace_tests.txt).

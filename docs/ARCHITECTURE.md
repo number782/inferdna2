@@ -1484,3 +1484,23 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
   published at `https://github.com/number782/inferdna2` (SHA-256 object
   format required by the remote; 588 files / 4.2 MB; generic author
   identity; no personal identifiers found in the staged tree).
+- **ADR-19 — Qwen4 bring-up foundations: config, head mixer, extra-IQ
+  dispatch, oracle (round 82).** Qwen4 is still unwired, but four blockers
+  are removed. (1) `Qwen4Config` now carries `rope_dim` (64),
+  `rope_sections` ([11,11,10,0]) and `kpool` (4, first
+  `attention.compress_ratios` > 1); fixture/assertions updated. (2)
+  `mhc_head_mix` CPU reference matches tandem's head `build_hc_mix`:
+  `output_hc_norm` 8192 gamma, `output_hc_down` [256,8192],
+  `output_hc_up` [8192,256], no inject rows, 1/hc lo scale, SiLU, sigmoid
+  gate, mean over 4 streams; test equals `mhc_mix` with zero inject rows.
+  (3) Extra-IQ dispatch helpers: `iq_extra_ty_code` (IQ2_XXS 0, IQ2_XS 1,
+  IQ1_M 2), `extra_iq_table_bytes` (5,666 u32 = 22,664 B, packed
+  KSIGNS/KMASK/IQ2XXS/IQ2XS/IQ1S), `dispatch_gemv_extra` (W/X/O/T set).
+  (4) Reference oracle in `docs/QWEN4_ORACLE.md`: b13413 llama-server
+  `-c 512 -t 8 -ngl 99 --no-warmup` loads in 49.3 s, prompt
+  "The capital of France is" 6277 ms/5 tokens (1255 ms/tok), 8-gen 984 ms
+  (140.6 ms/tok), output ` Paris. The capital of France is not`, ids
+  `[11751,13,561,6511,314,9338,369,524]`, first-token logprob -1.1066,
+  blk.40 ignored. Tests engine 43 + 5 ignored, model 1. Next:
+  `Qwen4Engine` weight loading + first token.
+
