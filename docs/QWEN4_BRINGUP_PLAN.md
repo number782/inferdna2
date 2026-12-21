@@ -1,0 +1,85 @@
+# Qwen4-35B-A3B (`qwen4exp`) bring-up plan (after round 81 scout)
+
+Status: **no forward engine yet** — `inferdna2` can load/plan/tokenize the
+2-shard `S:\qwen4\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf`
+(35,560 MiB, 912 tensors, 40 main layers + blk.40 MTP) but cannot generate.
+`flow` marks stages 1–3 fast; residual/PLE/indexer/mixers/MoE/head/state
+partial or missing; `indexer.select`, `moe.cache`, `schedule.read`,
+`schedule.spec`, `engine.wiring` missing. Source references:
+`crates/inferdna2-engine/src/qwen4exp.rs`, `qwen35moe.rs`, `moe.rs`, `runner.rs`,
+`crates/inferdna2-serve/src/session.rs`, `crates/inferdna2-model/src/lib.rs`,
+`S:\tandem.cpp\src\models\qwen4exp.cpp` (semantics), `tools\ref\ref_llama-*.cpp`.
+
+## Reference / llama.cpp situation
+- `tools\llama.cpp\b13413`, `tools\ref\r72_vision_llama\b13565`, and
+  `S:\qwen4\llama` (b13171) all contain `qwen4exp` symbols. Only local run:
+  `tools\ref\r69_llama_q4.err` — prompt "The capital of France is", 5 tokens,
+  ctx 512, `-ngl 99 -t 8`: load 48.7 s, prompt 4635 ms (1.08 t/s), decode
+  2246 ms/token (0.45 t/s), output ` Paris.`; blk.40 MTP ignored. CPU-bound
+  on 8 GB VRAM / 35.5 GB model; no ids/logits dump saved. Treat as an output
+  smoke oracle only; no trustworthy speed ceiling.
+- tandem is the semantics reference but has no runnable Windows binary here.
+- No local golden token ids/logits for qwen4exp yet.
+
+## What already exists
+- CPU math refs (f32 matrices): `mhc_mix`/`mhc_combine`, `ple_rows`/
+  `ple_rows_for_tokens`/`ple_layer`, `qsa_indexer_scores`/`qsa_select_cells`/
+  `qsa_query_rows`/`QsaKeyPool`/`qsa_attention_step`, `gdn_step`/`GdnState`,
+  `moe_step`; GGUF-aware `ple_embedding` (Q8_0 table gather) and
+  `qwen4exp_plan`.
+- Isolated GPU kernel tests: BF16 GEMV, extra-IQ GEMV (`gemv_iq_extra` for
+  IQ1_M/IQ2_XXS/IQ2_XS), mHC pipeline, PLE pipeline, QSA score, GDN
+  (q35_conv + q35_delta + q4_gnorm), plus generic `dispatch_gemv`/`dispatch_gemm`.
+- Working qwen35moe building blocks to reuse: host-imported expert arena +
+  per-layer LRU slot cache + layer strides, router readback/top-k, fused
+  `moe_gate_up_silu_iq` (IQ2_S/IQ3_XXS/IQ3_S), `moe_down_accum_iq`
+  (IQ3_XXS/IQ3_S/IQ4_XS), grouped `moe_group_gate_up_iq` (IQ2_S only),
+  `moe_group_down_iq` (IQ3_XXS/IQ4_XS), shared-expert GEMVs + `q35_shexp_add`,
+  GDN dispatch/barriers, split-GGUF `GgufSet` loader.
+
+## Gaps to close (ordered)
+1. **Config/plumbing**: parse `rope.dimension_count` (64) and
+   `rope.dimension_sections`; derive kpool=4 from `attention.compress_ratios`;
+   top_k=2048; theta=1e7; eos=248044. Extend `dispatch_gemv` with an extra-IQ
+   branch + 22 KB extra table (`extra_table_words`, 5666 u32) for
+   IQ1_M/IQ2_XXS/IQ2_XS (currently only test-only `gemv_iq_extra`).
+2. **`Qwen4Engine`** modeled on `qwen35moe.rs`, accepting `GgufSet`:
+   resident upload (~2.8 GiB: token_embd BF16 0.97, lm_head Q6_K 0.42, mixers
+   0.82, mHC 0.36, shared 0.21, indexer 0.03, PLE 0.04); main-layer experts
+   (~11.55 GiB) host-imported arena + per-layer LRU cache; keep the 20.75 GiB
+   PLE table mmap/host-only; variable per-layer expert formats (gate/up:
+   IQ3_S 18, IQ2_S 9, IQ2_XXS 5, IQ2_XS 4, IQ3_XXS 3, IQ1_M 1; down: IQ3_S 30,
+   IQ2_S 4, IQ3_XXS 4, IQ2_XXS 1, IQ2_XS 1; blk.40 MTP skipped).
+3. **Per-token forward** in tandem order: embed BF16 -> (layer 1) PLE on 4
+   streams -> `mhc_mix` -> GDN or QSA -> `mhc_combine` -> `mhc_mix` -> MoE ->
+   `mhc_combine` -> output head mixer -> Q6_K lm_head. Mixers/FFN return raw
+   outputs; residual added only by `mhc_combine`. QSA hybrid: GPU GEMVs for
+   q/k/v/indexer, host norm/RoPE/pool/select/attention (existing refs), upload
+   output for `wo`; top_k 2048 -> ~17M MAC/layer/token, acceptable for bring-up.
+   MoE: router GPU + host top-k; shared expert via GEMVs + SiLU + gated add;
+   routed start with generic per-expert GEMV + weighted accumulation, then
+   switch covered layers to fused IQ kernels; extend fused/grouped kernels for
+   extra IQ later. Head mixer: `output_hc_down` 256 rows (not 260), no inject;
+   build `mhc_mix_head` CPU ref + GPU pipeline.
+4. **Wiring**: `Runner::Qwen4`; Session/CLI open `GgufSet` for qwen4exp and
+   tokenize from `gs.primary()`; reject `--spec`/MTP initially; add `--logits`
+   or ids dump for parity.
+5. **Correctness gate**: greedy "The capital of France is" -> ` Paris.` with
+   ids/logits from b13413 (capture `--logits`/ids via llama.cpp or a
+   `llama-perplexity` run), then short/p2 parity and layer-level checks.
+6. **Then speed**: batched prefill + grouped MoE for extra IQ, GPU QSA top-k/
+   sparse GQA/KV/indexer pool, MTP blk.40 (Q4_K 0.49 GB, reference 1.1-1.3×),
+   layer-major chunks. Only after this can "Qwen4 faster than llama" be judged.
+
+## Effort / risk (estimates)
+- 4–7 rounds for a correct greedy token-by-token forward + ~1 round Session/CLI;
+  3–6 more for prefill/QSA/MoE speed; MTP optional.
+- Risks: mHC/PLE/GDN/QSA refs validated only on hand/reduced cases; GDN fused
+  layout at rank=32 needs binding-offset alignment checks; no golden logits;
+  QSA selection/tail semantics; 8 GB VRAM budget tight (~2.8 GiB resident +
+  3.5–4 GiB cache; qwen35moe 86-slot precedent); PLE table must never be
+  dequantized/uploaded.
+- Model facts from r/LocalLLaMA (round 81): IQ3_XXS 99.6% of BF16, 15.54 GB
+  GGUF = 14.03 GB GPU + 1.02 GB embedding RAM + 21.76 GB Q8_0 n-gram table;
+  llama.cpp support upstream #33626; MTP 1.1-1.3× short test; IQ3_XXS is the
+  right primary quant.

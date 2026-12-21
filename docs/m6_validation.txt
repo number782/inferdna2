@@ -3287,3 +3287,28 @@ Round 80 (quiet-window parity, Q4_K×Q8_K probe, serve spec/image, long-ring smo
   exit 0 (r80_workspace_tests.txt). Flow r80_muse_flow.txt: 13 fast, gaps none.
 - Docs: README (70-80), M6 2.84 + status/log, STRETCH §7, REQUIREMENTS, PLAN,
   ARCHITECTURE ADR-17, ENGINE_FLOW §4b, this log, round80_handoff.md.
+Round 81 (Muse 1.19x faster prompt; qwen35moe grouped MoE; Qwen4 scout; Reddit; GitHub)
+- Muse block-major q1b: p2 prompt (same window) R=12 3437.3/3401.0/3380.8/3410.7 ms,
+  R=16 3420.6/3414.1/3427.5/3370.4 ms; b13565 llama 4090.4/4093.4/4090.5 ms
+  => 1.19x faster. Short prompt 1181.7 ms vs llama 1703.1/1688.9 => 1.44x.
+  DFlash k14 p2: prompt 3679.3 ms, gen 2032.3 ms (14/14); prompt-lookup k8:
+  prompt 3540.5 ms, gen 2349.1 ms (15/15); base 16-gen gen 6877.1 ms.
+  ids exact p2/short; parity 4/5 (short anomaly; primes/math/story/fox exact).
+  tiled parity test m=1..19 passes; block-major is bit-identical.
+- qwen35moe grouped: fixed moe_group_down_iq ty=2 IQ3_XXS layout; default on.
+  short ids [11751,13,198,760,6511,314,9338,369]; p2 ids [561,3841,13477,
+  37550,33075,888,279,15217,5388,1345,279,6797,7062,13569,4661,279]; MTP k4
+  n16 exact 14/14. p2 prompt 1968.3 ms (profile 681/466/447/224; ffn
+  389/175/153/60) vs ungrouped 2199 ms; llama b13413 p2 prompt 2071.3/2067.5,
+  gen 2633/2661 (15 runs) vs ours 658/659 (16 tokens) => 1.05x prompt, 4.0x
+  gen, 1.79x total.
+- Qwen3-30B-A3B IQ3_XXS: prompt 734.1/737.5 ms vs llama 4101.9/4106.3 =>
+  5.6x; 8-gen 226.8/232.3 ms vs 1072.5/1045.5 => 5.2x.
+- Qwen4: no forward engine (flow); llama b13413 local run 0.45 tok/s (r69);
+  plan in docs/QWEN4_BRINGUP_PLAN.md.
+- Reddit: direct 403; Wayback snapshots + 5 threads -> tools/ref/r81_reddit_scout.md.
+- Tests: workspace exit 0; engine 41 passed + 5 ignored, gguf 7, model 1,
+  serve 6, tokenizer 2 (r81_workspace_tests.txt). flow Muse 13 fast gaps none
+  (r81_flow_muse.txt); qwen35moe flow still lists conservative gaps.
+- Git: remote SHA-256 required; init --object-format=sha256; commit f70ebe6
+  pushed (588 files, 4.2 MB); Round 81 commit follows.

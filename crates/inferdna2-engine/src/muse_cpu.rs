@@ -927,8 +927,9 @@ unsafe fn iq3xxs_tiled_add_block(
     scales: &[i16; 8],
     d: f32,
     corr: i32,
+    // Block-major pre-biased Q8_K matrix: [b][t][256], so one K-block's token
+    // slice is contiguous (14 KiB for nt=55) instead of 6.6 KiB-strided.
     q1: *const u8,
-    kdim: usize,
     nt: usize,
     sd: *const f32,
     b: usize,
@@ -943,9 +944,9 @@ unsafe fn iq3xxs_tiled_add_block(
         for s in 0..8usize {
             let w = _mm256_loadu_si256(qrow.add(s * 32) as *const __m256i);
             let sc = _mm256_set1_epi16(scales[s]);
-            let qb = q1.add(b * 256 + s * 32 + tg * kdim);
+            let qb = q1.add((b * nt + tg) * 256 + s * 32);
             for t in 0..ntg {
-                let qv = _mm256_loadu_si256(qb.add(t * kdim) as *const __m256i);
+                let qv = _mm256_loadu_si256(qb.add(t * 256) as *const __m256i);
                 let d16 = _mm256_maddubs_epi16(qv, w);
                 let d32 = _mm256_madd_epi16(d16, sc);
                 acc[t] = _mm256_add_epi32(acc[t], d32);
@@ -999,13 +1000,13 @@ unsafe fn gemm_iq3xxs_tiled_avx2(
     debug_assert_eq!(m.in_dim, kdim);
     let mut q1b = vec![0u8; nt * kdim];
     let mut sd = vec![0f32; nb * nt];
-    for t in 0..nt {
-        let src = &xs[t].qs;
-        let dst = &mut q1b[t * kdim..(t + 1) * kdim];
-        for (i, &v) in src.iter().enumerate() {
-            dst[i] = (v as u8) ^ 0x80;
-        }
-        for b in 0..nb {
+    for b in 0..nb {
+        for t in 0..nt {
+            let src = &xs[t].qs[b * QK_K..(b + 1) * QK_K];
+            let dst = &mut q1b[(b * nt + t) * QK_K..(b * nt + t + 1) * QK_K];
+            for (i, &v) in src.iter().enumerate() {
+                dst[i] = (v as u8) ^ 0x80;
+            }
             sd[b * nt + t] = xs[t].d[b];
         }
     }
@@ -1015,6 +1016,12 @@ unsafe fn gemm_iq3xxs_tiled_avx2(
     let outp = SendPtr(out.as_mut_ptr());
     let off = m.off;
     let rb = m.row_bytes;
+    // Row tile for the tiled kernel (default 16; env for tuning A/B).
+    let rtile = std::env::var("INF_MUSE_TILE_R")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(16)
+        .clamp(1, 64);
     let pnt = pool.threads().max(1);
     let chunk = rows.div_ceil(pnt).max(1);
     let mut jobs: Vec<Job> = Vec::with_capacity(pnt);
@@ -1026,12 +1033,11 @@ unsafe fn gemm_iq3xxs_tiled_avx2(
             // Row tile: for each 256-K block, the token slice for block `b`
             // (nt*256 bytes, <= 32 KiB for nt=128) is reused across 16 rows
             // so it stays in L1 instead of being re-read per row/strided.
-            const R: usize = 16;
             let mut qrow = [0i8; 256];
             let mut scales = [0i16; 8];
             let mut rt = r0;
             while rt < r1 {
-                let nr = (r1 - rt).min(R);
+                let nr = (r1 - rt).min(rtile);
                 let mut acc = vec![0f32; nr * nt];
                 for b in 0..nb {
                     for rr in 0..nr {
@@ -1044,7 +1050,6 @@ unsafe fn gemm_iq3xxs_tiled_avx2(
                             d,
                             corr,
                             q1p.get(),
-                            kdim,
                             nt,
                             sdp.get(),
                             b,

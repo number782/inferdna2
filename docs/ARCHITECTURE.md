@@ -1450,3 +1450,37 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
   tokenizer 2; `flow` 13 fast, gaps none. Residual optional: fusion polish,
   DFlash reuse/adaptive k/compressed weights, pool error as Session `Err`,
   semantic long-context text run, Vulkan Muse.
+- **ADR-18 — Block-major Q8_K activation layout puts Muse prompt ahead of
+  llama; grouped MoE fixed for qwen35moe; Qwen4 still unwired (round 81).**
+  Muse's tiled GEMM had token-major pre-biased activations `q1b[t][kdim]`;
+  for each 256-value K-block the 55 token slices sat 6656 bytes apart, so a
+  row tile streamed 55 strided 256-byte slices per block. Re-laying the
+  matrix as block-major `q1b[b][t][256]` (contiguous 14 KiB per block) and
+  transposing the matching `sd[b*nt+t]` build preserves per-token arithmetic
+  order exactly (bit-identical, `iq3xxs_tiled_matches_scalar` passes) while
+  removing TLB/L1 thrash: p2 55-token prompt fell 4.11 -> **3.42 s**
+  (3.38-3.43 across 4 runs) vs same-window b13565 llama **4.09 s** =
+  **1.19× faster** (short 1.18 vs 1.69 = 1.44×); DFlash gen 2.03 s and
+  prompt-lookup gen 2.35 s; base greedy decode stays ~430 ms/step vs llama
+  ~300-340. `INF_MUSE_TILE_R` (default 16) remains for tuning. qwen35moe's
+  opt-in grouped routed MoE (round 69) produced wrong tokens from token 0:
+  `moe_group_down_iq.comp` `ty=2` decoded **IQ3_XXS with the IQ3_S layout**
+  (qh/sc/signs at 66/106/74, table +288). Corrected to IQ3_XXS (d + qs64 +
+  4-byte aux/subblock: 28-bit sign index + 4-bit scale; grid tab+32, signs
+  table tab). Grouped prefill is now exact (short/p2/MTP k4) and default on
+  (`INF_Q35MOE_GROUP=0` disables): p2 prompt **1.92-1.97 s** vs llama
+  b13413 **2.07 s** = **1.05× faster**, gen 0.66 vs 2.63 s = 4.0×, total
+  1.79×; profile ffn chunks 389/175/153/60 vs 547/253/253/90. Qwen3-30B-A3B
+  remains 5.6× prompt / 5.2× decode faster than llama. **Qwen4-35B-A3B
+  still has no forward engine**: only CPU math refs + `#[cfg(test)]` GPU
+  primitives exist; llama b13413 supports qwen4exp but the local run is
+  0.45 tok/s CPU-bound, and no golden ids/logits are saved. Scout findings,
+  gaps and a 4-7 round bring-up plan are in `docs/QWEN4_BRINGUP_PLAN.md`
+  (skip MTP initially; host PLE/QSA/router; Vulkan GEMVs/GDN; reuse
+  qwen35moe arena/cache; PLE 21.76 GB stays host-mmap). r/LocalLLaMA
+  (read via Wayback snapshots; direct 403) adds Qwen4 GSQ-RCO quant facts
+  (IQ3_XXS 99.6%, 14.03 GB GPU + 21.76 GB n-gram RAM) and llama.cpp #33626
+  / MTP 1.1-1.3× context; see `tools/ref/r81_reddit_scout.md`. The repo is
+  published at `https://github.com/number782/inferdna2` (SHA-256 object
+  format required by the remote; 588 files / 4.2 MB; generic author
+  identity; no personal identifiers found in the staged tree).

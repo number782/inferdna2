@@ -10,7 +10,7 @@
 > the `inf-gguf` crate directory keeps its historical path while its package is
 > `inferdna2-gguf`.
 
-Status: **round 80 done: quiet-window re-measure + serve spec/image robustness. Warm p2 55-token prompt median **4108.9 ms** (n=6, 4035-4281) vs same-window b13565 llama median **4087.0 ms** (n=4, 4077-4091) = **1.005x** (confirms round-79 parity; first run after 7.5 h idle cold 24.6 s while weights are re-read from disk/page cache, warm runs 4.0-4.3 s). Fine `INF_MUSE_PROF2` timers: qkv qnorm 5/qquant 12/qproj 555-667/qpost 20; wo wquant 9/wgemm 309-350/wpost 5; ffn fnorm 4/fquant 11/fgu 2003-2431/fsilu 23-31/fqact 32-38/fdown 923-1187/fpost 5 ms. Q4_K×Q8_K K/V AVX2 kernel implemented (`q4k_dot_q8k_avx2`/`gemm_q4k_q8k_batch`, fast test): opt-in `INF_MUSE_Q4K_Q8K=1` only, because Q8_K activations flip `primes` token 9 back to old-many ids (`...1102,954,1660`) vs llama (`...589,3321,7186`) — default stays f32 activation parity (4/5 vs b13565; short anomaly). Serve `--spec` verified (flags already accepted; help updated): DFlash2 p2 first 6.43 s / repeat 6.08 s (reuse disabled while drafting; text exact), short 5.39 s; prompt-lookup p2 first 6.73 s / repeat **2.40 s** (`cached_tokens: 55`, exact). Serve image+snapshots regression: 64x64 first 26.72 s (prompt 170) -> repeat **3.08 s** (cached 170) -> follow-up **5.16 s** (197/170 cached), outputs identical to round-76 (` to=self<|message|>Describe this image in one`, follow-up ` to=self<|message|>We need to parse conversation`), plain text 2.56 s (155/128 cached). Ignored `dflash_long_ring_smoke` passes: base=2049 (>2048 SWA ring wrap), inject 2049 synthetic taps 6.36 s, draft block 0.86 s deterministic `[2599,19925,3224,195043]`. Tests engine **41 + 5 ignored**, gguf 7, model 1, serve 6, tokenizer 2; flow 13 fast 0 gaps; round 79 done: Muse prompt prefill reaches llama parity: parallel Q8_K row quantization + hadd-tree tiled epilogue (microbench 897.7/920.1 GFLOPS vs 517/471 many) -> p2 55-token prompt **3.91-4.12 s quiet** vs same-window b13565 llama **4.06-4.07 s** (**~1.00x**, was 1.20x round 78 / 1.65-2.2x round 77 / 2.5-2.7x round 70); profile ffn 2.88-3.03 (was 3.45), qkv .65, wo .29-.35, attn .039, other .049 s; p2 base 16-gen wall 11.7 s (prompt 4.15, gen 6.39), DFlash k14 wall 10.8 s (prompt 4.33, gen 2.49, 14/14), prompt-lookup k8 gen 2.40 s (15/15), short 1.27 s; serve snapshot/prefix-reuse regression pass (completion first 4.13 s -> repeat 2.95 s cached 6; chat 153-tok first 13.47 s -> repeat 3.09 s cached 153 -> follow-up 178 tok/cached 153 5.07 s); added fast quantize_q8k_rows test + serve regression log; tests engine **40 + 4 ignored**, gguf 7, model 1, serve 6, tokenizer 2; flow 13 fast 0 gaps; round 78 done: Muse prompt prefill tiled IQ3_XXS×Q8_K AVX2 GEMM (row tile 16 rows, 8-token YMM accumulators, pre-biased q1/q8, per-block bias correction, SIGNS/GRID unpack AVX2) + parallel main-thread norms/attention/SiLU + post-hoc snapshot capture + batch 64: p2 55-token prompt 7.1-7.8 quiet / 10-11.5 loaded -> **4.7-5.1 s loaded** (b13565 llama 4.06-4.20 s same window = **1.20x**; kernel microbench 800-856 GFLOPS vs 516-525 many, 1.5-1.8x; ffn_down 1.82x); p2 base 16-gen 6.43 s gen, DFlash k14 gen **2.41 s** (2.67x, 14/14), prompt 5.12 s, wall 11.5 vs 12.4; prompt-lookup k8 gen 2.43 s (15/15); fixed worker-panic deadlock (`INF_MUSE_BATCH>16` + no snapshots OOB), `MusePool` catch/re-raise, snapshot smoke test; tiled vs many 1e-7 GEMM rounding amplifies to up to 0.53 logit diff; greedy ids match on 4/5 varied text prompts and on `primes` tiled matches b13565 while many doesn't; image64 4th token flips 2991->51212 (near-tie; `INF_MUSE_TILED=0` keeps old kernel); round 77 done: Muse DFlash2 draft runtime + Session `--spec draft` (greedy, target-exact): p2 16-gen ids exact, 14/14 drafts accepted, gen 9.51 -> 3.34 s (2.85x), n20 12.12 -> 5.85 s (2.07x), n8 2.30 s; short exact but slower (2/9 accepted; reference also slower); flow now 13 fast + 0 gaps (`gaps: none`, `next: none`); round 76 done: Muse vision complete end-to-end (CLI run/chat + serve `image_url` data:/file:/path with image cache + multi-turn history, prompt/date helper, 896x448 non-square parity vs b13565; flow 12 fast + dflash2 only gap); round 75 done: Muse vision CPU path (CLI run/chat --mmproj/--image): CPU CLIP vision tower (muse-glimmer-1.5) + smart_resize/LANCZOS/normalize + patch conv w0+w1 + 2D RoPE window/full 50-layer ViT + pixel-shuffle + adapter + image-embedding injection; 896x896 -> 1024x6656 emb in 37-48 s (llama b13565 45.5-45.6 s); numerically checked vs b13565 encode dumps (projected corners <=0.011, sum 0.02%; after_posemb/pre_ln <=5e-5) and end-to-end 16-gen text matches reference exactly; serve image_url + non-square/Lanczos exactness + date line open; Muse DFlash2 Q4_K_M draft downloaded (1.755 GiB, sha256 verified) but runtime missing); round 74 done: batched Q5_K LM-head kernel for Muse verify (`q5k_dot_q8k_many_avx2`: 176-byte block decoded once per 4-row group, head read once per verify; k8 verify 1.72 -> 1.54 s, k8 16-gen 4.01-4.18 -> 3.73-3.80 s, ids exact; serve repeated 3.7-4.0 s; q5k-many unit test); round 73 done: Muse prompt-lookup speculation (`verify_drafts` batched greedy verify; p2 16-gen decode 9.2-9.7 s -> 5.0-5.3 s k4 / 4.0-4.2 s k8 = 1.8-1.9x / 2.3-2.6x; 14/14 & 15/15 accepted; ids exact max-new 1..24 & stop-id; serve repeated p2 13.9 -> 4.0 s; vision/DFlash2 probes: b13565 CPU vision works 47-63 s encode, Muse DFlash2 draft exists online but runtime missing); round 72: tiled-lite prompt kernel rejected (no gain) + probes; round 71 done: Muse shared-decode many-token IQ3_XXS prefill kernel (p2 prompt 9.09 -> 7.1-7.8 s, A/B median M4 10.0 -> many 7.82 s = 1.28x) + Muse KV snapshots/prefix reuse (serve identical 6 cached/0 ms, extended 9 cached/4 new, chat turn2 142 cached/21-25 new; snapshot 15.1 MiB at 142 tok, 416 MiB at 4096); round 70 done: Muse-Glimmer-1.5-30B text-decoder CPU backend (AVX2 Q8_K/IQ3_XXS/Q4_K/Q5_K, NORM RoPE + 3:1 SWA/gated attention, M4 batched prefill, Windows EcoQoS fix; exact greedy ids vs llama.cpp; short prompt 1.70 vs 1.84 s, decode ~445 vs 392 ms/forward, p2 prompt 9.09 vs 2.87 s = 3.2x slower than llama tiled GEMM; vision/DFlash2 open); round 68 done — qwen35moe host-imported expert arena + direct DMA: p2 prompt 2887 -> 2214 ms (24.4 t/s), decode 59.1 -> 41.5 ms/step (24.1 t/s); vs llama same window read gap -49% -> -30%, write +391%; ids exact. Round 67 added the engine flow/capability registry + `inferdna2 flow/plan` (`docs/ENGINE_FLOW.md`). Was: round 66 — qwen35moe chunked layer-major batched prefill: prompt 3995 -> 2887 ms (1.38x, 18.7 t/s), read gap vs llama -66% -> -49%, write +187% unchanged.** MoeBatch (16 rows: bx/bxn, projections, router host read, shared-expert GEMMs+SiLU+per-row shexp_add); per layer one submit runs batched attention/GDN (q35 shaders count=m) + post-norm + router + batched shared expert for all m tokens; routed MoE per token via MoeRowSets (byte-offset bindings, no row copies) with double-buffered staging (submit_async token t, stage t+1 while GPU runs t, wait_fence); parallel fill_staging (4 threads when >=3 misses); HOST_CACHED staging; prefill/prefill_with_snapshots batch path (chunks end at snapshot points, snapshots pos16/32/48 verified; token fallback when mtp_active or 1 token); INF_Q35MOE_BATCH=0 disables; descriptor pool 1024 sets/4096 descriptors. Measurements default ctx p2 54-token 16-gen: batch prompt 2857.7/2925.7/2877.6 ms (18.9/18.5/18.8 t/s) vs token 3994.6/3995.3 ms (13.5 t/s) = 1.38x / -27.8% latency; decode unchanged 942.5-946.3 ms/16 (16.9-17.0 t/s, 58.9-59.1 ms/step); vs llama b13413 same window (read 1477-1484 ms = 36.4-36.6 t/s; write 169.8 ms/tok = 5.89 t/s): read -49% (was -66%), write +187%; long 162-token prompt batch 6891.3 ms (23.5 t/s) vs token 9480.7 ms (17.1 t/s) = 1.38x; ids exact p2/short/MTP k4 (10/7 accepted; p2 14/14). Workspace tests pass (engine 22, gguf 7, model 1, serve 4, tokenizer 1); dense 8-gen ids unchanged; q4 plan 912/912, 0 missing. Remaining read gap: routed MoE ~0.66 ms/layer/token (~1.4 s) + cold chunk-0 staging ~0.6 s; next grouped/batched routed-MoE IQ kernels, faster staging, batch prefill for MTP-active rails. Round 65 final verification/status (docs/STRETCH_STATUS.md). Round 64 GDN GPU pipeline validation (1.05e-9). Round 63 verify snapshot trimming (62.8 vs 85.9 MiB). Round 62 QSA attention CPU ref. Round 61 MoE CPU ref. Round 60 per-layer expert cache 98 slots/layer. Round 59 QSA key-pool CPU ref. Round 58 GDN CPU ref. Round 57 QSA GPU score. Round 56 QSA scoring/selection CPU. Round 55 PLE GPU+table gather. Round 54 PLE CPU ref. Round 53 mHC GPU. Round 52 extra IQ GPU GEMV. Round 51 IQ dequant bit-exact. Round 50 qwen4exp config/plan+BF16+mHC ref. Round 49 qwen35moe MTP + Q3_K kernels (parity; 13/16). Round 48 dense checkpointed verify: p2 16-gen MTP k15 373.1 ms/42.9 t/s vs 525.4/30.5 (1.41x), 32-gen 970.7/33.0 vs 1085.1/29.5 (1.12x). Round 47 dense MTP+prompt spec. Round 46 batched dense prefill 1119.8 ms/48.2 t/s vs 1828.7 token. Round 45 periodic snapshots+best LCP reuse. Prior: round 44 help; 43 boundary snapshots; 42 cache cap; 41 split GGUF; 40 fast snapshots; 39 chat reuse; 38 dual snapshots; 37 spec rejection+adaptive; 36 qwen35moe cache+chat template; 35 hybrid snapshot reuse; 34 one-submit; 33 LRU cache; 32 qwen35moe engine; 31 qwen35 engine; 30 qwen35 CPU backend; 29 rename; 28 CPU oracle; 27 IQ4_XS fix; 25 CPU-share. See §2.29–§2.73 and §5**
+Status: **round 81 done: Muse now beats llama on prompt (1.19×) and qwen35moe grouped prefill beats llama too. Muse block-major pre-biased Q8_K layout (`q1b[b][t][256]`, contiguous 256-byte token slices per K-block instead of 6.6 KiB-strided; bit-identical math; `INF_MUSE_TILE_R` optional) cut p2 55-token prompt **4.11 → 3.42 s** (4 runs 3.37-3.43); same-window b13565 llama 3 runs 4.090/4.093/4.090 → **1.19× faster than llama** (short prompt 1.18 s vs llama 1.69-1.70 = 1.44×); p2 base 16-gen 6.88 s, DFlash k14 wall prompt 3.68+gen 2.03 s (14/14, ids exact), prompt-lookup gen 2.35 s (15/15); greedy parity 4/5 unchanged. qwen35moe grouped routed MoE validated: fixed `moe_group_down_iq.comp` IQ3_XXS decode (had IQ3_S layout; now d/qs/aux 4-byte 7-bit signs + grid tab+32), made default on (`INF_Q35MOE_GROUP=0` opt-out); p2 prompt **1.92-1.97 s** vs llama b13413 same-window **2.07 s** = **1.05× faster**, gen 0.66 s vs 2.63 s = **4.0×**, total 1.79×; short/p2/MTP k4 ids exact. Qwen3-30B-A3B IQ3_XXS remains **5.6× faster prompt / 5.2× faster decode** than llama (~0.73 s prompt, 28-29 ms/step vs 4.10 s / 149-153 ms). Qwen4-35B-A3B still has **no forward engine** (llama b13413 runs it at 0.45 tok/s locally; 4-7 round bring-up plan documented); repo pushed to GitHub (`number782/inferdna2`, SHA-256 object format, 588 files 4.2 MB, personal identity scrubbed); r/LocalLLaMA read via Wayback snapshots (Qwen4 GSQ-RCO/quant/llama.cpp findings in `tools/ref/r81_reddit_scout.md`). round 80 done: quiet-window re-measure + serve spec/image robustness. Warm p2 55-token prompt median **4108.9 ms** (n=6, 4035-4281) vs same-window b13565 llama median **4087.0 ms** (n=4, 4077-4091) = **1.005x** (confirms round-79 parity; first run after 7.5 h idle cold 24.6 s while weights are re-read from disk/page cache, warm runs 4.0-4.3 s). Fine `INF_MUSE_PROF2` timers: qkv qnorm 5/qquant 12/qproj 555-667/qpost 20; wo wquant 9/wgemm 309-350/wpost 5; ffn fnorm 4/fquant 11/fgu 2003-2431/fsilu 23-31/fqact 32-38/fdown 923-1187/fpost 5 ms. Q4_K×Q8_K K/V AVX2 kernel implemented (`q4k_dot_q8k_avx2`/`gemm_q4k_q8k_batch`, fast test): opt-in `INF_MUSE_Q4K_Q8K=1` only, because Q8_K activations flip `primes` token 9 back to old-many ids (`...1102,954,1660`) vs llama (`...589,3321,7186`) — default stays f32 activation parity (4/5 vs b13565; short anomaly). Serve `--spec` verified (flags already accepted; help updated): DFlash2 p2 first 6.43 s / repeat 6.08 s (reuse disabled while drafting; text exact), short 5.39 s; prompt-lookup p2 first 6.73 s / repeat **2.40 s** (`cached_tokens: 55`, exact). Serve image+snapshots regression: 64x64 first 26.72 s (prompt 170) -> repeat **3.08 s** (cached 170) -> follow-up **5.16 s** (197/170 cached), outputs identical to round-76 (` to=self<|message|>Describe this image in one`, follow-up ` to=self<|message|>We need to parse conversation`), plain text 2.56 s (155/128 cached). Ignored `dflash_long_ring_smoke` passes: base=2049 (>2048 SWA ring wrap), inject 2049 synthetic taps 6.36 s, draft block 0.86 s deterministic `[2599,19925,3224,195043]`. Tests engine **41 + 5 ignored**, gguf 7, model 1, serve 6, tokenizer 2; flow 13 fast 0 gaps; round 79 done: Muse prompt prefill reaches llama parity: parallel Q8_K row quantization + hadd-tree tiled epilogue (microbench 897.7/920.1 GFLOPS vs 517/471 many) -> p2 55-token prompt **3.91-4.12 s quiet** vs same-window b13565 llama **4.06-4.07 s** (**~1.00x**, was 1.20x round 78 / 1.65-2.2x round 77 / 2.5-2.7x round 70); profile ffn 2.88-3.03 (was 3.45), qkv .65, wo .29-.35, attn .039, other .049 s; p2 base 16-gen wall 11.7 s (prompt 4.15, gen 6.39), DFlash k14 wall 10.8 s (prompt 4.33, gen 2.49, 14/14), prompt-lookup k8 gen 2.40 s (15/15), short 1.27 s; serve snapshot/prefix-reuse regression pass (completion first 4.13 s -> repeat 2.95 s cached 6; chat 153-tok first 13.47 s -> repeat 3.09 s cached 153 -> follow-up 178 tok/cached 153 5.07 s); added fast quantize_q8k_rows test + serve regression log; tests engine **40 + 4 ignored**, gguf 7, model 1, serve 6, tokenizer 2; flow 13 fast 0 gaps; round 78 done: Muse prompt prefill tiled IQ3_XXS×Q8_K AVX2 GEMM (row tile 16 rows, 8-token YMM accumulators, pre-biased q1/q8, per-block bias correction, SIGNS/GRID unpack AVX2) + parallel main-thread norms/attention/SiLU + post-hoc snapshot capture + batch 64: p2 55-token prompt 7.1-7.8 quiet / 10-11.5 loaded -> **4.7-5.1 s loaded** (b13565 llama 4.06-4.20 s same window = **1.20x**; kernel microbench 800-856 GFLOPS vs 516-525 many, 1.5-1.8x; ffn_down 1.82x); p2 base 16-gen 6.43 s gen, DFlash k14 gen **2.41 s** (2.67x, 14/14), prompt 5.12 s, wall 11.5 vs 12.4; prompt-lookup k8 gen 2.43 s (15/15); fixed worker-panic deadlock (`INF_MUSE_BATCH>16` + no snapshots OOB), `MusePool` catch/re-raise, snapshot smoke test; tiled vs many 1e-7 GEMM rounding amplifies to up to 0.53 logit diff; greedy ids match on 4/5 varied text prompts and on `primes` tiled matches b13565 while many doesn't; image64 4th token flips 2991->51212 (near-tie; `INF_MUSE_TILED=0` keeps old kernel); round 77 done: Muse DFlash2 draft runtime + Session `--spec draft` (greedy, target-exact): p2 16-gen ids exact, 14/14 drafts accepted, gen 9.51 -> 3.34 s (2.85x), n20 12.12 -> 5.85 s (2.07x), n8 2.30 s; short exact but slower (2/9 accepted; reference also slower); flow now 13 fast + 0 gaps (`gaps: none`, `next: none`); round 76 done: Muse vision complete end-to-end (CLI run/chat + serve `image_url` data:/file:/path with image cache + multi-turn history, prompt/date helper, 896x448 non-square parity vs b13565; flow 12 fast + dflash2 only gap); round 75 done: Muse vision CPU path (CLI run/chat --mmproj/--image): CPU CLIP vision tower (muse-glimmer-1.5) + smart_resize/LANCZOS/normalize + patch conv w0+w1 + 2D RoPE window/full 50-layer ViT + pixel-shuffle + adapter + image-embedding injection; 896x896 -> 1024x6656 emb in 37-48 s (llama b13565 45.5-45.6 s); numerically checked vs b13565 encode dumps (projected corners <=0.011, sum 0.02%; after_posemb/pre_ln <=5e-5) and end-to-end 16-gen text matches reference exactly; serve image_url + non-square/Lanczos exactness + date line open; Muse DFlash2 Q4_K_M draft downloaded (1.755 GiB, sha256 verified) but runtime missing); round 74 done: batched Q5_K LM-head kernel for Muse verify (`q5k_dot_q8k_many_avx2`: 176-byte block decoded once per 4-row group, head read once per verify; k8 verify 1.72 -> 1.54 s, k8 16-gen 4.01-4.18 -> 3.73-3.80 s, ids exact; serve repeated 3.7-4.0 s; q5k-many unit test); round 73 done: Muse prompt-lookup speculation (`verify_drafts` batched greedy verify; p2 16-gen decode 9.2-9.7 s -> 5.0-5.3 s k4 / 4.0-4.2 s k8 = 1.8-1.9x / 2.3-2.6x; 14/14 & 15/15 accepted; ids exact max-new 1..24 & stop-id; serve repeated p2 13.9 -> 4.0 s; vision/DFlash2 probes: b13565 CPU vision works 47-63 s encode, Muse DFlash2 draft exists online but runtime missing); round 72: tiled-lite prompt kernel rejected (no gain) + probes; round 71 done: Muse shared-decode many-token IQ3_XXS prefill kernel (p2 prompt 9.09 -> 7.1-7.8 s, A/B median M4 10.0 -> many 7.82 s = 1.28x) + Muse KV snapshots/prefix reuse (serve identical 6 cached/0 ms, extended 9 cached/4 new, chat turn2 142 cached/21-25 new; snapshot 15.1 MiB at 142 tok, 416 MiB at 4096); round 70 done: Muse-Glimmer-1.5-30B text-decoder CPU backend (AVX2 Q8_K/IQ3_XXS/Q4_K/Q5_K, NORM RoPE + 3:1 SWA/gated attention, M4 batched prefill, Windows EcoQoS fix; exact greedy ids vs llama.cpp; short prompt 1.70 vs 1.84 s, decode ~445 vs 392 ms/forward, p2 prompt 9.09 vs 2.87 s = 3.2x slower than llama tiled GEMM; vision/DFlash2 open); round 68 done — qwen35moe host-imported expert arena + direct DMA: p2 prompt 2887 -> 2214 ms (24.4 t/s), decode 59.1 -> 41.5 ms/step (24.1 t/s); vs llama same window read gap -49% -> -30%, write +391%; ids exact. Round 67 added the engine flow/capability registry + `inferdna2 flow/plan` (`docs/ENGINE_FLOW.md`). Was: round 66 — qwen35moe chunked layer-major batched prefill: prompt 3995 -> 2887 ms (1.38x, 18.7 t/s), read gap vs llama -66% -> -49%, write +187% unchanged.** MoeBatch (16 rows: bx/bxn, projections, router host read, shared-expert GEMMs+SiLU+per-row shexp_add); per layer one submit runs batched attention/GDN (q35 shaders count=m) + post-norm + router + batched shared expert for all m tokens; routed MoE per token via MoeRowSets (byte-offset bindings, no row copies) with double-buffered staging (submit_async token t, stage t+1 while GPU runs t, wait_fence); parallel fill_staging (4 threads when >=3 misses); HOST_CACHED staging; prefill/prefill_with_snapshots batch path (chunks end at snapshot points, snapshots pos16/32/48 verified; token fallback when mtp_active or 1 token); INF_Q35MOE_BATCH=0 disables; descriptor pool 1024 sets/4096 descriptors. Measurements default ctx p2 54-token 16-gen: batch prompt 2857.7/2925.7/2877.6 ms (18.9/18.5/18.8 t/s) vs token 3994.6/3995.3 ms (13.5 t/s) = 1.38x / -27.8% latency; decode unchanged 942.5-946.3 ms/16 (16.9-17.0 t/s, 58.9-59.1 ms/step); vs llama b13413 same window (read 1477-1484 ms = 36.4-36.6 t/s; write 169.8 ms/tok = 5.89 t/s): read -49% (was -66%), write +187%; long 162-token prompt batch 6891.3 ms (23.5 t/s) vs token 9480.7 ms (17.1 t/s) = 1.38x; ids exact p2/short/MTP k4 (10/7 accepted; p2 14/14). Workspace tests pass (engine 22, gguf 7, model 1, serve 4, tokenizer 1); dense 8-gen ids unchanged; q4 plan 912/912, 0 missing. Remaining read gap: routed MoE ~0.66 ms/layer/token (~1.4 s) + cold chunk-0 staging ~0.6 s; next grouped/batched routed-MoE IQ kernels, faster staging, batch prefill for MTP-active rails. Round 65 final verification/status (docs/STRETCH_STATUS.md). Round 64 GDN GPU pipeline validation (1.05e-9). Round 63 verify snapshot trimming (62.8 vs 85.9 MiB). Round 62 QSA attention CPU ref. Round 61 MoE CPU ref. Round 60 per-layer expert cache 98 slots/layer. Round 59 QSA key-pool CPU ref. Round 58 GDN CPU ref. Round 57 QSA GPU score. Round 56 QSA scoring/selection CPU. Round 55 PLE GPU+table gather. Round 54 PLE CPU ref. Round 53 mHC GPU. Round 52 extra IQ GPU GEMV. Round 51 IQ dequant bit-exact. Round 50 qwen4exp config/plan+BF16+mHC ref. Round 49 qwen35moe MTP + Q3_K kernels (parity; 13/16). Round 48 dense checkpointed verify: p2 16-gen MTP k15 373.1 ms/42.9 t/s vs 525.4/30.5 (1.41x), 32-gen 970.7/33.0 vs 1085.1/29.5 (1.12x). Round 47 dense MTP+prompt spec. Round 46 batched dense prefill 1119.8 ms/48.2 t/s vs 1828.7 token. Round 45 periodic snapshots+best LCP reuse. Prior: round 44 help; 43 boundary snapshots; 42 cache cap; 41 split GGUF; 40 fast snapshots; 39 chat reuse; 38 dual snapshots; 37 spec rejection+adaptive; 36 qwen35moe cache+chat template; 35 hybrid snapshot reuse; 34 one-submit; 33 LRU cache; 32 qwen35moe engine; 31 qwen35 engine; 30 qwen35 CPU backend; 29 rename; 28 CPU oracle; 27 IQ4_XS fix; 25 CPU-share. See §2.29–§2.73 and §5**
 hot-expert preload; round 2: prompt-prefix KV cache with `cached_tokens` reporting
 (chat/server continuation + repeat prompts); round 3: dense/attention-projection
 GEMM rewrite (transposed X LDS tile + 2 tokens/thread) + grouped-GEMM LDS
@@ -4640,6 +4640,41 @@ attention (BF16/GEMM tiles) to attack the ~1.0 s attention cost.
   fast, gaps none. Residual: semantic long-context oracle (only ring smoke),
   DFlash prefix reuse while drafting, pool panic as Session Err, further
   fusion polish (<0.1 s each).
+- Round 81: Muse beats llama on prompt; qwen35moe grouped prefill beats llama;
+  Qwen4 assessed; Reddit/archive survey; first GitHub push. Muse tiled Q8_K
+  activation layout changed from token-major (`q1b[t][kdim]`, 6656-byte stride
+  between tokens of one K-block) to block-major (`q1b[b][t][256]`): per-block
+  token slice contiguous (14 KiB for nt=55), bit-identical arithmetic, tests
+  green. p2 55-token prompt 4 runs **3437/3401/3381/3411 ms** (R=12) and
+  **3421/3414/3428/3370 ms** (R=16) -> **3.42 s** vs same-window b13565 llama
+  3 runs 4090.4/4093.4/4090.5 -> **1.19× faster** (round 80 was 1.005×
+  slower); short prompt 1.18 s vs llama 1.69-1.70 s (**1.44×**); p2 base
+  16-gen gen 6877 ms (429.8 ms/step), DFlash k14 prompt 3679 ms/gen
+  **2032 ms** (14/14), prompt-lookup k8 prompt 3541 ms/gen 2349 ms (15/15),
+  all ids exact; greedy parity 4/5 vs b13565 unchanged (primes exact; short
+  known anomaly). `INF_MUSE_TILE_R` (default 16; 8/12/16/20/24/32 tuned).
+  qwen35moe `moe_group_down_iq.comp` ty=2 was decoding IQ3_XXS with the
+  IQ3_S layout (`qh/sc/signs` at 66/106/74, tab+288) -> wrong from token 0;
+  fixed to IQ3_XXS (d + qs64 + 4-byte aux/sub: 28-bit 7-bit signs index +
+  4-bit scale; grid tab+32, signs table tab). Grouped path now exact on short
+  `[11751,13,198,760,6511,314,9338,369]`, p2 16-gen, MTP k4 n16; default on,
+  `INF_Q35MOE_GROUP=0` disables. p2 prompt **1968 ms** (27.4 t/s; profile
+  chunks 681/466/447/224, ffn 389/175/153/60) vs llama b13413 same-window
+  2067-2071 ms (26.1 t/s) = **1.05× faster prompt**; gen 658 ms vs
+  2633 ms = **4.0×**; total ~2.63 vs 4.71 s = 1.79×. Qwen3-30B-A3B IQ3_XXS
+  p2 prompt 734-738 ms vs llama 4102-4106 ms (**5.6×**), 8-gen 227-232 ms
+  (28-29 ms/step) vs llama 1045-1073 ms (149-153 ms/step) (**5.2×**).
+  Qwen4: `flow` shows no forward engine; llama b13413 supports qwen4exp but
+  local r69 run was 0.45 tok/s; `docs/QWEN4_BRINGUP_PLAN.md` records scout
+  findings and a 4-7 round plan. Reddit: direct 403; Wayback snapshots
+  Dec 1/5/7 2026 + 5 threads in `tools/ref/r81_reddit_scout.md` (Qwen4
+  GSQ-RCO IQ3_XXS 99.6% / 14.03 GB GPU + 21.76 GB n-gram RAM; llama.cpp
+  #33626; MTP 1.1-1.3×; Vulkan R9700; Qwen open-source commitment; no Muse
+  mentions). GitHub: `https://github.com/number782/inferdna2` initial commit
+  `f70ebe6` (588 files, 4.2 MB; SHA-256 repo; author number782 noreply; no
+  usernames/emails/tokens; models/target/tools binaries/logs ignored;
+  `tools/ref/*.md` + `*.py` tracked). Tests: engine 41 + 5 ignored, gguf 7,
+  model 1, serve 6, tokenizer 2; flow Muse 13 fast gaps none.
 
 ### 2.74 Round 70: Muse-Glimmer-1.5-30B text decoder (CPU backend)
 
@@ -5717,6 +5752,119 @@ epilogue); `serve --spec` auto-use for p2-like prompts (currently manual);
 Vulkan Muse path. Prompt is at parity in both evening and quiet windows; the
 next meaningful prompt gains would need per-GEMM sustained-clock improvement
 (kernel micro-optimization or frequency), not structural gaps.
+
+### 2.85 Round 81: Muse ahead of llama, qwen35moe grouped prefill, Qwen4 assessment, Reddit survey, GitHub publish
+
+**Muse prompt now faster than llama (1.19×).** The round-80 profile
+(ffn 2.88-3.03 s, qkv 0.55-0.67, wo 0.31-0.37, attn 0.04, other 0.05)
+left the ffn/qkv GEMMs near sustained peak, but the pre-biased Q8_K
+activation layout was token-major `q1b[t][kdim]`: for each K-block, the 55
+token slices were 6656 bytes apart. Changed to block-major
+`q1b[b][t][256]` (14 KiB contiguous per block; same per-token arithmetic
+order, bit-identical; scalar build also transposes `sd`). Result: p2
+55-token prompt **3.38-3.43 s** (R=12 runs 3437/3401/3381/3411; R=16
+3421/3414/3428/3370) vs same-window b13565 llama-server (16 CPU threads,
+`-c 4096 -t 16 -dev none -ngl 0 --no-warmup`) 4090.4/4093.4/4090.5 ms =
+**1.19× faster** (round 80 median 4108.9 ms = 1.005× slower). Short prompt
+"The capital of France is" 1.18 s vs same-window llama 1.69-1.70 s
+(**1.44×**). `INF_MUSE_TILE_R` (default 16; 8/12/16/20/24/32 swept before
+the layout change, 12 best by ~1.5%) is available for tuning. p2 base
+16-gen: gen 6877 ms (429.8 ms/step); DFlash k14: prompt 3679 ms, gen
+**2032 ms** (14/14 accepted); prompt-lookup k8: prompt 3541 ms, gen
+2349 ms (15/15); all ids exact `[589,7202,27756,...,290]`; short ids
+exact `[13796,26,589,7963,323,26049,373,30827]`; greedy parity 4/5 vs
+b13565 unchanged (short anomaly; primes/math/story/fox exact). Tests
+`iq3xxs_tiled_matches_scalar` pass; the remaining Muse gap is baseline
+greedy decode (~430 ms/step vs llama ~300-340 ms/step), covered by
+DFlash/prompt-lookup speculation.
+
+**qwen35moe grouped routed MoE: bug fixed, default on, prompt faster than
+llama.** Round 69 left grouped MoE opt-in and unverified. Enabling it now
+produced wrong output from token 0; the cause was `moe_group_down_iq.comp`
+`ty=2` decoding **IQ3_XXS with IQ3_S layout** (qh/sc/signs at 66/106/74,
+table tab+288) while the real layout is d(2) + qs(64) + 4-byte
+aux/subblock (28-bit 7-bit sign index + 4-bit scale) with grid at tab+32
+and sign table at tab. Fixed; short ids `[11751,13,198,760,6511,314,
+9338,369]`, p2 16-gen, and p2 MTP k4 n16 (14/14) are exact. Grouped is
+now default (`INF_Q35MOE_GROUP=0` restores per-token). p2 prompt **1968 ms**
+(27.4 t/s; chunks 681/466/447/224 ms, ffn 389/175/153/60 vs ungrouped
+547/253/253/90) vs same-window b13413 llama-completion (`-ngl 99 -t 8
+-c 4096 --no-warmup -no-cnv`) 2071.3/2067.5 ms (26.1 t/s) = **1.05×
+faster prompt**; gen 658 ms/16 vs llama 2633 ms/15 = **4.0× faster
+(41.1 vs 175.5 ms/step)**; prompt+gen 2.63 s vs 4.71 s = **1.79×**.
+qwen35moe's earlier read gap (-30% round 68) is now closed on the prompt
+and inverted; total and decode were already much faster.
+
+**Qwen3-30B-A3B remains far ahead of llama.** p2 54-token prompt
+734-738 ms (73.4 t/s) vs same-window llama b13413 4102-4106 ms (13.2 t/s)
+= **5.6×**; 8-gen 227-232 ms (28-29 ms/step) vs 1045-1073 ms
+(149-153 ms/step) = **5.2×**. (ERNIE-4.5-MoE earlier rounds likewise
+faster; not re-measured.) So "MoE faster than llama" holds for
+qwen35moe (prompt + total + decode by 1.05×/1.79×/4.0×) and
+Qwen3-30B-A3B (5.2-5.6×).
+
+**Qwen4-35B-A3B (qwen4exp): still no forward engine; cannot claim speed.**
+`flow` shows stages 1-3 fast but residual/PLE/indexer/mixers/MoE/head/
+state partial or missing, and `engine.wiring`, `schedule.read`, `moe.cache`
+missing. The reference/llama situation from `tools/ref` and a read-only
+scout:
+- llama.cpp b13413/b13565 and `S:\qwen4\llama` (b13171) contain
+  `qwen4exp` support (llama.dll symbols; ref_llama source; tandem
+  `qwen4exp.cpp` as semantics reference). The only local run
+  (`r69_llama_q4.err`, prompt "The capital of France is", 5 tok, ctx 512,
+  `-ngl 99`) loaded in 48.7 s, prompt 4635 ms (1.08 t/s), decode
+  2246 ms/token (**0.45 t/s**), output ` Paris.` — CPU-bound, no ids/logits
+  saved. That is not a useful performance ceiling, and there is no local
+  golden token list for our own parity check yet.
+- Our qwen4exp.rs has CPU math refs (mHC, PLE, QSA, GDN, MoE) and isolated
+  GPU kernel tests (mHC, PLE, QSA score, GDN, extra-IQ GEMV, BF16 GEMV),
+  but no callable real-weight forward, no GGUF weight loading beyond the
+  PLE table, no QSA selection/sparse-attention GPU path, no expert
+  cache/arena, no head-mixer CPU ref, no Runner/Session/CLI variant; all
+  GPU pipelines are `#[cfg(test)]` only. Scout estimate: 4-7 rounds for a
+  correct greedy token-by-token forward (plus Session/CLI), 3-6 more for
+  prefill/QSA/MoE speed; plan in `docs/QWEN4_BRINGUP_PLAN.md`.
+- The user's "Qwen4 faster than llama" requirement is therefore **not
+  met yet**; it needs the forward engine first. The repo is now pushed to
+  GitHub so multi-round work is versioned.
+
+**r/LocalLLaMA survey (read via Internet Archive; direct Reddit = 403).**
+Three listing snapshots (Dec 1/5/7 2026) and five threads were captured in
+`tools/ref/r81_reddit_scout.md` (+ `r81_reddit_*.html`). Applicable items:
+- **Qwen4-35B-A3B GSQ-RCO** is the community focus: 40 layers = 30 GDN +
+  10 QSA, 256+1 experts/8 active, 20B-param n-gram table; IQ3_XXS 3.25 bpw
+  = 15.54 GB (14.03 GB GPU + 1.02 GB BF16 embedding in RAM) and 99.6% of
+  base quality, IQ3_S 99.1%; n-gram table (Q8_0 21.76 GB or BF16 40.96 GB)
+  lives in system RAM, never VRAM. Our accounting matches: 35,560 MiB
+  total, PLE Q8_0 20,752 MiB. → For qwen4exp, keep PLE/embedding mmap/host
+  and budget expert streaming against the 8 GB card; IQ3_XXS is the right
+  primary quant.
+- llama.cpp Qwen4 support is upstream (#33626); `--spec-type draft-mtp
+  --spec-draft-n-max 3` gives 1.1-1.3× in short tests; long-context
+  prefill/decode is where llama.cpp is weakest (245K first token 38.2 s vs
+  vLLM 10.7-12.0 s; decode 137 vs 264 tok/s at 2K) — an opening for
+  qwen4exp later, but only after the forward exists.
+- AMD/Vulkan R9700 data (Qwen4 UD-Q4_K_XL 25.3 s/task) is not comparable to
+  RX 6600M; no RX 6600M/Muse/CPU-threading/MoE-offload insight in these
+  snapshots. No Muse-Glimmer mentions at all (one unrelated muse.ai ad).
+  Qwen states Qwen 4.0/5.0 stay open source. Evaluation noise on 3B-active
+  models (~150/900 answers flip) argues for multi-run CIs.
+
+**GitHub publish.** `https://github.com/number782/inferdna2` was empty and
+uses **SHA-256 object format**; pushing SHA-1 was rejected ("receiving end
+does not support this repository's hash algorithm"), so the local repo was
+initialized with `--object-format=sha256`. Initial commit `f70ebe6`:
+588 files / 4.2 MB (`crates`, `shaders`, `docs`, `scripts`, root files,
+`tools/ref/*.md` + `*.py`); `/models`, `/target`, `/tmp`, `tools/glslang`,
+`tools/llama.cpp`, `tools/ref` binaries/logs/models ignored. Commit author
+is `number782 <number782@users.noreply.github.com>` (local config, overriding
+the global personal identity); `git grep` on the staged tree found no
+usernames, emails, tokens, private keys, or `C:\Users` paths. Local drive
+paths (`S:\work\inf`, `S:\qwen4`) remain in docs as environment paths. Round
+81 changes are committed/pushed after this record.
+
+**Tests.** engine **41 + 5 ignored**, gguf 7, model 1, serve 6, tokenizer
+2; `flow` Muse 13 fast / gaps none; no leftover processes.
 
 ## 3. Results (same measurement window; GW2 sharing the GPU)
 

@@ -1683,9 +1683,11 @@ impl Qwen35MoeEngine {
         );
         // Grouped routed MoE is opt-in until validated on GPU (the metadata
         // visibility fix below needs a clean verification run).
-        let group_enabled = std::env::var("INF_Q35MOE_GROUP")
-            .map(|v| v == "1" || v == "true")
-            .unwrap_or(false);
+    // Grouped routed MoE for batched prefill (validated round 81: ids exact,
+    // cuts p2 prompt ~13%); `INF_Q35MOE_GROUP=0` restores the per-token path.
+    let group_enabled = std::env::var("INF_Q35MOE_GROUP")
+        .map(|v| v != "0" && v != "false")
+        .unwrap_or(true);
         Ok(Self {
             vk, cfg, p, kernels, layers, max_ctx: max_ctx.max(1), pos: 0, g, res,
             tok_embd, out_w, out_norm,
