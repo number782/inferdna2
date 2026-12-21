@@ -1,0 +1,82 @@
+#version 460
+// Qwen3.5 Gated DeltaNet per-token delta rule. One workgroup per V head
+// (n_v_heads), 128 threads = head dim / state size (128). Each thread owns
+// state row j and loops over the `count` tokens in the batch:
+//   q,k L2-normalized per q head (128 dims, eps added to the squared sum)
+//   beta = sigmoid(beta_raw); gate = softplus(alpha + dt_bias) * ssm_a
+//   S[j,:] *= exp(gate); delta[j] = (v[j] - S[j,:].k) * beta; S[j,:] += delta[j] k
+//   out[j] = (S[j,:].q) / sqrt(128)
+// Y is [count][conv_ch]; ALPHA/BETA [count][n_v_heads]; OUT [count][value_dim].
+// State layout [layer][v_head][j][i] = row-major 128x128.
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer W { float w[]; };
+layout(set = 0, binding = 1) readonly buffer Y { float y[]; };
+layout(set = 0, binding = 2) readonly buffer ALPHA { float alpha[]; };
+layout(set = 0, binding = 3) readonly buffer BETA { float beta_raw[]; };
+layout(set = 0, binding = 4) buffer STATE { float state[]; };
+layout(set = 0, binding = 5) writeonly buffer OUT { float outv[]; };
+layout(push_constant) uniform PC {
+    uint state_off;
+    uint dt_f32;
+    uint a_f32;
+    float eps;
+    uint n_k_heads;
+    uint n_v_heads;
+    uint hd;
+    uint count;
+};
+shared float sq[128];
+shared float sk[128];
+float softplus(float x) {
+    return x > 20.0 ? x : log(1.0 + exp(x));
+}
+void main() {
+    uint hv = gl_WorkGroupID.x;
+    if (hv >= n_v_heads) return;
+    uint j = gl_LocalInvocationID.x;
+    uint hd = 128u;
+    uint hk = hv % n_k_heads;
+    uint qbase = hk * hd;
+    uint kbase = n_k_heads * hd + hk * hd;
+    uint vbase = 2u * n_k_heads * hd + hv * hd;
+    uint y_stride = (2u * n_k_heads + n_v_heads) * hd;
+    uint out_stride = n_v_heads * hd;
+    uint sbase = state_off + hv * hd * hd;
+    uint row = sbase + j * hd;
+    for (uint t = 0u; t < count; t++) {
+        uint yt = t * y_stride;
+        float qj = y[yt + qbase + j];
+        float kj = y[yt + kbase + j];
+        sq[j] = qj * qj;
+        sk[j] = kj * kj;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (j < s) {
+                sq[j] += sq[j + s];
+                sk[j] += sk[j + s];
+            }
+            barrier();
+        }
+        float rq = inversesqrt(sq[0] + eps);
+        float rk = inversesqrt(sk[0] + eps);
+        float gate = softplus(alpha[t * n_v_heads + hv] + w[dt_f32 + hv]) * w[a_f32 + hv];
+        float decay = exp(gate);
+        float beta = 1.0 / (1.0 + exp(-beta_raw[t * n_v_heads + hv]));
+        float vj = y[yt + vbase + j];
+        float dot = 0.0;
+        for (uint i = 0; i < hd; i++) {
+            float r = state[row + i] * decay;
+            state[row + i] = r;
+            dot += r * (y[yt + kbase + i] * rk);
+        }
+        float delta = (vj - dot) * beta;
+        float od = 0.0;
+        for (uint i = 0; i < hd; i++) {
+            float r = state[row + i] + delta * (y[yt + kbase + i] * rk);
+            state[row + i] = r;
+            od += r * (y[yt + qbase + i] * rq);
+        }
+        outv[t * out_stride + hv * hd + j] = od * inversesqrt(float(hd));
+        barrier();
+    }
+}

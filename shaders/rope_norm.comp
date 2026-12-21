@@ -1,0 +1,41 @@
+#version 460
+// In-place NORM-style RoPE (interleaved consecutive pairs) over
+// [n_tokens, n_heads, head_dim] f32 (ERNIE-4.5; llama.cpp LLAMA_ROPE_TYPE_NORM).
+// Token t is at position base_pos + t. Grid = n_tokens * n_heads workgroups.
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(push_constant) uniform PC {
+    uint n_heads;
+    uint head_dim;
+    uint base_pos;
+    float theta;
+    uint n_tokens;
+    float factor;
+    float low;
+    float high;
+    float attn;
+};
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint head = wg % n_heads;
+    uint tok = wg / n_heads;
+    if (tok >= n_tokens) return;
+    uint pos = base_pos + tok;
+    uint lane = gl_LocalInvocationID.x;
+    uint half_d = head_dim / 2u;
+    uint base = (tok * n_heads + head) * head_dim;
+    for (uint i = lane; i < half_d; i += 32u) {
+        float inv = pow(theta, -2.0 * float(i) / float(head_dim));
+        if (factor > 0.0) {
+            float ramp = clamp((float(i) - low) / (high - low), 0.0, 1.0);
+            inv = (inv / factor) * ramp + inv * (1.0 - ramp);
+        }
+        float ang = float(pos) * inv;
+        float c = cos(ang) * attn;
+        float s = sin(ang) * attn;
+        float a = x[base + 2u * i];
+        float b = x[base + 2u * i + 1u];
+        x[base + 2u * i] = a * c - b * s;
+        x[base + 2u * i + 1u] = b * c + a * s;
+    }
+}

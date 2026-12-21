@@ -1,0 +1,351 @@
+//! Unified handle over the dense and MoE engines, plus the calibration profile
+//! structure used to protect hot experts from LRU eviction.
+
+use inferdna2_model::ModelConfig;
+
+use crate::{
+    Engine, KvFormat, MoeEngine, MoeStats, MuseCpu, Qwen35Cpu, Qwen35Engine, Qwen35MoeEngine,
+};
+
+/// Calibrated routing profile: per-layer expert order from hottest to coldest.
+/// The MoeEngine protects the first `slots_per_layer` experts of each layer from
+/// eviction while any non-protected expert is resident.
+#[derive(Clone, Debug, Default)]
+pub struct MoeProfile {
+    pub n_layers: u32,
+    pub n_experts: u32,
+    /// hot[layer] = expert ids, hottest first (full order).
+    pub hot: Vec<Vec<u32>>,
+}
+
+impl MoeProfile {
+    /// Build a profile from raw per-layer expert counts (`counts[layer*n_experts + e]`).
+    pub fn from_counts(n_layers: u32, n_experts: u32, counts: &[u64]) -> Self {
+        let mut hot = Vec::with_capacity(n_layers as usize);
+        for l in 0..n_layers as usize {
+            let base = l * n_experts as usize;
+            let mut order: Vec<u32> = (0..n_experts).collect();
+            order.sort_by(|&a, &b| {
+                counts[base + b as usize]
+                    .cmp(&counts[base + a as usize])
+                    .then(a.cmp(&b))
+            });
+            hot.push(order);
+        }
+        Self {
+            n_layers,
+            n_experts,
+            hot,
+        }
+    }
+}
+
+pub enum Runner<'a> {
+    Dense(Engine<'a>),
+    Moe(MoeEngine<'a>),
+    /// CPU reference/fallback for qwen35 dense (Vulkan hybrid engine pending).
+    Qwen35Cpu(Qwen35Cpu),
+    /// Vulkan qwen35 hybrid engine (token-by-token first).
+    Qwen35(Qwen35Engine),
+    /// Vulkan qwen35moe hybrid MoE engine (token-by-token, no expert cache yet).
+    Qwen35Moe(Qwen35MoeEngine),
+    /// CPU backend for Meta Muse-Glimmer dense 30B (mmap + AVX2 Q8_K kernels).
+    MuseCpu(MuseCpu),
+}
+
+impl Runner<'_> {
+    pub fn config(&self) -> &ModelConfig {
+        match self {
+            Runner::Dense(e) => e.config(),
+            Runner::Moe(e) => e.config(),
+            Runner::Qwen35Cpu(e) => e.config(),
+            Runner::Qwen35(e) => e.config(),
+            Runner::Qwen35Moe(e) => e.config(),
+            Runner::MuseCpu(e) => e.config(),
+        }
+    }
+    pub fn kv_format(&self) -> KvFormat {
+        match self {
+            Runner::Dense(e) => e.kv_format(),
+            Runner::Moe(e) => e.kv_format(),
+            Runner::Qwen35Cpu(_) => KvFormat::F16,
+            Runner::Qwen35(e) => e.kv_format(),
+            Runner::Qwen35Moe(e) => e.kv_format(),
+            Runner::MuseCpu(_) => KvFormat::F16,
+        }
+    }
+    pub fn max_ctx(&self) -> u32 {
+        match self {
+            Runner::Dense(e) => e.max_ctx(),
+            Runner::Moe(e) => e.max_ctx(),
+            Runner::Qwen35Cpu(e) => e.max_ctx(),
+            Runner::Qwen35(e) => e.max_ctx(),
+            Runner::Qwen35Moe(e) => e.max_ctx(),
+            Runner::MuseCpu(e) => e.max_ctx(),
+        }
+    }
+    pub fn chunk_size(&self) -> u32 {
+        match self {
+            Runner::Dense(e) => e.chunk_size(),
+            Runner::Moe(_) => 0,
+            Runner::Qwen35Cpu(_) => 1,
+            Runner::Qwen35(_) => 1,
+            Runner::Qwen35Moe(_) => 1,
+            // MuseCpu internally runs batched prompt prefill (default chunk 16)
+            // and token-by-token decode; the reported chunk is the prompt batch.
+            Runner::MuseCpu(_) => 16,
+        }
+    }
+    pub fn prefill(&mut self, ids: &[u32]) -> Result<(), String> {
+        match self {
+            Runner::Dense(e) => e.prefill(ids),
+            Runner::Moe(e) => e.prefill(ids),
+            Runner::Qwen35Cpu(e) => e.prefill(ids),
+            Runner::Qwen35(e) => e.prefill(ids),
+            Runner::Qwen35Moe(e) => e.prefill(ids),
+            Runner::MuseCpu(e) => e.prefill(ids),
+        }
+    }
+    /// Prefill and capture full-state snapshots after the given token counts
+    /// (hybrid qwen35/qwen35moe and Muse CPU; other backends ignore snapshots).
+    pub fn prefill_with_snapshots(
+        &mut self,
+        ids: &[u32],
+        snap_after: &[usize],
+    ) -> Result<Vec<(u32, Vec<u8>)>, String> {
+        match self {
+            Runner::Qwen35(e) => e.prefill_with_snapshots(ids, snap_after),
+            Runner::Qwen35Moe(e) => e.prefill_with_snapshots(ids, snap_after),
+            Runner::MuseCpu(e) => e.prefill_with_snapshots(ids, snap_after),
+            _ => {
+                self.prefill(ids)?;
+                Ok(Vec::new())
+            }
+        }
+    }
+    pub fn decode_token(&mut self, t: u32) -> Result<(), String> {
+        match self {
+            Runner::Dense(e) => e.decode_token(t),
+            Runner::Moe(e) => e.decode_token(t),
+            Runner::Qwen35Cpu(e) => e.decode_token(t, true),
+            Runner::Qwen35(e) => e.decode_token(t),
+            Runner::Qwen35Moe(e) => e.decode_token(t),
+            Runner::MuseCpu(e) => e.decode_token(t),
+        }
+    }
+    /// Speculative verification: run `drafts` as one batch and return target
+    /// logits after each drafted token. Caller must roll back `set_pos` past any
+    /// rejected suffix.
+    pub fn verify_drafts(&mut self, drafts: &[u32]) -> Result<Vec<Vec<f32>>, String> {
+        match self {
+            Runner::Dense(e) => e.verify_drafts(drafts),
+            Runner::Moe(e) => e.verify_drafts(drafts),
+            Runner::Qwen35Cpu(_) => Err(
+                "speculative decoding is not supported with the qwen35 CPU backend".into(),
+            ),
+            Runner::Qwen35(e) => e.verify_drafts(drafts),
+            Runner::Qwen35Moe(e) => e.verify_drafts(drafts),
+            Runner::MuseCpu(e) => e.verify_drafts(drafts),
+        }
+    }
+    /// Muse DFlash2: enable/disable target-tap capture (residual inputs of
+    /// target layers 2,14,26,38,50).
+    pub fn set_tap_capture(&mut self, on: bool) -> Result<(), String> {
+        match self {
+            Runner::MuseCpu(e) => {
+                e.set_tap_capture(on);
+                Ok(())
+            }
+            _ => Err("tap capture is only supported for the Muse CPU backend".into()),
+        }
+    }
+    /// Muse DFlash2: take captured target taps `[tokens][5][6656]`.
+    pub fn take_taps(&mut self) -> Result<Vec<f32>, String> {
+        match self {
+            Runner::MuseCpu(e) => Ok(e.take_taps()),
+            _ => Err("tap capture is only supported for the Muse CPU backend".into()),
+        }
+    }
+    /// Muse DFlash2 verify: feed `[anchor] + drafts` (`<= 16` tokens) and return
+    /// target logits after each fed token (`drafts.len() + 1` rows).
+    pub fn verify_anchor_drafts(
+        &mut self,
+        anchor: u32,
+        drafts: &[u32],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        match self {
+            Runner::MuseCpu(e) => e.verify_anchor_drafts(anchor, drafts),
+            _ => Err("anchor verify is only supported for the Muse CPU backend".into()),
+        }
+    }
+    /// Native MTP head available in this model/backend (qwen35 / qwen35moe).
+    pub fn mtp_available(&self) -> bool {
+        match self {
+            Runner::Qwen35(e) => e.mtp_available(),
+            Runner::Qwen35Moe(e) => e.mtp_available(),
+            _ => false,
+        }
+    }
+    pub fn enable_mtp(&mut self) -> Result<(), String> {
+        match self {
+            Runner::Qwen35(e) => e.enable_mtp(),
+            Runner::Qwen35Moe(e) => e.enable_mtp(),
+            _ => Err("native MTP drafting is only supported for qwen35/qwen35moe (Vulkan)".into()),
+        }
+    }
+    /// First draft token: MTP forward at the current target position using the
+    /// pending target hidden state.
+    pub fn mtp_draft_first(&mut self, token: u32) -> Result<Vec<f32>, String> {
+        match self {
+            Runner::Qwen35(e) => e.mtp_draft_first(token),
+            Runner::Qwen35Moe(e) => e.mtp_draft_first(token),
+            _ => Err("native MTP drafting is only supported for qwen35/qwen35moe (Vulkan)".into()),
+        }
+    }
+    /// Chained MTP draft forward at `pos` using the previous MTP hidden output.
+    pub fn mtp_draft_next(&mut self, pos: u32, token: u32) -> Result<Vec<f32>, String> {
+        match self {
+            Runner::Qwen35(e) => e.mtp_draft_next(pos, token),
+            Runner::Qwen35Moe(e) => e.mtp_draft_next(pos, token),
+            _ => Err("native MTP drafting is only supported for qwen35/qwen35moe (Vulkan)".into()),
+        }
+    }
+    pub fn logits(&self) -> Vec<f32> {
+        match self {
+            Runner::Dense(e) => e.logits(),
+            Runner::Moe(e) => e.logits(),
+            Runner::Qwen35Cpu(e) => e.logits(),
+            Runner::Qwen35(e) => e.logits(),
+            Runner::Qwen35Moe(e) => e.logits(),
+            Runner::MuseCpu(e) => e.logits(),
+        }
+    }
+    pub fn stats(&self) -> Option<MoeStats> {
+        match self {
+            Runner::Moe(e) => Some(e.stats),
+            Runner::Dense(_)
+            | Runner::Qwen35Cpu(_)
+            | Runner::Qwen35(_)
+            | Runner::Qwen35Moe(_)
+            | Runner::MuseCpu(_) => None,
+        }
+    }
+    pub fn reset(&mut self) {
+        match self {
+            Runner::Dense(e) => e.reset(),
+            Runner::Moe(e) => e.reset(),
+            Runner::Qwen35Cpu(e) => e.reset(),
+            Runner::Qwen35(e) => e.reset(),
+            Runner::Qwen35Moe(e) => e.reset(),
+            Runner::MuseCpu(e) => e.reset(),
+        }
+    }
+    /// Current KV sequence position (tokens already in the KV cache).
+    pub fn pos(&self) -> u32 {
+        match self {
+            Runner::Dense(e) => e.pos(),
+            Runner::Moe(e) => e.pos,
+            Runner::Qwen35Cpu(e) => e.pos(),
+            Runner::Qwen35(e) => e.pos(),
+            Runner::Qwen35Moe(e) => e.pos(),
+            Runner::MuseCpu(e) => e.pos(),
+        }
+    }
+    /// Move the sequence position (resume prefill from a cached prefix).
+    pub fn set_pos(&mut self, pos: u32) {
+        match self {
+            Runner::Dense(e) => e.set_pos(pos),
+            Runner::Moe(e) => e.pos = pos,
+            Runner::Qwen35Cpu(e) => e.set_pos(pos),
+            Runner::Qwen35(e) => e.set_pos(pos),
+            Runner::Qwen35Moe(e) => e.set_pos(pos),
+            Runner::MuseCpu(e) => e.set_pos(pos),
+        }
+    }
+    pub fn start_calibration(&mut self) {
+        if let Runner::Moe(e) = self {
+            e.start_calibration();
+        }
+    }
+    pub fn take_calibration(&mut self) -> Option<Vec<u64>> {
+        match self {
+            Runner::Moe(e) => e.take_calibration(),
+            Runner::Dense(_)
+            | Runner::Qwen35Cpu(_)
+            | Runner::Qwen35(_)
+            | Runner::Qwen35Moe(_)
+            | Runner::MuseCpu(_) => None,
+        }
+    }
+    /// Apply a calibrated hot-set profile; returns true if it was applied (MoE only).
+    pub fn apply_profile(&mut self, profile: &MoeProfile) -> Result<bool, String> {
+        match self {
+            Runner::Moe(e) => {
+                e.apply_profile(&profile.hot)?;
+                Ok(true)
+            }
+            Runner::Dense(_)
+            | Runner::Qwen35Cpu(_)
+            | Runner::Qwen35(_)
+            | Runner::Qwen35Moe(_)
+            | Runner::MuseCpu(_) => Ok(false),
+        }
+    }
+
+    /// Preload the profile's hot experts into the slot cache (MoE only); returns
+    /// bytes copied (0 for dense / no profile).
+    pub fn preload_profile(&mut self) -> Result<u64, String> {
+        match self {
+            Runner::Moe(e) => e.preload_hot(),
+            Runner::Dense(_)
+            | Runner::Qwen35Cpu(_)
+            | Runner::Qwen35(_)
+            | Runner::Qwen35Moe(_)
+            | Runner::MuseCpu(_) => Ok(0),
+        }
+    }
+
+    /// Whether this backend can save/restore full hybrid state (KV + conv +
+    /// delta state) for prompt-prefix reuse. Legacy dense/MoE backends use
+    /// `set_pos` rollback instead.
+    pub fn supports_state_snapshot(&self) -> bool {
+        match self {
+            Runner::Qwen35(e) => e.supports_state_snapshot(),
+            Runner::Qwen35Moe(e) => e.supports_state_snapshot(),
+            Runner::MuseCpu(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn snapshot_state(&mut self) -> Result<Vec<u8>, String> {
+        match self {
+            Runner::Qwen35(e) => e.snapshot_state(),
+            Runner::Qwen35Moe(e) => e.snapshot_state(),
+            Runner::MuseCpu(e) => e.snapshot_state(),
+            _ => Err("state snapshots are supported for qwen35/qwen35moe and muse-glimmer only".into()),
+        }
+    }
+
+    pub fn restore_state(&mut self, data: &[u8]) -> Result<(), String> {
+        match self {
+            Runner::Qwen35(e) => e.restore_state(data),
+            Runner::Qwen35Moe(e) => e.restore_state(data),
+            Runner::MuseCpu(e) => e.restore_state(data),
+            _ => Err("state snapshots are supported for qwen35/qwen35moe and muse-glimmer only".into()),
+        }
+    }
+
+    /// Install image embeddings at absolute text positions for the next
+    /// prefill (Muse CPU backend only). `ranges` is `(start_pos, rows)` with
+    /// `rows.len()` a multiple of the model hidden size.
+    pub fn set_image_embeddings(&mut self, ranges: Vec<(usize, Vec<f32>)>) -> Result<(), String> {
+        match self {
+            Runner::MuseCpu(e) => {
+                e.set_image_embeddings(ranges);
+                Ok(())
+            }
+            _ if ranges.is_empty() => Ok(()),
+            _ => Err("image embeddings are supported only on the Muse CPU backend".into()),
+        }
+    }
+}

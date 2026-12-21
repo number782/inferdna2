@@ -1,0 +1,14 @@
+[package]
+name = "inferdna2-serve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+inferdna2-gguf = { path = "../inf-gguf" }
+inferdna2-model = { path = "../inferdna2-model" }
+inferdna2-tokenizer = { path = "../inferdna2-tokenizer" }
+inferdna2-vulkan = { path = "../inferdna2-vulkan" }
+inferdna2-engine = { path = "../inferdna2-engine" }
+serde_json.workspace = true
+base64 = "0.22"

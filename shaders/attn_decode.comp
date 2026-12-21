@@ -1,0 +1,59 @@
+#version 460
+// Single-token GQA decode attention, fp32 Q/K/V, online softmax, one workgroup
+// (one wave32 subgroup) per query head. KV cache layout: [layer][pos][kv_head][head_dim].
+// M1 bring-up kernel; M2 replaces this with quantized, split-K, prefill-capable kernels.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer KC { float kc[]; };
+layout(set = 0, binding = 2) readonly buffer VC { float vc[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint seq_len;
+    uint k_base;
+    uint v_base;
+};
+void main() {
+    uint head = gl_WorkGroupID.x;
+    if (head >= n_heads) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint kv_group = n_heads / n_kv_heads;
+    uint kvh = head / kv_group;
+    float m = -1e30;
+    float l = 0.0;
+    float acc[8];
+    for (uint kk = 0; kk < 8u; kk++) acc[kk] = 0.0;
+    for (uint pos = 0; pos < seq_len; pos++) {
+        float s = 0.0;
+        uint kbase = k_base + (pos * n_kv_heads + kvh) * head_dim;
+        for (uint kk = 0; kk < 8u; kk++) {
+            uint d = lane + kk * 32u;
+            if (d < head_dim) {
+                s += q[head * head_dim + d] * kc[kbase + d];
+            }
+        }
+        s = subgroupAdd(s) * inversesqrt(float(head_dim));
+        float m_new = max(m, s);
+        float alpha = exp(m - m_new);
+        float p = exp(s - m_new);
+        l = l * alpha + p;
+        uint vbase = v_base + (pos * n_kv_heads + kvh) * head_dim;
+        for (uint kk = 0; kk < 8u; kk++) {
+            uint d = lane + kk * 32u;
+            if (d < head_dim) {
+                acc[kk] = acc[kk] * alpha + p * vc[vbase + d];
+            }
+        }
+        m = m_new;
+    }
+    for (uint kk = 0; kk < 8u; kk++) {
+        uint d = lane + kk * 32u;
+        if (d < head_dim) {
+            o[head * head_dim + d] = acc[kk] / l;
+        }
+    }
+}

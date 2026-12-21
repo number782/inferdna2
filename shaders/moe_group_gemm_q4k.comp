@@ -1,0 +1,100 @@
+#version 460
+// Grouped MoE expert GEMM (Q4_K): O[count, N] = X[count, K] @ W[N, K]^T, 8 tokens
+// x 32 outputs per workgroup (128 threads, 2 tokens per thread).
+// Round 21: same word-load qs (8 words per j-span) + 3-word scale/min extraction
+// as the 16-token variants; per-token accumulation order unchanged -> bitwise
+// identical to the 8-token and 16-token byte-load kernels.
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint in_dim;
+    uint out_dim;
+    uint m_tokens;
+};
+shared float xs[2048]; // [e][token]: e*8 + t (256 K x 8 tokens)
+void scmn(uint j, uint s1, uint s2, uint s3, out float sc, out float mn) {
+    uint sh = (j & 3u) * 8u;
+    uint a = (s1 >> sh) & 0xFFu;
+    uint b = (s2 >> sh) & 0xFFu;
+    uint c = (s3 >> sh) & 0xFFu;
+    uint scv = (j < 4u) ? (a & 63u) : ((c & 15u) | ((a >> 6u) << 4u));
+    uint mnv = (j < 4u) ? (b & 63u) : ((c >> 4u) | ((b >> 6u) << 4u));
+    sc = float(scv);
+    mn = float(mnv);
+}
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint tp = tid & 3u;
+    uint oi = tid >> 2u;
+    uint wg_tok = gl_WorkGroupID.y * 8u;
+    uint tok0 = wg_tok + 2u * tp;
+    uint out_row = gl_WorkGroupID.x * 32u + oi;
+    bool v0 = (tok0 < m_tokens) && (out_row < out_dim);
+    bool v1 = (tok0 + 1u < m_tokens) && (out_row < out_dim);
+    uint nblocks = in_dim >> 8u;
+    uint row_bytes = nblocks * 144u;
+    uint base = w_byte_off + out_row * row_bytes;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    uint st = tid >> 4u;
+    uint le = tid & 15u;
+    uint sgt = wg_tok + st;
+    bool stok = sgt < m_tokens;
+
+    for (uint kc = 0; kc < nblocks; kc++) {
+        for (uint i = 0; i < 16u; i++) {
+            uint e = le + (i << 4u);
+            xs[e * 8u + st] = stok ? x[sgt * in_dim + (kc << 8u) + e] : 0.0;
+        }
+        barrier();
+        if (v0 || v1) {
+            uint boff = base + kc * 144u;
+            uint dw = w[boff >> 2u];
+            float d = unpackHalf2x16(dw & 0xFFFFu).x;
+            float dmin = unpackHalf2x16(dw >> 16u).x;
+            uint sw = (boff + 4u) >> 2u;
+            uint s1 = w[sw], s2 = w[sw + 1u], s3 = w[sw + 2u];
+            uint qbase = (boff + 16u) >> 2u;
+            float a0 = 0.0;
+            float a1 = 0.0;
+            float b0 = 0.0;
+            float b1 = 0.0;
+            uint xb = 2u * tp;
+            for (uint j = 0; j < 4u; j++) {
+                float sc1, mn1, sc2, mn2;
+                scmn(j * 2u, s1, s2, s3, sc1, mn1);
+                scmn(j * 2u + 1u, s1, s2, s3, sc2, mn2);
+                float d1 = d * sc1;
+                float m1 = dmin * mn1;
+                float d2 = d * sc2;
+                float m2 = dmin * mn2;
+                uint q0 = qbase + j * 8u;
+                uint xo = j * 64u;
+                for (uint g = 0; g < 8u; g++) {
+                    uint wd = w[q0 + g];
+                    for (uint k = 0; k < 4u; k++) {
+                        uint qb = (wd >> (k * 8u)) & 0xFFu;
+                        float wv0 = d1 * float(qb & 0x0Fu) - m1;
+                        float wv1 = d2 * float(qb >> 4u) - m2;
+                        uint l = (g << 2u) + k;
+                        uint p0 = (xo + l) * 8u + xb;
+                        uint p1 = (xo + 32u + l) * 8u + xb;
+                        a0 += wv0 * xs[p0];
+                        b0 += wv0 * xs[p0 + 1u];
+                        a1 += wv1 * xs[p1];
+                        b1 += wv1 * xs[p1 + 1u];
+                    }
+                }
+            }
+            acc0 += a0 + a1;
+            acc1 += b0 + b1;
+        }
+        barrier();
+    }
+    if (v0) o[tok0 * out_dim + out_row] = acc0;
+    if (v1) o[(tok0 + 1u) * out_dim + out_row] = acc1;
+}

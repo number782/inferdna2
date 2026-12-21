@@ -1,0 +1,64 @@
+#version 460
+// Fused MoE expert down projection for all top-k experts of one layer:
+//   p[e*out_dim + row] = scale[e] * (W_e[row] . h[e*in_dim ..])
+// W = layer's slot buffer, h = moe_h [k*in_dim], p = moe_part [k*out_dim].
+// grid = (out_dim, k); local 32; 4-way sub-block split (in_dim=768 -> 12 active
+// lanes per row, 32 iterations).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer H { float h[]; };
+layout(set = 0, binding = 2) writeonly buffer P { float p[]; };
+layout(push_constant) uniform PC {
+    uint woff[8];
+    float scale[8];
+    uint in_dim;
+    uint out_dim;
+};
+uint w8(uint b) { return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu; }
+uint w16(uint b) { return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu; }
+float wh(uint b) { return unpackHalf2x16(w16(b)).x; }
+void scale_min(uint j, uint sbase, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = w8(sbase + j) & 63u;
+        mn = w8(sbase + j + 4u) & 63u;
+    } else {
+        sc = (w8(sbase + j + 4u) & 15u) | ((w8(sbase + j - 4u) >> 6) << 4);
+        mn = (w8(sbase + j + 4u) >> 4) | ((w8(sbase + j) >> 6) << 4);
+    }
+}
+void main() {
+    uint e = gl_WorkGroupID.y;
+    uint row = gl_WorkGroupID.x;
+    if (row >= out_dim) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint sub = lane & 3u;
+    uint b0 = lane >> 2;
+    uint nblocks = in_dim >> 8u;
+    uint row_bytes = nblocks * 144u;
+    uint base = woff[e] + row * row_bytes;
+    uint h_off = e * in_dim;
+    float acc = 0.0;
+    for (uint b = b0; b < nblocks; b += 8u) {
+        uint boff = base + b * 144u;
+        float d = wh(boff + 0u);
+        float dmin = wh(boff + 2u);
+        uint sc1, mn1, sc2, mn2;
+        scale_min(sub * 2u, boff + 4u, sc1, mn1);
+        scale_min(sub * 2u + 1u, boff + 4u, sc2, mn2);
+        float d1 = d * float(sc1);
+        float m1 = dmin * float(mn1);
+        float d2 = d * float(sc2);
+        float m2 = dmin * float(mn2);
+        uint qo = boff + 16u + sub * 32u;
+        uint hb = h_off + b * 256u + sub * 64u;
+        for (uint l = 0; l < 32u; l++) {
+            uint qb = w8(qo + l);
+            acc += (d1 * float(qb & 15u) - m1) * h[hb + l];
+            acc += (d2 * float(qb >> 4u) - m2) * h[hb + 32u + l];
+        }
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) p[e * out_dim + row] = scale[e] * acc;
+}

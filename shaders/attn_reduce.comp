@@ -1,0 +1,41 @@
+#version 460
+// Merge split-K attention partials: out[head][d] = sum_s w_s acc_s[d] / sum_s w_s l_s,
+// with w_s = exp(m_s - max_s m_s). One workgroup per query head, local 32.
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer P { float part[]; };
+layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint n_heads;
+    uint head_dim;
+    uint n_splits;
+    uint pad;
+};
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint stride = head_dim + 2u;
+    float M = -1e30;
+    for (uint s = 0; s < n_splits; s++) {
+        float ms = part[(head * n_splits + s) * stride];
+        M = max(M, ms);
+    }
+    float L = 0.0;
+    for (uint s = 0; s < n_splits; s++) {
+        uint base = (head * n_splits + s) * stride;
+        float w = exp(part[base] - M);
+        L += w * part[base + 1u];
+    }
+    float inv_l = 1.0 / L;
+    for (uint kk = 0; kk < 8u; kk++) {
+        uint d = lane + kk * 32u;
+        if (d < head_dim) {
+            float acc = 0.0;
+            for (uint s = 0; s < n_splits; s++) {
+                uint base = (head * n_splits + s) * stride;
+                float w = exp(part[base] - M);
+                acc += w * part[base + 2u + d];
+            }
+            o[head * head_dim + d] = acc * inv_l;
+        }
+    }
+}

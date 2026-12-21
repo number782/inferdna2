@@ -1,0 +1,11 @@
+[package]
+name = "inferdna2-tokenizer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fancy-regex = "0.14"
+inferdna2-gguf = { path = "../inf-gguf" }
+minijinja.workspace = true
+serde.workspace = true

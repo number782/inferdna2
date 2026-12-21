@@ -1,0 +1,21 @@
+#version 450
+// Busy-loop fp32 FMA kernel used to calibrate compute-queue work for overlap tests.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Out { float v[]; };
+layout(push_constant) uniform PC { uint iters; uint tag; } pc;
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    float a0 = float(gid & 0xFFu) * 0.001 + 1.0;
+    float a1 = a0 + 0.1;
+    float a2 = a0 + 0.2;
+    float a3 = a0 + 0.3;
+    float m = 1.000001;
+    float k = 0.0000001 * float(pc.tag + 1u);
+    for (uint i = 0u; i < pc.iters; i++) {
+        a0 = fma(a0, m, k);
+        a1 = fma(a1, m, k);
+        a2 = fma(a2, m, k);
+        a3 = fma(a3, m, k);
+    }
+    v[gid] = a0 + a1 + a2 + a3;
+}

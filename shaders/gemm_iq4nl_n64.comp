@@ -1,0 +1,121 @@
+#version 460
+// Batched IQ4_NL GEMM: C[M,N] = X[M,K] @ W[N,K]^T, f32 in/out.
+// 16 tokens x 64 outputs per WG (128 threads, 4 tokens x 2 rows/thread).
+// IQ4_NL block = 18 B / 32 (2-aligned): d(f16) + qs[16] (low nibbles = y[0..16],
+// high nibbles = y[16..32], values from kvalues_iq4nl at tab+2848).
+// Per 256-K chunk: 8 blocks = 144 B; qs read as 4 unaligned words (w32e).
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint in_dim;
+    uint out_dim;
+    uint m_tokens;
+    uint ty;   // ignored (IQ4_NL)
+    uint tab;
+};
+shared float xs[4096]; // [e][token]: e*16 + t
+uint w32e(uint b) {
+    uint sh = (b & 2u) * 8u;
+    uint wi = b >> 2u;
+    uint v = w[wi] >> sh;
+    if (sh != 0u) v |= w[wi + 1u] << 16u;
+    return v;
+}
+float whe(uint b) {
+    uint sh = (b & 2u) * 8u;
+    uint v = (w[b >> 2u] >> sh) & 0xFFFFu;
+    return unpackHalf2x16(v).x;
+}
+float kv(uint nib) {
+    uint wi = tab + 2848u + (nib >> 2u);
+    uint b = (w[wi] >> ((nib & 3u) * 8u)) & 0xFFu;
+    return float(int(b) - (b >= 128u ? 256 : 0));
+}
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint tp = tid & 3u;
+    uint oi = tid >> 2u;
+    uint wg_tok = gl_WorkGroupID.y * 16u;
+    uint tok0 = wg_tok + 4u * tp;
+    uint row0 = gl_WorkGroupID.x * 64u + 2u * oi;
+    uint row1 = row0 + 1u;
+    bool v0 = tok0 < m_tokens;
+    bool v1 = tok0 + 1u < m_tokens;
+    bool v2 = tok0 + 2u < m_tokens;
+    bool v3 = tok0 + 3u < m_tokens;
+    bool r0 = row0 < out_dim;
+    bool r1 = row1 < out_dim;
+    uint wr0 = r0 ? row0 : (out_dim - 1u);
+    uint wr1 = r1 ? row1 : (out_dim - 1u);
+    uint nblocks = in_dim >> 8u;
+    uint row_bytes = nblocks * 144u;
+    uint base0 = w_byte_off + wr0 * row_bytes;
+    uint base1 = w_byte_off + wr1 * row_bytes;
+    float a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
+    float a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
+    uint st = tid & 15u;
+    uint sq = tid >> 4u;
+    uint sgt = wg_tok + st;
+    bool stok = sgt < m_tokens;
+    uint t4 = 4u * tp;
+    for (uint kc = 0u; kc < nblocks; kc++) {
+        for (uint i = 0u; i < 32u; i++) {
+            uint e = sq + (i << 3u);
+            xs[e * 16u + st] = stok ? x[sgt * in_dim + (kc << 8u) + e] : 0.0;
+        }
+        barrier();
+        if ((v0 || v1 || v2 || v3) && (r0 || r1)) {
+            uint b0 = base0 + kc * 144u;
+            uint b1 = base1 + kc * 144u;
+            for (uint sub = 0u; sub < 8u; sub++) {
+                uint sb0 = b0 + sub * 18u;
+                uint sb1 = b1 + sub * 18u;
+                float d0 = whe(sb0);
+                float d1 = whe(sb1);
+                uint q0 = sb0 + 2u;
+                uint q1 = sb1 + 2u;
+                for (uint pass = 0u; pass < 2u; pass++) {
+                    for (uint g = 0u; g < 4u; g++) {
+                        uint wq0 = w32e(q0 + 4u * g);
+                        uint wq1 = w32e(q1 + 4u * g);
+                        for (uint k = 0u; k < 4u; k++) {
+                            uint qb0 = (wq0 >> (8u * k)) & 0xFFu;
+                            uint qb1 = (wq1 >> (8u * k)) & 0xFFu;
+                            uint n0 = pass == 0u ? (qb0 & 0x0Fu) : (qb0 >> 4u);
+                            uint n1 = pass == 0u ? (qb1 & 0x0Fu) : (qb1 >> 4u);
+                            float w0 = d0 * kv(n0);
+                            float w1 = d1 * kv(n1);
+                            uint e = sub * 32u + pass * 16u + 4u * g + k;
+                            uint p = e * 16u + t4;
+                            float x0 = xs[p], x1 = xs[p + 1u], x2 = xs[p + 2u], x3 = xs[p + 3u];
+                            a00 += w0 * x0;
+                            a01 += w0 * x1;
+                            a02 += w0 * x2;
+                            a03 += w0 * x3;
+                            a10 += w1 * x0;
+                            a11 += w1 * x1;
+                            a12 += w1 * x2;
+                            a13 += w1 * x3;
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+    if (r0) {
+        if (v0) o[(tok0 + 0u) * out_dim + row0] = a00;
+        if (v1) o[(tok0 + 1u) * out_dim + row0] = a01;
+        if (v2) o[(tok0 + 2u) * out_dim + row0] = a02;
+        if (v3) o[(tok0 + 3u) * out_dim + row0] = a03;
+    }
+    if (r1) {
+        if (v0) o[(tok0 + 0u) * out_dim + row1] = a10;
+        if (v1) o[(tok0 + 1u) * out_dim + row1] = a11;
+        if (v2) o[(tok0 + 2u) * out_dim + row1] = a12;
+        if (v3) o[(tok0 + 3u) * out_dim + row1] = a13;
+    }
+}

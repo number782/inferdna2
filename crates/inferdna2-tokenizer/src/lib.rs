@@ -1,0 +1,902 @@
+//! Byte-level BPE tokenizer built from GGUF tokenizer metadata (Qwen2/Qwen3 style).
+//!
+//! Verified against the reference `tokenizer.json` (see `inferdna2 tok` / tests). Special
+//! tokens (GGUF token_type 3 = control, 4 = user_defined) are matched directly in the
+//! input before BPE; normal text is regex-split with the Qwen2 pre-tokenizer pattern,
+//! byte-level mapped, then merged with the GGUF merge ranks.
+
+use fancy_regex::Regex;
+use inferdna2_gguf::Gguf;
+use std::collections::HashMap;
+
+mod spm;
+
+/// Qwen2/Qwen3 pre-tokenizer pattern (from tokenizer.json / llama.cpp "qwen2" pre).
+pub const QWEN2_PRETOKENIZER: &str =
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// Qwen3.5 / Qwen4 pre-tokenizer (llama.cpp `LLAMA_VOCAB_PRE_TYPE_QWEN35`):
+/// case-explicit contractions, Unicode marks in words, and numbers split one
+/// digit at a time. Used by `tokenizer.ggml.pre = "qwen35"` (Qwen3.5 dense,
+/// qwen35moe, Qwen4).
+pub const QWEN35_PRETOKENIZER: &str =
+    r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// Llama 4 / Muse-Glimmer pre-tokenizer (llama.cpp `LLAMA_VOCAB_PRE_TYPE_GPT4O`
+/// for `tokenizer.ggml.pre = "llama4"`): letter-case run splitting with
+/// optional contractions, 1-3 digit groups, punctuation runs including `/`
+/// and line breaks.
+pub const LLAMA4_PRETOKENIZER: &str =
+    r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+pub const TOKEN_TYPE_NORMAL: i32 = 1;
+pub const TOKEN_TYPE_CONTROL: i32 = 3;
+pub const TOKEN_TYPE_USER_DEFINED: i32 = 4;
+pub const TOKEN_TYPE_UNUSED: i32 = 5;
+pub const TOKEN_TYPE_BYTE: i32 = 6;
+
+fn build_byte_encoder() -> [char; 256] {
+    let mut present = [false; 256];
+    for b in (0x21u16..=0x7E).chain(0xA1..=0xAC).chain(0xAE..=0xFF) {
+        present[b as usize] = true;
+    }
+    let mut enc = ['\0'; 256];
+    let mut n = 0u32;
+    for b in 0..256usize {
+        if present[b] {
+            enc[b] = char::from_u32(b as u32).unwrap();
+        } else {
+            enc[b] = char::from_u32(256 + n).unwrap();
+            n += 1;
+        }
+    }
+    enc
+}
+
+pub struct Tokenizer {
+    pub tokens: Vec<String>,
+    pub token_types: Vec<i32>,
+    pub n_vocab: usize,
+    tok_to_id: HashMap<String, u32>,
+    /// merge key is "left right" (space-separated mapped strings) -> rank.
+    merges: HashMap<String, u32>,
+    /// (special string, id), sorted by byte length descending.
+    specials: Vec<(String, u32)>,
+    pub eos_id: u32,
+    pub eot_id: u32,
+    pub bos_id: Option<u32>,
+    /// GPT-2-style tokenizers: prepend BOS in `encode` when GGUF
+    /// `tokenizer.ggml.add_bos_token` is true (Muse-Glimmer; Qwen sets false).
+    add_bos: bool,
+    pub pad_id: Option<u32>,
+    pub pre: String,
+    /// `tokenizer.chat_template` from the GGUF (Jinja), if present.
+    chat_template: Option<String>,
+    byte_encoder: [char; 256],
+    byte_decoder: HashMap<char, u8>,
+    re: Regex,
+    /// SPM (`tokenizer.ggml.model = "llama"`, ERNIE-4.5) mode.
+    spm: bool,
+    spm_scores: Vec<f32>,
+    byte_tokens: [u32; 256],
+    spm_add_bos: bool,
+    spm_add_space_prefix: bool,
+}
+
+impl Tokenizer {
+    pub fn from_gguf(g: &Gguf) -> Result<Self, String> {
+        let model = g
+            .get_str("tokenizer.ggml.model")
+            .ok_or("tokenizer.ggml.model missing")?
+            .to_string();
+        let spm = match model.as_str() {
+            "gpt2" => false,
+            "llama" => true,
+            other => {
+                return Err(format!(
+                    "unsupported tokenizer.ggml.model '{other}' (gpt2 and llama/SPM implemented)"
+                ));
+            }
+        };
+        let pre = g
+            .get_str("tokenizer.ggml.pre")
+            .unwrap_or(if spm { "default" } else { "qwen2" })
+            .to_string();
+        if spm {
+            if pre != "default" {
+                return Err(format!(
+                    "unsupported tokenizer.ggml.pre '{pre}' for SPM (expected default)"
+                ));
+            }
+        } else if pre != "qwen2"
+            && pre != "qwen3"
+            && pre != "qwen35"
+            && pre != "qwen4"
+            && pre != "llama4"
+        {
+            return Err(format!(
+                "unsupported tokenizer.ggml.pre '{pre}' (expected qwen2, qwen3, qwen35, qwen4 or llama4)"
+            ));
+        }
+
+        let tokens = g
+            .get_string_array("tokenizer.ggml.tokens")
+            .ok_or("tokenizer.ggml.tokens missing")?;
+        let type_values = g
+            .get_array("tokenizer.ggml.token_type")
+            .ok_or("tokenizer.ggml.token_type missing")?;
+        if type_values.len() != tokens.len() {
+            return Err(format!(
+                "token_type length {} != tokens length {}",
+                type_values.len(),
+                tokens.len()
+            ));
+        }
+        let token_types: Vec<i32> = type_values
+            .iter()
+            .map(|v| v.as_i64().unwrap_or(TOKEN_TYPE_NORMAL as i64) as i32)
+            .collect();
+
+        let mut merges = HashMap::new();
+        if !spm {
+            let merge_strings = g
+                .get_string_array("tokenizer.ggml.merges")
+                .ok_or("tokenizer.ggml.merges missing")?;
+            merges.reserve(merge_strings.len());
+            for (rank, m) in merge_strings.iter().enumerate() {
+                let Some((a, b)) = m.split_once(' ') else {
+                    return Err(format!("malformed merge entry #{rank}: {m:?}"));
+                };
+                merges.insert(format!("{a} {b}"), rank as u32);
+            }
+        }
+
+        let mut tok_to_id = HashMap::with_capacity(tokens.len());
+        let mut specials: Vec<(String, u32)> = Vec::new();
+        for (i, tok) in tokens.iter().enumerate() {
+            let ty = token_types[i];
+            match ty {
+                TOKEN_TYPE_CONTROL | TOKEN_TYPE_USER_DEFINED => {
+                    specials.push((tok.clone(), i as u32));
+                }
+                TOKEN_TYPE_UNUSED => {}
+                _ => {
+                    tok_to_id.insert(tok.clone(), i as u32);
+                }
+            }
+        }
+        // Longest first so overlapping specials match the longest; stable by id.
+        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.1.cmp(&b.1)));
+
+        let byte_encoder = build_byte_encoder();
+        let mut byte_decoder = HashMap::with_capacity(256);
+        for (b, &c) in byte_encoder.iter().enumerate() {
+            byte_decoder.insert(c, b as u8);
+        }
+
+        let mut spm_scores: Vec<f32> = Vec::new();
+        let mut byte_tokens = [0u32; 256];
+        if spm {
+            let sv = g
+                .get_array("tokenizer.ggml.scores")
+                .ok_or("tokenizer.ggml.scores missing (SPM tokenizer)")?;
+            if sv.len() != tokens.len() {
+                return Err(format!(
+                    "tokenizer.ggml.scores length {} != tokens length {}",
+                    sv.len(),
+                    tokens.len()
+                ));
+            }
+            spm_scores = sv.iter().map(|v| v.as_f32().unwrap_or(0.0)).collect();
+            let mut seen = [false; 256];
+            for (i, tok) in tokens.iter().enumerate() {
+                if token_types[i] == TOKEN_TYPE_BYTE && tok.len() == 6 {
+                    let b = tok.as_bytes();
+                    if &b[..3] == b"<0x" && b[5] == b'>' {
+                        if let Ok(v) = u8::from_str_radix(&tok[3..5], 16) {
+                            byte_tokens[v as usize] = i as u32;
+                            seen[v as usize] = true;
+                        }
+                    }
+                }
+            }
+            if !seen.iter().all(|&x| x) {
+                return Err("SPM tokenizer: incomplete <0xXX> byte token table".into());
+            }
+        }
+
+        let mut eos_id = g.get_u32("tokenizer.ggml.eos_token_id").unwrap_or_else(|| {
+            tokens
+                .iter()
+                .position(|s| s == "<|im_end|>" || s == "</s>")
+                .unwrap_or(if spm { 2 } else { 151645 }) as u32
+        });
+        if spm && g.get_u32("tokenizer.ggml.eos_token_id").is_none() {
+            if let Some(i) = tokens.iter().position(|s| s == "</s>") {
+                eos_id = i as u32;
+            }
+        }
+        let eot_id = g
+            .get_u32("tokenizer.ggml.eot_token_id")
+            .or_else(|| {
+                tokens
+                    .iter()
+                    .position(|s| s == "<|im_end|>")
+                    .map(|i| i as u32)
+            })
+            .unwrap_or(eos_id);
+        let mut bos_id = g.get_u32("tokenizer.ggml.bos_token_id");
+        if spm && bos_id.is_none() {
+            bos_id = Some(tokens.iter().position(|s| s == "<s>").unwrap_or(1) as u32);
+        }
+        let add_bos = if spm {
+            false
+        } else {
+            g.metadata
+                .get("tokenizer.ggml.add_bos_token")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        };
+        let pad_id = g.get_u32("tokenizer.ggml.padding_token_id");
+        let re = Regex::new(if pre == "qwen35" || pre == "qwen4" {
+            QWEN35_PRETOKENIZER
+        } else if pre == "llama4" {
+            LLAMA4_PRETOKENIZER
+        } else {
+            QWEN2_PRETOKENIZER
+        })
+            .map_err(|e| format!("pre-tokenizer regex compile failed: {e}"))?;
+        let chat_template = g
+            .get_str("tokenizer.chat_template")
+            .map(|s| s.to_string());
+        let spm_add_bos = if spm {
+            g.metadata
+                .get("tokenizer.ggml.add_bos_token")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+        } else {
+            false
+        };
+        let spm_add_space_prefix = if spm {
+            g.metadata
+                .get("tokenizer.ggml.add_space_prefix")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+        } else {
+            false
+        };
+
+        Ok(Self {
+            tokens,
+            token_types,
+            n_vocab: type_values.len(),
+            tok_to_id,
+            merges,
+            specials,
+            eos_id,
+            eot_id,
+            bos_id,
+            add_bos,
+            pad_id,
+            pre,
+            chat_template,
+            byte_encoder,
+            byte_decoder,
+            re,
+            spm,
+            spm_scores,
+            byte_tokens,
+            spm_add_bos,
+            spm_add_space_prefix,
+        })
+    }
+
+    pub fn specials(&self) -> &[(String, u32)] {
+        &self.specials
+    }
+
+    pub fn token_to_id(&self, s: &str) -> Option<u32> {
+        self.tok_to_id.get(s).copied()
+    }
+
+    pub fn id_to_token(&self, id: u32) -> Option<&str> {
+        self.tokens.get(id as usize).map(|s| s.as_str())
+    }
+
+    pub fn is_special(&self, id: u32) -> bool {
+        matches!(
+            self.token_types.get(id as usize).copied().unwrap_or(TOKEN_TYPE_NORMAL),
+            TOKEN_TYPE_CONTROL | TOKEN_TYPE_USER_DEFINED
+        )
+    }
+
+    pub fn is_normal(&self, id: u32) -> bool {
+        self.token_types.get(id as usize).copied().unwrap_or(TOKEN_TYPE_NORMAL)
+            == TOKEN_TYPE_NORMAL
+    }
+
+    fn bpe(&self, mapped: &str) -> Vec<u32> {
+        let mut parts: Vec<String> = mapped.chars().map(|c| c.to_string()).collect();
+        loop {
+            let mut best: Option<(usize, u32)> = None;
+            for i in 0..parts.len().saturating_sub(1) {
+                let key = format!("{} {}", parts[i], parts[i + 1]);
+                if let Some(&r) = self.merges.get(&key) {
+                    if best.map(|(_, br)| r < br).unwrap_or(true) {
+                        best = Some((i, r));
+                    }
+                }
+            }
+            let Some((i, _)) = best else { break };
+            let merged = format!("{}{}", parts[i], parts[i + 1]);
+            parts[i] = merged;
+            parts.remove(i + 1);
+        }
+        let mut ids = Vec::with_capacity(parts.len());
+        for p in parts {
+            if let Some(&id) = self.tok_to_id.get(&p) {
+                ids.push(id);
+            } else {
+                // Fallback: per-character tokens (byte-level), else drop.
+                for c in p.chars() {
+                    let s = c.to_string();
+                    if let Some(&id) = self.tok_to_id.get(&s) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
+        if text.is_empty() {
+            return;
+        }
+        for m in self.re.find_iter(text) {
+            let Ok(m) = m else { continue };
+            let piece = m.as_str();
+            if piece.is_empty() {
+                continue;
+            }
+            let mapped: String = piece
+                .bytes()
+                .map(|b| self.byte_encoder[b as usize])
+                .collect();
+            out.extend(self.bpe(&mapped));
+        }
+    }
+
+    fn encode_spm_plain(&self, raw: &str, prepend_space: bool, out: &mut Vec<u32>) {
+        if raw.is_empty() {
+            return;
+        }
+        let mut t: String = raw.replace(' ', "\u{2581}");
+        if prepend_space {
+            t.insert(0, '\u{2581}');
+        }
+        match spm::tokenize_spm(&t, &self.tok_to_id, &self.spm_scores, &self.byte_tokens) {
+            Ok(ids) => out.extend(ids),
+            Err(_) => {
+                for &b in t.as_bytes() {
+                    out.push(self.byte_tokens[b as usize]);
+                }
+            }
+        }
+    }
+
+    /// SPM encode: BOS (if add_bos) + fragments split on control/user-defined
+    /// tokens; raw fragments are space-escaped, get a leading U+2581 when the
+    /// model has add_space_prefix (always for SPM `default`), then merged.
+    fn encode_spm(&self, text: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        if self.spm_add_bos {
+            if let Some(b) = self.bos_id {
+                out.push(b);
+            }
+        }
+        let mut pos = 0usize;
+        let mut prepend_space = self.spm_add_space_prefix;
+        while pos < text.len() {
+            let rest = &text[pos..];
+            let mut best: Option<(usize, usize, u32)> = None;
+            for (s, id) in &self.specials {
+                if let Some(i) = rest.find(s.as_str()) {
+                    match best {
+                        Some((bi, _, _)) if bi <= i => {}
+                        _ => best = Some((i, s.len(), *id)),
+                    }
+                }
+            }
+            if let Some((i, slen, id)) = best {
+                if i > 0 {
+                    self.encode_spm_plain(&rest[..i], prepend_space, &mut out);
+                }
+                out.push(id);
+                pos += i + slen;
+                // llama.cpp: prepend_space = add_space_prefix && !prepend_first
+                prepend_space = self.spm_add_space_prefix;
+            } else {
+                self.encode_spm_plain(rest, prepend_space, &mut out);
+                break;
+            }
+        }
+        out
+    }
+
+    fn decode_spm(&self, ids: &[u32]) -> String {
+        const TOKEN_TYPE_UNKNOWN: i32 = 2;
+        let mut bytes: Vec<u8> = Vec::new();
+        for &id in ids {
+            let Some(tok) = self.tokens.get(id as usize) else {
+                continue;
+            };
+            let ty = self
+                .token_types
+                .get(id as usize)
+                .copied()
+                .unwrap_or(TOKEN_TYPE_NORMAL);
+            match ty {
+                TOKEN_TYPE_UNKNOWN | TOKEN_TYPE_CONTROL | TOKEN_TYPE_UNUSED => {}
+                TOKEN_TYPE_USER_DEFINED => bytes.extend_from_slice(tok.as_bytes()),
+                TOKEN_TYPE_BYTE => {
+                    if tok.len() == 6 {
+                        if let Ok(v) = u8::from_str_radix(&tok[3..5], 16) {
+                            bytes.push(v);
+                        }
+                    }
+                }
+                _ => {
+                    for c in tok.chars() {
+                        if c == '\u{2581}' {
+                            bytes.push(b' ');
+                        } else {
+                            let mut buf = [0u8; 4];
+                            bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Encode text; special tokens embedded in `text` are emitted as their ids.
+    pub fn encode(&self, text: &str) -> Vec<u32> {
+        if self.spm {
+            return self.encode_spm(text);
+        }
+        let mut out = Vec::new();
+        if self.add_bos {
+            if let Some(b) = self.bos_id {
+                out.push(b);
+            }
+        }
+        let mut pos = 0usize;
+        while pos < text.len() {
+            let rest = &text[pos..];
+            let mut best: Option<(usize, usize, u32)> = None;
+            for (s, id) in &self.specials {
+                if let Some(i) = rest.find(s.as_str()) {
+                    match best {
+                        Some((bi, _, _)) if bi <= i => {}
+                        _ => best = Some((i, s.len(), *id)),
+                    }
+                }
+            }
+            if let Some((i, slen, id)) = best {
+                if i > 0 {
+                    self.encode_plain(&rest[..i], &mut out);
+                }
+                out.push(id);
+                pos += i + slen;
+            } else {
+                self.encode_plain(rest, &mut out);
+                break;
+            }
+        }
+        // If the text itself started with the BOS special token, do not emit it
+        // twice (e.g. a caller passing an already-prefixed Muse chat prompt).
+        if self.add_bos {
+            if let Some(b) = self.bos_id {
+                if out.len() >= 2 && out[0] == b && out[1] == b {
+                    out.remove(0);
+                }
+            }
+        }
+        out
+    }
+
+    /// Decode token ids to text. Special tokens are emitted as their literal strings.
+    pub fn decode(&self, ids: &[u32]) -> String {
+        if self.spm {
+            return self.decode_spm(ids);
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        for &id in ids {
+            let Some(tok) = self.tokens.get(id as usize) else {
+                continue;
+            };
+            let ty = self
+                .token_types
+                .get(id as usize)
+                .copied()
+                .unwrap_or(TOKEN_TYPE_NORMAL);
+            if ty == TOKEN_TYPE_CONTROL || ty == TOKEN_TYPE_USER_DEFINED {
+                bytes.extend_from_slice(tok.as_bytes());
+            } else {
+                for c in tok.chars() {
+                    if let Some(&b) = self.byte_decoder.get(&c) {
+                        bytes.push(b);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+    /// Number of image placeholders to render before `content` (`<|patch|>`
+    /// per image in the Muse template). 0 for text-only messages.
+    pub images: usize,
+}
+
+impl Tokenizer {
+    /// The GGUF `tokenizer.chat_template` Jinja source, if the model provides one.
+    pub fn chat_template(&self) -> Option<&str> {
+        self.chat_template.as_deref()
+    }
+
+    /// Render a chat conversation with the model's GGUF `tokenizer.chat_template`
+    /// (Jinja via minijinja), with `enable_thinking` controlling Qwen3's thinking
+    /// toggle. Falls back to the built-in Qwen3 ChatML formatter if the model has no
+    /// template; returns an error if a template is present but cannot be rendered
+    /// (so template/version mismatches are visible rather than silently ignored).
+    pub fn render_chat(
+        &self,
+        messages: &[ChatMessage],
+        enable_thinking: bool,
+    ) -> Result<String, String> {
+        let Some(tmpl) = self.chat_template.as_deref() else {
+            return Ok(format_chat_qwen3(messages, enable_thinking));
+        };
+        #[derive(serde::Serialize)]
+        struct Part<'a> {
+            #[serde(rename = "type")]
+            kind: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            text: Option<&'a str>,
+        }
+        #[derive(serde::Serialize)]
+        #[serde(untagged)]
+        enum Content<'a> {
+            Text(&'a str),
+            Parts(Vec<Part<'a>>),
+        }
+        #[derive(serde::Serialize)]
+        struct Msg<'a> {
+            role: &'a str,
+            content: Content<'a>,
+        }
+        let msgs: Vec<Msg> = messages
+            .iter()
+            .map(|m| {
+                let content = if m.images == 0 {
+                    Content::Text(m.content.as_str())
+                } else {
+                    let mut parts: Vec<Part> = Vec::with_capacity(m.images + 1);
+                    for _ in 0..m.images {
+                        parts.push(Part {
+                            kind: "image",
+                            text: None,
+                        });
+                    }
+                    if !m.content.is_empty() {
+                        parts.push(Part {
+                            kind: "text",
+                            text: Some(m.content.as_str()),
+                        });
+                    }
+                    Content::Parts(parts)
+                };
+                Msg {
+                    role: m.role.as_str(),
+                    content,
+                }
+            })
+            .collect();
+        let mut env = minijinja::Environment::new();
+        // ERNIE-4.5 templates call Python-style `str.startswith` / `str.endswith`
+        // (only in the multi-step-tool guard); expose them as functions and
+        // rewrite the two call sites so minijinja can render the template.
+        env.add_function("startswith", |s: String, p: String| s.starts_with(&p));
+        env.add_function("endswith", |s: String, p: String| s.ends_with(&p));
+        env.add_function(
+            "raise_exception",
+            |msg: String| -> Result<String, minijinja::Error> {
+                Err(minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    msg,
+                ))
+            },
+        );
+        // Muse's template prepends `Current date: <now>` via
+        // `strftime_now('%Y-%m-%d')` (llama.cpp defines it too); without it the
+        // date line is dropped and prompts drift from the reference.
+        env.add_function("strftime_now", |fmt: String| -> String {
+            strftime_now_format(&fmt)
+        });
+        let tmpl = &rewrite_py_str_methods(tmpl);
+        let tmpl = tmpl
+            // Transformers' `{% generation %}` assistant-span marker (Muse chat
+            // template) has no meaning for prompt rendering; drop it.
+            .replace("{%- generation %}", "{#- generation -#}")
+            .replace("{% generation %}", "{# generation #}")
+            .replace("{%- endgeneration %}", "{#- endgeneration -#}")
+            .replace("{% endgeneration %}", "{# endgeneration #}")
+            // minijinja maps have no `.get(key)` method; rewrite single-arg
+            // lookups to item access (undefined when absent, like Jinja).
+            .replace(".get('render_timestamp')", "['render_timestamp']")
+            .replace(".get('timestamp')", "['timestamp']")
+            .replace(".get('name')", "['name']")
+            .replace(".get('tool_call_id')", "['tool_call_id']")
+            .replace(".get('tool_calls')", "['tool_calls']")
+            .replace(".get('reasoning_content')", "['reasoning_content']")
+            .replace(".get('reasoning')", "['reasoning']")
+            .replace(".get('content')", "['content']")
+            .replace(".get('recipient')", "['recipient']")
+            .replace(".get('end_turn')", "['end_turn']")
+            // Muse content parts (`render_content`): minijinja maps have no
+            // `.get(key, default)`; item access + default filter matches Jinja.
+            .replace("part.get('type', '')", "part['type'] | default('')")
+            .replace("part.get('text', '')", "part['text'] | default('')")
+            .replace("part.get('type')", "part['type']")
+            .replace("part.get('text')", "part['text']")
+            .replace(
+                "message.content.startswith('<tool_output>')",
+                "startswith(message.content, '<tool_output>')",
+            )
+            .replace(
+                "message.content.endswith('</tool_output>')",
+                "endswith(message.content, '</tool_output>')",
+            )
+            // Qwen3.5's template guards the multi-step-tool detection with the
+            // same Python-style str methods on a rendered content string.
+            .replace(
+                "content.startswith('<tool_response>')",
+                "startswith(content, '<tool_response>')",
+            )
+            .replace(
+                "content.endswith('</tool_response>')",
+                "endswith(content, '</tool_response>')",
+            );
+        env.add_template("chat", &tmpl)
+            .map_err(|e| format!("chat template parse error: {e}"))?;
+        let tpl = env
+            .get_template("chat")
+            .map_err(|e| format!("chat template lookup error: {e}"))?;
+        let ctx = minijinja::context! {
+            messages => msgs,
+            add_generation_prompt => true,
+            enable_thinking => enable_thinking,
+            tools => Vec::<String>::new(),
+            bos_token => "",
+            eos_token => "",
+        };
+        match tpl.render(ctx) {
+            Ok(s) => Ok(s),
+            // The Qwen3.5 template also uses Python str.split/rstrip/lstrip for
+            // assistant messages containing </think>; minijinja has no string
+            // methods. Fall back to the built-in Qwen3 ChatML formatter for
+            // this family instead of failing the whole request.
+            Err(e) if self.pre == "qwen35" => {
+                eprintln!(
+                    "[tokenizer] qwen35 chat template render failed ({e}); using built-in ChatML fallback"
+                );
+                Ok(format_chat_qwen3(messages, enable_thinking))
+            }
+            Err(e) => Err(format!("chat template render error: {e}")),
+        }
+    }
+}
+
+/// Local civil time `(year, month, day, hour, minute, second)`.
+fn local_time_parts() -> (i32, u32, u32, u32, u32, u32) {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        unsafe extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTime);
+        }
+        let mut st = SystemTime::default();
+        unsafe {
+            GetLocalTime(&mut st);
+        }
+        (
+            st.year as i32,
+            st.month as u32,
+            st.day as u32,
+            st.hour as u32,
+            st.minute as u32,
+            st.second as u32,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let days = secs.div_euclid(86_400);
+        let rem = secs.rem_euclid(86_400);
+        // civil_from_days (Howard Hinnant)
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+        let y = (y + if m <= 2 { 1 } else { 0 }) as i32;
+        (
+            y,
+            m,
+            d,
+            (rem / 3600) as u32,
+            ((rem % 3600) / 60) as u32,
+            (rem % 60) as u32,
+        )
+    }
+}
+
+/// Minimal strftime subset for template helpers (`%Y %m %d %H %M %S %y %%`);
+/// unknown directives are passed through. Local time on Windows, UTC elsewhere.
+pub fn strftime_now_format(fmt: &str) -> String {
+    let (y, mo, d, h, mi, s) = local_time_parts();
+    let mut out = String::with_capacity(fmt.len() + 8);
+    let mut it = fmt.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('Y') => out.push_str(&format!("{y:04}")),
+            Some('y') => out.push_str(&format!("{:02}", y.rem_euclid(100))),
+            Some('m') => out.push_str(&format!("{mo:02}")),
+            Some('d') => out.push_str(&format!("{d:02}")),
+            Some('H') => out.push_str(&format!("{h:02}")),
+            Some('M') => out.push_str(&format!("{mi:02}")),
+            Some('S') => out.push_str(&format!("{s:02}")),
+            Some('%') => out.push('%'),
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
+/// Rewrite Python-style `ident.startswith(...)` / `ident.endswith(...)` calls in
+/// GGUF chat templates into the minijinja functions registered by `render_chat`
+/// (`startswith(ident, ...)` / `endswith(ident, ...)`). Non-identifier receivers
+/// are left untouched (the template then falls back to built-in ChatML).
+fn rewrite_py_str_methods(tmpl: &str) -> String {
+    let mut s = tmpl.to_string();
+    for method in ["startswith", "endswith"] {
+        let pat = format!(".{method}(");
+        let mut search = 0usize;
+        loop {
+            let Some(rel) = s[search..].find(&pat) else {
+                break;
+            };
+            let pos = search + rel;
+            let bytes = s.as_bytes();
+            let mut a = pos;
+            while a > 0 && (bytes[a - 1].is_ascii_alphanumeric() || bytes[a - 1] == b'_') {
+                a -= 1;
+            }
+            if a == pos {
+                search = pos + pat.len();
+                continue;
+            }
+            let ident = s[a..pos].to_string();
+            let open = pos + pat.len();
+            let mut depth = 1i32;
+            let mut i = open;
+            let mut quote = 0u8;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if quote != 0 {
+                    if c == quote {
+                        quote = 0;
+                    }
+                } else if c == b'\'' || c == b'"' {
+                    quote = c;
+                } else if c == b'(' {
+                    depth += 1;
+                } else if c == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let args = s[open..i].to_string();
+            let new = format!("{method}({ident}, {args})");
+            let end = i + 1;
+            s.replace_range(a..end, &new);
+            search = a + new.len();
+        }
+    }
+    s
+}
+
+/// Minimal Qwen3 ChatML rendering (fallback when the GGUF has no chat_template, and
+/// the reference used by the tokenizer tests).
+pub fn format_chat_qwen3(messages: &[ChatMessage], enable_thinking: bool) -> String {
+    let mut s = String::new();
+    for m in messages {
+        s.push_str("<|im_start|>");
+        s.push_str(&m.role);
+        s.push('\n');
+        s.push_str(&m.content);
+        s.push_str("<|im_end|>\n");
+    }
+    s.push_str("<|im_start|>assistant\n");
+    if enable_thinking {
+        s.push_str("<think>\n");
+    } else {
+        s.push_str("<think>\n\n</think>\n\n");
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strftime_now_formats_local_date() {
+        let s = strftime_now_format("%Y-%m-%d");
+        assert_eq!(s.len(), 10, "{s}");
+        let b = s.as_bytes();
+        assert_eq!(b[4], b'-');
+        assert_eq!(b[7], b'-');
+        let y: i32 = s[0..4].parse().unwrap();
+        let m: u32 = s[5..7].parse().unwrap();
+        let d: u32 = s[8..10].parse().unwrap();
+        assert!((2020..=2100).contains(&y), "{s}");
+        assert!((1..=12).contains(&m), "{s}");
+        assert!((1..=31).contains(&d), "{s}");
+        assert_eq!(strftime_now_format("%%Y"), "%Y");
+        assert_eq!(strftime_now_format("%Q"), "%Q");
+        let hms = strftime_now_format("%H:%M:%S");
+        assert_eq!(hms.len(), 8, "{hms}");
+        assert_eq!(hms.as_bytes()[2], b':');
+        assert_eq!(hms.as_bytes()[5], b':');
+    }
+}

@@ -1,0 +1,59 @@
+#version 460
+// Qwen3.5 full-attention Q prep: for each head, RMSNorm the 256-dim Q part of
+// the joint Q+gate projection (per-head layout q[256] then gate[256]), apply
+// partial NEOX RoPE on the first 64 dims (pairs (j, j+32), theta^-2j/64), and
+// store sigmoid(gate). Batched over `count` tokens: QG is [count][n_head*512],
+// QN/GATE are [count][n_head*256]; token t uses position base_pos + t.
+// Grid = n_heads, local_size_x = 32.
+layout(local_size_x = 32) in;
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(set = 0, binding = 0) readonly buffer W { float w[]; };
+layout(set = 0, binding = 1) readonly buffer QG { float qg[]; };
+layout(set = 0, binding = 2) writeonly buffer QN { float qn[]; };
+layout(set = 0, binding = 3) writeonly buffer GATE { float gate[]; };
+layout(push_constant) uniform PC {
+    uint qnorm_f32;
+    float base_pos;
+    float theta;
+    float eps;
+    uint n_heads;
+    uint count;
+};
+void main() {
+    uint h = gl_WorkGroupID.x;
+    if (h >= n_heads) return;
+    uint lane = gl_LocalInvocationID.x;
+    for (uint t = 0u; t < count; t++) {
+        uint qgbase = t * n_heads * 512u + h * 512u;
+        uint obase = t * n_heads * 256u + h * 256u;
+        float pos = base_pos + float(t);
+        float v[8];
+        float s = 0.0;
+        for (uint k = 0; k < 8u; k++) {
+            uint idx = lane + k * 32u;
+            v[k] = qg[qgbase + idx];
+            s += v[k] * v[k];
+        }
+        s = subgroupAdd(s);
+        float r = inversesqrt(s / 256.0 + eps);
+        for (uint k = 0; k < 8u; k++) {
+            uint idx = lane + k * 32u;
+            v[k] = v[k] * r * w[qnorm_f32 + idx];
+        }
+        // partial NeoX RoPE on dims 0..63: v[0] is dim lane, v[1] is dim lane+32.
+        float inv = pow(theta, -2.0 * float(lane) / 64.0);
+        float ang = pos * inv;
+        float c = cos(ang);
+        float sn = sin(ang);
+        float a = v[0];
+        float b = v[1];
+        v[0] = a * c - b * sn;
+        v[1] = b * c + a * sn;
+        for (uint k = 0; k < 8u; k++) {
+            uint idx = lane + k * 32u;
+            qn[obase + idx] = v[k];
+            gate[obase + idx] = 1.0 / (1.0 + exp(-qg[qgbase + 256u + idx]));
+        }
+    }
+}

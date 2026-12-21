@@ -1,0 +1,102 @@
+#version 460
+// Batched Q5_K GEMM: C[M,N] = X[M,K] @ W[N,K]^T, f32 in/out.
+// 16 tokens x 32 outputs / 128 threads: tp = tid&7 -> tokens 2tp,2tp+1;
+// oi = tid>>3 -> rows 2oi,2oi+1; transposed X LDS (16 KB).
+// Q5_K block = d(2) dmin(2) scales[12] qh[32] ql[128] (176 B, 4-aligned starts).
+// qh[l] holds all 8 high bits for position l (bits 2j / 2j+1 for group j).
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint in_dim;
+    uint out_dim;
+    uint m_tokens;
+};
+shared float xs[4096]; // [e][token]: e*16 + t (256 K x 16 tokens)
+uint w8(uint b) { return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu; }
+uint w16(uint b) { return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu; }
+float wh(uint b) { return unpackHalf2x16(w16(b)).x; }
+void scmn(uint j, uint s1, uint s2, uint s3, out float sc, out float mn) {
+    uint sh = (j & 3u) * 8u;
+    uint a = (s1 >> sh) & 0xFFu;
+    uint b = (s2 >> sh) & 0xFFu;
+    uint c = (s3 >> sh) & 0xFFu;
+    uint scv = (j < 4u) ? (a & 63u) : ((c & 15u) | ((a >> 6u) << 4u));
+    uint mnv = (j < 4u) ? (b & 63u) : ((c >> 4u) | ((b >> 6u) << 4u));
+    sc = float(scv);
+    mn = float(mnv);
+}
+void accum_row(uint boff, uint tp, inout float a0, inout float a1) {
+    float d = wh(boff + 0u);
+    float dmin = wh(boff + 2u);
+    uint sw = (boff + 4u) >> 2u;
+    uint s1 = w[sw], s2 = w[sw + 1u], s3 = w[sw + 2u];
+    for (uint j = 0; j < 4u; j++) {
+        float sc1, mn1, sc2, mn2;
+        scmn(j * 2u, s1, s2, s3, sc1, mn1);
+        scmn(j * 2u + 1u, s1, s2, s3, sc2, mn2);
+        float d1 = d * sc1, m1 = dmin * mn1;
+        float d2 = d * sc2, m2 = dmin * mn2;
+        uint u1 = 1u << (2u * j);
+        uint u2 = 1u << (2u * j + 1u);
+        for (uint l = 0; l < 32u; l++) {
+            uint ql = w8(boff + 48u + j * 32u + l);
+            uint qh = w8(boff + 16u + l);
+            float wl = d1 * float((ql & 0x0Fu) + ((qh & u1) != 0u ? 16u : 0u)) - m1;
+            uint p = (j * 64u + l) * 16u + 2u * tp;
+            a0 += wl * xs[p];
+            a1 += wl * xs[p + 1u];
+            float whi = d2 * float((ql >> 4u) + ((qh & u2) != 0u ? 16u : 0u)) - m2;
+            uint p2 = (j * 64u + 32u + l) * 16u + 2u * tp;
+            a0 += whi * xs[p2];
+            a1 += whi * xs[p2 + 1u];
+        }
+    }
+}
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint tp = tid & 7u;
+    uint oi = tid >> 3u;
+    uint wg_tok = gl_WorkGroupID.y * 16u;
+    uint tok0 = wg_tok + 2u * tp;
+    uint row0 = gl_WorkGroupID.x * 32u + 2u * oi;
+    uint row1 = row0 + 1u;
+    bool v0 = tok0 < m_tokens;
+    bool v1 = tok0 + 1u < m_tokens;
+    bool r0 = row0 < out_dim;
+    bool r1 = row1 < out_dim;
+    uint wr0 = r0 ? row0 : (out_dim - 1u);
+    uint wr1 = r1 ? row1 : (out_dim - 1u);
+    uint nblocks = in_dim >> 8u;
+    uint row_bytes = nblocks * 176u;
+    uint base0 = w_byte_off + wr0 * row_bytes;
+    uint base1 = w_byte_off + wr1 * row_bytes;
+    float a00 = 0.0, a01 = 0.0;
+    float a10 = 0.0, a11 = 0.0;
+    uint st = tid & 15u;
+    uint sq = tid >> 4u;
+    uint sgt = wg_tok + st;
+    bool stok = sgt < m_tokens;
+    for (uint kc = 0; kc < nblocks; kc++) {
+        for (uint i = 0; i < 32u; i++) {
+            uint e = sq + (i << 3u);
+            xs[e * 16u + st] = stok ? x[sgt * in_dim + (kc << 8u) + e] : 0.0;
+        }
+        barrier();
+        if ((v0 || v1) && (r0 || r1)) {
+            accum_row(base0 + kc * 176u, tp, a00, a01);
+            accum_row(base1 + kc * 176u, tp, a10, a11);
+        }
+        barrier();
+    }
+    if (r0) {
+        if (v0) o[tok0 * out_dim + row0] = a00;
+        if (v1) o[(tok0 + 1u) * out_dim + row0] = a01;
+    }
+    if (r1) {
+        if (v0) o[tok0 * out_dim + row1] = a10;
+        if (v1) o[(tok0 + 1u) * out_dim + row1] = a11;
+    }
+}

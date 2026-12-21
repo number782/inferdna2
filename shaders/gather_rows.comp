@@ -1,0 +1,20 @@
+#version 460
+// Gather rows: O[i, d] = X[IDX[idx_off + i], d] for the tokens routed to one expert
+// (contiguous row buffer for the grouped MoE GEMM). One thread per element.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer IDX { uint idx[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint row_len;
+    uint count;
+    uint idx_off;
+};
+void main() {
+    uint d = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint i = gl_WorkGroupID.y;
+    if (d < row_len && i < count) {
+        uint row = idx[idx_off + i];
+        o[i * row_len + d] = x[row * row_len + d];
+    }
+}

@@ -1,0 +1,47 @@
+#version 460
+// Quantized GEMV (Q8_0): out[row] = dot(W row, x). One wave32 per row.
+// Q8_0 block = d(f16) + 32 int8 = 34 B. Each lane owns 32-value blocks
+// (b = lane, lane+32, ...); x read as 8 vec4. Byte-safe loads (blocks are
+// 2-byte aligned only).
+layout(local_size_x = 32) in;
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint in_dim;
+    uint out_dim;
+};
+uint w8(uint b) { return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu; }
+uint w16(uint b) { return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu; }
+float wh(uint b) { return unpackHalf2x16(w16(b)).x; }
+float qs8(uint b) {
+    uint v = w8(b);
+    return float(int(v) - (v >= 128u ? 256 : 0));
+}
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (row >= out_dim) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint nblocks = in_dim >> 5u;
+    uint row_bytes = nblocks * 34u;
+    uint base = w_byte_off + row * row_bytes;
+    float acc = 0.0;
+    for (uint b = lane; b < nblocks; b += 32u) {
+        uint boff = base + b * 34u;
+        float d = wh(boff + 0u);
+        uint qb = boff + 2u;
+        uint xv0 = b * 8u;
+        for (uint g = 0; g < 8u; g++) {
+            vec4 x = xv[xv0 + g];
+            acc += (d * qs8(qb + 4u * g + 0u)) * x.x;
+            acc += (d * qs8(qb + 4u * g + 1u)) * x.y;
+            acc += (d * qs8(qb + 4u * g + 2u)) * x.z;
+            acc += (d * qs8(qb + 4u * g + 3u)) * x.w;
+        }
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) o[row] = acc;
+}

@@ -1,0 +1,86 @@
+#version 460
+// Fused MoE expert gate+up+SiLU for all top-k experts, Q6_K weights.
+// grid = (out_dim, k); local 32; sub-block split as in gemv_q6_k.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer H { float h[]; };
+layout(push_constant) uniform PC {
+    uint goff[8];
+    uint uoff[8];
+    uint in_dim;
+    uint out_dim;
+};
+uint w8(uint b) { return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu; }
+uint w16(uint b) { return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu; }
+float wh(uint b) { return unpackHalf2x16(w16(b)).x; }
+int s8(uint b) { uint v = w8(b); return int(v) - (v >= 128u ? 256 : 0); }
+void main() {
+    uint e = gl_WorkGroupID.y;
+    uint row = gl_WorkGroupID.x;
+    if (row >= out_dim) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint sub = lane & 3u;
+    uint b0 = lane >> 2;
+    uint n = sub >> 1;
+    uint hi = sub & 1u;
+    uint l_start = hi * 16u;
+    uint is = hi;
+    uint nblocks = in_dim >> 8u;
+    uint row_bytes = nblocks * 210u;
+    uint gbase = goff[e] + row * row_bytes;
+    uint ubase = uoff[e] + row * row_bytes;
+    float gacc = 0.0;
+    float uacc = 0.0;
+    for (uint b = b0; b < nblocks; b += 8u) {
+        uint gb = gbase + b * 210u;
+        uint ub = ubase + b * 210u;
+        float gd = wh(gb + 208u);
+        float ud = wh(ub + 208u);
+        uint gql = gb + n * 64u + l_start;
+        uint gqh = gb + 128u + n * 32u + l_start;
+        uint gsc = gb + 192u + n * 8u + is;
+        uint uql = ub + n * 64u + l_start;
+        uint uqh = ub + 128u + n * 32u + l_start;
+        uint usc = ub + 192u + n * 8u + is;
+        float gs1 = float(s8(gsc + 0u));
+        float gs2 = float(s8(gsc + 2u));
+        float gs3 = float(s8(gsc + 4u));
+        float gs4 = float(s8(gsc + 6u));
+        float us1 = float(s8(usc + 0u));
+        float us2 = float(s8(usc + 2u));
+        float us3 = float(s8(usc + 4u));
+        float us4 = float(s8(usc + 6u));
+        uint eb = b * 256u + n * 128u + l_start;
+        for (uint l = 0; l < 16u; l++) {
+            uint gqhb = w8(gqh + l);
+            uint gqlb0 = w8(gql + l);
+            uint gqlb1 = w8(gql + l + 32u);
+            int gq1 = int((gqlb0 & 0x0Fu) | (((gqhb >> 0u) & 3u) << 4)) - 32;
+            int gq2 = int((gqlb1 & 0x0Fu) | (((gqhb >> 2u) & 3u) << 4)) - 32;
+            int gq3 = int((gqlb0 >> 4u) | (((gqhb >> 4u) & 3u) << 4)) - 32;
+            int gq4 = int((gqlb1 >> 4u) | (((gqhb >> 6u) & 3u) << 4)) - 32;
+            uint uqhb = w8(uqh + l);
+            uint uqlb0 = w8(uql + l);
+            uint uqlb1 = w8(uql + l + 32u);
+            int uq1 = int((uqlb0 & 0x0Fu) | (((uqhb >> 0u) & 3u) << 4)) - 32;
+            int uq2 = int((uqlb1 & 0x0Fu) | (((uqhb >> 2u) & 3u) << 4)) - 32;
+            int uq3 = int((uqlb0 >> 4u) | (((uqhb >> 4u) & 3u) << 4)) - 32;
+            int uq4 = int((uqlb1 >> 4u) | (((uqhb >> 6u) & 3u) << 4)) - 32;
+            float x0 = x[eb + l];
+            float x1 = x[eb + l + 32u];
+            float x2 = x[eb + l + 64u];
+            float x3 = x[eb + l + 96u];
+            gacc += gd * (gs1 * float(gq1) * x0 + gs2 * float(gq2) * x1 + gs3 * float(gq3) * x2 + gs4 * float(gq4) * x3);
+            uacc += ud * (us1 * float(uq1) * x0 + us2 * float(uq2) * x1 + us3 * float(uq3) * x2 + us4 * float(uq4) * x3);
+        }
+    }
+    gacc = subgroupAdd(gacc);
+    uacc = subgroupAdd(uacc);
+    if (lane == 0u) {
+        float g = gacc / (1.0 + exp(-gacc));
+        h[e * out_dim + row] = g * uacc;
+    }
+}

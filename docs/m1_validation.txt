@@ -1,0 +1,108 @@
+﻿M1 validation log (2026-12-17)
+Model: Qwen3-0.6B-Q4_K_M.gguf (Unsloth, 378 MB) on RX 6600M / gfx1032, Windows, Adrenalin 26.11.2
+Reference: scripts/qwen3_ref.py (gguf python dequantize + numpy forward)
+Tokenizer ref: models/ref/tokenizer.json via HF tokenizers (0.23.3)
+Command forms: inf run <model> --prompt-ids ... --max-new ... --dump-logits --token-ids
+               inf tok <model> <text>;  tok_parity.py
+
+==============================================================================
+1. Tokenizer parity vs HF tokenizers (tools/ref/tok_parity.txt)
+==============================================================================
+[0] ok (9 tokens) 'Hello, world! The quick brown fox.'
+[1] ok (7 tokens) 'What is 2+2?'
+[2] ok (7 tokens) '  leading and   multiple   spaces'
+[3] ok (8 tokens) 'line one\nline two\n\nline three'
+[4] ok (12 tokens) "I'm sure we'll see they've can't won't"
+[5] ok (14 tokens) 'def foo(x):\n    return x * 2  # comment\n'
+[6] ok (29 tokens) 'numbers: 1234567890 3.14159 -42 1e-9'
+[7] ok (17 tokens) 'punct!!! ??? ... -- ()[]{} <> /\\ | @#$%^'
+[8] ok (11 tokens) 'CamelCase snake_case SCREAMING_SNAKE'
+[9] ok (22 tokens) 'The year 2026 and the date 2026-12-17.'
+[10] ok (5 tokens) 'tabs\tand\tnewlines\n'
+[11] ok (1 tokens) 'a'
+[12] ok (0 tokens) ''
+[13] ok (7 tokens) '你好，世界！这是一个测试。'
+[14] ok (10 tokens) '日本語のテキストもテストします。'
+[15] ok (8 tokens) 'Emoji: 🚀🔥✨ done'
+[16] ok (19 tokens) '<|im_start|>user\nWhat is 2+2?<|im_end|>\n'
+
+17 cases, 0 mismatches
+
+==============================================================================
+2. Single-token prompt parity: prompt ids [9707] ("Hello")
+==============================================================================
+-- engine (inf run --prompt-ids 9707 --max-new 8 --dump-logits --token-ids) --
+logit 397 13.489120 ">Ċ"
+logit 144370 12.544930 "ëħķ"
+logit 3219 12.488946 "»¿"
+logit 1784 12.482379 "><"
+logit 16930 12.019624 "+Ċ"
+>
+generated ids: [397, 522, 1983, 397, 15527, 397, 262, 366]
+[inf] prompt processed in 17.8 ms (56.1 tok/s) [inf] generated 8 tokens in 115.8 ms (69.1 tok/s); decode_step avg 16.2 ms, logits readback avg 0.2 ms
+-- reference (qwen3_ref.py --ids 9707 --max-new 8 --top 5) --
+logit 397 13.489120
+logit 144370 12.544941
+logit 3219 12.488955
+logit 1784 12.482384
+logit 16930 12.019627
+generated ids: [397, 522, 1983, 397, 15527, 397, 262, 366]
+
+==============================================================================
+3. Multi-token prompt parity: [9707,11,1879,0,576,3974,13876,38835,13] ("Hello, world! The quick brown fox.")
+==============================================================================
+-- engine (inf run --prompt-ids ... --max-new 6 --dump-logits --token-ids) --
+logit 21927 15.249184 "ĠHello"
+logit 6771 14.921088 "ĠLet"
+logit 358 14.782701 "ĠI"
+logit 576 14.419029 "ĠThe"
+logit 8670 14.349098 "ĠOh"
+ Hello, world! The quick
+generated ids: [21927, 11, 1879, 0, 576, 3974]
+[inf] prompt processed in 112.6 ms (79.9 tok/s) [inf] generated 6 tokens in 83.8 ms (71.6 tok/s); decode_step avg 16.6 ms, logits readback avg 0.1 ms
+-- reference (qwen3_ref.py --ids ... --max-new 6 --top 5) --
+# forward 9 tokens in 6.12s
+# total 18.8s
+logit 21927 15.249179
+logit 6771 14.921086
+logit 358 14.782695
+logit 576 14.419034
+logit 8670 14.349091
+generated ids: [21927, 11, 1879, 0, 576, 3974]
+
+==============================================================================
+4. ChatML generation (thinking off; stops at <|im_end|> = 151645), with timing (INF_TIMING=1)
+==============================================================================
+-- prompt: What is 2+2? --
+2 + 2 = 4.
+generated ids: [17, 488, 220, 17, 284, 220, 19, 13]
+[inf] prompt processed in 237.3 ms (80.1 tok/s)
+[inf] stop token 151645 reached
+[inf] generated 8 tokens in 140.7 ms (56.9 tok/s); decode_step avg 17.3 ms, logits readback avg 0.2 ms
+-- prompt: Name the capital of France. --
+The capital of France is **Paris**.
+generated ids: [785, 6722, 315, 9625, 374, 3070, 59604, 334, 13]
+[inf] prompt processed in 224.5 ms (80.2 tok/s)
+[inf] stop token 151645 reached
+[inf] generated 9 tokens in 157.9 ms (57.0 tok/s); decode_step avg 17.3 ms, logits readback avg 0.2 ms
+-- prompt: Write a haiku about autumn. --
+Golden leaves fall like whispers,  
+Silent wind carries the scent of time,  
+A world turned to amber.
+generated ids: [59790, 10901, 4399, 1075, 88148, 11, 2303, 27571, 306, 9956, 23377, 279, 40366, 315, 882, 11, 2303, 32, 1879, 6519, 311, 67605, 13]
+[inf] prompt processed in 237.6 ms (80.0 tok/s)
+[inf] stop token 151645 reached
+[inf] generated 23 tokens in 414.8 ms (55.4 tok/s); decode_step avg 17.8 ms, logits readback avg 0.2 ms
+
+==============================================================================
+5. Prefill probe: 80 tokens back-to-back, lm_head skipped (INF_SKIP_LM=1, INF_TIMING=1)
+==============================================================================
+steps=80 total=1133 ms; min=11.6 median=14.2 p90=16.3 max=16.7 ms; no stalls > 20 ms
+(Earlier ~1 s spikes disappeared when stdout/stderr went to files instead of a PowerShell pipeline.)
+
+Notes:
+- Reference top-5 and greedy ids match engine within fp32 accumulation (~1e-5).
+- Bare "Hello" top-5 tokens are the base model's raw continuation (verified identical to reference);
+  ChatML + thinking-off produces coherent answers.
+- Logits readback is 0.2 ms with a HOST_CACHED persistently mapped buffer (was ~35 ms on type[1]).
+- Decode step 17.3 ms includes lm_head (~5 ms); prefill ~12.5 ms/token (token-by-token, no batched GEMM yet).

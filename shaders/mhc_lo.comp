@@ -1,0 +1,23 @@
+#version 460
+// qwen4exp mHC read step 3: split the fused down+inject projection (after
+// 1/hc scaling): lo[r] = SiLU(P[r]/hc), inject[s] = P[rank+s]/hc.
+// Bindings P, LO, INJ; push [rank, hc, inv_hc]; one flat workgroup set.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer P { float p[]; };
+layout(set = 0, binding = 1) writeonly buffer LO { float lo[]; };
+layout(set = 0, binding = 2) writeonly buffer INJ { float inj[]; };
+layout(push_constant) uniform PC {
+    uint rank;
+    uint hc;
+    float inv_hc;
+};
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid < rank) {
+        float v = p[gid] * inv_hc;
+        lo[gid] = v / (1.0 + exp(-v));
+    }
+    if (gid < hc) {
+        inj[gid] = p[rank + gid] * inv_hc;
+    }
+}

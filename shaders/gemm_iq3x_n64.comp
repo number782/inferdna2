@@ -1,0 +1,143 @@
+#version 460
+// Batched quantized GEMM (SPECIALIZED, generated from gemm_iq_n64.comp):
+// C[M,N] = X[M,K] @ W[N,K]^T, f32 in/out. Tiled 16 tokens x 64 outputs per WG
+// (128 threads, 4 tokens x 2 outputs / thread: tp = tid&3 -> tokens 4tp..4tp+3;
+// oi = tid>>2 -> rows 2oi, 2oi+1). X staged transposed in 16 KB LDS.
+// Round 23: qs/scales/signs/aux read as unaligned 32-bit words at even byte
+// offsets (w32e) instead of byte loads; block starts are always even for IQ
+// blocks (82/98/110 B), so sh = 0 or 16 bits. Accumulation order per (token,
+// output) is unchanged (kc, sub, l, g1 j=0..3, g2 j=0..3).
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint in_dim;
+    uint out_dim;
+    uint m_tokens;
+    uint ty;   // 1 = IQ2_S, 2 = IQ3_XXS, 3 = IQ3_S
+    uint tab;
+};
+shared float xs[4096]; // [e][token]: e*16 + t (256 K x 16 tokens)
+uint w8(uint b) { return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu; }
+uint w32e(uint b) {
+    uint sh = (b & 2u) * 8u;
+    uint wi = b >> 2u;
+    uint v = w[wi] >> sh;
+    if (sh != 0u) v |= w[wi + 1u] << 16u;
+    return v;
+}
+float whe(uint b) {
+    uint sh = (b & 2u) * 8u;
+    uint v = (w[b >> 2u] >> sh) & 0xFFFFu;
+    return unpackHalf2x16(v).x;
+}
+float sgnf(uint mask, uint j) { return ((mask >> j) & 1u) != 0u ? -1.0 : 1.0; }
+uint ks(uint idx) { return (w[tab + (idx >> 2)] >> ((idx & 3u) * 8u)) & 0xFFu; }
+float byte4(uint v, uint j) { return float((v >> (8u * j)) & 0xFFu); }
+// 4 values (bit..bit+3 of signs) for row0 (g0,db0) and row1 (g1,db1), 4 tokens.
+void acc4(uint e, uint t4, float db0, float db1, uint g0, uint g1,
+          uint s0, uint s1, uint bit,
+          inout float a00, inout float a01, inout float a02, inout float a03,
+          inout float a10, inout float a11, inout float a12, inout float a13) {
+    for (uint j = 0u; j < 4u; j++) {
+        float w0 = db0 * byte4(g0, j) * sgnf(s0, bit + j);
+        float w1 = db1 * byte4(g1, j) * sgnf(s1, bit + j);
+        uint p = (e + j) * 16u + t4;
+        float x0 = xs[p], x1 = xs[p + 1u], x2 = xs[p + 2u], x3 = xs[p + 3u];
+        a00 += w0 * x0;
+        a01 += w0 * x1;
+        a02 += w0 * x2;
+        a03 += w0 * x3;
+        a10 += w1 * x0;
+        a11 += w1 * x1;
+        a12 += w1 * x2;
+        a13 += w1 * x3;
+    }
+}
+void accum_row_pair(uint b0, uint b1, uint ty, uint t4,
+                    inout float a00, inout float a01, inout float a02, inout float a03,
+                    inout float a10, inout float a11, inout float a12, inout float a13) {
+    // IQ3_XXS: d(2) qs[64] scales_and_signs[32]
+    float d0 = whe(b0), d1 = whe(b1);
+    for (uint sub = 0u; sub < 8u; sub++) {
+        uint aux0 = w32e(b0 + 66u + 4u * sub);
+        uint aux1 = w32e(b1 + 66u + 4u * sub);
+        float db0 = d0 * (0.5 + float(aux0 >> 28u)) * 0.5;
+        float db1 = d1 * (0.5 + float(aux1 >> 28u)) * 0.5;
+        uint q01_0 = w32e(b0 + 2u + 8u * sub);
+        uint q23_0 = w32e(b0 + 6u + 8u * sub);
+        uint q01_1 = w32e(b1 + 2u + 8u * sub);
+        uint q23_1 = w32e(b1 + 6u + 8u * sub);
+        for (uint l = 0u; l < 4u; l++) {
+            uint s0 = ks((aux0 >> (7u * l)) & 127u);
+            uint s1 = ks((aux1 >> (7u * l)) & 127u);
+            uint qw0 = l < 2u ? q01_0 : q23_0;
+            uint qw1 = l < 2u ? q01_1 : q23_1;
+            uint sh = (l & 1u) * 16u;
+            uint g1_0 = w[tab + 32u + ((qw0 >> sh) & 0xFFu)];
+            uint g2_0 = w[tab + 32u + ((qw0 >> (sh + 8u)) & 0xFFu)];
+            uint g1_1 = w[tab + 32u + ((qw1 >> sh) & 0xFFu)];
+            uint g2_1 = w[tab + 32u + ((qw1 >> (sh + 8u)) & 0xFFu)];
+            uint e = sub * 32u + l * 8u;
+            acc4(e, t4, db0, db1, g1_0, g1_1, s0, s1, 0u,
+                 a00, a01, a02, a03, a10, a11, a12, a13);
+            acc4(e + 4u, t4, db0, db1, g2_0, g2_1, s0, s1, 4u,
+                 a00, a01, a02, a03, a10, a11, a12, a13);
+        }
+    }
+}
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint tp = tid & 3u;
+    uint oi = tid >> 2u;
+    uint wg_tok = gl_WorkGroupID.y * 16u;
+    uint tok0 = wg_tok + 4u * tp;
+    uint row0 = gl_WorkGroupID.x * 64u + 2u * oi;
+    uint row1 = row0 + 1u;
+    bool v0 = tok0 < m_tokens;
+    bool v1 = tok0 + 1u < m_tokens;
+    bool v2 = tok0 + 2u < m_tokens;
+    bool v3 = tok0 + 3u < m_tokens;
+    bool r0 = row0 < out_dim;
+    bool r1 = row1 < out_dim;
+    uint wr0 = r0 ? row0 : (out_dim - 1u);
+    uint wr1 = r1 ? row1 : (out_dim - 1u);
+    uint nblocks = in_dim >> 8u;
+    uint blocksz = ty == 1u ? 82u : (ty == 2u ? 98u : 110u);
+    uint row_bytes = nblocks * blocksz;
+    uint base0 = w_byte_off + wr0 * row_bytes;
+    uint base1 = w_byte_off + wr1 * row_bytes;
+    float a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0; // row0 tok0..3
+    float a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0; // row1 tok0..3
+    uint st = tid & 15u;
+    uint sq = tid >> 4u;
+    uint sgt = wg_tok + st;
+    bool stok = sgt < m_tokens;
+    uint t4 = 4u * tp;
+    for (uint kc = 0u; kc < nblocks; kc++) {
+        for (uint i = 0u; i < 32u; i++) {
+            uint e = sq + (i << 3u);
+            xs[e * 16u + st] = stok ? x[sgt * in_dim + (kc << 8u) + e] : 0.0;
+        }
+        barrier();
+        if ((v0 || v1 || v2 || v3) && (r0 || r1)) {
+            accum_row_pair(base0 + kc * blocksz, base1 + kc * blocksz, ty, t4,
+                           a00, a01, a02, a03, a10, a11, a12, a13);
+        }
+        barrier();
+    }
+    if (r0) {
+        if (v0) o[(tok0 + 0u) * out_dim + row0] = a00;
+        if (v1) o[(tok0 + 1u) * out_dim + row0] = a01;
+        if (v2) o[(tok0 + 2u) * out_dim + row0] = a02;
+        if (v3) o[(tok0 + 3u) * out_dim + row0] = a03;
+    }
+    if (r1) {
+        if (v0) o[(tok0 + 0u) * out_dim + row1] = a10;
+        if (v1) o[(tok0 + 1u) * out_dim + row1] = a11;
+        if (v2) o[(tok0 + 2u) * out_dim + row1] = a12;
+        if (v3) o[(tok0 + 3u) * out_dim + row1] = a13;
+    }
+}

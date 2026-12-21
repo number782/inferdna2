@@ -1,0 +1,16 @@
+#version 460
+// dst[i] = silu(gate[i]) * up[i]
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer G { float gate[]; };
+layout(set = 0, binding = 1) readonly buffer U { float upv[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float res[]; };
+layout(push_constant) uniform PC {
+    uint n;
+};
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < n) {
+        float g = gate[i];
+        res[i] = (g / (1.0 + exp(-g))) * upv[i];
+    }
+}

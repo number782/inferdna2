@@ -1,0 +1,95 @@
+M4 validation evidence — q4 KV, YaRN, 128K context on RX 6600M
+================================================================
+Build: cargo build --release (exit 0); new shaders compiled with vendored glslang.
+
+1. q4 KV layout and sizes (30B: 48 layers x 512 KV elems/token = 49,152 elems/token)
+--------------------------------------------------------------------------------
+q4 row (head_dim 128): [f16 scale per 32 elems: 4*2 = 8 B][packed 4-bit qs: 64 B]
+  = 72 B/row -> 27 KiB/token -> 16K = 432 MiB K+V; 128K = 3456 MiB K+V
+  (per K/V buffer at 128K = 1.69 GiB < 2 GiB maxMemoryAllocationSize).
+q8 row = 136 B -> 16K = 816 MiB; f16 row = 256 B -> 16K = 1536 MiB.
+
+2. 30B q4 KV, 16K ctx, prompt B ("Once upon a time, in a small village by the sea,")
+--------------------------------------------------------------------------------
+$ inf run models\Qwen3-30B-A3B-Q4_K_M.gguf --prompt "<B>" --raw --max-new 32 --kv q4
+out:  there was a lighthouse keeper named Elias. He had lived in the lighthouse for
+      as long as he could remember, his days marked by the rhythmic sound
+ids:  [1052, 572, 264, 326, 57909, 53416, 6941, 85656, 13, 1260, 1030, 12163, 304,
+       279, 326, 57909, 369, 438, 1293, 438, 566, 1410, 6099, 11, 806, 2849, 12864,
+       553, 279, 28071, 21220, 5112]
+[moe] device-local budget 6.45 GiB, used 5.35 GiB, free 1.10 GiB after allocations
+[moe] resident 951 MiB; expert cache 1392 slots (29/layer, 3 buffers) x 2.92 MiB =
+      4062 MiB; KV q4 432 MiB
+[inf] prompt processed in 1355.5 ms (9.6 tok/s)
+[inf] generated 32 tokens in 2506.2 ms (12.8 tok/s); decode_step avg 80.7 ms
+[moe] hit 75.0% (12680/16896), uploaded 11629.3 MB (avg 264.3 MB/tok),
+      87.6 ms/tok (gpu 86.4 + host 1.3) over 44 tok
+q4 is lossy: diverges from q8/llama.cpp after token 0 on this prompt; coherent output.
+q8 reference ids (exact match with llama.cpp): [1052, 12163, 264, 3908, ...].
+
+3. Dense 0.6B q4 KV (prefill + split-K decode + q4 store)
+--------------------------------------------------------------------------------
+$ inf run models\Qwen3-0.6B-Q4_K_M.gguf --prompt "The capital of France is" --raw \
+      --max-new 12 --kv q4 --token-ids
+out:  a region of great historical and cultural significance. This is true
+ids:  [264, 5537, 315, 2244, 13656, 323, 12752, 25361, 13, 1096, 374, 830]
+[inf] prompt processed in 27.2 ms (183.7 tok/s); generated 12 tokens in 115.9 ms
+      (103.5 tok/s); decode_step avg 10.4 ms.
+
+4. 128K context, 30B, q4 KV, YaRN auto
+--------------------------------------------------------------------------------
+$ inf run models\Qwen3-30B-A3B-Q4_K_M.gguf --prompt "The capital of France is" --raw \
+      --max-new 8 --ctx 131072 --kv q4 --token-ids
+out:   Paris. The capital of Germany is Berlin
+ids:  [12095, 13, 576, 6722, 315, 9856, 374, 19846]
+[moe] preloaded 16.35 GiB expert arena into imported host RAM in 8.7 s (144 imported)
+[moe] VRAM budget allows ~20 slots/layer (requested 29); capping expert cache
+[moe] slot allocation failed at 20 slots/layer (1.03 GiB); reducing expert cache
+[moe] slot allocation failed at 19 slots/layer (0.87 GiB); reducing expert cache
+[moe] slot allocation failed at 18 slots/layer (0.72 GiB); reducing expert cache
+[moe] slot allocation failed at 17 slots/layer (0.58 GiB); reducing expert cache
+[moe] device-local budget 6.52 GiB, used 6.52 GiB, free 0.00 GiB after allocations
+[moe] resident 951 MiB; expert cache 768 slots (16/layer, 2 buffers) x 2.92 MiB =
+      2241 MiB; KV q4 3456 MiB
+[moe] 48 layers, hidden 2048, heads 32/4, experts top-8/128, moe_ffn 768, vocab 151936;
+      kv=q4 ctx=131072 yarn=on(factor=4.0,low=23,high=40,attn=1.1386); prompt 5 tokens
+[inf] prompt processed in 750.6 ms (6.7 tok/s)
+[inf] generated 8 tokens in 811.9 ms (9.9 tok/s); decode_step avg 115.8 ms
+[moe] hit 47.3% (2179/4608), uploaded 6643.0 MB (avg 553.6 MB/tok),
+      130.1 ms/tok (gpu 128.6 + host 1.4) over 12 tok
+Note: attention at 128K positions not exercised (short prompt); allocation/KV
+capacity/YaRN path verified.
+
+5. YaRN formula checks
+--------------------------------------------------------------------------------
+Full interpolation (ramp forced to interpolation, attn=1.0), prompt B 14 tokens:
+  ours (--yarn-low -1 --yarn-high 0 --yarn-attn-factor 1.0):
+    out:  there lived a boy named Tom. He was a fisherman. He
+  llama.cpp (--rope-scaling yarn --rope-scale 4 --yarn-orig-ctx 32768 --yarn-ext-factor 0.0):
+    out:  there lived a boy named Tom. He was a fisherman. He
+  -> exact match (interpolation convention + attn=1.0 confirmed).
+
+Default ext=1.0 YaRN, llama.cpp b13413 (--rope-scaling yarn --rope-scale 4
+--yarn-orig-ctx 32768), prompt B:
+  out:  there was a lighthouse keeper named Elias. He had lived alone in the
+        lighthouse for years, watching over the treacherous rocks that had claimed
+        many ships
+  Our HF-formula default (factor 4, orig 32768, beta 32/1, mscale 1.0:
+  low=23, high=40, attn=1.1386):
+    out:  there lived a fisherman named Tom. He was known for his honesty and hard
+          work. One day, he caught a magical fish that could talk. The fish
+  llama.cpp source inspection (b8d32bd4f):
+    - llama-context: cparams.yarn_attn_factor = get_yarn_attn_factor() ->
+      0.1*ln(factor)+1 = 1.1386 when ext_factor != 0; ggml rope_yarn then multiplies
+      mscale again by 1+0.1*ln(1/freq_scale) -> 1.2965.
+    - corr dims/ramp indexing: llama rope_yarn_ramp(low, high, i0) = 1 - clamp(i0/2
+      - low)/(high-low); Vulkan rope_neox passes iw = 2*y; llama's effective
+      short-prompt continuation is best approximated by a half-range correction
+      (low~11, high~20) and single 1.1386 attention factor, which does not match
+      the HF formula or its own source path consistently; --yarn-orig-ctx over
+      2567..40960 did not change llama's short-prompt output.
+  Decision: keep the HF/Qwen3-documented YaRN formula as default (HF
+  modeling_rope_utils._compute_yarn_parameters, truncate=True); overrides exposed:
+  --yarn-low, --yarn-high, --yarn-attn-factor, --yarn-mscale. Exact long-context
+  top-1 parity under YaRN is deferred (needs a long-prompt parity run).
+  llama.cpp llama_completion warning: "scaling RoPE frequency by 0.25".

@@ -1,0 +1,50 @@
+#version 460
+// RMSNorm over `count` vectors of length n. One workgroup per vector.
+// Weight indexing wraps every w_len elements (so the same kernel handles full
+// hidden norms of length n and per-head QK-norms of length head_dim).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint n;
+    uint count;
+    uint w_len;
+    uint x_off;
+    uint w_off;
+    uint out_off;
+    float eps;
+};
+shared float sdata[256];
+void main() {
+    uint b = gl_WorkGroupID.x;
+    if (b >= count) return;
+    uint tid = gl_LocalInvocationIndex;
+    uint base = x_off + b * n;
+    float reg[16];
+    float sum = 0.0;
+    for (uint k = 0; k < 16u; k++) {
+        uint idx = tid + k * 256u;
+        if (idx < n) {
+            float v = x[base + idx];
+            reg[k] = v;
+            sum += v * v;
+        } else {
+            reg[k] = 0.0;
+        }
+    }
+    sdata[tid] = sum;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        barrier();
+    }
+    float scale = inversesqrt(sdata[0] / float(n) + eps);
+    uint obase = out_off + b * n;
+    for (uint k = 0; k < 16u; k++) {
+        uint idx = tid + k * 256u;
+        if (idx < n) {
+            o[obase + idx] = reg[k] * scale * w[w_off + (idx % w_len)];
+        }
+    }
+}

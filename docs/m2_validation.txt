@@ -1,0 +1,68 @@
+﻿M2 validation log (2026-12-17)
+Model: Qwen3-0.6B-Q4_K_M.gguf on RX 6600M / gfx1032, Windows, Adrenalin 26.11.2
+Reference: scripts/qwen3_ref.py (fp32 KV, full recompute, gguf dequant + numpy)
+Engine: paged 64-token KV (f16/q8), batched chunked prefill (chunk 128), split-K decode + reduce
+
+==============================================================================
+1. Multi-token / chunked prefill parity (9 tokens, --chunk 4, --kv f16)
+==============================================================================
+engine top-5: 15.250128 14.921012 14.782526 14.418013 14.350910  ; ids [21927, 11, 1879, 0, 576, 3974]
+ref    top-5: 15.249179 14.921086 14.782695 14.419034 14.349091  ; ids [21927, 11, 1879, 0, 576, 3974]
+(same for --kv q8: ids identical; top-5 [15.697138, 15.041746, 14.848329, 14.581803, 14.328732])
+
+==============================================================================
+2. 64-token prompt (ids_64.txt), --kv f16 vs reference
+==============================================================================
+engine: 34208 21.336956 ; 1112 15.571001 ; 374 15.318344 ; 2503 14.573915 ; 323 14.446536
+ref   : 34208 21.339403 ; 1112 15.570841 ; 374 15.316278 ; 2503 14.572899 ; 323 14.441701
+engine q8: 34208 21.547901 ; 1112 15.533330 ; 374 15.049175 ; 26005 14.848305 ; 2503 14.556179
+engine ids: generated ids: [34208] | q8: generated ids: [34208]
+
+==============================================================================
+3. 128-token prompt (ids_128.txt), --kv f16 vs reference
+==============================================================================
+engine: 5562 24.997635 ; 1112 13.891073 ; 38835 13.748253 ; 2146 13.481988 ; 2503 13.442768
+ref   : 5562 24.999161 ; 1112 13.890566 ; 38835 13.747322 ; 2146 13.480229 ; 2503 13.442073
+engine q8: 5562 24.978310 ; 1112 13.744730 ; 38835 13.636193 ; 12590 13.344036 ; 2503 13.302010
+engine ids: generated ids: [5562] | q8: generated ids: [5562]
+
+==============================================================================
+4. 520-token prompt (ids_520.txt), --kv f16 vs reference (prefill attention + long-context KV)
+==============================================================================
+engine: 576 23.583794 ; 4710 16.026714 ; 1597 14.463448 ; 2055 13.921371 ; 1096 13.891185
+ref   : 576 23.579691 ; 4710 16.021339 ; 1597 14.462820 ; 2055 13.916172 ; 1096 13.890108
+engine ids: generated ids: [576, 3974, 13876]
+
+==============================================================================
+5. Split-K validation: default splits vs INF_MAX_SPLITS=1 (identical greedy ids)
+==============================================================================
+520 tokens, f16:  split ids generated ids: [576, 3974, 13876]
+                  nosplit ids generated ids: [576, 3974, 13876]
+                  top-5 identical; decode_step avg split 25.9 ms vs nosplit 36.8 ms (this run)
+4096 tokens, q8:  split ids generated ids: [34208, 916, 279, 15678]
+                  nosplit ids generated ids: [34208, 916, 279, 15678]
+                  decode_step avg split 43.1 ms vs nosplit 298.1 ms (7x)
+
+==============================================================================
+6. Context-length scaling (q8, chunk 128, max-new 4; after 64-pos/split retune)
+==============================================================================
+ctx=480: [inf] prompt processed in 2883.2 ms (166.5 tok/s) | [inf] generated 4 tokens in 102.7 ms (39.0 tok/s); decode_step avg 33.7 ms, logits readback avg 0.2 ms ; generated ids: [576, 3974, 13876, 38835]
+ctx=520: [inf] prompt processed in 3051.5 ms (170.4 tok/s) | [inf] generated 4 tokens in 100.5 ms (39.8 tok/s); decode_step avg 33.1 ms, logits readback avg 0.2 ms ; generated ids: [576, 3974, 13876, 38835]
+ctx=1024: [inf] prompt processed in 6651.2 ms (154.0 tok/s) | [inf] generated 4 tokens in 115.5 ms (34.6 tok/s); decode_step avg 38.2 ms, logits readback avg 0.2 ms ; generated ids: [34208, 916, 279, 15678]
+ctx=2048: [inf] prompt processed in 14489.1 ms (141.3 tok/s) | [inf] generated 4 tokens in 116.0 ms (34.5 tok/s); decode_step avg 38.3 ms, logits readback avg 0.3 ms ; generated ids: [15678, 5562, 13, 576]
+ctx=4096: [inf] prompt processed in 35759.0 ms (114.5 tok/s) | [inf] generated 4 tokens in 130.1 ms (30.8 tok/s); decode_step avg 43.1 ms, logits readback avg 0.2 ms ; generated ids: [34208, 916, 279, 15678]
+
+==============================================================================
+7. Regression / sanity
+==============================================================================
+raw 9707 (q8 default): top-5 13.488285 12.545422 12.489828 12.482215 12.019989 ; ids [397, 522, 1983, 397, 15527, 397, 262, 366] (same ids as M1/fp32)
+chat "What is 2+2?": "2 + 2 = 4." ids [17, 488, 220, 17, 284, 220, 19, 13] (same as M1)
+16K ctx smoke: --ctx 16384 --ids-file ids_64.txt => prompt 64 tokens processed in 408 ms; generated id 34208; q8 KV ~1.0 GiB for 0.6B
+
+Notes:
+- f16 KV stays within ~2e-3..5e-3 of the fp32 reference; top-5 order matches at 64/128/520 tokens.
+- q8 KV keeps top-1 / greedy ids on tested prompts but shifts logits by ~0.02..0.2 (lossy KV by design);
+  use --kv f16 for strict parity, q8 as default. Need multi-prompt top-1 agreement stats in M3/M5.
+- Timing varies across runs/batches (~1.6x observed on the 6600M dev machine, likely power/clock state);
+  compare numbers within a run. Prefill ~280-290 tok/s at 64-128 tokens, ~170 tok/s at 520, ~140 at 2048, ~115 at 4096
+  (prefill attention is O(T^2) per-head; GEMM ~0.33 TFLOPS effective fp32 — both are M4 targets).

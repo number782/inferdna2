@@ -1,0 +1,1430 @@
+//! `inferdna2` CLI: `info`, `m0`, `gguf`, `tok`, `run`, `chat`, `bench`, `calibrate`,
+//! `serve`.
+
+mod m0;
+
+use inferdna2_engine::{
+    expand_image_placeholders, KvFormat, MoeStats, MuseVision, SamplingParams, VisionEmbeddings,
+};
+use inferdna2_gguf::{Gguf, GgufSet, GgmlType, Value};
+use inferdna2_serve::server::{ServerOpts, run_server};
+use inferdna2_serve::session::{ModelConfigOpts, Session, SpecMode, profile_to_json};
+use inferdna2_tokenizer::{ChatMessage, Tokenizer};
+use inferdna2_vulkan::Vulkan;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::time::Instant;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
+    let rest = if args.len() > 1 { &args[1..] } else { &[][..] };
+    let result = match cmd {
+        "info" => {
+            let vk = Vulkan::new().map_err(|e| e.to_string());
+            vk.map(|vk| vk.print_info())
+        }
+        "m0" => match Vulkan::new() {
+            Ok(vk) => {
+                vk.print_info();
+                m0::run(&vk);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
+    "gguf" => match rest.first() {
+        Some(path) => dump_gguf(path, rest.iter().skip(1).any(|a| a == "--verbose" || a == "-v")),
+        None => Err("usage: inferdna2 gguf <model.gguf>".into()),
+    },
+    "q4" | "q4plan" | "qwen4exp" => cmd_q4(rest),
+        "flow" | "plan" => cmd_flow(rest),
+        "tok" => cmd_tok(rest),
+        "run" => cmd_run(rest),
+        "chat" => cmd_chat(rest),
+        "bench" | "profile" => cmd_bench(rest),
+        "calibrate" => cmd_calibrate(rest),
+        "serve" => cmd_serve(rest),
+        _ => {
+            print_help();
+            Ok(())
+        }
+    };
+    if let Err(e) = result {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn print_help() {
+    println!("inferdna2 â€” Vulkan inference engine for the RX 6600 XT");
+    println!("usage:");
+    println!("  inferdna2 info                         show device, queues, features, memory heaps");
+    println!("  inferdna2 m0                           run M0 hardware-spike microbenchmarks");
+    println!("  inferdna2 gguf <model.gguf>            inspect a GGUF file or split GGUF set (metadata + tensors)");
+    println!("  inferdna2 q4 <model.gguf>              qwen4exp inference plan: config, mHC/PLE/QSA/MoE roles, quant gaps");
+    println!("  inferdna2 flow <model.gguf>            feature -> capability -> reusable module flow + gaps (alias: plan)");
+    println!("  inferdna2 tok <model.gguf> <text...>   tokenizer round-trip / piece dump (--chat, --think)");
+    println!("  inferdna2 run <model.gguf> [opts]      generate (qwen3/qwen3moe/ernie4_5-moe/qwen35/qwen35moe/muse-glimmer)");
+    println!("  inferdna2 chat <model.gguf> [opts]     interactive multi-turn chat (streams tokens; prompt cache)");
+    println!("  inferdna2 bench <model.gguf> [opts]    prefill/decode benchmark table (alias: profile; reports spec stats)");
+    println!("  inferdna2 calibrate <model.gguf>       collect MoE routing histogram -> <model>.profile.json");
+    println!("  inferdna2 serve <model.gguf> [opts]    OpenAI-compatible HTTP server");
+    println!();
+    println!("common model flags (run/chat/bench/calibrate/serve):");
+    println!("      --ctx <n>                    KV cache length in tokens (default 16384 MoE / 4096 dense)");
+    println!("      --kv <q8|f16|q4>             KV cache format (default q8; q4 for 128K)");
+    println!("      --chunk <n>                  dense prefill chunk size in tokens (default 128)");
+    println!("      --moe-chunk <n>              MoE grouped-prefill chunk in tokens (default 512; 0 = token-by-token)");
+    println!("      --expert-cache-mib <n>       MoE expert VRAM cache budget in MiB (default 5632; auto-capped to fit VRAM)");
+    println!("                                   (auto-reduced to fit the VRAM budget; minimum ~1130 MiB)");
+    println!("                                   qwen35moe uses INF_Q35MOE_CACHE_MB (default 4096; max 4096 due 4 GiB offsets;");
+    println!("                                   oversized requests reduce in 256 MiB steps)");
+    println!("      --yarn-factor <f>            force YaRN RoPE scaling with factor f (default: auto on when ctx > native)");
+    println!("      --yarn-orig-max <n>          YaRN original max position (default 32768)");
+    println!("      --yarn-beta-fast <f>         YaRN beta_fast (default 32)");
+    println!("      --yarn-beta-slow <f>         YaRN beta_slow (default 1)");
+    println!("      --yarn-mscale <f>            YaRN mscale (default 1.0)");
+    println!("      --yarn-low <f> / --yarn-high <f> / --yarn-attn-factor <f>   advanced YaRN overrides");
+    println!("      --no-yarn                    disable YaRN even beyond the native context");
+    println!("      --profile <path>             MoE expert profile JSON (default: auto <model>.profile.json; \"\" disables)");
+    println!("      --spec <off|prompt|draft|auto|mtp>  speculative decoding (default off; Muse: prompt, or draft with a DFlash2 GGUF)");
+    println!("                                   prompt = n-gram prompt lookup (greedy only; non-greedy falls back to baseline; Muse supported);");
+    println!("                                   draft = dense draft model (greedy argmax-exact; non-greedy uses rejection sampling);");
+    println!("                                   mtp = native MTP head (qwen35 dense + qwen35moe; greedy only; snapshots disabled;");
+    println!("                                         MTP drafts after the target's next token; dense verify batched <=16 tokens,");
+    println!("                                         qwen35moe verify is exact but sequential (no speedup yet));");
+    println!("                                   auto = draft when --draft is given, else prompt;");
+    println!("                                   auto = draft if --draft given else prompt");
+    println!("      --draft <model.gguf>         draft model for --spec draft|auto: dense (e.g. Qwen3-0.6B) or Muse DFlash2");
+    println!("                                   (`dflash` arch, e.g. dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf; Muse greedy-only)");
+    println!("      --spec-k <n>                 draft tokens per step (1..=8 prompt/dense draft, 1..=15 mtp/DFlash2; default 4);");
+    println!("                                   prompt/draft adaptive: grows to 8 on full acceptance, shrinks to max(1, accepted)");
+    println!("                                   on rejection; mtp: grows to 15 on full acceptance, keeps block length on rejection");
+    println!("      --spec-ngram <n>             prompt-lookup n-gram length (default 3)");
+    println!("      --cpu-share <n>              CPU-share missed MoE experts on n worker threads (0 = off; Q4_K/Q6_K layers)");
+    println!("                                   e.g. --cpu-share 4: default max 1 miss/layer; INF_CPU_SHARE_MIN/MAX override");
+    println!("      --max-new <n>                generated tokens per request (run default 8; chat 512; bench 32)");
+    println!();
+    println!("sampling flags (run/chat/bench/serve where applicable):");
+    println!("      --temp <f>                   temperature (default 0 = greedy; chat 0.7; serve 0.7)");
+    println!("      --top-k <n>                  top-k (0 = off)");
+    println!("      --top-p <f>                  top-p nucleus (default 1.0 in CLI; chat/serve 0.8)");
+    println!("      --min-p <f>                  min-p (default 0)");
+    println!("      --repeat-penalty <f>         repetition penalty (default 1.0 = off)");
+    println!("      --presence-penalty <f>       subtract once for tokens in history (default 0)");
+    println!("      --frequency-penalty <f>      subtract count * f for tokens in history (default 0)");
+    println!("      --seed <n>                   sampling seed (default 0; chat/serve vary)");
+    println!("      --stop <str>                 stop string (repeatable)");
+    println!("      --stop-id <n>                stop token id (repeatable; run/chat)");
+    println!();
+    println!("run-specific flags:");
+    println!("      --mmproj <mmproj.gguf>       Muse-Glimmer-1.5 vision tower (clip, projector muse-glimmer-1.5)");
+    println!("      --image <path>               RGB image (PNG/JPEG, repeatable) to encode and feed at <|patch|>");
+    println!("                                   (run/chat; requires chat template, i.e. no --raw; Muse CPU only)");
+    println!("      --image-max-tokens <n>       smart_resize budget in merged 28px cells (default 1024; 896x896 -> 1024 emb)");
+    println!("      --prompt <text>              prompt text (default: \"Hello\")");
+    println!("      --prompt-ids <a,b,c>         bypass tokenizer; feed these token ids");
+    println!("      --ids-file <path>            read comma/whitespace separated token ids from a file");
+    println!("      --max-new <n>                tokens to generate (default 8)");
+    println!("      --raw                        do not wrap prompt in the chat template");
+    println!("      --think                      enable Qwen3 thinking mode in the chat template");
+    println!("      --dump-logits                print top-5 logits after the prompt");
+    println!("      --token-ids                  print generated token ids");
+    println!();
+    println!("chat-specific flags: --max-new <n> (default 512), --think (start with thinking on),");
+    println!("      sampling flags above; /exit /quit /clear /think in the REPL.");
+    println!("bench-specific flags: --prompt <text> (repeatable; default 2 built-ins), --max-new <n> (32),");
+    println!("      --runs <n> (2), --raw/--chat, --json; --spec/--draft/--spec-k/--spec-ngram supported");
+    println!("      (rows include spec_drafted/spec_accepted; a [spec] summary line is printed when drafting).");
+    println!();
+    println!("environment: INF_Q35MOE_CACHE_MB (qwen35moe expert cache MiB, default 4096); INF_QWEN35_CPU=1");
+    println!("      (qwen35 dense CPU fallback); INF_Q35_BATCH (qwen35 dense prefill batch tokens, default 16,");
+    println!("      0 = token-by-token); INF_Q35MOE_BATCH=0 (qwen35moe token-by-token prefill; default batch 16);");
+    println!("      INF_SNAP_STRIDE (periodic prefix snapshot spacing in tokens,");
+    println!("      default 16; 0 = off) / INF_SNAP_KEEP (max prefix snapshots kept, default 8, 1..=16);");
+    println!("      INF_SNAP_DEBUG=1 (hybrid snapshot timings); INF_SPEC_DEBUG=1");
+    println!("      (per-step spec diagnostics); INF_CPU_SHARE_DEBUG=1 (CPU-share timings); INF_MOE_PROF=1 etc.");
+    println!("      Muse DFlash2: INF_DFLASH_THREADS (default INF_MUSE_THREADS/avail, max 16), INF_DFLASH_PROGRESS=1,");
+    println!("      INF_DFLASH_DEBUG=1 (per-position candidates/scores); --spec draft --draft <dflash.gguf> --spec-k 14");
+    println!("      for max blocks (greedy; snapshots/prefix reuse disabled while drafting).");
+    println!("      Muse CPU backend: INF_MUSE_THREADS (default all logical CPUs, max 16; observed 16 best),");
+    println!("      INF_MUSE_BATCH (batched prompt prefill chunk, default 16; 0/1 = token-by-token),");
+    println!("      INF_MUSE_PROF=1 (per-token stage timings); INF_MUSE_ECOQOS=1 leaves Windows power throttling on");
+    println!("      (default off: Windows 11 EcoQoS otherwise parks a windowless process on ~2 cores after ~3 s).");
+    println!("      Muse vision: INF_VISION_THREADS (default INF_MUSE_THREADS/avail, max 16),");
+    println!("      INF_VISION_PROGRESS=1 (per-layer/total timings), INF_VISION_ONLY=1 (encode+dump, no text run),");
+    println!("      INF_VISION_DUMP=<dir> writes raw f32 tensors (after_posemb/pre_ln/encoder_out/projected) for reference diffs.");
+    println!("calibrate-specific flags: --out <path> (default <model>.profile.json), --max-new <n> (8),");
+    println!("      --prompt <text> (repeatable), --prompts-file <path> (one prompt per line).");
+    println!("serve-specific flags: --host <addr> (127.0.0.1), --port <n> (8080), --model-id <id>,");
+    println!("      --max-tokens <n> (256), --think (default thinking on), --quiet.");
+    println!("      --mmproj <mmproj.gguf> enables Muse vision image_url parts (data: base64/,");
+    println!("      file:///local path; no HTTP fetch) in /v1/chat/completions; --image-max-tokens <n> (1024).");
+    println!("      serve also accepts the model/spec flags above: --spec prompt|draft|auto");
+    println!("      [--draft <gguf>] [--spec-k n], --ctx, --threads, ...; greedy requests only");
+    println!("      (temperature 0) use speculation; DFlash2 disables prefix reuse, prompt-lookup reuses.");
+}
+
+// ------------------------------------------------------------------ shared flag helpers
+
+fn val<'a>(args: &'a [String], i: &mut usize, name: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(|s| s.as_str())
+        .ok_or_else(|| format!("{name} needs a value"))
+}
+
+fn p_u32(s: &str, name: &str) -> Result<u32, String> {
+    s.parse::<u32>()
+        .map_err(|e| format!("bad {name} '{s}': {e}"))
+}
+
+fn p_u64(s: &str, name: &str) -> Result<u64, String> {
+    s.parse::<u64>()
+        .map_err(|e| format!("bad {name} '{s}': {e}"))
+}
+
+fn p_f32(s: &str, name: &str) -> Result<f32, String> {
+    s.parse::<f32>()
+        .map_err(|e| format!("bad {name} '{s}': {e}"))
+}
+
+#[derive(Clone, Debug)]
+struct ModelFlags {
+    ctx: Option<u32>,
+    kv: KvFormat,
+    chunk: u32,
+    moe_chunk: u32,
+    expert_cache_mib: u32,
+    yarn_factor: Option<f32>,
+    yarn_orig_max: u32,
+    yarn_beta_fast: f32,
+    yarn_beta_slow: f32,
+    yarn_mscale: f32,
+    yarn_low: Option<f32>,
+    yarn_high: Option<f32>,
+    yarn_attn_factor: Option<f32>,
+    no_yarn: bool,
+    profile: Option<String>,
+    spec_mode: SpecMode,
+    draft_model: Option<String>,
+    spec_k: u32,
+    spec_ngram: u32,
+    cpu_share: u32,
+}
+
+impl Default for ModelFlags {
+    fn default() -> Self {
+        Self {
+            ctx: None,
+            kv: KvFormat::Q8,
+            chunk: 128,
+            moe_chunk: 512,
+            expert_cache_mib: 5632,
+            yarn_factor: None,
+            yarn_orig_max: 32768,
+            yarn_beta_fast: 32.0,
+            yarn_beta_slow: 1.0,
+            yarn_mscale: 1.0,
+            yarn_low: None,
+            yarn_high: None,
+            yarn_attn_factor: None,
+            no_yarn: false,
+            profile: None,
+            spec_mode: SpecMode::Off,
+            draft_model: None,
+            spec_k: 4,
+            spec_ngram: 3,
+            cpu_share: 0,
+        }
+    }
+}
+
+impl ModelFlags {
+    fn to_opts(&self) -> ModelConfigOpts {
+        ModelConfigOpts {
+            ctx: self.ctx,
+            kv: self.kv,
+            chunk: self.chunk,
+            moe_chunk: self.moe_chunk,
+            expert_cache_mib: self.expert_cache_mib,
+            yarn_factor: self.yarn_factor,
+            yarn_orig_max: self.yarn_orig_max,
+            yarn_beta_fast: self.yarn_beta_fast,
+            yarn_beta_slow: self.yarn_beta_slow,
+            yarn_mscale: self.yarn_mscale,
+            yarn_low: self.yarn_low,
+            yarn_high: self.yarn_high,
+            yarn_attn_factor: self.yarn_attn_factor,
+            no_yarn: self.no_yarn,
+            profile: self.profile.clone(),
+            spec_mode: self.spec_mode,
+            draft_model: self.draft_model.clone(),
+            spec_k: self.spec_k,
+            spec_ngram: self.spec_ngram,
+            cpu_share: self.cpu_share,
+        }
+    }
+}
+
+fn try_model_flag(mf: &mut ModelFlags, args: &[String], i: &mut usize) -> Result<bool, String> {
+    let a = args[*i].as_str();
+    match a {
+        "--ctx" => mf.ctx = Some(p_u32(val(args, i, a)?, a)?),
+        "--kv" => mf.kv = KvFormat::parse(val(args, i, a)?)?,
+        "--chunk" => mf.chunk = p_u32(val(args, i, a)?, a)?,
+        "--moe-chunk" => mf.moe_chunk = p_u32(val(args, i, a)?, a)?,
+        "--expert-cache-mib" => mf.expert_cache_mib = p_u32(val(args, i, a)?, a)?,
+        "--yarn-factor" => mf.yarn_factor = Some(p_f32(val(args, i, a)?, a)?),
+        "--yarn-orig-max" => mf.yarn_orig_max = p_u32(val(args, i, a)?, a)?,
+        "--yarn-beta-fast" => mf.yarn_beta_fast = p_f32(val(args, i, a)?, a)?,
+        "--yarn-beta-slow" => mf.yarn_beta_slow = p_f32(val(args, i, a)?, a)?,
+        "--yarn-mscale" => mf.yarn_mscale = p_f32(val(args, i, a)?, a)?,
+        "--yarn-low" => mf.yarn_low = Some(p_f32(val(args, i, a)?, a)?),
+        "--yarn-high" => mf.yarn_high = Some(p_f32(val(args, i, a)?, a)?),
+        "--yarn-attn-factor" => mf.yarn_attn_factor = Some(p_f32(val(args, i, a)?, a)?),
+        "--no-yarn" => mf.no_yarn = true,
+        "--profile" => mf.profile = Some(val(args, i, a)?.to_string()),
+        "--spec" => mf.spec_mode = SpecMode::parse(val(args, i, a)?)?,
+        "--draft" | "--draft-model" => mf.draft_model = Some(val(args, i, a)?.to_string()),
+        "--spec-k" | "--spec-draft-k" => mf.spec_k = p_u32(val(args, i, a)?, a)?,
+        "--spec-ngram" => mf.spec_ngram = p_u32(val(args, i, a)?, a)?,
+        "--cpu-share" => mf.cpu_share = p_u32(val(args, i, a)?, a)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn try_sampling_flag(
+    p: &mut SamplingParams,
+    args: &[String],
+    i: &mut usize,
+) -> Result<bool, String> {
+    let a = args[*i].as_str();
+    match a {
+        "--temp" | "--temperature" => p.temperature = p_f32(val(args, i, a)?, a)?,
+        "--top-k" => p.top_k = p_u32(val(args, i, a)?, a)?,
+        "--top-p" | "--top_p" => p.top_p = p_f32(val(args, i, a)?, a)?,
+        "--min-p" | "--min_p" => p.min_p = p_f32(val(args, i, a)?, a)?,
+        "--repeat-penalty" | "--repetition-penalty" => {
+            p.repeat_penalty = p_f32(val(args, i, a)?, a)?
+        }
+        "--presence-penalty" => p.presence_penalty = p_f32(val(args, i, a)?, a)?,
+        "--frequency-penalty" => p.frequency_penalty = p_f32(val(args, i, a)?, a)?,
+        "--seed" => p.seed = p_u64(val(args, i, a)?, a)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn stats_delta(before: Option<MoeStats>, after: Option<MoeStats>) -> Option<(u64, u64, u64)> {
+    match (before, after) {
+        (Some(a), Some(b)) => Some((
+            b.hits - a.hits,
+            b.misses - a.misses,
+            b.bytes_uploaded - a.bytes_uploaded,
+        )),
+        _ => None,
+    }
+}
+
+// ------------------------------------------------------------------ GGUF dump / tokenizer
+
+fn cmd_q4(rest: &[String]) -> Result<(), String> {
+    let path = rest
+        .iter()
+        .find(|s| !s.starts_with("--"))
+        .map(|s| s.as_str())
+        .ok_or("usage: inferdna2 q4 <model-gguf> [--ple-sample] (qwen4exp split set: pass either shard)")?;
+    let g = GgufSet::open(path)?;
+    let lines = inferdna2_engine::qwen4exp_plan(&g)?;
+    for l in lines {
+        println!("{l}");
+    }
+    if rest.iter().any(|a| a == "--ple-sample") {
+        for l in inferdna2_engine::qwen4exp_ple_sample(&g)? {
+            println!("{l}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_flow(rest: &[String]) -> Result<(), String> {
+    let path = rest
+        .iter()
+        .find(|s| !s.starts_with("--"))
+        .map(|s| s.as_str())
+        .ok_or("usage: inferdna2 flow <model.gguf> (any supported or planned model)")?;
+    let g = GgufSet::open(path)?;
+    for l in inferdna2_engine::flow_lines(&g, path)? {
+        println!("{l}");
+    }
+    Ok(())
+}
+
+fn dump_gguf(path: &str, verbose: bool) -> Result<(), String> {
+    let g = GgufSet::open(path)?;
+    let p = g.primary();
+    println!("file: {path}");
+    if g.is_split() {
+        println!(
+            "split: {} shards, {} total tensors, {:.1} MiB total file size",
+            g.split_count,
+            g.total_tensors(),
+            g.total_bytes() as f64 / 1048576.0
+        );
+        for (i, s) in g.shards.iter().enumerate() {
+            println!(
+                "  shard {}: {} ({} tensors, {:.1} MiB)",
+                i + 1,
+                s.path.display(),
+                s.tensors.len(),
+                s.file_size as f64 / 1048576.0
+            );
+        }
+    }
+    println!(
+        "GGUF v{}, {} tensors, {} metadata keys, alignment {}, data offset {}",
+        p.version,
+        g.total_tensors(),
+        p.metadata_order.len(),
+        p.alignment,
+        p.data_offset
+    );
+    println!(
+        "file size: {:.1} MiB (sum of shards)",
+        g.total_bytes() as f64 / 1048576.0
+    );
+    if let Some(arch) = g.architecture() {
+        println!("architecture: {arch}");
+    }
+
+    println!("\n-- metadata --");
+    for key in &p.metadata_order {
+        let v = &p.metadata[key];
+        match v {
+            Value::Array(arr) => {
+                let is_str = arr.iter().all(|x| matches!(x, Value::String(_)));
+                if is_str {
+                    let preview: Vec<&str> =
+                        arr.iter().take(4).filter_map(|x| x.as_str()).collect();
+                    println!(
+                        "  {key}: array[string] len={} preview={:?}{}",
+                        arr.len(),
+                        preview,
+                        if arr.len() > 4 { " ..." } else { "" }
+                    );
+                } else {
+                    println!("  {key}: array len={}", arr.len());
+                }
+            }
+            Value::String(s) => {
+                let shown: String = s.chars().take(120).collect();
+                println!(
+                    "  {key}: {:?}{}",
+                    shown,
+                    if s.chars().count() > 120 { " ..." } else { "" }
+                );
+            }
+            other => println!("  {key}: {other:?}"),
+        }
+    }
+
+    if let (Some(tokens), Some(types)) = (
+        g.get_string_array("tokenizer.ggml.tokens"),
+        g.get_array("tokenizer.ggml.token_type"),
+    ) {
+        let mut hist: BTreeMap<i64, usize> = BTreeMap::new();
+        for t in types {
+            let v = t.as_i64().unwrap_or(-1);
+            *hist.entry(v).or_default() += 1;
+        }
+        println!("\n-- tokenizer --");
+        println!("  tokens: {}  token_type histogram: {:?}", tokens.len(), hist);
+        for ty in hist.keys() {
+            let samples: Vec<String> = tokens
+                .iter()
+                .zip(types.iter())
+                .filter(|(_, t)| t.as_i64() == Some(*ty))
+                .map(|(s, _)| s.clone())
+                .take(8)
+                .collect();
+            println!("  type {ty}: {:?}", samples);
+        }
+    }
+
+    println!("\n-- tensor type histogram --");
+    let mut hist: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
+    let all = g.tensors();
+    for (t, _) in &all {
+        let e = hist.entry(t.ty.name()).or_default();
+        e.0 += 1;
+        e.1 += t.byte_size;
+    }
+    for (name, (count, bytes)) in &hist {
+        println!("  {name:<10} count={count:<4} bytes={bytes}");
+    }
+
+    let verbose =
+        verbose || std::env::var("INF_GGUF_TENSORS").ok().as_deref() == Some("1");
+    println!("\n-- tensors --");
+    for (i, (t, shard)) in all.iter().enumerate() {
+        let layer_row = t.name.starts_with("blk.");
+        let show = verbose
+            || all.len() <= 64
+            || !layer_row
+            || t.name.starts_with("blk.0.");
+        if show {
+            println!(
+                "  [{i:>3}] {:<42} {:?} {:<7} {:>10} B  ({} elems){}",
+                t.name,
+                t.dims,
+                t.ty.name(),
+                t.byte_size,
+                t.n_elements,
+                if g.is_split() {
+                    format!(" s{}", shard + 1)
+                } else {
+                    String::new()
+                }
+            );
+        }
+    }
+    let _ = GgmlType::Q4_K;
+    Ok(())
+}
+
+fn cmd_tok(args: &[String]) -> Result<(), String> {
+    let Some(model) = args.first() else {
+        return Err("usage: inferdna2 tok <model.gguf> <text...> [--chat] [--think]".into());
+    };
+    let mut chat = false;
+    let mut think = false;
+    let mut words: Vec<&str> = Vec::new();
+    for a in &args[1..] {
+        match a.as_str() {
+            "--chat" => chat = true,
+            "--think" => think = true,
+            _ => words.push(a.as_str()),
+        }
+    }
+    let text = words.join(" ");
+    let g = Gguf::open(model)?;
+    let tok = Tokenizer::from_gguf(&g)?;
+    let full = if chat {
+        tok.render_chat(
+            &[ChatMessage {
+                role: "user".into(),
+                content: text.clone(),
+                images: 0,
+            }],
+            think,
+        )?
+    } else {
+        text.clone()
+    };
+    let ids = tok.encode(&full);
+    println!("special tokens: {}", tok.specials().len());
+    println!("tokens ({}): {:?}", ids.len(), ids);
+    let pieces: Vec<&str> = ids
+        .iter()
+        .map(|&i| tok.id_to_token(i).unwrap_or("?"))
+        .collect();
+    println!("pieces: {:?}", pieces);
+    let dec = tok.decode(&ids);
+    println!("decoded: {dec:?}");
+    println!("roundtrip_ok: {}", dec == full);
+    Ok(())
+}
+
+// ------------------------------------------------------------------ run
+
+fn encode_muse_images(
+    mmproj: &str,
+    paths: &[String],
+    max_tokens: usize,
+) -> Result<Vec<VisionEmbeddings>, String> {
+    let model = MuseVision::open(mmproj)?;
+    eprintln!(
+        "[vision] mmproj {} ({})",
+        mmproj,
+        model.config_summary()
+    );
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        let t0 = Instant::now();
+        let (w, h) = {
+            let (_, w, h) = inferdna2_engine::load_image_rgb(std::path::Path::new(p))?;
+            (w, h)
+        };
+        let emb = model.encode_file(std::path::Path::new(p), max_tokens)?;
+        eprintln!(
+            "[vision] {}: {}x{} -> {}x{} px, {}x{} patches, {} image embeddings (6656 dims) in {:.1} s",
+            p,
+            w,
+            h,
+            emb.width,
+            emb.height,
+            emb.grid_w,
+            emb.grid_h,
+            emb.n_out,
+            t0.elapsed().as_secs_f64()
+        );
+        out.push(emb);
+    }
+    Ok(out)
+}
+
+fn cmd_run(args: &[String]) -> Result<(), String> {
+    let Some(model) = args.first() else {
+        return Err("usage: inferdna2 run <model.gguf> [--prompt TEXT] [--max-new N] ...".into());
+    };
+    let mut mf = ModelFlags::default();
+    let mut prompt: Option<String> = None;
+    let mut prompt_ids: Option<Vec<u32>> = None;
+    let mut ids_file: Option<String> = None;
+    let mut max_new: usize = 8;
+    let mut raw = false;
+    let mut think = false;
+    let mut dump_logits = false;
+    let mut token_ids = false;
+    let mut sampling = SamplingParams::default();
+    let mut stops: Vec<String> = Vec::new();
+    let mut stop_ids: Vec<u32> = Vec::new();
+    let mut mmproj: Option<String> = None;
+    let mut image_paths: Vec<String> = Vec::new();
+    let mut image_max_tokens: usize = 1024;
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--prompt" => prompt = Some(val(args, &mut i, a)?.to_string()),
+            "--prompt-ids" => {
+                let s = val(args, &mut i, a)?;
+                prompt_ids = Some(
+                    s.split(',')
+                        .filter(|x| !x.trim().is_empty())
+                        .map(|x| x.trim().parse::<u32>())
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| format!("bad --prompt-ids: {e}"))?,
+                );
+            }
+            "--max-new" => max_new = p_u32(val(args, &mut i, a)?, a)? as usize,
+            "--ids-file" => ids_file = Some(val(args, &mut i, a)?.to_string()),
+            "--raw" => raw = true,
+            "--think" => think = true,
+            "--dump-logits" => dump_logits = true,
+            "--token-ids" => token_ids = true,
+            "--stop" => stops.push(val(args, &mut i, a)?.to_string()),
+            "--stop-id" => stop_ids.push(p_u32(val(args, &mut i, a)?, a)?),
+            "--mmproj" => mmproj = Some(val(args, &mut i, a)?.to_string()),
+            "--image" => image_paths.push(val(args, &mut i, a)?.to_string()),
+            "--image-max-tokens" => {
+                image_max_tokens = p_u32(val(args, &mut i, a)?, a)?.max(4) as usize
+            }
+            _ => {
+                if try_sampling_flag(&mut sampling, args, &mut i)? {
+                    i += 1;
+                    continue;
+                }
+                if try_model_flag(&mut mf, args, &mut i)? {
+                    i += 1;
+                    continue;
+                }
+                return Err(format!("unknown option '{a}' (try `inferdna2 --help`)"));
+            }
+        }
+        i += 1;
+    }
+    let mut sess = Session::open(model, &mf.to_opts())?;
+    let cfg = sess.cfg.clone();
+    let mut image_ranges: Vec<(usize, Vec<f32>)> = Vec::new();
+    let prompt_ids = if let Some(ids) = prompt_ids {
+        ids
+    } else if let Some(path) = ids_file {
+        let s = std::fs::read_to_string(&path)
+            .map_err(|e| format!("read --ids-file {path}: {e}"))?;
+        s.split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|x| !x.is_empty())
+            .map(|x| x.parse::<u32>().map_err(|e| format!("bad id in {path}: {e}")))
+            .collect::<Result<Vec<_>, _>>()?
+    } else if !image_paths.is_empty() {
+        if raw {
+            return Err("--image requires chat-template rendering (remove --raw)".into());
+        }
+        if cfg.arch != "muse-glimmer" && cfg.arch != "muse_glimmer" {
+            return Err("--image is supported only for the muse-glimmer architecture".into());
+        }
+        let mm = mmproj
+            .as_deref()
+            .ok_or("--image requires --mmproj <mmproj.gguf>")?;
+        let text = prompt.unwrap_or_else(|| "Describe this image.".to_string());
+        let imgs = encode_muse_images(mm, &image_paths, image_max_tokens)?;
+        if std::env::var_os("INF_VISION_ONLY").is_some() {
+            return Ok(());
+        }
+        let base = sess.encode_messages(
+            &[ChatMessage {
+                role: "user".into(),
+                content: text,
+                images: image_paths.len(),
+            }],
+            think,
+        )?;
+        let (ids, ranges) = expand_image_placeholders(base, &imgs)?;
+        image_ranges = ranges;
+        ids
+    } else {
+        let text = prompt.unwrap_or_else(|| "Hello".to_string());
+        if raw {
+            sess.tok.encode(&text)
+        } else {
+            sess.encode_messages(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: text,
+                    images: 0,
+                }],
+                think,
+            )?
+        }
+    };
+    if prompt_ids.is_empty() {
+        return Err("prompt produced zero tokens".into());
+    }
+    sess.runner.set_image_embeddings(image_ranges)?;
+    if prompt_ids.len() as u32 >= sess.ctx {
+        return Err(format!(
+            "prompt ({} tokens) does not fit in --ctx {}",
+            prompt_ids.len(),
+            sess.ctx
+        ));
+    }
+    let yarn_str = sess.yarn_str();
+    if cfg.is_moe {
+        eprintln!(
+            "[moe] {} layers, hidden {}, heads {}/{}, experts top-{}/{}, moe_ffn {}, vocab {}; kv={} ctx={} yarn={}; prompt {} tokens",
+            cfg.n_layers, cfg.hidden, cfg.n_heads, cfg.n_kv_heads, cfg.n_experts_used,
+            cfg.n_experts, cfg.moe_ffn, cfg.vocab, sess.kv.name(), sess.ctx, yarn_str,
+            prompt_ids.len()
+        );
+    } else {
+        eprintln!(
+            "[inferdna2] {} layers, hidden {}, heads {}/{}, vocab {}; kv={} ctx={} chunk={} yarn={}; prompt {} tokens",
+            cfg.n_layers, cfg.hidden, cfg.n_heads, cfg.n_kv_heads, cfg.vocab,
+            sess.kv.name(), sess.ctx, sess.runner.chunk_size(), yarn_str, prompt_ids.len()
+        );
+        if cfg.arch == "qwen35" {
+            let force_cpu = std::env::var("INF_QWEN35_CPU")
+                .map(|v| v != "0")
+                .unwrap_or(false);
+            let gpu = !force_cpu
+                && std::env::var("INF_QWEN35_GPU")
+                    .map(|v| v != "0")
+                    .unwrap_or(true);
+            if gpu {
+                eprintln!(
+            "[inferdna2] qwen35 Vulkan backend (batched prefill; MTP optional via --spec mtp)"
+                );
+            } else {
+                eprintln!(
+                    "[inferdna2] qwen35 CPU backend (f32 weights/KV/SSM state; ~2.4 s/token; INF_QWEN35_CPU=1 fallback)"
+                );
+            }
+        }
+    }
+    if cfg.arch == "muse-glimmer" || cfg.arch == "muse_glimmer" {
+        eprintln!(
+        "[inferdna2] muse-glimmer CPU backend (mmap weights, Q8_K AVX2 GEMV; shared-decode many-token IQ3_XXS prefill; prompt-lookup / DFlash2 spec via --spec prompt|draft; token decode)"
+        );
+    }
+    if dump_logits {
+        sess.reset();
+        sess.runner.prefill(&prompt_ids)?;
+        let logits = sess.runner.logits();
+        let mut idx: Vec<usize> = (0..logits.len()).collect();
+        idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+        for &j in idx.iter().take(5) {
+            println!(
+                "logit {} {:.6} {:?}",
+                j,
+                logits[j],
+                sess.tok.id_to_token(j as u32).unwrap_or("?")
+            );
+        }
+    }
+    let params = inferdna2_serve::session::GenParams {
+        max_new,
+        sampling,
+        stop_strings: stops,
+        stop_token_ids: stop_ids,
+        stop_on_eos: true,
+    };
+    let mut prev = String::new();
+    let mut cb = |_tok: u32, visible: &str| {
+        let clean = inferdna2_serve::session::stream_visible(visible);
+        let d = inferdna2_serve::session::stream_delta(&prev, clean);
+        if !d.is_empty() {
+            print!("{d}");
+            let _ = std::io::stdout().flush();
+        }
+        prev = clean.to_string();
+    };
+    let t0 = Instant::now();
+    let res = sess.generate(&prompt_ids, &params, &mut cb)?;
+    let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let _ = total_ms;
+    println!();
+    if token_ids {
+        println!("generated ids: {:?}", res.tokens);
+    }
+    if res.cached_tokens > 0 {
+        eprintln!(
+            "[inferdna2] prompt processed in {:.1} ms ({:.1} tok/s; {} cached, {} new)",
+            res.prefill_ms,
+            res.prefill_tokens as f64 / (res.prefill_ms / 1000.0).max(1e-9),
+            res.cached_tokens,
+            res.prefill_tokens
+        );
+    } else {
+        eprintln!(
+            "[inferdna2] prompt processed in {:.1} ms ({:.1} tok/s)",
+            res.prefill_ms,
+            res.prompt_tokens as f64 / (res.prefill_ms / 1000.0).max(1e-9)
+        );
+    }
+    eprintln!(
+        "[inferdna2] generated {} tokens in {:.1} ms ({:.1} tok/s); decode_step avg {:.1} ms",
+        res.tokens.len(),
+        res.decode_ms,
+        res.tokens.len() as f64 / (res.decode_ms / 1000.0).max(1e-9),
+        if res.tokens.is_empty() {
+            0.0
+        } else {
+            res.decode_ms / res.tokens.len() as f64
+        }
+    );
+    if res.spec_drafted > 0 {
+        eprintln!(
+            "[spec] drafted {} tokens, accepted {} ({:.1}%)",
+            res.spec_drafted,
+            res.spec_accepted,
+            100.0 * res.spec_accepted as f64 / res.spec_drafted as f64
+        );
+    }
+    if let Some(st) = sess.runner.stats() {
+        eprintln!("[moe] {}", st.summary());
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ chat
+
+fn cmd_chat(args: &[String]) -> Result<(), String> {
+    let Some(model) = args.first() else {
+        return Err("usage: inferdna2 chat <model.gguf> [--think] [--max-new N] ...".into());
+    };
+    let mut mf = ModelFlags::default();
+    let mut max_new: usize = 512;
+    let mut think = false;
+    let mut sampling = SamplingParams {
+        temperature: 0.7,
+        top_k: 20,
+        top_p: 0.8,
+        ..SamplingParams::default()
+    };
+    let mut stops: Vec<String> = Vec::new();
+    let mut stop_ids: Vec<u32> = Vec::new();
+    let mut mmproj: Option<String> = None;
+    let mut image_paths: Vec<String> = Vec::new();
+    let mut image_max_tokens: usize = 1024;
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--max-new" => max_new = p_u32(val(args, &mut i, a)?, a)? as usize,
+            "--think" => think = true,
+            "--stop" => stops.push(val(args, &mut i, a)?.to_string()),
+            "--stop-id" => stop_ids.push(p_u32(val(args, &mut i, a)?, a)?),
+            "--mmproj" => mmproj = Some(val(args, &mut i, a)?.to_string()),
+            "--image" => image_paths.push(val(args, &mut i, a)?.to_string()),
+            "--image-max-tokens" => {
+                image_max_tokens = p_u32(val(args, &mut i, a)?, a)?.max(4) as usize
+            }
+            _ => {
+                if try_sampling_flag(&mut sampling, args, &mut i)? {
+                    i += 1;
+                    continue;
+                }
+                if try_model_flag(&mut mf, args, &mut i)? {
+                    i += 1;
+                    continue;
+                }
+                return Err(format!("unknown option '{a}' (try `inferdna2 --help`)"));
+            }
+        }
+        i += 1;
+    }
+    let mut sess = Session::open(model, &mf.to_opts())?;
+    let cfg = sess.cfg.clone();
+    eprintln!(
+        "[chat] {} model; {} layers, hidden {}, heads {}/{}, vocab {}; kv={} ctx={} yarn={} template={}",
+        if cfg.is_moe { "MoE" } else { "dense" },
+        cfg.n_layers,
+        cfg.hidden,
+        cfg.n_heads,
+        cfg.n_kv_heads,
+        cfg.vocab,
+        sess.kv.name(),
+        sess.ctx,
+        sess.yarn_str(),
+        if sess.tok.chat_template().is_some() {
+            "GGUF Jinja"
+        } else {
+            "built-in Qwen3 fallback"
+        }
+    );
+    eprintln!("[chat] commands: /exit /quit /clear /think ; Ctrl-C or EOF exits");
+    let mut image_data: Vec<VisionEmbeddings> = Vec::new();
+    if !image_paths.is_empty() {
+        if cfg.arch != "muse-glimmer" && cfg.arch != "muse_glimmer" {
+            return Err("--image is supported only for the muse-glimmer architecture".into());
+        }
+        let mm = mmproj
+            .as_deref()
+            .ok_or("--image requires --mmproj <mmproj.gguf>")?;
+        image_data = encode_muse_images(mm, &image_paths, image_max_tokens)?;
+    }
+    let mut history: Vec<ChatMessage> = Vec::new();
+    let stdin = std::io::stdin();
+    loop {
+        print!("> ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let n = stdin
+            .read_line(&mut line)
+            .map_err(|e| format!("read stdin: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match line {
+            "/exit" | "/quit" | "/q" => break,
+            "/clear" => {
+                history.clear();
+                image_data.clear();
+                let _ = sess.runner.set_image_embeddings(Vec::new());
+                sess.reset();
+                println!("[conversation cleared]");
+                continue;
+            }
+            "/think" => {
+                think = !think;
+                println!("[thinking {}]", if think { "on" } else { "off" });
+                continue;
+            }
+            _ => {}
+        }
+        history.push(ChatMessage {
+            role: "user".into(),
+            content: line.to_string(),
+            images: if history.is_empty() && !image_data.is_empty() {
+                image_data.len()
+            } else {
+                0
+            },
+        });
+        let prompt_ids = match sess.encode_messages(&history, think) {
+            Ok(base) => {
+                if image_data.is_empty() {
+                    let _ = sess.runner.set_image_embeddings(Vec::new());
+                    base
+                } else {
+                    match expand_image_placeholders(base, &image_data) {
+                        Ok((ids, ranges)) => {
+                            if let Err(e) = sess.runner.set_image_embeddings(ranges) {
+                                eprintln!("[chat] image wiring error: {e}");
+                                history.pop();
+                                continue;
+                            }
+                            ids
+                        }
+                        Err(e) => {
+                            eprintln!("[chat] image prompt error: {e}");
+                            history.pop();
+                            continue;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[chat] template error: {e}");
+                history.pop();
+                continue;
+            }
+        };
+        if prompt_ids.len() >= sess.ctx as usize {
+            eprintln!(
+                "[chat] conversation ({} tokens) exceeds context {}; use /clear",
+                prompt_ids.len(),
+                sess.ctx
+            );
+            history.pop();
+            continue;
+        }
+        let mut s = sampling.clone();
+        if s.seed == 0 {
+            s.seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1);
+        }
+        let params = inferdna2_serve::session::GenParams {
+            max_new,
+            sampling: s,
+            stop_strings: stops.clone(),
+            stop_token_ids: stop_ids.clone(),
+            stop_on_eos: true,
+        };
+        print!("assistant> ");
+        let _ = std::io::stdout().flush();
+        let mut prev = String::new();
+        let mut cb = |_tok: u32, visible: &str| {
+            let clean = inferdna2_serve::session::stream_visible(visible);
+            let d = inferdna2_serve::session::stream_delta(&prev, clean);
+            if !d.is_empty() {
+                print!("{d}");
+                let _ = std::io::stdout().flush();
+            }
+            prev = clean.to_string();
+        };
+        match sess.generate(&prompt_ids, &params, &mut cb) {
+            Ok(res) => {
+                println!();
+                eprintln!(
+                    "[chat] prompt {} tok ({} cached, {} new, {:.0} ms), generated {} tok in {:.0} ms ({:.1} tok/s){}",
+                    res.prompt_tokens,
+                    res.cached_tokens,
+                    res.prefill_tokens,
+                    res.prefill_ms,
+                    res.tokens.len(),
+                    res.decode_ms,
+                    res.tokens.len() as f64 / (res.decode_ms / 1000.0).max(1e-9),
+                    if res.finish_reason == "stop" { "" } else { " [length]" }
+                );
+                if res.spec_drafted > 0 {
+                    eprintln!(
+                        "[spec] drafted {} tokens, accepted {} ({:.1}%)",
+                        res.spec_drafted,
+                        res.spec_accepted,
+                        100.0 * res.spec_accepted as f64 / res.spec_drafted as f64
+                    );
+                }
+                if let Some(st) = sess.runner.stats() {
+                    eprintln!("[moe] {}", st.summary());
+                }
+                history.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: res.text,
+                    images: 0,
+                });
+            }
+            Err(e) => {
+                eprintln!("\n[chat] generation error: {e}");
+                history.pop();
+            }
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ bench / profile
+
+fn cmd_bench(args: &[String]) -> Result<(), String> {
+    let Some(model) = args.first() else {
+        return Err("usage: inferdna2 bench <model.gguf> [--prompt TEXT]... [--max-new N] [--runs N] [--json]".into());
+    };
+    let mut mf = ModelFlags::default();
+    let mut prompts: Vec<String> = Vec::new();
+    let mut max_new: usize = 32;
+    let mut runs: usize = 2;
+    let mut raw = true;
+    let mut think = false;
+    let mut json = false;
+    let mut sampling = SamplingParams::default();
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--prompt" => prompts.push(val(args, &mut i, a)?.to_string()),
+            "--max-new" => max_new = p_u32(val(args, &mut i, a)?, a)? as usize,
+            "--runs" => runs = p_u32(val(args, &mut i, a)?, a)?.max(1) as usize,
+            "--raw" => raw = true,
+            "--chat" => raw = false,
+            "--think" => think = true,
+            "--json" => json = true,
+            _ => {
+                if try_sampling_flag(&mut sampling, args, &mut i)? {
+                    i += 1;
+                    continue;
+                }
+                if try_model_flag(&mut mf, args, &mut i)? {
+                    i += 1;
+                    continue;
+                }
+                return Err(format!("unknown option '{a}' (try `inferdna2 --help`)"));
+            }
+        }
+        i += 1;
+    }
+    if prompts.is_empty() {
+        prompts = vec![
+            "The capital of France is".to_string(),
+            "Once upon a time, in a small village by the sea,".to_string(),
+        ];
+    }
+    let mut sess = Session::open(model, &mf.to_opts())?;
+    let cfg = sess.cfg.clone();
+    let yarn_str = sess.yarn_str();
+    let params = inferdna2_serve::session::GenParams {
+        max_new,
+        sampling,
+        stop_strings: Vec::new(),
+        stop_token_ids: Vec::new(),
+        stop_on_eos: true,
+    };
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    let mut agg_prompt = 0usize;
+    let mut agg_gen = 0usize;
+    let mut agg_prefill_ms = 0.0f64;
+    let mut agg_decode_ms = 0.0f64;
+    if !json {
+        eprintln!(
+            "[bench] model {model}; {} model, {} layers, hidden {}, experts {}/{} top-{}; kv={} ctx={} yarn={}; runs={} max_new={}",
+            if cfg.is_moe { "MoE" } else { "dense" },
+            cfg.n_layers,
+            cfg.hidden,
+            cfg.n_experts,
+            cfg.n_experts_used,
+            cfg.n_experts_used,
+            sess.kv.name(),
+            sess.ctx,
+            yarn_str,
+            runs,
+            max_new
+        );
+        println!(
+            "{:<4} {:<34} {:>5} {:>5} {:>12} {:>10} {:>9} {:>8} {:>7} {:>9}",
+            "run", "prompt", "ptok", "gtok", "prefill t/s", "prefill ms", "gen t/s", "ms/tok", "hit%", "MB/tok"
+        );
+    }
+    for (pi, text) in prompts.iter().enumerate() {
+        let ids = if raw {
+            sess.tok.encode(text)
+        } else {
+            sess.encode_messages(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: text.clone(),
+                    images: 0,
+                }],
+                think,
+            )?
+        };
+        if ids.is_empty() {
+            return Err(format!("bench: prompt {pi} produced zero tokens"));
+        }
+        for r in 0..runs {
+            // Benchmarks measure cold prompt processing: clear the prefix cache.
+            sess.reset();
+            let before = sess.runner.stats();
+            let mut sink = |_t: u32, _v: &str| {};
+            let res = sess.generate(&ids, &params, &mut sink)?;
+            let after = sess.runner.stats();
+            let delta = stats_delta(before, after);
+            let p_tps = res.prompt_tokens as f64 / (res.prefill_ms / 1000.0).max(1e-9);
+            let g_tps = res.tokens.len() as f64 / (res.decode_ms / 1000.0).max(1e-9);
+            agg_prompt += res.prompt_tokens;
+            agg_gen += res.tokens.len();
+            agg_prefill_ms += res.prefill_ms;
+            agg_decode_ms += res.decode_ms;
+            let short: String = text.chars().take(32).collect();
+            if !json {
+                let (hit, mbtok) = match delta {
+                    Some((h, m, b)) => {
+                        let tot = (h + m).max(1) as f64;
+                        (format!("{:.1}", 100.0 * h as f64 / tot), format!("{:.1}", b as f64 / 1048576.0 / res.tokens.len().max(1) as f64))
+                    }
+                    None => ("-".into(), "-".into()),
+                };
+                println!(
+                    "{:<4} {:<34} {:>5} {:>5} {:>12.1} {:>10.1} {:>9.2} {:>8.1} {:>7} {:>9}",
+                    r,
+                    short,
+                    res.prompt_tokens,
+                    res.tokens.len(),
+                    p_tps,
+                    res.prefill_ms,
+                    g_tps,
+                    res.decode_ms / res.tokens.len().max(1) as f64,
+                    hit,
+                    mbtok
+                );
+            }
+            rows.push(serde_json::json!({
+                "prompt": text,
+                "run": r,
+                "prompt_tokens": res.prompt_tokens,
+                "cached_tokens": res.cached_tokens,
+                "prefill_tokens": res.prefill_tokens,
+                "generated_tokens": res.tokens.len(),
+                "prefill_ms": res.prefill_ms,
+                "prefill_tps": p_tps,
+                "decode_ms": res.decode_ms,
+                "decode_tps": g_tps,
+                "ms_per_token": res.decode_ms / res.tokens.len().max(1) as f64,
+                "finish_reason": res.finish_reason,
+                "spec_drafted": res.spec_drafted,
+                "spec_accepted": res.spec_accepted,
+                "moe_hits": delta.map(|d| d.0),
+                "moe_misses": delta.map(|d| d.1),
+                "moe_bytes": delta.map(|d| d.2),
+                "text": res.text,
+            }));
+        }
+    }
+    let overall_p = agg_prompt as f64 / (agg_prefill_ms / 1000.0).max(1e-9);
+    let overall_g = agg_gen as f64 / (agg_decode_ms / 1000.0).max(1e-9);
+    let spec_drafted: usize = rows
+        .iter()
+        .map(|r| r.get("spec_drafted").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+        .sum();
+    let spec_accepted: usize = rows
+        .iter()
+        .map(|r| r.get("spec_accepted").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+        .sum();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "model": model,
+                "kv": sess.kv.name(),
+                "ctx": sess.ctx,
+                "yarn": yarn_str,
+                "runs": rows,
+                "overall": {
+                    "prompt_tokens": agg_prompt,
+                    "generated_tokens": agg_gen,
+                    "prefill_ms": agg_prefill_ms,
+                    "prefill_tps": overall_p,
+                    "decode_ms": agg_decode_ms,
+                    "decode_tps": overall_g,
+                }
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "overall: {} prompt tok, {} gen tok, prefill {:.1} tok/s, gen {:.2} tok/s",
+            agg_prompt, agg_gen, overall_p, overall_g
+        );
+        if spec_drafted > 0 {
+            eprintln!(
+                "[spec] drafted {} tokens, accepted {} ({:.1}%) over {} generated",
+                spec_drafted,
+                spec_accepted,
+                100.0 * spec_accepted as f64 / spec_drafted as f64,
+                agg_gen
+            );
+        }
+        if let Some(st) = sess.runner.stats() {
+            eprintln!("[moe] {}", st.summary());
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ calibrate
+
+fn cmd_calibrate(args: &[String]) -> Result<(), String> {
+    let Some(model) = args.first() else {
+        return Err("usage: inferdna2 calibrate <model.gguf> [--out profile.json] [--max-new N] [--prompt TEXT]...".into());
+    };
+    let mut mf = ModelFlags::default();
+    // Calibrate must not auto-load an existing profile while measuring routing, and
+    // defaults to raw prompts/greedy unless overridden.
+    mf.profile = Some(String::new());
+    let mut max_new: usize = 8;
+    let mut prompts: Vec<String> = Vec::new();
+    let mut prompts_file: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--max-new" => max_new = p_u32(val(args, &mut i, a)?, a)? as usize,
+            "--prompt" => prompts.push(val(args, &mut i, a)?.to_string()),
+            "--prompts-file" => prompts_file = Some(val(args, &mut i, a)?.to_string()),
+            "--out" => out = Some(val(args, &mut i, a)?.to_string()),
+            _ => {
+                if try_model_flag(&mut mf, args, &mut i)? {
+                    i += 1;
+                    continue;
+                }
+                return Err(format!("unknown option '{a}' (try `inferdna2 --help`)"));
+            }
+        }
+        i += 1;
+    }
+    if let Some(path) = &prompts_file {
+        let s = std::fs::read_to_string(path)
+            .map_err(|e| format!("read --prompts-file {path}: {e}"))?;
+        for l in s.lines() {
+            let l = l.trim();
+            if !l.is_empty() {
+                prompts.push(l.to_string());
+            }
+        }
+    }
+    if prompts.is_empty() {
+        prompts = vec![
+            "The capital of France is".into(),
+            "Once upon a time, in a small village by the sea,".into(),
+            "What is 2+2?".into(),
+            "Explain in one sentence why the sky is blue.".into(),
+            "Write a short poem about the ocean.".into(),
+            "List three prime numbers.".into(),
+            "The best way to learn a new language is".into(),
+            "In 1969, humans first".into(),
+        ];
+    }
+    let out = out.unwrap_or_else(|| format!("{model}.profile.json"));
+    let mut sess = Session::open(model, &mf.to_opts())?;
+    if !sess.cfg.is_moe {
+        return Err("calibrate: routing profile is only meaningful for MoE models".into());
+    }
+    let t0 = Instant::now();
+    sess.runner.start_calibration();
+    let params = inferdna2_serve::session::GenParams {
+        max_new,
+        sampling: SamplingParams::default(),
+        stop_strings: Vec::new(),
+        stop_token_ids: Vec::new(),
+        stop_on_eos: true,
+    };
+    let mut sink = |_t: u32, _v: &str| {};
+    for (pi, text) in prompts.iter().enumerate() {
+        let ids = sess.tok.encode(text);
+        if ids.is_empty() {
+            continue;
+        }
+        sess.reset(); // independent prompts: no prefix reuse across calibration prompts
+        let res = sess.generate(&ids, &params, &mut sink)?;
+        eprintln!(
+            "[calibrate] prompt {}: {} tok ({:.1} s)",
+            pi,
+            res.prompt_tokens + res.tokens.len(),
+            (res.prefill_ms + res.decode_ms) / 1000.0
+        );
+    }
+    let counts = sess
+        .runner
+        .take_calibration()
+        .ok_or("calibrate: no routing counts collected")?;
+    let elapsed = t0.elapsed().as_secs();
+    let json = profile_to_json(model, &sess.cfg, &counts, elapsed);
+    let text = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?;
+    std::fs::write(&out, &text).map_err(|e| format!("write {out}: {e}"))?;
+    // Summary: overall hottest experts and per-layer concentration.
+    let nl = sess.cfg.n_layers as usize;
+    let ne = sess.cfg.n_experts as usize;
+    let mut totals = vec![0u64; ne];
+    for l in 0..nl {
+        for e in 0..ne {
+            totals[e] += counts[l * ne + e];
+        }
+    }
+    let mut order: Vec<usize> = (0..ne).collect();
+    order.sort_by(|&a, &b| totals[b].cmp(&totals[a]));
+    let grand: u64 = totals.iter().sum::<u64>().max(1);
+    let top: Vec<(usize, f64)> = order
+        .iter()
+        .take(8)
+        .map(|&e| (e, 100.0 * totals[e] as f64 / grand as f64))
+        .collect();
+    eprintln!(
+        "[calibrate] {} prompts, {} expert selections, {} s -> wrote {}",
+        prompts.len(),
+        grand,
+        elapsed,
+        out
+    );
+    eprintln!("[calibrate] hottest experts overall (id, % of selections): {:?}", top);
+    Ok(())
+}
+
+// ------------------------------------------------------------------ serve
+
+fn cmd_serve(args: &[String]) -> Result<(), String> {
+    let Some(model) = args.first() else {
+        return Err("usage: inferdna2 serve <model.gguf> [--host 127.0.0.1] [--port 8080] ...".into());
+    };
+    let mut mf = ModelFlags::default();
+    let mut host = "127.0.0.1".to_string();
+    let mut port: u16 = 8080;
+    let mut model_id: Option<String> = None;
+    let mut default_think = false;
+    let mut default_max_tokens: usize = 256;
+    let mut quiet = false;
+    let mut mmproj: Option<String> = None;
+    let mut image_max_tokens: usize = 1024;
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--host" => host = val(args, &mut i, a)?.to_string(),
+            "--port" => {
+                port = val(args, &mut i, a)?
+                    .parse::<u16>()
+                    .map_err(|e| format!("bad --port: {e}"))?
+            }
+            "--model-id" => model_id = Some(val(args, &mut i, a)?.to_string()),
+            "--max-tokens" => default_max_tokens = p_u32(val(args, &mut i, a)?, a)? as usize,
+            "--think" => default_think = true,
+            "--quiet" => quiet = true,
+            "--mmproj" => mmproj = Some(val(args, &mut i, a)?.to_string()),
+            "--image-max-tokens" => {
+                image_max_tokens = p_u32(val(args, &mut i, a)?, a)?.max(4) as usize
+            }
+            _ => {
+                if try_model_flag(&mut mf, args, &mut i)? {
+                    i += 1;
+                    continue;
+                }
+                return Err(format!("unknown option '{a}' (try `inferdna2 --help`)"));
+            }
+        }
+        i += 1;
+    }
+    let model_id = model_id.unwrap_or_else(|| {
+        std::path::Path::new(model)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "inferdna2".into())
+    });
+    run_server(ServerOpts {
+        host,
+        port,
+        model: model.to_string(),
+        model_id,
+        config: mf.to_opts(),
+        default_think,
+        default_max_tokens,
+        quiet,
+        mmproj,
+        image_max_tokens,
+    })
+}

@@ -1,0 +1,75 @@
+#version 460
+// Causal GQA prefill attention over a paged q8 KV cache.
+// One wave32 workgroup per (head, query token); see attn_prefill_f16 for layout.
+// q8 row: [f16 scale per 32 elems: nblocks*2 bytes][int8 qs: head_dim bytes].
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer KC { uint kc[]; };
+layout(set = 0, binding = 2) readonly buffer VC { uint vc[]; };
+layout(set = 0, binding = 3) readonly buffer BT { uint bt[]; };
+layout(set = 0, binding = 4) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint base_pos;
+    uint n_tokens;
+    uint layer;
+    uint max_blocks;
+    uint pad;
+};
+uint k8(uint b) { return (kc[b >> 2u] >> ((b & 3u) * 8u)) & 0xFFu; }
+uint v8(uint b) { return (vc[b >> 2u] >> ((b & 3u) * 8u)) & 0xFFu; }
+float k16(uint b) {
+    uint w = kc[b >> 2u];
+    return ((b & 2u) == 0u) ? unpackHalf2x16(w).x : unpackHalf2x16(w).y;
+}
+float v16(uint b) {
+    uint w = vc[b >> 2u];
+    return ((b & 2u) == 0u) ? unpackHalf2x16(w).x : unpackHalf2x16(w).y;
+}
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    if (head >= n_heads || tok >= n_tokens) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint kvh = head / (n_heads / n_kv_heads);
+    uint nblocks = head_dim >> 5u;
+    uint row_bytes = nblocks * 2u + head_dim;
+    uint limit = base_pos + tok;
+    uint qbase = (tok * n_heads + head) * head_dim;
+    float m = -1e30;
+    float l = 0.0;
+    float acc[8];
+    for (uint kk = 0; kk < 8u; kk++) acc[kk] = 0.0;
+    for (uint pos = 0; pos <= limit; pos++) {
+        uint row = (((layer * max_blocks + bt[pos >> 6u]) * n_kv_heads + kvh) << 6u) + (pos & 63u);
+        uint rb = row * row_bytes;
+        uint qs = rb + nblocks * 2u;
+        float s = 0.0;
+        for (uint kk = 0; kk < nblocks; kk++) {
+            uint d = lane + kk * 32u;
+            uint qb = k8(qs + (kk << 5u) + lane);
+            int qi = int(qb) - (qb >= 128u ? 256 : 0);
+            s += q[qbase + d] * (float(qi) * k16(rb + (kk << 1u)));
+        }
+        s = subgroupAdd(s) * inversesqrt(float(head_dim));
+        float mn = max(m, s);
+        float alpha = exp(m - mn);
+        float p = exp(s - mn);
+        l = l * alpha + p;
+        for (uint kk = 0; kk < nblocks; kk++) {
+            uint vb = v8(qs + (kk << 5u) + lane);
+            int vi = int(vb) - (vb >= 128u ? 256 : 0);
+            acc[kk] = acc[kk] * alpha + p * (float(vi) * v16(rb + (kk << 1u)));
+        }
+        m = mn;
+    }
+    uint obase = (tok * n_heads + head) * head_dim;
+    for (uint kk = 0; kk < nblocks; kk++) {
+        uint d = lane + kk * 32u;
+        o[obase + d] = acc[kk] / l;
+    }
+}

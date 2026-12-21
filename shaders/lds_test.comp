@@ -1,0 +1,20 @@
+#version 450
+// Exercises the full 32 KiB workgroup shared-memory allocation reported by the driver.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Out { uint v[]; };
+layout(push_constant) uniform PC { uint iters; } pc;
+shared uint buf[8192]; // 8192 * 4 = 32768 bytes
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint gid = gl_GlobalInvocationID.x;
+    for (uint i = tid; i < 8192u; i += 64u) {
+        buf[i] = i * 7u + pc.iters;
+    }
+    barrier();
+    uint s = 0u;
+    for (uint i = tid; i < 8192u; i += 64u) {
+        s += buf[8191u - i];
+    }
+    barrier();
+    v[gid] = s;
+}

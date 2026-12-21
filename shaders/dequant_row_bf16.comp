@@ -1,0 +1,25 @@
+#version 460
+// Dequantize one BF16 row: o[out_off + i] = f32(bf16 W row[i]).
+// One workgroup per 256 elements; local 64; each thread converts 4 elements.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint out_off;
+    uint n;
+};
+uint w16(uint b) {
+    return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu;
+}
+void main() {
+    uint block = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    for (uint k = 0u; k < 4u; k++) {
+        uint i = block * 256u + tid + k * 64u;
+        if (i < n) {
+            uint h = w16(w_byte_off + i * 2u);
+            o[out_off + i] = uintBitsToFloat(h << 16);
+        }
+    }
+}

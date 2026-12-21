@@ -1,0 +1,156 @@
+M3 validation evidence — Qwen3-30B-A3B-Q4_K_M on RX 6600M, Windows, driver 26.11.2
+==============================================================================
+Model: models\Qwen3-30B-A3B-Q4_K_M.gguf (Unsloth), 18,556,686,912 bytes (17.28 GiB)
+Tool:  target\release\inf.exe (this workspace, release build)
+Oracle: tools\llama.cpp\b13413\llama-completion.exe
+        llama.cpp 1.2.0-dev (build 13413, commit b8d32bd4f), Vulkan backend,
+        Vulkan0: AMD Radeon RX 6600M (8176 MiB, 7378 MiB free), Clang 22.1.8
+Hardware: RX 6600M (gfx1032, 8 GiB), Ryzen 7 5700X (8C/16T), 96 GB RAM.
+  NOTE: M0 measured PCIe 6.93 GB/s upload / 7.15 GB/s download on this box.
+
+1. Model inspection (inf gguf ... | INF_GGUF_TENSORS)
+--------------------------------------------------------------------------------
+arch qwen3moe; 48 layers; hidden 2048; ffn 6144 (dense field, unused); heads 32/4;
+head_dim 128; experts 128 top-8; moe_ffn 768; vocab 151936; theta 1e6; eps 1e-6;
+context_length 40960; untied output.weight present; 579 tensors; 35 metadata keys.
+Tensor roles / quant types:
+  attn_k.weight        Q4_K x48       attn_output.weight  Q4_K x48
+  attn_q.weight        Q4_K x48       attn_v.weight       Q4_K x24, Q6_K x24
+  attn_{q,k}_norm      F32 x48        attn_norm / ffn_norm F32 x48
+  ffn_gate_exps.weight Q4_K x48       ffn_up_exps.weight  Q4_K x48
+  ffn_down_exps.weight Q4_K x24, Q6_K x24
+  ffn_gate_inp.weight  F32 x48 (128 x 2048, 50.3 MB total)
+  token_embd.weight    Q4_K [2048,151936] 175 MB
+  output.weight        Q6_K [2048,151936] 255 MB
+  output_norm.weight   F32
+Expert bytes/expert: gate 884,736 + up 884,736 + down 884,736 (Q4_K) or 1,290,240
+(Q6_K) => max 3,059,712 B; slot 2.92 MiB (uniform).
+
+2. Build
+--------------------------------------------------------------------------------
+cargo build --release  -> ok (exit 0). New shaders compile with vendored glslang.
+
+3. Parity vs llama.cpp (same GGUF, greedy temp 0)
+--------------------------------------------------------------------------------
+Prompt A = "The capital of France is" (5 tokens), 16 new tokens.
+
+ours (defaults: ctx 16384, kv q8, expert cache auto-fit 29/layer = 4062 MiB):
+  $ inf run models\Qwen3-30B-A3B-Q4_K_M.gguf --prompt "The capital of France is" \
+        --raw --max-new 16 --token-ids
+  out:  Paris. Which of the following is the capital of Germany? A. Berlin B
+  ids: [12095, 13, 15920, 315, 279, 2701, 374, 279, 6722, 315, 9856, 30, 362, 13,
+        19846, 425]
+  [moe] preloaded 16.35 GiB expert arena into imported host RAM in 8.7 s
+        (144 imported, 0 fallback buffers)
+  [moe] device-local budget 6.15 GiB, used 5.73 GiB, free 0.42 GiB after allocations
+  [moe] resident 951 MiB; expert cache 1392 slots (29/layer, 3 buffers x <=1.75 GiB)
+        x 2.92 MiB = 4062 MiB; KV q8 816 MiB
+  [inf] prompt processed in 752.9 ms (6.6 tok/s)
+  [inf] generated 16 tokens in 1441.7 ms (11.1 tok/s); decode_step avg 95.9 ms
+  [moe] hit 61.0% (4682/7680), uploaded 8198.5 MB (avg 409.9 MB/tok),
+        109.6 ms/tok (gpu 108.0 + host 1.6) over 20 tok
+
+llama.cpp raw completion (same prompt, -no-cnv, -ngl 99 -cmoe --moe-cache-mib 4096):
+  $ llama-completion.exe -m models\Qwen3-30B-A3B-Q4_K_M.gguf -ngl 99 -cmoe \
+        --moe-cache-mib 4096 -no-cnv -p "The capital of France is" -n 16 \
+        --temp 0 --seed 1 --simple-io --no-display-prompt
+  out:  Paris. Which of the following is the capital of Germany? A. Berlin B
+  load time = 5976.95 ms
+  prompt eval time = 3697.76 ms / 5 tokens (739.55 ms/tok, 1.35 tok/s)
+  eval time        = 4750.18 ms / 15 runs (316.68 ms/tok, 3.16 tok/s)
+  -> exact match (text and greedy ids) with ours.
+
+Prompt B = "Once upon a time, in a small village by the sea," (13 tokens), 32 new.
+
+ours (defaults):
+  out:  there lived a young girl named Lila. She was known for her curious nature
+        and her love for the ocean. Every day, she would walk along the shore
+  ids: [1052, 12163, 264, 3908, 3743, 6941, 444, 10524, 13, 2932, 572, 3881, 369,
+        1059, 22208, 6993, 323, 1059, 2948, 369, 279, 17951, 13, 7209, 1899, 11,
+        1340, 1035, 4227, 3156, 279, 30184]
+  [inf] prompt processed in 1345.3 ms (9.7 tok/s)
+  [inf] generated 32 tokens in 2437.2 ms (13.1 tok/s); decode_step avg 78.4 ms
+  [moe] hit 76.1% (12860/16896), uploaded 11115.6 MB (avg 252.6 MB/tok),
+        85.8 ms/tok (gpu 84.4 + host 1.5) over 44 tok
+  budget 6.42 GiB, used 5.73 GiB, free 0.70 GiB
+
+ours with --kv f16 (32 new): identical 32 ids, prompt 1350.1 ms (9.6 tok/s),
+  generated 32 tokens 2451.5 ms (13.1 tok/s); resident 951 MiB; 1392 slots
+  (4062 MiB); KV f16 1536 MiB; budget 6.43 GiB, used 6.43 GiB, free 0.00 GiB.
+
+llama.cpp raw completion (same prompt, -no-cnv, -ngl 99 -cmoe --moe-cache-mib 4096):
+  out:  there lived a young girl named Lila. She was known for her curious nature
+        and her love for the ocean. Every day, she would walk along the shore
+  prompt eval time = 4521.56 ms / 13 tokens (347.81 ms/tok, 2.88 tok/s)
+  eval time        = 4821.78 ms / 31 runs (155.54 ms/tok, 6.43 tok/s)
+  -> exact match with ours (q8 and f16).
+
+Chat mode ("What is 2+2?", ChatML, thinking disabled), ours:
+  out: 2 + 2 equals **4**.
+  ids: [17, 488, 220, 17, 16819, 3070, 19, 334, 13]
+  [inf] prompt processed in 2020.4 ms (9.4 tok/s)
+  [inf] generated 9 tokens in 919.4 ms (9.8 tok/s)
+  [moe] hit 63.2% (6797/10752), uploaded 10882.0 MB (avg 388.6 MB/tok)
+
+4. llama.cpp 30B config sweep (same raw prompt B, 13 + 32 tokens, --temp 0)
+--------------------------------------------------------------------------------
+(-no-cnv raw completion; 31 eval runs; all -ngl 99. "share" = --moe-cache-cpu-share)
+config                                                       prompt t/s  gen t/s   ms/tok
+-ngl 99 -cmoe (CPU experts; default threads)                    14.57     12.06     82.92
+-ngl 99 -cmoe -t 8                                              13.87     11.81     84.66
+-ngl 99 -cmoe -t 16                                             16.63     11.13     89.84
+-ngl 99 -cmoe --moe-cache-mib 4096                              2.88     6.43     155.54
+-ngl 99 -cmoe --moe-cache-mib 4096 --moe-cache-cpu-share 0.5    3.55     8.43     118.63
+-ngl 99 -cmoe --moe-cache-mib 4096 --moe-cache-cpu-share 0.75   3.03     7.66     130.52
+-ngl 99 -cmoe --moe-cache-mib 5120 --moe-cache-cpu-share 1.0    2.15     7.26     137.68
+-ngl 99 -cmoe --moe-cache-mib 5120                              2.35     6.10     164.00
+-ngl 99 -cmoe --moe-cache-mib 3072                              2.33     4.77     209.63
+-ngl 99 -cmoe -ctk q8_0 -ctv q8_0 --moe-cache-mib 5120          2.23     6.27     159.47
+-ngl 99 -cmoe --moe-cache-mib 4096 (chat mode, llama-cli, 64 gen) 1.4     3.6       ~278
+Key: llama.cpp's fastest config on this box is CPU experts with no GPU cache
+(-cmoe), ~11.8-12.1 gen / 13.9-16.6 prompt tok/s. Its GPU expert-cache modes
+(same streaming idea as ours) are 3.2-8.4 gen / 2.2-3.6 prompt tok/s.
+Ours: 13.1 gen / 9.7 prompt tok/s.
+
+5. Instrumentation / profiling runs (temporary env switches, removed afterwards)
+--------------------------------------------------------------------------------
+Budget / allocation findings:
+  maxMemoryAllocationSize = 0x80000000 (2 GiB); maxMemoryAllocationCount huge.
+  inf info: device-local memory budget (VK_EXT_memory_budget): budget=7.21 GiB.
+  Host-visible 16.35 GiB arena: budget 7.21 -> 4.68 GiB after allocation (bad).
+  Imported VirtualAlloc arena (VK_EXT_external_memory_host): budget 7.21 -> 6.29 GiB
+  (-0.92 GiB), usage counts only the Vulkan allocations; 144 imports, 0 fallbacks.
+  WDDM budget observed dynamic: 5.33 / 5.59 / 6.13 / 6.42 / 7.21 GiB across runs;
+  fixed 4096 MiB slot allocation failed once when the budget shrank mid-run ->
+  auto-fit allocation retry added (slots/layer reduced until buffers fit).
+Cache hit observations:
+  global LRU, 175 slots, 5-token prompt: hit 0.0% (0/3072)
+  per-layer, 14 slots/layer (672 slots, 1961 MiB): hit 48.1%
+  per-layer, 21 slots/layer (1008 slots, 2941 MiB): hit 69.1% (44-token run)
+  per-layer, 29 slots/layer (1392 slots, 4062 MiB): hit 61.0% (20-token run),
+    76.1% (44-token run)
+  (pre-fusion kernels) decode 82.6 ms/token at 76.1% hit; staging memcpy
+  measured 349 ms/tok (write-combined) / 207-264 ms/tok (HOST_CACHED) before arena.
+GPU split (3072 MiB cache, 44-token run, temporary skip switches):
+  full            gpu 98.3 ms/tok (344 MB/tok)
+  skip DMA        gpu 47.2 ms/tok (DMA removed)
+  skip FFN        gpu 40.7 ms/tok (FFN removed; DMA 104 MB/tok in altered routing)
+  skip DMA+FFN    gpu 25.3 ms/tok (attention+router only)
+  empty cmds       gpu  5.2 ms/tok (49 submit+fence waits + router copies, no kernels)
+  => DMA ~6.75 GB/s at full size; attention+router ~25 ms (incl. ~5 ms empty chain);
+     FFN ~22 ms; host steering 1.3-1.6 ms/tok.
+Fusion note: fusing FFN 18->3 dispatches and attention (qk norm+rope, kv store,
+o+add, decode direct) preserved exact ids and left total GPU time within noise
+(91.5 -> 91.1 ms/tok at 3072 MiB) — weight-read throughput, not dispatch count, is
+the compute limit.
+
+6. Files kept in tools\ref\ (not committed; /tools is gitignored)
+--------------------------------------------------------------------------------
+m3_final_a.out/.err    prompt A 16 tok, defaults (11.1 gen / 6.6 prompt)
+m3_final_b.out/.err    prompt B 32 tok, defaults (13.1 gen / 9.7 prompt)
+m3_f16.out/.err        prompt B 32 tok, --kv f16 (ids identical)
+m3_chat.out/.err       "What is 2+2?" chat mode
+llama_raw30b.out/.err  llama.cpp raw prompt A (-cmoe --moe-cache-mib 4096)
+llama_raw32.out/.err   llama.cpp raw prompt B (-cmoe --moe-cache-mib 4096)
+llama_sw_*.out/.err    llama.cpp sweep (cache sizes, share, q8 KV, no cache)
+llama_sw2_*.out/.err   llama.cpp sweep 2 (threads, share 0.75/1.0)

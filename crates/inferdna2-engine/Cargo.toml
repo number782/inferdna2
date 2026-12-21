@@ -1,0 +1,15 @@
+[package]
+name = "inferdna2-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ash.workspace = true
+inferdna2-gguf = { path = "../inf-gguf" }
+inferdna2-model = { path = "../inferdna2-model" }
+inferdna2-vulkan = { path = "../inferdna2-vulkan" }
+inferdna2-kernels = { path = "../inferdna2-kernels" }
+matrixmultiply = "0.3"
+png = "0.18"
+jpeg-decoder = "0.3"

@@ -1,0 +1,27 @@
+#version 460
+// Restore a transposed per-token GDN delta checkpoint into the row-major
+// [layer][hv][j][i] state layout. One workgroup per V head, 128 threads = j.
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer CKPT { vec4 ckpt4[]; };
+layout(set = 0, binding = 1) buffer STATE { float state[]; };
+layout(push_constant) uniform PC {
+    uint state_off;
+    uint ckpt_off;
+    uint n_v_heads;
+    uint hd;
+};
+void main() {
+    uint hv = gl_WorkGroupID.x;
+    if (hv >= n_v_heads) return;
+    uint j = gl_LocalInvocationID.x;
+    uint hd = 128u;
+    uint base4 = (ckpt_off + hv * hd * hd) >> 2u;
+    uint row = state_off + hv * hd * hd + j * hd;
+    for (uint ib = 0; ib < hd / 4u; ib++) {
+        vec4 v = ckpt4[base4 + ib * hd + j];
+        state[row + ib * 4u] = v.x;
+        state[row + ib * 4u + 1u] = v.y;
+        state[row + ib * 4u + 2u] = v.z;
+        state[row + ib * 4u + 3u] = v.w;
+    }
+}

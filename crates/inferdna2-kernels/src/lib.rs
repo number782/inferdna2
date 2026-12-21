@@ -1,0 +1,289 @@
+//! Kernel handles for the M2 forward pass: decode GEMV, batched GEMM, RMSNorm, RoPE,
+//! paged KV store (f16/q8), prefill + split-K decode attention, reduce, SiLU-mul, add.
+
+use inferdna2_vulkan::{Kernel, Vulkan, shaders};
+
+pub struct FwdKernels {
+    /// bindings: in, weight, out; local 256; push 28
+    pub rmsnorm: Kernel,
+    /// binding: x; local 32; push 20 (n_heads, head_dim, base_pos, theta, n_tokens)
+    pub rope: Kernel,
+    /// NORM-style RoPE (interleaved pairs, ERNIE-4.5): bindings x; local 32; push 36
+    pub rope_norm: Kernel,
+    /// bindings: x, y; local 64; push 4
+    pub add: Kernel,
+    /// bindings: gate, up, out; local 64; push 4
+    pub silu_mul: Kernel,
+    /// bindings: weights, x, out; local 32, wave32; push 12
+    pub gemv_q4k: Kernel,
+    pub gemv_q6k: Kernel,
+    /// Q8_0 GEMV (round 22: attn_k in MoE IQ3_XXS recipes).
+    pub gemv_q8k0: Kernel,
+    /// Q5_K GEMV (IQ3_XXS recipe token embeddings / tied lm_head), wave32/row.
+    pub gemv_q5k: Kernel,
+    /// IQ2_S / IQ3_XXS / IQ3_S GEMV; push adds ty + table word offset.
+    pub gemv_iq: Kernel,
+    /// 4 output rows per wave32 (shared x vec4 loads, 4x fewer waves);
+    /// bitwise identical per row to gemv_q4k.
+    pub gemv_q4k_r4: Kernel,
+    /// bindings: weights, out; local 32; push 12 (w_byte_off, out_off, n)
+    pub deq_q4k: Kernel,
+    pub deq_q6k: Kernel,
+    /// Q5_K row dequant (embedding lookup): push 16 (w_byte_off, out_off, n, tab)
+    pub deq_q5k: Kernel,
+    /// IQ2_S / IQ3_XXS / IQ3_S row dequant: push 20 (..., ty, tab)
+    pub deq_iq: Kernel,
+    /// bindings: weights, X, out; local 256; push 16 (w_byte_off, in_dim, out_dim, m)
+    pub gemm_q4k: Kernel,
+    pub gemm_q5k: Kernel,
+    /// Q5_K 16x64 tile with word loads (round 23): push 16
+    pub gemm_q5k_n64: Kernel,
+    pub gemm_q6k: Kernel,
+    /// Q8_0 16x32 tile (round 22): push 16
+    pub gemm_q8k0: Kernel,
+    /// Q8_0 16x64 tile with word loads (round 23): push 16
+    pub gemm_q8k0_n64: Kernel,
+    /// IQ2_S / IQ3_XXS / IQ3_S 16x32 tile: push 24 (..., ty, tab), local 128
+    pub gemm_iq: Kernel,
+    /// IQ2_S / IQ3_XXS / IQ3_S 16x64 tile with word loads (round 23): push 24
+    pub gemm_iq_n64: Kernel,
+    /// Type-specialized 16x64 IQ tiles (generated from gemm_iq_n64.comp).
+    pub gemm_iq2s_n64: Kernel,
+    pub gemm_iq3x_n64: Kernel,
+    pub gemm_iq3s_n64: Kernel,
+    /// IQ4_XS 16x64 tile (round 23): push 24
+    pub gemm_iq4xs_n64: Kernel,
+    /// IQ4_NL 16x64 tile (round 23): push 24
+    pub gemm_iq4nl_n64: Kernel,
+    /// 16 tokens x 64 outputs (4 tokens x 2 rows/thread): halves W/dequant per FMA.
+    pub gemm_q4k_n64: Kernel,
+    /// bindings: src, kv, block_table; local 32; push 24
+    pub kv_store_f16: Kernel,
+    pub kv_store_q8: Kernel,
+    pub kv_store_q4: Kernel,
+    /// bindings: q, k, v, block_table, out; local 32, wave32; push 32
+    pub attn_prefill_f16: Kernel,
+    pub attn_prefill_q8: Kernel,
+    pub attn_prefill_q4: Kernel,
+    /// GQA-shared q8 prefill attention: 4 q-heads per WG, head_dim=128, K/V
+    /// loaded once per kv head per pos; grid.x = n_kv_heads * ceil(ratio/4).
+    pub attn_prefill_gqa_q8: Kernel,
+    /// bindings: q, k, v, block_table, partial, out; local 32, wave32; push 32
+    pub attn_decode_f16: Kernel,
+    pub attn_decode_q8: Kernel,
+    pub attn_decode_q4: Kernel,
+    /// bindings: partial, out; local 32; push 16
+    pub attn_reduce: Kernel,
+    /// bindings: W(f32), x, out; local 32, wave32; push 12 (router / F32 matrices)
+    pub gemv_f32: Kernel,
+    /// bindings: W(Q4_K), x, out(readwrite); local 32, wave32; push 12; out += W.x
+    pub gemv_add_q4k: Kernel,
+    /// 4 output rows per wave32 residual-add GEMV (o projection).
+    pub gemv_add_q4k_r4: Kernel,
+    /// bindings: W(f32 norms), Q, K; local 32, wave32; push 32; fused per-head RMSNorm+RoPE
+    pub qk_norm_rope: Kernel,
+    /// bindings: K src, V src, K cache, V cache, block table; local 32; push 24
+    pub kv_store_both_f16: Kernel,
+    pub kv_store_both_q8: Kernel,
+    pub kv_store_both_q4: Kernel,
+    /// bindings: part, x; local 64; push 8 (k, n)
+    pub moe_reduce_residual: Kernel,
+    /// bindings: W(slots), x, h; local 32, wave32; push 72 (goff[8], uoff[8], in_dim, out_dim); grid (out, k)
+    pub moe_gate_up_q4k: Kernel,
+    pub moe_gate_up_q6k: Kernel,
+    /// IQ3_XXS MoE decode gate+up+SiLU (push 76: goff[8],uoff[8],in,out,tab)
+    pub moe_gate_up_iq: Kernel,
+    /// bindings: W(slots), h, part; local 32, wave32; push 72 (woff[8], scale[8], in_dim, out_dim); grid (out, k)
+    pub moe_down_q4k: Kernel,
+    pub moe_down_q6k: Kernel,
+    /// IQ3_XXS MoE decode down (push 76: woff[8],scale[8],in,out,tab)
+    pub moe_down_iq: Kernel,
+    /// 2 output rows per wave32 WG for K=768 (3 blocks): 24/32 lanes active
+    /// vs 12/32 in the one-row kernel, half the WGs.
+    pub moe_down_q6k_2r: Kernel,
+    /// binding: out; local 64; push 4
+    pub zero_f32: Kernel,
+    /// bindings: W(f32), X, out; local 256; push 16 (w_off_f32, in_dim, out_dim, m)
+    pub gemm_f32: Kernel,
+    /// bindings: W(slots), X(group rows), out; local 256; push 16; 4x64 tile
+    pub moe_group_gemm_q4k: Kernel,
+    pub moe_group_gemm_q6k: Kernel,
+    /// 16-token x 32-output tile (128 threads, 4 tokens/thread, 16 KB X LDS):
+    /// used for groups with count >= threshold to halve W dequant work per FMA.
+    pub moe_group_gemm_q4k_16t: Kernel,
+    pub moe_group_gemm_q6k_16t: Kernel,
+    /// 16 tokens x 64 outputs Q4_K grouped tile (4 tokens x 2 rows/thread):
+    /// 0.5 X-LDS/FMA (vs 1.0 in 16x32), same W/dequant per FMA as 16t.
+    pub moe_group_gemm_q4k_n64: Kernel,
+    /// 16 tokens x 64 outputs Q6_K grouped tile (4 tokens x 2 rows/thread,
+    /// 32 accumulators; X-LDS/FMA 0.5 vs 1.0).
+    pub moe_group_gemm_q6k_n64: Kernel,
+    /// bindings: X, IDX, out; local 256; push 12 (row_len, count, idx_off)
+    pub gather_rows: Kernel,
+    /// bindings: G, IDX, W(f32), X(readwrite); local 256; push 16 (row_len, count, idx_off, w_off)
+    pub moe_group_accum: Kernel,
+    /// Grouped IQ2_S gate+up+SiLU: W(expert_buf), X(bxn), TM(tile meta),
+    /// PT(pair token), O(pair acts); local 32, wave32; push 16
+    pub moe_group_gate_up_iq: Kernel,
+    /// Grouped IQ3_XXS/IQ4_XS down: W(expert_buf), A(pair acts), TM,
+    /// PW(pair weights), O(pair down); local 32, wave32; push 20
+    pub moe_group_down_iq: Kernel,
+    /// Grouped MoE reduce: D(pair down), TP(token->pair), X(readwrite);
+    /// local 64; push 8
+    pub moe_group_reduce: Kernel,
+    /// qwen35 full-attention Q prep: W, QG, QN, GATE; local 32, wave32; push 24
+    pub q35_qprep: Kernel,
+    /// qwen35 full-attention K prep + cache store: W, KRAW, KCACHE; local 32, wave32; push 28
+    pub q35_kprep: Kernel,
+    /// qwen35 V cache copy: VRAW, VCACHE; local 64; push 12
+    pub q35_vstore: Kernel,
+    /// qwen35 full attention decode: QN, GATE, KCACHE, VCACHE, OUT; local 32, wave32; push 28
+    pub q35_attn: Kernel,
+    /// qwen35 Gated DeltaNet conv1d: W, QKV, STATE, Y; local 256; push 20
+    pub q35_conv: Kernel,
+    /// q35_conv + per-token state checkpoint: W, QKV, STATE, Y, CKPT; push 28
+    pub q35_conv_ck: Kernel,
+    /// qwen35 Gated DeltaNet delta rule: W, Y, ALPHA, BETA, STATE, OUT; local 128; push 32
+    pub q35_delta: Kernel,
+    /// q35_delta + per-token state checkpoint: W, Y, ALPHA, BETA, STATE, OUT, CKPT; push 40
+    pub q35_delta_ck: Kernel,
+    /// restore transposed q35 delta checkpoint into state: CKPT, STATE; local 128; push 16
+    pub q35_delta_restore: Kernel,
+    /// qwen35 Gated DeltaNet gated RMSNorm: IN, Z, W, OUT; local 128; push 20
+    pub q35_gnorm: Kernel,
+    /// qwen35moe shared-expert gated residual add: W(f32), XN, FFN, X; local 256; push 8
+    pub q35_shexp_add: Kernel,
+    /// BF16 GEMV: W(bf16 bytes), X(f32), O; wave32 per row; push 12
+    pub gemv_bf16: Kernel,
+    /// BF16 row dequant: W(bf16 bytes), O(f32); local 64; push 12
+    pub deq_bf16: Kernel,
+    /// GEMV for IQ2_XXS/IQ2_XS/IQ1_M with packed extra tables: W,X,O,T; wave32/row; push 16
+    pub gemv_iq_extra: Kernel,
+    /// qwen4exp mHC read norm: X(float), W(float gamma), O; push 12 (hidden,hc,eps)
+    pub mhc_norm: Kernel,
+    /// qwen4exp mHC fused lo/inject split: P, LO, INJ; push 12 (rank,hc,inv_hc)
+    pub mhc_lo: Kernel,
+    /// qwen4exp mHC gated mean: XN, GATE, OUT; push 8 (hidden,hc)
+    pub mhc_mixed: Kernel,
+    /// qwen4exp mHC combine: RES(in-out), BLK, INJ; push 8 (hidden,hc)
+    pub mhc_combine: Kernel,
+    /// qwen4exp PLE gate: K,Q,G; local 256 WG/stream; push 12 (hidden,hc,inv_sqrt)
+    pub ple_gate: Kernel,
+    /// qwen4exp PLE gated value grouped norm: VALUE,GATE,GAMMA,OUT; push 12
+    pub ple_norm_gated: Kernel,
+    /// qwen4exp PLE conv+SiLU+history+residual add: 6 bindings; push 20
+    pub ple_conv_add: Kernel,
+    /// qwen4exp QSA lightning-indexer scores: Q,K,MASK,O; wave32/key; push 16
+    pub qsa_score: Kernel,
+    /// qwen4exp GDN gated RMSNorm with sigmoid(z) gate: IN,Z,W,OUT; push 20
+    pub q4_gnorm: Kernel,
+    /// fused MoE gate+up+SiLU for Q3_K experts (one token): W(stage uint[]), X(vec4), H; local 32; push 72
+    pub moe_gate_up_q3k: Kernel,
+    /// fused MoE down+router scale for Q3_K experts (one token): W(stage uint[]), H, P; local 32; push 72
+    pub moe_down_q3k: Kernel,
+}
+
+impl FwdKernels {
+    pub fn new(vk: &Vulkan) -> Result<Self, String> {
+        Ok(Self {
+            rmsnorm: vk.create_kernel(shaders::RMSNORM, None, 3, 28)?,
+            rope: vk.create_kernel(shaders::ROPE, None, 1, 36)?,
+            rope_norm: vk.create_kernel(shaders::ROPE_NORM, None, 1, 36)?,
+            add: vk.create_kernel(shaders::ADD_INPLACE, None, 2, 4)?,
+            silu_mul: vk.create_kernel(shaders::SILU_MUL, None, 3, 4)?,
+            gemv_q4k: vk.create_kernel(shaders::GEMV_Q4_K, Some(32), 3, 12)?,
+            gemv_q6k: vk.create_kernel(shaders::GEMV_Q6_K, Some(32), 3, 12)?,
+            gemv_q8k0: vk.create_kernel(shaders::GEMV_Q8_0, Some(32), 3, 12)?,
+            gemv_q5k: vk.create_kernel(shaders::GEMV_Q5K, Some(32), 3, 12)?,
+            gemv_iq: vk.create_kernel(shaders::GEMV_IQ, Some(32), 3, 20)?,
+            gemv_q4k_r4: vk.create_kernel(shaders::GEMV_Q4_K_R4, Some(32), 3, 12)?,
+            deq_q4k: vk.create_kernel(shaders::DEQUANT_ROW_Q4K, None, 2, 12)?,
+            deq_q6k: vk.create_kernel(shaders::DEQUANT_ROW_Q6K, None, 2, 12)?,
+            deq_q5k: vk.create_kernel(shaders::DEQUANT_ROW_Q5K, None, 2, 16)?,
+            deq_iq: vk.create_kernel(shaders::DEQUANT_ROW_IQ, None, 2, 20)?,
+            gemm_q4k: vk.create_kernel(shaders::GEMM_Q4_K, None, 3, 16)?,
+            gemm_q5k: vk.create_kernel(shaders::GEMM_Q5K, None, 3, 16)?,
+            gemm_q5k_n64: vk.create_kernel(shaders::GEMM_Q5K_N64, None, 3, 16)?,
+            gemm_q6k: vk.create_kernel(shaders::GEMM_Q6_K, None, 3, 16)?,
+            gemm_q8k0: vk.create_kernel(shaders::GEMM_Q8_0, None, 3, 16)?,
+            gemm_q8k0_n64: vk.create_kernel(shaders::GEMM_Q8_0_N64, None, 3, 16)?,
+            gemm_iq: vk.create_kernel(shaders::GEMM_IQ, None, 3, 24)?,
+            gemm_iq_n64: vk.create_kernel(shaders::GEMM_IQ_N64, None, 3, 24)?,
+            gemm_iq2s_n64: vk.create_kernel(shaders::GEMM_IQ2S_N64, None, 3, 24)?,
+            gemm_iq3x_n64: vk.create_kernel(shaders::GEMM_IQ3X_N64, None, 3, 24)?,
+            gemm_iq3s_n64: vk.create_kernel(shaders::GEMM_IQ3S_N64, None, 3, 24)?,
+            gemm_iq4xs_n64: vk.create_kernel(shaders::GEMM_IQ4XS_N64, None, 3, 24)?,
+            gemm_iq4nl_n64: vk.create_kernel(shaders::GEMM_IQ4NL_N64, None, 3, 24)?,
+            gemm_q4k_n64: vk.create_kernel(shaders::GEMM_Q4_K_N64, None, 3, 16)?,
+            kv_store_f16: vk.create_kernel(shaders::KV_STORE_F16, None, 3, 24)?,
+            kv_store_q8: vk.create_kernel(shaders::KV_STORE_Q8, None, 3, 24)?,
+            kv_store_q4: vk.create_kernel(shaders::KV_STORE_Q4, None, 3, 24)?,
+            attn_prefill_f16: vk.create_kernel(shaders::ATTN_PREFILL_F16, Some(32), 5, 32)?,
+            attn_prefill_q8: vk.create_kernel(shaders::ATTN_PREFILL_Q8, Some(32), 5, 32)?,
+            attn_prefill_q4: vk.create_kernel(shaders::ATTN_PREFILL_Q4, Some(32), 5, 32)?,
+            attn_prefill_gqa_q8: vk
+                .create_kernel(shaders::ATTN_PREFILL_GQA_Q8, Some(32), 5, 32)?,
+            attn_decode_f16: vk.create_kernel(shaders::ATTN_DECODE_SPLIT_F16, Some(32), 6, 32)?,
+            attn_decode_q8: vk.create_kernel(shaders::ATTN_DECODE_SPLIT_Q8, Some(32), 6, 32)?,
+            attn_decode_q4: vk.create_kernel(shaders::ATTN_DECODE_SPLIT_Q4, Some(32), 6, 32)?,
+            attn_reduce: vk.create_kernel(shaders::ATTN_REDUCE, None, 2, 16)?,
+            gemv_f32: vk.create_kernel(shaders::GEMV_F32, Some(32), 3, 12)?,
+            gemv_add_q4k: vk.create_kernel(shaders::GEMV_ADD_Q4K, Some(32), 3, 12)?,
+            gemv_add_q4k_r4: vk.create_kernel(shaders::GEMV_ADD_Q4K_R4, Some(32), 3, 12)?,
+            qk_norm_rope: vk.create_kernel(shaders::QK_NORM_ROPE, Some(32), 3, 48)?,
+            kv_store_both_f16: vk.create_kernel(shaders::KV_STORE_BOTH_F16, None, 5, 24)?,
+            kv_store_both_q8: vk.create_kernel(shaders::KV_STORE_BOTH_Q8, None, 5, 24)?,
+            kv_store_both_q4: vk.create_kernel(shaders::KV_STORE_BOTH_Q4, None, 5, 24)?,
+            moe_gate_up_q4k: vk.create_kernel(shaders::MOE_GATE_UP_SILU_Q4K, Some(32), 3, 72)?,
+            moe_gate_up_q6k: vk.create_kernel(shaders::MOE_GATE_UP_SILU_Q6K, Some(32), 3, 72)?,
+            moe_gate_up_iq: vk.create_kernel(shaders::MOE_GATE_UP_SILU_IQ, Some(32), 3, 80)?,
+            moe_down_q4k: vk.create_kernel(shaders::MOE_DOWN_ACCUM_Q4K, Some(32), 3, 72)?,
+            moe_down_q6k: vk.create_kernel(shaders::MOE_DOWN_ACCUM_Q6K, Some(32), 3, 72)?,
+            moe_down_iq: vk.create_kernel(shaders::MOE_DOWN_ACCUM_IQ, Some(32), 3, 80)?,
+            moe_down_q6k_2r: vk.create_kernel(shaders::MOE_DOWN_ACCUM_Q6K_2R, Some(32), 3, 72)?,
+            moe_reduce_residual: vk.create_kernel(shaders::MOE_REDUCE_RESIDUAL, None, 2, 8)?,
+            zero_f32: vk.create_kernel(shaders::ZERO_F32, None, 1, 4)?,
+            gemm_f32: vk.create_kernel(shaders::GEMM_F32, None, 3, 16)?,
+            moe_group_gemm_q4k: vk.create_kernel(shaders::MOE_GROUP_GEMM_Q4K, None, 3, 16)?,
+            moe_group_gemm_q6k: vk.create_kernel(shaders::MOE_GROUP_GEMM_Q6K, None, 3, 16)?,
+            moe_group_gemm_q4k_16t: vk
+                .create_kernel(shaders::MOE_GROUP_GEMM_Q4K_16T, None, 3, 16)?,
+            moe_group_gemm_q6k_16t: vk
+                .create_kernel(shaders::MOE_GROUP_GEMM_Q6K_16T, None, 3, 16)?,
+            moe_group_gemm_q4k_n64: vk
+                .create_kernel(shaders::MOE_GROUP_GEMM_Q4K_N64, None, 3, 16)?,
+            moe_group_gemm_q6k_n64: vk
+                .create_kernel(shaders::MOE_GROUP_GEMM_Q6K_N64, None, 3, 16)?,
+            gather_rows: vk.create_kernel(shaders::GATHER_ROWS, None, 3, 12)?,
+            moe_group_accum: vk.create_kernel(shaders::MOE_GROUP_ACCUM, None, 4, 16)?,
+            moe_group_gate_up_iq: vk.create_kernel(shaders::MOE_GROUP_GATE_UP_IQ, Some(32), 5, 16)?,
+            moe_group_down_iq: vk.create_kernel(shaders::MOE_GROUP_DOWN_IQ, Some(32), 5, 20)?,
+            moe_group_reduce: vk.create_kernel(shaders::MOE_GROUP_REDUCE, None, 3, 8)?,
+            q35_qprep: vk.create_kernel(shaders::Q35_QPREP, Some(32), 4, 24)?,
+            q35_kprep: vk.create_kernel(shaders::Q35_KPREP, Some(32), 3, 28)?,
+            q35_vstore: vk.create_kernel(shaders::Q35_VSTORE, None, 2, 12)?,
+            q35_attn: vk.create_kernel(shaders::Q35_ATTN, Some(32), 5, 28)?,
+            q35_conv: vk.create_kernel(shaders::Q35_CONV, None, 4, 20)?,
+            q35_conv_ck: vk.create_kernel(shaders::Q35_CONV_CK, None, 5, 28)?,
+            q35_delta: vk.create_kernel(shaders::Q35_DELTA, None, 6, 32)?,
+            q35_delta_ck: vk.create_kernel(shaders::Q35_DELTA_CK, None, 7, 40)?,
+            q35_delta_restore: vk.create_kernel(shaders::Q35_DELTA_RESTORE, None, 2, 16)?,
+            q35_gnorm: vk.create_kernel(shaders::Q35_GNORM, None, 4, 20)?,
+            q35_shexp_add: vk.create_kernel(shaders::Q35_SHEXP_ADD, None, 4, 8)?,
+            gemv_bf16: vk.create_kernel(shaders::GEMV_BF16, Some(32), 3, 12)?,
+            deq_bf16: vk.create_kernel(shaders::DEQUANT_ROW_BF16, None, 2, 12)?,
+            gemv_iq_extra: vk.create_kernel(shaders::GEMV_IQ_EXTRA, Some(32), 4, 16)?,
+            mhc_norm: vk.create_kernel(shaders::MHC_NORM, None, 3, 12)?,
+            mhc_lo: vk.create_kernel(shaders::MHC_LO, None, 3, 12)?,
+            mhc_mixed: vk.create_kernel(shaders::MHC_MIXED, None, 3, 8)?,
+            mhc_combine: vk.create_kernel(shaders::MHC_COMBINE, None, 3, 8)?,
+            ple_gate: vk.create_kernel(shaders::PLE_GATE, None, 3, 12)?,
+            ple_norm_gated: vk.create_kernel(shaders::PLE_NORM_GATED, None, 4, 12)?,
+            ple_conv_add: vk.create_kernel(shaders::PLE_CONV_ADD, None, 6, 20)?,
+            qsa_score: vk.create_kernel(shaders::QSA_SCORE, Some(32), 4, 16)?,
+            q4_gnorm: vk.create_kernel(shaders::Q4_GNORM, None, 4, 20)?,
+            moe_gate_up_q3k: vk.create_kernel(shaders::MOE_GATE_UP_SILU_Q3K, None, 3, 72)?,
+            moe_down_q3k: vk.create_kernel(shaders::MOE_DOWN_ACCUM_Q3K, None, 3, 72)?,
+        })
+    }
+}

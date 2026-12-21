@@ -1,0 +1,86 @@
+#version 460
+// Quantized Q4_K GEMV with residual accumulate, 4 output rows per wave32:
+//   o[row0 + r] += dot(W row0+r, x), r = 0..3.
+// Same multi-row scheme as gemv_q4_k_r4; per-row FMA order matches
+// gemv_add_q4k -> bitwise unchanged.
+layout(local_size_x = 32) in;
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 2) buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint in_dim;
+    uint out_dim;
+};
+uint w8(uint b) { return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu; }
+uint w16(uint b) { return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu; }
+float wh(uint b) { return unpackHalf2x16(w16(b)).x; }
+void scale_min(uint j, uint sbase, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = w8(sbase + j) & 63u;
+        mn = w8(sbase + j + 4u) & 63u;
+    } else {
+        sc = (w8(sbase + j + 4u) & 15u) | ((w8(sbase + j - 4u) >> 6) << 4);
+        mn = (w8(sbase + j + 4u) >> 4) | ((w8(sbase + j) >> 6) << 4);
+    }
+}
+void main() {
+    uint row0 = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 4u;
+    if (row0 >= out_dim) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint sub = lane & 3u;
+    uint b0 = lane >> 2;
+    uint nblocks = in_dim / 256u;
+    uint row_bytes = nblocks * 144u;
+    uint base[4];
+    for (uint r = 0u; r < 4u; r++) {
+        uint row = row0 + r;
+        uint rr = row < out_dim ? row : (out_dim - 1u);
+        base[r] = w_byte_off + rr * row_bytes;
+    }
+    float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    for (uint b = b0; b < nblocks; b += 8u) {
+        uint qw[4];
+        float d1[4], m1[4], d2[4], m2[4];
+        for (uint r = 0u; r < 4u; r++) {
+            uint boff = base[r] + b * 144u;
+            float d = wh(boff + 0u);
+            float dmin = wh(boff + 2u);
+            uint sbase = boff + 4u;
+            uint sc1, mn1, sc2, mn2;
+            scale_min(sub * 2u, sbase, sc1, mn1);
+            scale_min(sub * 2u + 1u, sbase, sc2, mn2);
+            d1[r] = d * float(sc1);
+            m1[r] = dmin * float(mn1);
+            d2[r] = d * float(sc2);
+            m2[r] = dmin * float(mn2);
+            qw[r] = (boff + 16u + sub * 32u) >> 2;
+        }
+        uint e4 = (b * 256u + sub * 64u) >> 2;
+        for (uint g = 0; g < 8u; g++) {
+            vec4 xlo = xv[e4 + g];
+            vec4 xhi = xv[e4 + 8u + g];
+            for (uint r = 0u; r < 4u; r++) {
+                uint word = w[qw[r] + g];
+                uint qb = word & 0xFFu;
+                acc[r] += (d1[r] * float(qb & 0x0Fu) - m1[r]) * xlo.x;
+                acc[r] += (d2[r] * float(qb >> 4u) - m2[r]) * xhi.x;
+                qb = (word >> 8u) & 0xFFu;
+                acc[r] += (d1[r] * float(qb & 0x0Fu) - m1[r]) * xlo.y;
+                acc[r] += (d2[r] * float(qb >> 4u) - m2[r]) * xhi.y;
+                qb = (word >> 16u) & 0xFFu;
+                acc[r] += (d1[r] * float(qb & 0x0Fu) - m1[r]) * xlo.z;
+                acc[r] += (d2[r] * float(qb >> 4u) - m2[r]) * xhi.z;
+                qb = word >> 24u;
+                acc[r] += (d1[r] * float(qb & 0x0Fu) - m1[r]) * xlo.w;
+                acc[r] += (d2[r] * float(qb >> 4u) - m2[r]) * xhi.w;
+            }
+        }
+    }
+    for (uint r = 0u; r < 4u; r++) {
+        float s = subgroupAdd(acc[r]);
+        if (lane == 0u && row0 + r < out_dim) o[row0 + r] += s;
+    }
+}

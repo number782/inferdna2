@@ -1,0 +1,10 @@
+/target/
+/tmp/
+/models/
+# Vendored tools, reference sources, model/log artifacts stay local; only
+# handoff notes and helper scripts under tools/ref are tracked.
+/tools/*
+!/tools/ref/
+/tools/ref/*
+!/tools/ref/*.md
+!/tools/ref/*.py

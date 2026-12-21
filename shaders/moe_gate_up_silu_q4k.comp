@@ -1,0 +1,117 @@
+#version 460
+// Fused MoE expert gate+up+SiLU for all top-k experts of one layer:
+//   h[e*out_dim + row] = silu(Wg_e[row] . x) * (Wu_e[row] . x)
+// W is the layer's slot buffer; per-expert byte offsets are in push constants.
+// grid = (out_dim, k); local 32. Each lane handles one (super-block, sub-block):
+// b0 = lane>>2 (0..7), sub = lane&3 (64-element sub-block).
+// Loads: each lane reads its 32 qs bytes of gate & up as 8 uint words (was 32
+// redundant byte loads per stream) and x as 16 vec4 loaded once for both
+// streams; per-l FMA order is unchanged, so results are bitwise same.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 2) writeonly buffer H { float h[]; };
+layout(push_constant) uniform PC {
+    uint goff[8];
+    uint uoff[8];
+    uint in_dim;
+    uint out_dim;
+};
+uint w8(uint b) { return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu; }
+uint w16(uint b) { return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu; }
+float wh(uint b) { return unpackHalf2x16(w16(b)).x; }
+// Round 20: all 8 scales/mins of a block live in 3 words (s1=bytes0..3,
+// s2=bytes4..7, s3=bytes8..11); extract from registers (no byte loads).
+void scmn(uint j, uint s1, uint s2, uint s3, out float sc, out float mn) {
+    uint sh = (j & 3u) * 8u;
+    uint a = (s1 >> sh) & 0xFFu;
+    uint b = (s2 >> sh) & 0xFFu;
+    uint c = (s3 >> sh) & 0xFFu;
+    uint scv = (j < 4u) ? (a & 63u) : ((c & 15u) | ((a >> 6u) << 4u));
+    uint mnv = (j < 4u) ? (b & 63u) : ((c >> 4u) | ((b >> 6u) << 4u));
+    sc = float(scv);
+    mn = float(mnv);
+}
+void main() {
+    uint e = gl_WorkGroupID.y;
+    uint row = gl_WorkGroupID.x;
+    if (row >= out_dim) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint sub = lane & 3u;
+    uint b0 = lane >> 2;
+    uint nblocks = in_dim >> 8u;
+    uint row_bytes = nblocks * 144u;
+    uint gbase = goff[e] + row * row_bytes;
+    uint ubase = uoff[e] + row * row_bytes;
+    float gacc = 0.0;
+    float uacc = 0.0;
+    for (uint b = b0; b < nblocks; b += 8u) {
+        uint gb = gbase + b * 144u;
+        uint ub = ubase + b * 144u;
+        uint gdw = w[gb >> 2u];
+        uint udw = w[ub >> 2u];
+        float gd = unpackHalf2x16(gdw & 0xFFFFu).x;
+        float gdmin = unpackHalf2x16(gdw >> 16u).x;
+        float ud = unpackHalf2x16(udw & 0xFFFFu).x;
+        float udmin = unpackHalf2x16(udw >> 16u).x;
+        uint gw = (gb + 4u) >> 2u;
+        uint uw = (ub + 4u) >> 2u;
+        uint gs1 = w[gw], gs2 = w[gw + 1u], gs3 = w[gw + 2u];
+        uint us1 = w[uw], us2 = w[uw + 1u], us3 = w[uw + 2u];
+        float gsc1, gmn1, gsc2, gmn2, usc1, umn1, usc2, umn2;
+        scmn(sub * 2u, gs1, gs2, gs3, gsc1, gmn1);
+        scmn(sub * 2u + 1u, gs1, gs2, gs3, gsc2, gmn2);
+        scmn(sub * 2u, us1, us2, us3, usc1, umn1);
+        scmn(sub * 2u + 1u, us1, us2, us3, usc2, umn2);
+        float gd1 = gd * gsc1;
+        float gm1 = gdmin * gmn1;
+        float gd2 = gd * gsc2;
+        float gm2 = gdmin * gmn2;
+        float ud1 = ud * usc1;
+        float um1 = udmin * umn1;
+        float ud2 = ud * usc2;
+        float um2 = udmin * umn2;
+        uint gq = (gb + 16u + sub * 32u) >> 2; // 8 words = 32 qs bytes
+        uint uq = (ub + 16u + sub * 32u) >> 2;
+        uint xb = b * 256u + sub * 64u;
+        uint e4 = xb >> 2;
+        for (uint g = 0; g < 8u; g++) {
+            uint wg = w[gq + g];
+            uint wu = w[uq + g];
+            vec4 xlo = xv[e4 + g];
+            vec4 xhi = xv[e4 + 8u + g];
+            uint qg = wg & 0xFFu;
+            uint qu = wu & 0xFFu;
+            gacc += (gd1 * float(qg & 15u) - gm1) * xlo.x;
+            uacc += (ud1 * float(qu & 15u) - um1) * xlo.x;
+            gacc += (gd2 * float(qg >> 4u) - gm2) * xhi.x;
+            uacc += (ud2 * float(qu >> 4u) - um2) * xhi.x;
+            qg = (wg >> 8u) & 0xFFu;
+            qu = (wu >> 8u) & 0xFFu;
+            gacc += (gd1 * float(qg & 15u) - gm1) * xlo.y;
+            uacc += (ud1 * float(qu & 15u) - um1) * xlo.y;
+            gacc += (gd2 * float(qg >> 4u) - gm2) * xhi.y;
+            uacc += (ud2 * float(qu >> 4u) - um2) * xhi.y;
+            qg = (wg >> 16u) & 0xFFu;
+            qu = (wu >> 16u) & 0xFFu;
+            gacc += (gd1 * float(qg & 15u) - gm1) * xlo.z;
+            uacc += (ud1 * float(qu & 15u) - um1) * xlo.z;
+            gacc += (gd2 * float(qg >> 4u) - gm2) * xhi.z;
+            uacc += (ud2 * float(qu >> 4u) - um2) * xhi.z;
+            qg = wg >> 24u;
+            qu = wu >> 24u;
+            gacc += (gd1 * float(qg & 15u) - gm1) * xlo.w;
+            uacc += (ud1 * float(qu & 15u) - um1) * xlo.w;
+            gacc += (gd2 * float(qg >> 4u) - gm2) * xhi.w;
+            uacc += (ud2 * float(qu >> 4u) - um2) * xhi.w;
+        }
+    }
+    gacc = subgroupAdd(gacc);
+    uacc = subgroupAdd(uacc);
+    if (lane == 0u) {
+        float g = gacc / (1.0 + exp(-gacc));
+        h[e * out_dim + row] = g * uacc;
+    }
+}

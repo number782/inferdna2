@@ -1,0 +1,55 @@
+#version 460
+// Dequantize one Q5_K row: o[out_off + i] = dequant(W row)[i], f32.
+// One workgroup per 256-element block; 32 lanes, each writes 8 values (q*32+lane).
+// Layout: d(2) dmin(2) scales[12] qh[32] qs[128] = 176 B.
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint out_off;
+    uint n;
+    uint tab;
+};
+uint w8(uint b) {
+    return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu;
+}
+uint w16(uint b) {
+    return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu;
+}
+float wh(uint b) {
+    return unpackHalf2x16(w16(b)).x;
+}
+void scale_min(uint j, uint sbase, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = w8(sbase + j) & 63u;
+        mn = w8(sbase + j + 4u) & 63u;
+    } else {
+        sc = (w8(sbase + j + 4u) & 15u) | ((w8(sbase + j - 4u) >> 6) << 4);
+        mn = (w8(sbase + j + 4u) >> 4) | ((w8(sbase + j) >> 6) << 4);
+    }
+}
+void main() {
+    uint b = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint boff = w_byte_off + b * 176u;
+    float d = wh(boff + 0u);
+    float dmin = wh(boff + 2u);
+    uint sbase = boff + 4u;
+    uint qhbase = boff + 16u;
+    uint qlbase = boff + 48u;
+    for (uint q = 0; q < 8u; q++) {
+        uint j = q >> 1;
+        uint half_ = q & 1u;
+        uint sc, mn;
+        scale_min(j * 2u + half_, sbase, sc, mn);
+        float dl = d * float(sc);
+        float ml = dmin * float(mn);
+        uint l = lane;
+        uint ql = w8(qlbase + j * 32u + l);
+        uint qhb = w8(qhbase + l); // qh[l] holds all 8 high bits for position l
+        uint bit = 1u << (2u * j + half_);
+        uint v = (half_ == 0u ? (ql & 0x0Fu) : (ql >> 4u)) + ((qhb & bit) != 0u ? 16u : 0u);
+        o[out_off + b * 256u + q * 32u + l] = dl * float(v) - ml;
+    }
+}

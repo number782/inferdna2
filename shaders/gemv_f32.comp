@@ -1,0 +1,26 @@
+#version 460
+// F32 matrix GEMV: out[row] = dot(W[row], x), W float[] row-major [out_dim, in_dim].
+// One wave32 workgroup per output row.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { float w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_off;   // element offset into W
+    uint in_dim;
+    uint out_dim;
+};
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= out_dim) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint base = w_off + row * in_dim;
+    float acc = 0.0;
+    for (uint i = lane; i < in_dim; i += 32u) {
+        acc += w[base + i] * x[i];
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) o[row] = acc;
+}

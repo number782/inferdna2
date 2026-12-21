@@ -1,0 +1,27 @@
+#version 450
+// int8 4x8-bit packed dot-product throughput microbenchmark (4 independent accumulators).
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Out { uint v[]; };
+layout(push_constant) uniform PC { uint iters; } pc;
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    // 4 packed int8 values per int; small magnitudes avoid saturation.
+    int b = 0x01020304;
+    int a0 = int(gid & 0xFFu) * 0x01010101;
+    int a1 = a0 ^ 0x01010101;
+    int a2 = a0 + 0x02020202;
+    int a3 = a0 - 0x01010101;
+    int s0 = 0;
+    int s1 = 0;
+    int s2 = 0;
+    int s3 = 0;
+    for (uint i = 0u; i < pc.iters; i++) {
+        s0 = dotPacked4x8AccSatEXT(a0, b, s0);
+        s1 = dotPacked4x8AccSatEXT(a1, b, s1);
+        s2 = dotPacked4x8AccSatEXT(a2, b, s2);
+        s3 = dotPacked4x8AccSatEXT(a3, b, s3);
+    }
+    v[gid] = uint(s0 ^ s1 ^ s2 ^ s3) ^ uint(gl_SubgroupSize);
+}

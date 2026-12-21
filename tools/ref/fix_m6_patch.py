@@ -1,0 +1,11 @@
+﻿p=r'tools/ref/patch_m6_r23b.py'
+t=open(p,encoding='utf-8').read()
+t=t.replace("""i=t.index(marker)
+# find end of that bullet (next blank line after i)
+e=t.index('\\n\\n', i)
+files=open(r'tools/ref/m6_r6.md',encoding='utf-8').read()
+t=t[:e]+'\\n'+files+t[e:]""","""e=len(t.rstrip('\\n'))
+files=open(r'tools/ref/m6_r6.md',encoding='utf-8').read()
+t=t[:e]+'\\n\\n'+files+t[e:]""")
+open(p,'w',encoding='utf-8',newline='\n').write(t)
+print('fixed')

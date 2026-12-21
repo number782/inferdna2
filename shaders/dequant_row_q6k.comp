@@ -1,0 +1,49 @@
+#version 460
+// Dequantize one Q6_K row: o[out_off + i] = dequant(W row)[i], f32.
+// One workgroup per 256-element block; w_byte_off points at the start of the row.
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint out_off;
+    uint n;
+};
+uint w8(uint b) {
+    return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu;
+}
+uint w16(uint b) {
+    return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu;
+}
+float wh(uint b) {
+    return unpackHalf2x16(w16(b)).x;
+}
+int s8(uint b) {
+    uint v = w8(b);
+    return int(v) - (v >= 128u ? 256 : 0);
+}
+void main() {
+    uint b = gl_WorkGroupID.x;
+    uint l = gl_LocalInvocationID.x;
+    uint boff = w_byte_off + b * 210u;
+    float d = wh(boff + 208u);
+    uint ql = boff + 0u;
+    uint qh = boff + 128u;
+    uint sc = boff + 192u;
+    for (uint n = 0; n < 2u; n++) {
+        uint is = l / 16u;
+        uint qhb = w8(qh + n * 32u + l);
+        uint qlb0 = w8(ql + n * 64u + l);
+        uint qlb1 = w8(ql + n * 64u + l + 32u);
+        int q1 = int((qlb0 & 0x0Fu) | (((qhb >> 0u) & 3u) << 4)) - 32;
+        int q2 = int((qlb1 & 0x0Fu) | (((qhb >> 2u) & 3u) << 4)) - 32;
+        int q3 = int((qlb0 >> 4u) | (((qhb >> 4u) & 3u) << 4)) - 32;
+        int q4 = int((qlb1 >> 4u) | (((qhb >> 6u) & 3u) << 4)) - 32;
+        uint eb = out_off + b * 256u + n * 128u + l;
+        uint scn = sc + n * 8u;
+        o[eb] = d * float(s8(scn + is + 0u)) * float(q1);
+        o[eb + 32u] = d * float(s8(scn + is + 2u)) * float(q2);
+        o[eb + 64u] = d * float(s8(scn + is + 4u)) * float(q3);
+        o[eb + 96u] = d * float(s8(scn + is + 6u)) * float(q4);
+    }
+}

@@ -1,0 +1,19 @@
+#version 460
+// qwen4exp mHC combine step: residual[s][i] += block_out[i] * 2*sigmoid(inject[s]).
+// Bindings RES (in-out), BLK, INJ; push [hidden, hc]; grid [ceil(hidden/256), hc].
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer RES { float res[]; };
+layout(set = 0, binding = 1) readonly buffer BLK { float block[]; };
+layout(set = 0, binding = 2) readonly buffer INJ { float inj[]; };
+layout(push_constant) uniform PC {
+    uint hidden;
+    uint hc;
+};
+void main() {
+    uint s = gl_WorkGroupID.y;
+    if (s >= hc) return;
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= hidden) return;
+    float w = 2.0 / (1.0 + exp(-inj[s]));
+    res[s * hidden + i] += block[i] * w;
+}

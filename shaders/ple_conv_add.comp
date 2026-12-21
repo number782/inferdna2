@@ -1,0 +1,43 @@
+#version 460
+// qwen4exp PLE depthwise causal conv (BF16 weights, kernel kern, dilation =
+// ngram, history length hist=(kern-1)*ngram per channel oldest->newest),
+// SiLU, history update, and residual add:
+//   hidden[c] += value[c%hidden] * gate[c/hidden] + SiLU(conv_out[c]).
+// Bindings NORM, HIST(in-out), W(bf16 bytes), VALUE, GATE, HIDDEN(in-out);
+// push [hidden, hc, kern, ngram, hist]; flat 256-thread workgroups.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer NORM { float norm[]; };
+layout(set = 0, binding = 1) buffer HIST { float hist[]; };
+layout(set = 0, binding = 2) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 3) readonly buffer VALUE { float value[]; };
+layout(set = 0, binding = 4) readonly buffer GATE { float gate[]; };
+layout(set = 0, binding = 5) buffer HIDDEN { float hidden[]; };
+layout(push_constant) uniform PC {
+    uint hidden_dim;
+    uint hc;
+    uint kern;
+    uint ngram;
+    uint hist_len;
+};
+uint w16(uint b) { return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu; }
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= hidden_dim * hc) return;
+    float acc = 0.0;
+    for (uint k = 0u; k < kern; k++) {
+        uint lag = (kern - 1u - k) * ngram;
+        float v = lag == 0u ? norm[c] : hist[c * hist_len + (hist_len - lag)];
+        uint h = w16((c * kern + k) * 2u);
+        acc += uintBitsToFloat(h << 16u) * v;
+    }
+    float co = acc / (1.0 + exp(-acc));
+    if (hist_len > 0u) {
+        for (uint i = 0u; i + 1u < hist_len; i++) {
+            hist[c * hist_len + i] = hist[c * hist_len + i + 1u];
+        }
+        hist[c * hist_len + hist_len - 1u] = norm[c];
+    }
+    uint i = c % hidden_dim;
+    uint s = c / hidden_dim;
+    hidden[c] += value[i] * gate[s] + co;
+}

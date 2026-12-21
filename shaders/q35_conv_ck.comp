@@ -1,0 +1,44 @@
+#version 460
+// q35_conv + per-token GDN state checkpoint (verify rollback without replay).
+// Same as q35_conv but writes the post-token conv state rows to a checkpoint
+// buffer: after token t (0-based), slot t+1 at [chk_off + (t+1)*slot_stride +
+// c*(k-1) + kk]. Slots beyond 15 are skipped (slot 16 is never restored).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer W { float w[]; };
+layout(set = 0, binding = 1) readonly buffer QKV { float qkv[]; };
+layout(set = 0, binding = 2) buffer STATE { float state[]; };
+layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
+layout(set = 0, binding = 4) writeonly buffer CKPT { float ckpt[]; };
+layout(push_constant) uniform PC {
+    uint w_f32;
+    uint state_off;
+    uint conv_ch;
+    uint k;
+    uint count;
+    uint chk_off;
+    uint slot_stride;
+};
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= conv_ch) return;
+    uint hist = state_off + c * (k - 1u);
+    for (uint t = 0u; t < count; t++) {
+        uint base = t * conv_ch;
+        float acc = 0.0;
+        for (uint kk = 0; kk < k; kk++) {
+            float xv = (kk + 1u == k) ? qkv[base + c] : state[hist + kk];
+            acc += w[w_f32 + c * k + kk] * xv;
+        }
+        for (uint kk = 0; kk + 1u < k; kk++) {
+            float nxt = (kk + 2u == k) ? qkv[base + c] : state[hist + kk + 1u];
+            state[hist + kk] = nxt;
+        }
+        y[base + c] = acc / (1.0 + exp(-acc));
+        if (t < 15u) {
+            uint ck = (t + 1u) * slot_stride + chk_off + c * (k - 1u);
+            for (uint kk = 0; kk + 1u < k; kk++) {
+                ckpt[ck + kk] = state[hist + kk];
+            }
+        }
+    }
+}

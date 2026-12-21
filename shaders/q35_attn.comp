@@ -1,0 +1,75 @@
+#version 460
+// Qwen3.5 full attention decode: one workgroup per Q head (n_head), 32 lanes,
+// each lane owns 8 of the 256 head dims (lane + 32*k). GQA maps q head h to kv
+// head h/(n_head/n_kv). Two passes over the f32 KV cache (max, then
+// exp/weighted sum). Applies the pre-sigmoided gate. Batched over `count`
+// tokens: QN/GATE/OUT are [count][n_head*hd]; token t uses position base_pos+t
+// and attends over 0..=base_pos+t.
+layout(local_size_x = 32) in;
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(set = 0, binding = 0) readonly buffer QN { float qn[]; };
+layout(set = 0, binding = 1) readonly buffer GATE { float gate[]; };
+layout(set = 0, binding = 2) readonly buffer KCACHE { float kc[]; };
+layout(set = 0, binding = 3) readonly buffer VCACHE { float vc[]; };
+layout(set = 0, binding = 4) writeonly buffer OUT { float outv[]; };
+layout(push_constant) uniform PC {
+    uint n_head;
+    uint n_kv;
+    uint hd;
+    uint base_pos;
+    uint kbase;
+    float scale;
+    uint count;
+};
+void main() {
+    uint h = gl_WorkGroupID.x;
+    if (h >= n_head) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint kh = h / (n_head / n_kv);
+    uint kv_stride = n_kv * hd;
+    uint hoff = kh * hd;
+    uint row_stride = n_head * hd;
+    for (uint t = 0u; t < count; t++) {
+        uint pos = base_pos + t;
+        uint qbase = t * row_stride + h * hd;
+        uint gbase = t * row_stride + h * hd;
+        uint obase = t * row_stride + h * hd;
+        float q[8];
+        for (uint k = 0; k < 8u; k++) {
+            q[k] = qn[qbase + lane + k * 32u];
+        }
+        uint ntok = pos + 1u;
+        float mx = -1e30;
+        for (uint j = 0; j < ntok; j++) {
+            uint kb = kbase + j * kv_stride + hoff;
+            float d = 0.0;
+            for (uint k = 0; k < 8u; k++) {
+                d += q[k] * kc[kb + lane + k * 32u];
+            }
+            d = subgroupAdd(d) * scale;
+            mx = max(mx, d);
+        }
+        float se = 0.0;
+        float acc[8];
+        for (uint k = 0; k < 8u; k++) acc[k] = 0.0;
+        for (uint j = 0; j < ntok; j++) {
+            uint kb = kbase + j * kv_stride + hoff;
+            float d = 0.0;
+            for (uint k = 0; k < 8u; k++) {
+                d += q[k] * kc[kb + lane + k * 32u];
+            }
+            d = subgroupAdd(d) * scale;
+            float p = exp(d - mx);
+            se += p;
+            for (uint k = 0; k < 8u; k++) {
+                acc[k] += p * vc[kb + lane + k * 32u];
+            }
+        }
+        float inv = 1.0 / se;
+        for (uint k = 0; k < 8u; k++) {
+            uint idx = lane + k * 32u;
+            outv[obase + idx] = acc[k] * inv * gate[gbase + idx];
+        }
+    }
+}

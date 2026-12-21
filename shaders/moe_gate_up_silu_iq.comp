@@ -1,0 +1,191 @@
+#version 460
+// Fused MoE expert gate+up+SiLU for all top-k experts of one layer:
+//   h[e*out_dim + row] = silu(Wg_e[row] . x) * (Wu_e[row] . x).
+// ty: 1 = IQ2_S (82 B), 2 = IQ3_XXS (98 B), 3 = IQ3_S (110 B). W = layer's slot buffer (tables
+// appended at word offset `tab`), per-expert byte offsets in push constants.
+// grid = (out_dim, k); local 32; each lane owns 32-value blocks
+// (ib = lane, lane+32, ...); x read as 8 vec4 per ib. Round 23: word loads.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 2) writeonly buffer H { float h[]; };
+layout(push_constant) uniform PC {
+    uint goff[8];
+    uint uoff[8];
+    uint in_dim;
+    uint out_dim;
+    uint tab;
+    uint ty;
+};
+uint w8(uint b) { return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu; }
+uint w32e(uint b) {
+    uint sh = (b & 2u) * 8u;
+    uint wi = b >> 2u;
+    uint v = w[wi] >> sh;
+    if (sh != 0u) v |= w[wi + 1u] << 16u;
+    return v;
+}
+float whe(uint b) {
+    uint sh = (b & 2u) * 8u;
+    uint v = (w[b >> 2u] >> sh) & 0xFFFFu;
+    return unpackHalf2x16(v).x;
+}
+uint ks(uint idx) { return (w[tab + (idx >> 2)] >> ((idx & 3u) * 8u)) & 0xFFu; }
+float sgnf(uint mask, uint j) { return ((mask >> j) & 1u) != 0u ? -1.0 : 1.0; }
+float byte4(uint v, uint j) { return float((v >> (8u * j)) & 0xFFu); }
+void main() {
+    uint e = gl_WorkGroupID.y;
+    uint row = gl_WorkGroupID.x;
+    if (row >= out_dim) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint nblocks = in_dim >> 8u;
+    uint blocksz = ty == 1u ? 82u : (ty == 2u ? 98u : 110u);
+    uint row_bytes = nblocks * blocksz;
+    uint gbase = goff[e] + row * row_bytes;
+    uint ubase = uoff[e] + row * row_bytes;
+    uint nib = nblocks * 8u;
+    float gacc = 0.0;
+    float uacc = 0.0;
+    for (uint ib = lane; ib < nib; ib += 32u) {
+        uint b = ib >> 3u;
+        uint sub = ib & 7u;
+        uint gb = gbase + b * blocksz;
+        uint ub = ubase + b * blocksz;
+        float gd = whe(gb + 0u);
+        float ud = whe(ub + 0u);
+        if (ty == 1u) {
+            // IQ2_S: d(2) qs[32] qh[8] signs[32] scales[8]
+            uint gsc = w8(gb + 74u + sub);
+            uint usc = w8(ub + 74u + sub);
+            float gdb0 = gd * (0.5 + float(gsc & 0x0Fu)) * 0.25;
+            float gdb1 = gd * (0.5 + float(gsc >> 4u)) * 0.25;
+            float udb0 = ud * (0.5 + float(usc & 0x0Fu)) * 0.25;
+            float udb1 = ud * (0.5 + float(usc >> 4u)) * 0.25;
+            uint gqh = w8(gb + 66u + sub);
+            uint uqh = w8(ub + 66u + sub);
+            for (uint l = 0u; l < 4u; l++) {
+                uint gqb = w8(gb + 2u + 4u * sub + l);
+                uint uqb = w8(ub + 2u + 4u * sub + l);
+                uint gidx = gqb | ((gqh << (8u - 2u * l)) & 0x300u);
+                uint uidx = uqb | ((uqh << (8u - 2u * l)) & 0x300u);
+                uint gs = w8(gb + 2u + 32u + 4u * sub + l);
+                uint us = w8(ub + 2u + 32u + 4u * sub + l);
+                uint gg0 = w[tab + 800u + 2u * gidx];
+                uint gg1 = w[tab + 800u + 2u * gidx + 1u];
+                uint ug0 = w[tab + 800u + 2u * uidx];
+                uint ug1 = w[tab + 800u + 2u * uidx + 1u];
+                float gdb = l < 2u ? gdb0 : gdb1;
+                float udb = l < 2u ? udb0 : udb1;
+                vec4 x0 = xv[ib * 8u + 2u * l];
+                vec4 x1 = xv[ib * 8u + 2u * l + 1u];
+                gacc += (gdb * byte4(gg0, 0u) * sgnf(gs, 0u)) * x0.x;
+                gacc += (gdb * byte4(gg0, 1u) * sgnf(gs, 1u)) * x0.y;
+                gacc += (gdb * byte4(gg0, 2u) * sgnf(gs, 2u)) * x0.z;
+                gacc += (gdb * byte4(gg0, 3u) * sgnf(gs, 3u)) * x0.w;
+                gacc += (gdb * byte4(gg1, 0u) * sgnf(gs, 4u)) * x1.x;
+                gacc += (gdb * byte4(gg1, 1u) * sgnf(gs, 5u)) * x1.y;
+                gacc += (gdb * byte4(gg1, 2u) * sgnf(gs, 6u)) * x1.z;
+                gacc += (gdb * byte4(gg1, 3u) * sgnf(gs, 7u)) * x1.w;
+                uacc += (udb * byte4(ug0, 0u) * sgnf(us, 0u)) * x0.x;
+                uacc += (udb * byte4(ug0, 1u) * sgnf(us, 1u)) * x0.y;
+                uacc += (udb * byte4(ug0, 2u) * sgnf(us, 2u)) * x0.z;
+                uacc += (udb * byte4(ug0, 3u) * sgnf(us, 3u)) * x0.w;
+                uacc += (udb * byte4(ug1, 0u) * sgnf(us, 4u)) * x1.x;
+                uacc += (udb * byte4(ug1, 1u) * sgnf(us, 5u)) * x1.y;
+                uacc += (udb * byte4(ug1, 2u) * sgnf(us, 6u)) * x1.z;
+                uacc += (udb * byte4(ug1, 3u) * sgnf(us, 7u)) * x1.w;
+            }
+        } else if (ty == 2u) {
+            uint gaux = w32e(gb + 66u + 4u * sub);
+            uint uaux = w32e(ub + 66u + 4u * sub);
+            float gdb = gd * (0.5 + float(gaux >> 28u)) * 0.5;
+            float udb = ud * (0.5 + float(uaux >> 28u)) * 0.5;
+            uint gq01 = w32e(gb + 2u + 8u * sub);
+            uint gq23 = w32e(gb + 6u + 8u * sub);
+            uint uq01 = w32e(ub + 2u + 8u * sub);
+            uint uq23 = w32e(ub + 6u + 8u * sub);
+            for (uint l = 0u; l < 4u; l++) {
+                uint gs = ks((gaux >> (7u * l)) & 127u);
+                uint us = ks((uaux >> (7u * l)) & 127u);
+                uint gw = l < 2u ? gq01 : gq23;
+                uint uw = l < 2u ? uq01 : uq23;
+                uint sh = (l & 1u) * 16u;
+                uint gg1 = w[tab + 32u + ((gw >> sh) & 0xFFu)];
+                uint gg2 = w[tab + 32u + ((gw >> (sh + 8u)) & 0xFFu)];
+                uint ug1 = w[tab + 32u + ((uw >> sh) & 0xFFu)];
+                uint ug2 = w[tab + 32u + ((uw >> (sh + 8u)) & 0xFFu)];
+                vec4 x0 = xv[ib * 8u + 2u * l];
+                vec4 x1 = xv[ib * 8u + 2u * l + 1u];
+                for (uint j = 0u; j < 4u; j++) {
+                    float wg = gdb * byte4(gg1, j) * sgnf(gs, j);
+                    float wu = udb * byte4(ug1, j) * sgnf(us, j);
+                    float xj = j == 0u ? x0.x : (j == 1u ? x0.y : (j == 2u ? x0.z : x0.w));
+                    gacc += wg * xj;
+                    uacc += wu * xj;
+                    float wg2 = gdb * byte4(gg2, j) * sgnf(gs, 4u + j);
+                    float wu2 = udb * byte4(ug2, j) * sgnf(us, 4u + j);
+                    float xj2 = j == 0u ? x1.x : (j == 1u ? x1.y : (j == 2u ? x1.z : x1.w));
+                    gacc += wg2 * xj2;
+                    uacc += wu2 * xj2;
+                }
+            }
+        } else {
+            // IQ3_S: d(2) qs[64] qh[8] signs[32] scales[4]
+            uint gqh = w8(gb + 66u + sub);
+            uint uqh = w8(ub + 66u + sub);
+            uint gsc = w8(gb + 106u + (sub >> 1u));
+            uint usc = w8(ub + 106u + (sub >> 1u));
+            float gdb = ((sub & 1u) == 0u) ? gd * (1.0 + 2.0 * float(gsc & 0x0Fu))
+                                           : gd * (1.0 + 2.0 * float(gsc >> 4u));
+            float udb = ((sub & 1u) == 0u) ? ud * (1.0 + 2.0 * float(usc & 0x0Fu))
+                                           : ud * (1.0 + 2.0 * float(usc >> 4u));
+            uint gq01 = w32e(gb + 2u + 8u * sub);
+            uint gq23 = w32e(gb + 6u + 8u * sub);
+            uint uq01 = w32e(ub + 2u + 8u * sub);
+            uint uq23 = w32e(ub + 6u + 8u * sub);
+            uint gsw = w32e(gb + 74u + 4u * sub);
+            uint usw = w32e(ub + 74u + 4u * sub);
+            for (uint l = 0u; l < 4u; l++) {
+                uint gw = l < 2u ? gq01 : gq23;
+                uint uw = l < 2u ? uq01 : uq23;
+                uint sh = (l & 1u) * 16u;
+                uint k1g = (gw >> sh) & 0xFFu;
+                uint k2g = (gw >> (sh + 8u)) & 0xFFu;
+                uint k1u = (uw >> sh) & 0xFFu;
+                uint k2u = (uw >> (sh + 8u)) & 0xFFu;
+                uint i1g = k1g | ((gqh << (8u - 2u * l)) & 256u);
+                uint i2g = k2g | ((gqh << (7u - 2u * l)) & 256u);
+                uint i1u = k1u | ((uqh << (8u - 2u * l)) & 256u);
+                uint i2u = k2u | ((uqh << (7u - 2u * l)) & 256u);
+                uint gs = (gsw >> (8u * l)) & 0xFFu;
+                uint us = (usw >> (8u * l)) & 0xFFu;
+                uint gg1 = w[tab + 288u + i1g];
+                uint gg2 = w[tab + 288u + i2g];
+                uint ug1 = w[tab + 288u + i1u];
+                uint ug2 = w[tab + 288u + i2u];
+                vec4 x0 = xv[ib * 8u + 2u * l];
+                vec4 x1 = xv[ib * 8u + 2u * l + 1u];
+                for (uint j = 0u; j < 4u; j++) {
+                    float wg = gdb * byte4(gg1, j) * sgnf(gs, j);
+                    float wu = udb * byte4(ug1, j) * sgnf(us, j);
+                    float xj = j == 0u ? x0.x : (j == 1u ? x0.y : (j == 2u ? x0.z : x0.w));
+                    gacc += wg * xj;
+                    uacc += wu * xj;
+                    float wg2 = gdb * byte4(gg2, j) * sgnf(gs, 4u + j);
+                    float wu2 = udb * byte4(ug2, j) * sgnf(us, 4u + j);
+                    float xj2 = j == 0u ? x1.x : (j == 1u ? x1.y : (j == 2u ? x1.z : x1.w));
+                    gacc += wg2 * xj2;
+                    uacc += wu2 * xj2;
+                }
+            }
+        }
+    }
+    gacc = subgroupAdd(gacc);
+    uacc = subgroupAdd(uacc);
+    if (lane == 0u) {
+        float g = gacc / (1.0 + exp(-gacc));
+        h[e * out_dim + row] = g * uacc;
+    }
+}

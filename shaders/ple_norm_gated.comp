@@ -1,0 +1,37 @@
+#version 460
+// qwen4exp PLE: gated value broadcast multiplied by gate, grouped RMSNorm per
+// stream with ple_norm_conv gamma. Bindings VALUE(hidden), GATE(hc),
+// GAMMA(hc*hidden), OUT(hc*hidden); push [hidden, hc, eps bits].
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer VALUE { float value[]; };
+layout(set = 0, binding = 1) readonly buffer GATE { float gate[]; };
+layout(set = 0, binding = 2) readonly buffer GAMMA { float gamma[]; };
+layout(set = 0, binding = 3) writeonly buffer OUT { float outv[]; };
+layout(push_constant) uniform PC {
+    uint hidden;
+    uint hc;
+    uint eps_bits;
+};
+shared float ss[256];
+void main() {
+    uint s = gl_WorkGroupID.x;
+    if (s >= hc) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = s * hidden;
+    float g = gate[s];
+    float sum = 0.0;
+    for (uint i = tid; i < hidden; i += 256u) {
+        float v = value[i] * g;
+        sum += v * v;
+    }
+    ss[tid] = sum;
+    barrier();
+    for (uint step = 128u; step > 0u; step >>= 1u) {
+        if (tid < step) ss[tid] += ss[tid + step];
+        barrier();
+    }
+    float r = inversesqrt(ss[0] / float(hidden) + uintBitsToFloat(eps_bits));
+    for (uint i = tid; i < hidden; i += 256u) {
+        outv[base + i] = (value[i] * g) * r * gamma[base + i];
+    }
+}

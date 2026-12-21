@@ -1,0 +1,22 @@
+#version 460
+// qwen4exp mHC read step 4: gated mean over streams:
+//   mixed[i] = (1/hc) * sum_s xn[s*hidden+i] * sigmoid(gate[s*hidden+i]).
+// Bindings XN, GATE, OUT; push [hidden, hc].
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer XN { float xn[]; };
+layout(set = 0, binding = 1) readonly buffer GATE { float gate[]; };
+layout(set = 0, binding = 2) writeonly buffer OUT { float outv[]; };
+layout(push_constant) uniform PC {
+    uint hidden;
+    uint hc;
+};
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= hidden) return;
+    float acc = 0.0;
+    for (uint s = 0u; s < hc; s++) {
+        float g = gate[s * hidden + i];
+        acc += xn[s * hidden + i] * (1.0 / (1.0 + exp(-g)));
+    }
+    outv[i] = acc / float(hc);
+}

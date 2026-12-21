@@ -1,0 +1,182 @@
+M5 validation evidence — sampling, chat template, CLI (chat/bench/calibrate), serve
+====================================================================================
+Machine: RX 6600M gfx1032, Ryzen 7 5700X, 96 GB RAM, Windows.
+Models: models\Qwen3-0.6B-Q4_K_M.gguf (dense), models\Qwen3-30B-A3B-Q4_K_M.gguf (MoE).
+Build: cargo build --release (exit 0). New deps: minijinja 2.24.0, serde 1.0.230,
+serde_json 1.0.157 (Cargo.lock now 33 packages). `cargo test -p inf-engine --lib`:
+2 passed (sampling greedy/penalties, seeded sampling determinism).
+
+1. Regression: dense 0.6B greedy run (output identical to M1)
+------------------------------------------------------------
+$ inf run models\Qwen3-0.6B-Q4_K_M.gguf --prompt "The capital of France is" --raw --max-new 8 --token-ids
+ Paris. The capital of France is also
+generated ids: [12095, 13, 576, 6722, 315, 9625, 374, 1083]
+[inf] prompt processed in 25.2 ms (198.4 tok/s)
+[inf] generated 8 tokens in 74.1 ms (107.9 tok/s); decode_step avg 9.3 ms
+
+2. Chat template from GGUF tokenizer.chat_template (minijinja)
+---------------------------------------------------------------
+$ inf tok models\Qwen3-0.6B-Q4_K_M.gguf hi --chat
+pieces: ["<|im_start|>", "user", "Ċ", "hi", "<|im_end|>", "Ċ", "<|im_start|>",
+         "assistant", "Ċ", " thinking", "ĊĊ", "</think>", "ĊĊ"]   roundtrip_ok: true
+$ inf tok models\Qwen3-0.6B-Q4_K_M.gguf hi --chat --think
+decoded: "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"  roundtrip_ok: true
+  (matches Qwen3 GGUF template: enable_thinking=true adds no pre-opened  thinking;
+   the model emits it; enable_thinking=false prompts with " thinking\n\n</think>\n\n".)
+Multi-turn: assistant history renders <|im_start|>assistant\n{content}<|im_end|>\n.
+
+3. `inf run` sampling, seed, stop, dump-logits
+----------------------------------------------
+$ inf run models\Qwen3-0.6B-Q4_K_M.gguf --prompt "Write a short sentence about the sea." \
+      --raw --max-new 16 --temp 0.8 --top-p 0.9 --top-k 40 --seed 42    (twice)
+both runs:
+ **A.** The sea is the place where life is born.
+$ inf run models\Qwen3-0.6B-Q4_K_M.gguf --prompt "The capital of France is" --raw \
+      --max-new 16 --stop "France"
+ Paris. The capital of 
+  (text trimmed at stop string; finish_reason stop.)
+$ inf run models\Qwen3-0.6B-Q4_K_M.gguf --prompt "The capital of France is" --raw \
+      --max-new 8 --stop-id 13            (token 13 = ".")
+ Paris
+[inf] generated 1 tokens in 10.7 ms (93.6 tok/s); decode_step avg 10.7 ms
+  (`--stop-id <n>` repeatable in run/chat; server accepts stop_token_ids array.)
+$ inf run models\Qwen3-0.6B-Q4_K_M.gguf --prompt "The capital of France is" --raw \
+      --max-new 2 --dump-logits
+logit 12095 17.920860 "ĠParis"
+logit 1112 14.287382 "..."
+logit 55201 13.965883 "ĠLyon"
+
+4. `inf chat` REPL (streaming, multi-turn, /clear, /think)
+----------------------------------------------------------
+$ "My name is Bob.`nWhat is my name?`n/clear`n/exit" | inf chat models\Qwen3-0.6B-Q4_K_M.gguf --max-new 32 --temp 0
+> assistant> Hello, Bob! How can I assist you today? Let me know what you need!
+> assistant> I'm not a person, but I can help you with questions...
+> [conversation cleared]
+[chat] dense model; 28 layers, hidden 1024, heads 16/8, vocab 151936; kv=q8 ctx=4096 yarn=off template=GGUF Jinja
+[chat] prompt 18 tok (73 ms), generated 20 tok in 229 ms (87.3 tok/s)
+[chat] prompt 53 tok (182 ms), generated 30 tok in 363 ms (82.8 tok/s)
+  (2nd prompt = 18 + 20 assistant tokens + new user turn; full conversation
+   re-rendered through the template; 0.6B's weak answer is model quality.)
+$ "Say hello to Bob with an emoji.`nWhat is 2+2?`n/exit" | inf chat ... --max-new 24 --temp 0
+> assistant> 😊 Hello Bob! 🌟
+> assistant> 2 + 2 = 4.
+$ "What is 2+2?" | inf chat ... --think --max-new 24 --temp 0
+> assistant>  thinking
+Okay, so I need to figure out what 2 plus 2 is. Let me think. Well,
+[chat] prompt 16 tok (66 ms), generated 24 tok in 261 ms (92.0 tok/s) [length]
+Streaming fix: BPE can decode a multi-byte char split across tokens as ending
+"�" then complete it (e.g. "😊"); `stream_visible` holds back trailing U+FFFD and
+`stream_delta` falls back to common-prefix suffix, fixing a panic
+("byte index 70 is not a char boundary") in the old byte-length delta slicing.
+
+5. `inf bench` (alias `profile`)
+--------------------------------
+$ inf bench models\Qwen3-0.6B-Q4_K_M.gguf --runs 1 --max-new 16 --prompt "The capital of France is" --prompt "2+2="
+run  prompt                              ptok  gtok  prefill t/s prefill ms   gen t/s   ms/tok    hit%    MB/tok
+0    The capital of France is               5    16        195.1       25.6     97.99     10.2       -         -
+0    2+2=                                   4    16        187.2       21.4     98.10     10.2       -         -
+overall: 9 prompt tok, 32 gen tok, prefill 191.5 tok/s, gen 98.05 tok/s
+
+$ inf bench models\Qwen3-30B-A3B-Q4_K_M.gguf --runs 1 --max-new 8
+run  prompt                              ptok  gtok  prefill t/s prefill ms   gen t/s   ms/tok    hit%    MB/tok
+0    The capital of France is               5     8          6.7      746.9     11.96     83.6    55.3     702.4
+0    Once upon a time, in a small vil      13     8         12.3     1057.8     14.51     68.9    78.9     554.3
+overall: 18 prompt tok, 16 gen tok, prefill 10.0 tok/s, gen 13.11 tok/s
+[moe] hit 70.1% (8613/12288), uploaded 10053.4 MB (avg 314.2 MB/tok), 94.4 ms/tok
+      (gpu 92.9 + host 1.5) over 32 tok
+(`--json` emits the same rows as JSON for harnesses.)
+
+6. `inf calibrate` and profile auto-load
+----------------------------------------
+$ inf calibrate models\Qwen3-30B-A3B-Q4_K_M.gguf --max-new 8
+[calibrate] prompt 0: 13 tok (1.4 s) ... prompt 7: 17 tok (1.7 s)
+[calibrate] 8 prompts, 47232 expert selections, 12 s -> wrote models\Qwen3-30B-A3B-Q4_K_M.gguf.profile.json
+[calibrate] hottest experts overall (id, % of selections): [(115, 1.39), (38, 1.36), (18, 1.34), (80, 1.31), ...]
+wall 25.2 s incl. 8.7 s arena preload; profile 120,892 bytes:
+{"format":"inf-moe-profile-v1","model":{"name":"models\\Qwen3-30B-A3B-Q4_K_M.gguf",
+ "size":18556686912,"arch":"qwen3moe",...},"n_layers":48,"n_experts":128,
+ "n_experts_used":8,"tokens":...,"counts":[[...128]...48],"hot":[[...128]...48]}
+
+$ inf run models\Qwen3-30B-A3B-Q4_K_M.gguf --prompt "Once upon a time, in a small village by the sea," \
+      --raw --max-new 32 --token-ids        (profile auto-loaded)
+profile] loaded models\Qwen3-30B-A3B-Q4_K_M.gguf.profile.json (48 layers x 128 experts) for hot-set protection
+generated ids: [1052, 12163, 264, 3908, 3743, 6941, 444, 10524, 13, 2932, 572, 3881,
+  369, 1059, 22208, 6993, 323, 1059, 2948, 369, 279, 17951, 13, 7209, 1899, 11,
+  1340, 1035, 4227, 3156, 279, 30184]        (identical to profile-off baseline)
+[moe] hit 75.8% (12803/16896), uploaded 11226.7 MB (avg 255.2 MB/tok),
+      86.4 ms/tok (gpu 85.1 + host 1.3) over 44 tok
+  Baseline without profile (M3/M4 q8 run): hit 76.1%, 253 MB/tok.
+  -> profile applied + output unchanged, but no measurable hit-rate gain at the
+     default 29 slots/layer (finding; tight-cache/preload tuning deferred).
+
+7. `inf serve` — dense 0.6B (port 8091)
+---------------------------------------
+GET /health        -> {"backend":"inf","model":"Qwen3-0.6B-Q4_K_M","status":"ok"}
+GET /v1/models     -> {"data":[{"created":...,"id":"Qwen3-0.6B-Q4_K_M","object":"model","owned_by":"inf"}],"object":"list"}
+
+POST /v1/chat/completions {"messages":[{"role":"user","content":"What is 2+2?"}],"temperature":0,"max_tokens":24}
+{"choices":[{"finish_reason":"stop","index":0,"message":{"content":"2 + 2 = 4.","role":"assistant"}}],
+ "created":...,"id":"chatcmpl-...","model":"qwen3-0.6b","object":"chat.completion",
+ "usage":{"completion_tokens":8,"prompt_tokens":19,"total_tokens":27}}
+
+POST /v1/chat/completions stream:true (prompt "The capital of France is", temp 0, 12)
+data: {"choices":[{"delta":{"role":"assistant"},"finish_reason":null,"index":0}],...}
+data: {"choices":[{"delta":{"content":"The"},"finish_reason":null,"index":0}],...}
+data: {"choices":[{"delta":{"content":" capital"}...}]}
+... " of" / " France" / " is" / " **" / "Paris" / "**" / "."
+data: {"choices":[{"delta":{},"finish_reason":"stop","index":0}],...,"usage":{"completion_tokens":9,"prompt_tokens":17,"total_tokens":26}}
+data: [DONE]
+
+POST /v1/completions {"prompt":"The capital of France is","temperature":0,"max_tokens":10}
+{"choices":[{"finish_reason":"length","index":0,"logprobs":null,
+ "text":" Paris. The capital of France is also the capital"}],
+ "object":"text_completion","usage":{"completion_tokens":10,"prompt_tokens":5,"total_tokens":15},...}
+POST /v1/completions stream:true -> SSE text chunks " Paris" "." " The" " capital" " of" " France",
+  final chunk {"choices":[{"finish_reason":"length","text":"",...}],"usage":...}, data: [DONE]
+
+Sampling / seed / stop / errors:
+  temperature 0.8, top_p 0.9, top_k 40, seed 42 (twice, prompt "Write a short sentence about the sea."):
+    both -> "The sea is a vast and mysterious body of water that surrounds the world."
+  temperature 0, stop ["4"], prompt "What is 2+2?":
+    -> content "2 + 2 = ", finish_reason "stop" (trimmed at stop string)
+  invalid JSON -> HTTP 400 {"error":{"code":400,"message":"invalid JSON body: ...","type":"invalid_request_error"}}
+  GET /nope    -> HTTP 404 JSON error
+(Test bodies were sent with curl.exe --data-binary @file because PowerShell native
+argument quoting strips embedded double quotes.)
+
+8. `inf serve` — 30B MoE (port 8092), profile auto-load + models listing + concurrency
+--------------------------------------------------------------------------------------
+[moe] preloaded 16.35 GiB expert arena into imported host RAM in 8.7 s (144 imported)
+[moe] resident 951 MiB; expert cache 1392 slots (29/layer, 3 buffers x <=1.75 GiB) x 2.92 MiB = 4062 MiB; KV q8 816 MiB
+[profile] loaded models\Qwen3-30B-A3B-Q4_K_M.gguf.profile.json (48 layers x 128 experts) for hot-set protection
+[serve] model models\Qwen3-30B-A3B-Q4_K_M.gguf (48 layers, hidden 2048, heads 32/4, vocab 151936, experts top-8/128)
+[serve] kv=q8 ctx=16384 yarn=off chat_template=GGUF Jinja
+[serve] listening on http://127.0.0.1:8092  (OpenAI-compatible)
+
+GET /v1/models -> data: ["Qwen3-0.6B-Q4_K_M", "Qwen3-30B-A3B-Q4_K_M"]  (models dir *.gguf stems)
+POST chat "What is 2+2?" temp 0 max 16:
+  {"choices":[{"finish_reason":"stop","index":0,"message":{"content":"2 + 2 equals **4**.","role":"assistant"}}],
+   "usage":{"completion_tokens":9,"prompt_tokens":19,"total_tokens":28},...}
+[serve] chat chatcmpl-...: 19 prompt tok, 9 gen tok, 2078 ms prompt, 939 ms gen (9.6 tok/s)
+POST chat stream "The capital of France is" temp 0 max 8:
+  SSE role chunk, content deltas "The" " capital" " of" " France" " is" " **" "Paris" "**",
+  final chunk finish_reason "length" + usage, [DONE]
+[serve] chat chatcmpl-... (stream): 17 prompt tok, 8 gen tok, 1857 ms prompt, 645 ms gen (12.4 tok/s)
+
+Concurrent requests (two Start-Job curl POSTs issued together; single-flight queue):
+  req1 "What is 2+2?"  -> "2 + 2 equals **4**."   (19 prompt tok, 9 gen tok, 1998 ms + 1019 ms)
+  req2 "Name a color." -> "Blue."                (16 prompt tok, 2 gen tok, 1798 ms + 206 ms)
+  both HTTP 200; log timestamps show req1 completed before req2 started (queued, not
+  interleaved); worker single-flight.
+
+9. Files added/changed in M5
+----------------------------
+  crates/inf-engine/src/sampling.rs, runner.rs (+ lib.rs exports; moe.rs calibration
+    histogram, hot-set eviction protection, apply_profile)
+  crates/inf-tokenizer: chat_template field + render_chat (minijinja) + deps
+  crates/inf-serve/: Cargo.toml, src/lib.rs, src/session.rs, src/server.rs
+  crates/inf-cli: main.rs (Session-based run + chat/bench/calibrate/serve), deps
+  Cargo.toml workspace: serde, serde_json, minijinja; inf-serve member
+  LICENSE, NOTICE, THIRD_PARTY_LICENSES
+  docs/M5_RESULTS.md, docs/m5_validation.txt, README.md, docs/ARCHITECTURE.md,
+  docs/REQUIREMENTS.md, docs/IMPLEMENTATION_PLAN.md, docs/M4_RESULTS.md (M4 status)

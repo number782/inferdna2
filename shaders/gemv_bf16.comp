@@ -1,0 +1,30 @@
+#version 460
+// BF16 GEMV: out[row] = dot(W row (bf16), x (f32)). One wave32 per row.
+// W is read as raw bytes (2 per element); row-major [out_dim, in_dim].
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint in_dim;
+    uint out_dim;
+};
+uint w16(uint b) {
+    return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu;
+}
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (row >= out_dim) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint base = w_byte_off + row * in_dim * 2u;
+    float acc = 0.0;
+    for (uint i = lane; i < in_dim; i += 32u) {
+        uint h = w16(base + i * 2u);
+        acc += uintBitsToFloat(h << 16) * x[i];
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) o[row] = acc;
+}

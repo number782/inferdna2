@@ -1,0 +1,95 @@
+#version 460
+// Dequantize one IQ2_S / IQ3_XXS / IQ3_S row: o[out_off + i] = f32.
+// One workgroup per 256-element block; 32 lanes: ib = lane>>2 (0..7),
+// l = lane&3; each lane writes the 8 values of (ib,l) at ib*32 + l*8 + j.
+// Lookup tables live in the W buffer at `tab` (word offset).
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint out_off;
+    uint n;
+    uint ty;   // 1 = IQ2_S, 2 = IQ3_XXS, 3 = IQ3_S
+    uint tab;
+};
+uint w8(uint b) {
+    return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu;
+}
+uint w16(uint b) {
+    return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu;
+}
+float wh(uint b) {
+    return unpackHalf2x16(w16(b)).x;
+}
+float sgnf(uint mask, uint j) {
+    return ((mask >> j) & 1u) != 0u ? -1.0 : 1.0;
+}
+uint ks(uint idx) {
+    return (w[tab + (idx >> 2)] >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+float byte4(uint v, uint j) {
+    return float((v >> (8u * j)) & 0xFFu);
+}
+void main() {
+    uint b = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint ib = lane >> 2u;
+    uint l = lane & 3u;
+    uint base = w_byte_off;
+    uint obase = out_off + b * 256u + ib * 32u + l * 8u;
+    if (ty == 1u) {
+        // IQ2_S: d(2) qs[64] (32 index + 32 sign bytes) qh[8] scales[8]
+        uint boff = base + b * 82u;
+        float d = wh(boff + 0u);
+        uint sc = w8(boff + 74u + ib);
+        float db = (l < 2u ? d * (0.5 + float(sc & 0x0Fu)) : d * (0.5 + float(sc >> 4u))) * 0.25;
+        uint qh = w8(boff + 66u + ib);
+        uint qb = w8(boff + 2u + 4u * ib + l);
+        uint idx = qb | ((qh << (8u - 2u * l)) & 0x300u);
+        uint signs = w8(boff + 2u + 32u + 4u * ib + l);
+        uint gw0 = w[tab + 800u + 2u * idx];
+        uint gw1 = w[tab + 800u + 2u * idx + 1u];
+        for (uint j = 0; j < 4u; j++) {
+            o[obase + j] = db * byte4(gw0, j) * sgnf(signs, j);
+            o[obase + 4u + j] = db * byte4(gw1, j) * sgnf(signs, 4u + j);
+        }
+    } else if (ty == 2u) {
+        // IQ3_XXS: d(2) qs[64] scales_and_signs[32]
+        uint boff = base + b * 98u;
+        float d = wh(boff + 0u);
+        uint qs = boff + 2u;
+        uint ss = boff + 66u;
+        uint aux = w8(ss + 4u * ib) | (w8(ss + 4u * ib + 1u) << 8u)
+                 | (w8(ss + 4u * ib + 2u) << 16u) | (w8(ss + 4u * ib + 3u) << 24u);
+        float db = d * (0.5 + float(aux >> 28u)) * 0.5;
+        uint signs = ks((aux >> (7u * l)) & 127u);
+        uint i1 = w8(qs + 8u * ib + 2u * l);
+        uint i2 = w8(qs + 8u * ib + 2u * l + 1u);
+        uint g1 = w[tab + 32u + i1];
+        uint g2 = w[tab + 32u + i2];
+        for (uint j = 0; j < 4u; j++) {
+            o[obase + j] = db * byte4(g1, j) * sgnf(signs, j);
+            o[obase + 4u + j] = db * byte4(g2, j) * sgnf(signs, 4u + j);
+        }
+    } else {
+        // IQ3_S: d(2) qs[64] qh[8] signs[32] scales[4]
+        uint boff = base + b * 110u;
+        float d = wh(boff + 0u);
+        uint qh = w8(boff + 66u + ib);
+        uint sc = w8(boff + 106u + (ib >> 1u));
+        float db = ((ib & 1u) == 0u ? d * (1.0 + 2.0 * float(sc & 0x0Fu))
+                                   : d * (1.0 + 2.0 * float(sc >> 4u)));
+        uint k1 = w8(boff + 2u + 8u * ib + 2u * l);
+        uint k2 = w8(boff + 2u + 8u * ib + 2u * l + 1u);
+        uint i1 = k1 | ((qh << (8u - 2u * l)) & 256u);
+        uint i2 = k2 | ((qh << (7u - 2u * l)) & 256u);
+        uint signs = w8(boff + 74u + 4u * ib + l);
+        uint g1 = w[tab + 288u + i1];
+        uint g2 = w[tab + 288u + i2];
+        for (uint j = 0; j < 4u; j++) {
+            o[obase + j] = db * byte4(g1, j) * sgnf(signs, j);
+            o[obase + 4u + j] = db * byte4(g2, j) * sgnf(signs, 4u + j);
+        }
+    }
+}

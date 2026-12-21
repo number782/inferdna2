@@ -1,0 +1,36 @@
+#version 460
+// QSA lightning-indexer score for one token over `n_keys` keys:
+//   O[k] = (1/sqrt(idx_dim)) * sum_h ReLU(Q[h] . K[k]) + MASK[k]
+// Q [n_heads][idx_dim] f32; K [n_keys][idx_dim] f32; MASK [n_keys] f32
+// (0 or -inf); O [n_keys]. One wave32 workgroup per key; push 16.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer K { float k[]; };
+layout(set = 0, binding = 2) readonly buffer MASK { float mask[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint n_heads;
+    uint idx_dim;
+    uint n_keys;
+    uint inv_sqrt_bits;
+};
+void main() {
+    uint key = gl_WorkGroupID.x;
+    if (key >= n_keys) return;
+    uint lane = gl_SubgroupInvocationID;
+    float acc = 0.0;
+    uint kbase = key * idx_dim;
+    for (uint h = 0u; h < n_heads; h++) {
+        float dot = 0.0;
+        for (uint d = lane; d < idx_dim; d += 32u) {
+            dot += q[h * idx_dim + d] * k[kbase + d];
+        }
+        dot = subgroupAdd(dot);
+        acc += max(dot, 0.0);
+    }
+    if (lane == 0u) {
+        o[key] = acc * uintBitsToFloat(inv_sqrt_bits) + mask[key];
+    }
+}

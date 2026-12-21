@@ -1,0 +1,95 @@
+#version 460
+// Append f32 K and V into paged q8_0-style KV caches in one dispatch.
+// Row layout (head_dim multiple of 64): [f16 scale per 32 elems: nblocks*2 bytes]
+// then [int8 qs: head_dim bytes]; row_bytes = nblocks*2 + head_dim.
+// bindings: K src, V src, K cache, V cache, block table. Grid = n_tokens*n_kv_heads.
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer KS { float ksrc[]; };
+layout(set = 0, binding = 1) readonly buffer VS { float vsrc[]; };
+layout(set = 0, binding = 2) buffer KC { uint kc[]; };
+layout(set = 0, binding = 3) buffer VC { uint vc[]; };
+layout(set = 0, binding = 4) readonly buffer BT { uint bt[]; };
+layout(push_constant) uniform PC {
+    uint layer;
+    uint base_pos;
+    uint n_tokens;
+    uint n_kv_heads;
+    uint head_dim;
+    uint max_blocks;
+};
+shared float sc[32];
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint tok = wg / n_kv_heads;
+    uint head = wg % n_kv_heads;
+    if (tok >= n_tokens) return;
+    uint pos = base_pos + tok;
+    uint phys = bt[pos >> 6u];
+    uint off = pos & 63u;
+    uint row = (((layer * max_blocks + phys) * n_kv_heads + head) << 6u) + off;
+    uint nblocks = head_dim >> 5u;
+    uint row_bytes = nblocks * 2u + head_dim;
+    uint row_word = (row * row_bytes) >> 2u;
+    uint scale_words = nblocks >> 1u;
+    uint qs_word = row_word + scale_words;
+    uint lane = gl_LocalInvocationID.x;
+    // ---- K ----
+    if (lane < nblocks) {
+        uint si = (tok * n_kv_heads + head) * head_dim + (lane << 5u);
+        float vals[32];
+        float amax = 0.0;
+        for (uint i = 0; i < 32u; i++) {
+            float v = ksrc[si + i];
+            vals[i] = v;
+            amax = max(amax, abs(v));
+        }
+        float d = amax / 127.0;
+        float inv = (d > 0.0) ? 1.0 / d : 0.0;
+        sc[lane] = d;
+        for (uint j = 0; j < 8u; j++) {
+            uint w = 0u;
+            for (uint b = 0; b < 4u; b++) {
+                float v = vals[j * 4u + b] * inv;
+                int q = int(round(clamp(v, -127.0, 127.0)));
+                w |= (uint(q) & 0xFFu) << (b * 8u);
+            }
+            kc[qs_word + lane * 8u + j] = w;
+        }
+    }
+    barrier();
+    if (lane == 0u) {
+        for (uint b = 0; b < nblocks; b += 2u) {
+            kc[row_word + (b >> 1u)] = packHalf2x16(vec2(sc[b], sc[b + 1u]));
+        }
+    }
+    barrier();
+    // ---- V ----
+    if (lane < nblocks) {
+        uint si = (tok * n_kv_heads + head) * head_dim + (lane << 5u);
+        float vals[32];
+        float amax = 0.0;
+        for (uint i = 0; i < 32u; i++) {
+            float v = vsrc[si + i];
+            vals[i] = v;
+            amax = max(amax, abs(v));
+        }
+        float d = amax / 127.0;
+        float inv = (d > 0.0) ? 1.0 / d : 0.0;
+        sc[lane] = d;
+        for (uint j = 0; j < 8u; j++) {
+            uint w = 0u;
+            for (uint b = 0; b < 4u; b++) {
+                float v = vals[j * 4u + b] * inv;
+                int q = int(round(clamp(v, -127.0, 127.0)));
+                w |= (uint(q) & 0xFFu) << (b * 8u);
+            }
+            vc[qs_word + lane * 8u + j] = w;
+        }
+    }
+    barrier();
+    if (lane == 0u) {
+        for (uint b = 0; b < nblocks; b += 2u) {
+            vc[row_word + (b >> 1u)] = packHalf2x16(vec2(sc[b], sc[b + 1u]));
+        }
+    }
+}

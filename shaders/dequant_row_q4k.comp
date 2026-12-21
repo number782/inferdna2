@@ -1,0 +1,51 @@
+#version 460
+// Dequantize one Q4_K row: o[out_off + i] = dequant(W row)[i], f32.
+// One workgroup per 256-element block; w_byte_off points at the start of the row.
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint out_off;
+    uint n;
+};
+uint w8(uint b) {
+    return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu;
+}
+uint w16(uint b) {
+    return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu;
+}
+float wh(uint b) {
+    return unpackHalf2x16(w16(b)).x;
+}
+void scale_min(uint j, uint sbase, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = w8(sbase + j) & 63u;
+        mn = w8(sbase + j + 4u) & 63u;
+    } else {
+        sc = (w8(sbase + j + 4u) & 15u) | ((w8(sbase + j - 4u) >> 6) << 4);
+        mn = (w8(sbase + j + 4u) >> 4) | ((w8(sbase + j) >> 6) << 4);
+    }
+}
+void main() {
+    uint b = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint boff = w_byte_off + b * 144u;
+    float d = wh(boff + 0u);
+    float dmin = wh(boff + 2u);
+    uint sbase = boff + 4u;
+    uint qbase = boff + 16u;
+    for (uint j = 0; j < 4u; j++) {
+        uint sc1, mn1, sc2, mn2;
+        scale_min(j * 2u, sbase, sc1, mn1);
+        scale_min(j * 2u + 1u, sbase, sc2, mn2);
+        float d1 = d * float(sc1);
+        float m1 = dmin * float(mn1);
+        float d2 = d * float(sc2);
+        float m2 = dmin * float(mn2);
+        uint qb = w8(qbase + j * 32u + lane);
+        uint ebase = out_off + b * 256u + j * 64u + lane;
+        o[ebase] = d1 * float(qb & 0x0Fu) - m1;
+        o[ebase + 32u] = d2 * float(qb >> 4u) - m2;
+    }
+}

@@ -1,0 +1,88 @@
+#version 460
+// Fused per-head RMSNorm (q_norm / k_norm weights) + NeoX RoPE for Qwen3 Q/K.
+// head_dim = 128; grid = (n_heads + n_kv_heads, n_tokens); one WG per (token, head)
+// vector, in place on Q[tok][head][hd] / K[tok][kvhead][hd] f32 buffers: 4 elements
+// per lane (lane, +32, +64, +96), RMS over the head via subgroupAdd, weight multiply,
+// then rotate-half pairs (lane, lane+64) and (lane+32, lane+96). Position is
+// base_pos + token. Replaces q_norm + k_norm + rope_q + rope_k (+3 barriers) with one
+// dispatch; works for single-token decode (grid.y = 1) and prefill chunks.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { float w[]; };
+layout(set = 0, binding = 1) buffer Q { float q[]; };
+layout(set = 0, binding = 2) buffer K { float k[]; };
+layout(push_constant) uniform PC {
+    uint base_pos;
+    float theta;
+    float eps;
+    uint qoff;
+    uint koff;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    // YaRN (factor <= 0 disables); attn scales cos/sin (= attention_factor).
+    float factor;
+    float low;
+    float high;
+    float attn;
+};
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    uint pos = base_pos + tok;
+    uint lane = gl_SubgroupInvocationID;
+    bool is_q = wg < n_heads;
+    uint head = is_q ? wg : wg - n_heads;
+    uint hd = head_dim; // 128
+    uint base = is_q ? (tok * n_heads + head) * hd : (tok * n_kv_heads + head) * hd;
+    float x0, x1, x2, x3;
+    if (is_q) {
+        x0 = q[base + lane];
+        x1 = q[base + lane + 32u];
+        x2 = q[base + lane + 64u];
+        x3 = q[base + lane + 96u];
+    } else {
+        x0 = k[base + lane];
+        x1 = k[base + lane + 32u];
+        x2 = k[base + lane + 64u];
+        x3 = k[base + lane + 96u];
+    }
+    float ss = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+    ss = subgroupAdd(ss);
+    float rn = inversesqrt(ss / float(hd) + eps);
+    uint wb = is_q ? qoff : koff;
+    x0 *= rn * w[wb + lane];
+    x1 *= rn * w[wb + lane + 32u];
+    x2 *= rn * w[wb + lane + 64u];
+    x3 *= rn * w[wb + lane + 96u];
+    float f0 = pow(theta, -2.0 * float(lane) / float(hd));
+    float f1 = pow(theta, -2.0 * float(lane + 32u) / float(hd));
+    if (factor > 0.0) {
+        float r0 = clamp((float(lane) - low) / (high - low), 0.0, 1.0);
+        float r1 = clamp((float(lane + 32u) - low) / (high - low), 0.0, 1.0);
+        f0 = (f0 / factor) * r0 + f0 * (1.0 - r0);
+        f1 = (f1 / factor) * r1 + f1 * (1.0 - r1);
+    }
+    float a0 = float(pos) * f0;
+    float a1 = float(pos) * f1;
+    float c0 = cos(a0) * attn;
+    float s0 = sin(a0) * attn;
+    float c1 = cos(a1) * attn;
+    float s1 = sin(a1) * attn;
+    float y0 = x0 * c0 - x2 * s0;
+    float y2 = x2 * c0 + x0 * s0;
+    float y1 = x1 * c1 - x3 * s1;
+    float y3 = x3 * c1 + x1 * s1;
+    if (is_q) {
+        q[base + lane] = y0;
+        q[base + lane + 32u] = y1;
+        q[base + lane + 64u] = y2;
+        q[base + lane + 96u] = y3;
+    } else {
+        k[base + lane] = y0;
+        k[base + lane + 32u] = y1;
+        k[base + lane + 64u] = y2;
+        k[base + lane + 96u] = y3;
+    }
+}

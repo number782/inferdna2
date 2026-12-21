@@ -1,0 +1,84 @@
+#version 460
+// Fused MoE expert gate+up+SiLU for Q3_K experts (one token, MTP):
+//   h[e*out_dim + row] = silu(Wg_e[row] . x) * (Wu_e[row] . x).
+// Q3_K block (256 values, 110 B): hm[32] qs[64] scales[12] d(f16)@108.
+// W = per-expert staging buffer; byte offsets goff[8]/uoff[8] in push.
+// grid = (out_dim, k); local 32; each lane owns 32-value sub-blocks
+// (ib = lane, lane+32, ...); 2 x 16-value groups per sub-block.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 2) writeonly buffer H { float h[]; };
+layout(push_constant) uniform PC {
+    uint goff[8];
+    uint uoff[8];
+    uint in_dim;
+    uint out_dim;
+};
+uint w8(uint b) { return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu; }
+uint ld4(uint b) {
+    return w8(b) | (w8(b + 1u) << 8u) | (w8(b + 2u) << 16u) | (w8(b + 3u) << 24u);
+}
+float wh(uint b) { return unpackHalf2x16(w8(b) | (w8(b + 1u) << 8u)).x; }
+// Q3_K scale for group (sub*2 + high); scales 0..15 are 6-bit values stored
+// packed in 12 bytes at boff+96 (same unpack as ggml q3_K / inf-gguf).
+float q3_scale(uint boff, uint sub, uint high) {
+    uint a0 = ld4(boff + 96u), a1 = ld4(boff + 100u), a2 = ld4(boff + 104u);
+    uint km1 = 0x03030303u, km2 = 0x0F0F0F0Fu;
+    uint wi = sub >> 1u;
+    uint aux;
+    if (wi == 0u) aux = (a0 & km2) | (((a2 >> 0u) & km1) << 4u);
+    else if (wi == 1u) aux = (a1 & km2) | (((a2 >> 2u) & km1) << 4u);
+    else if (wi == 2u) aux = ((a0 >> 4u) & km2) | (((a2 >> 4u) & km1) << 4u);
+    else aux = ((a1 >> 4u) & km2) | (((a2 >> 6u) & km1) << 4u);
+    uint bi = (sub & 1u) * 2u + high;
+    return float((aux >> (8u * bi)) & 0xFFu) - 32.0;
+}
+float q3_group(uint boff, uint sub, uint high, uint ib) {
+    float dl = wh(boff + 108u) * q3_scale(boff, sub, high);
+    uint g16 = 2u * sub + high;
+    uint n128 = g16 >> 3u;
+    uint j = (g16 >> 1u) & 3u;
+    uint hm_base = high * 16u;
+    uint q_base = 32u + n128 * 32u + high * 16u;
+    uint hm_bit = 1u << (n128 * 4u + j);
+    uint sh = 2u * j;
+    float acc = 0.0;
+    for (uint l = 0u; l < 16u; l++) {
+        uint qb = w8(boff + q_base + l);
+        float qv = float((qb >> sh) & 3u)
+            - ((w8(boff + hm_base + l) & hm_bit) != 0u ? 0.0 : 4.0);
+        vec4 x4 = xv[ib * 8u + high * 4u + (l >> 2u)];
+        float xval = (l & 3u) == 0u ? x4.x : ((l & 3u) == 1u ? x4.y : ((l & 3u) == 2u ? x4.z : x4.w));
+        acc += dl * qv * xval;
+    }
+    return acc;
+}
+void main() {
+    uint e = gl_WorkGroupID.y;
+    uint row = gl_WorkGroupID.x;
+    if (row >= out_dim) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint nblocks = in_dim >> 8u;
+    uint row_bytes = nblocks * 110u;
+    uint gbase = goff[e] + row * row_bytes;
+    uint ubase = uoff[e] + row * row_bytes;
+    float gacc = 0.0;
+    float uacc = 0.0;
+    for (uint ib = lane; ib < nblocks * 8u; ib += 32u) {
+        uint b = ib >> 3u;
+        uint sub = ib & 7u;
+        uint gb = gbase + b * 110u;
+        uint ub = ubase + b * 110u;
+        gacc += q3_group(gb, sub, 0u, ib) + q3_group(gb, sub, 1u, ib);
+        uacc += q3_group(ub, sub, 0u, ib) + q3_group(ub, sub, 1u, ib);
+    }
+    gacc = subgroupAdd(gacc);
+    uacc = subgroupAdd(uacc);
+    if (lane == 0u) {
+        float s = gacc / (1.0 + exp(-gacc));
+        h[e * out_dim + row] = s * uacc;
+    }
+}

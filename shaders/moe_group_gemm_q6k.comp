@@ -1,0 +1,125 @@
+#version 460
+// Grouped MoE expert GEMM (Q6_K): O[count, N] = X[count, K] @ W[N, K]^T, 8 tokens
+// x 32 outputs per workgroup, 128 threads, 2 tokens per thread.
+// Round 21: same 5-word pack4 qs windows and 3-word scale extraction as the
+// 16-token q6 variant; per-token accumulation order unchanged -> bitwise equal.
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint in_dim;
+    uint out_dim;
+    uint m_tokens;
+};
+shared float xs[2048]; // [e][token]: e*8 + t (256 K x 8 tokens)
+uint pack4(uint a, uint b, uint sh) {
+    return sh == 0u ? a : ((a >> sh) | (b << ((32u - sh) & 31u)));
+}
+int s8v(uint v) {
+    return int(v) - ((v & 0x80u) != 0u ? 256 : 0);
+}
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint tp = tid & 3u;
+    uint oi = tid >> 2u;
+    uint wg_tok = gl_WorkGroupID.y * 8u;
+    uint tok0 = wg_tok + 2u * tp;
+    uint out_row = gl_WorkGroupID.x * 32u + oi;
+    bool v0 = (tok0 < m_tokens) && (out_row < out_dim);
+    bool v1 = (tok0 + 1u < m_tokens) && (out_row < out_dim);
+    uint nblocks = in_dim >> 8u;
+    uint row_bytes = nblocks * 210u;
+    uint base = w_byte_off + out_row * row_bytes;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    uint st = tid >> 4u;
+    uint le = tid & 15u;
+    uint sgt = wg_tok + st;
+    bool stok = sgt < m_tokens;
+
+    for (uint kc = 0; kc < nblocks; kc++) {
+        for (uint i = 0; i < 16u; i++) {
+            uint e = le + (i << 4u);
+            xs[e * 8u + st] = stok ? x[sgt * in_dim + (kc << 8u) + e] : 0.0;
+        }
+        barrier();
+        if (v0 || v1) {
+            uint boff = base + kc * 210u;
+            uint sh = (boff & 3u) << 3u;
+            uint dw0 = w[(boff + 208u) >> 2u];
+            uint dw1 = w[((boff + 208u) >> 2u) + 1u];
+            float d = unpackHalf2x16(pack4(dw0, dw1, sh) & 0xFFFFu).x;
+            float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+            float b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0;
+            uint xb = 2u * tp;
+            for (uint n = 0u; n < 2u; n++) {
+                uint scw = (boff + 192u + n * 8u) >> 2u;
+                uint sw0 = w[scw], sw1 = w[scw + 1u], sw2 = w[scw + 2u];
+                uint slo = pack4(sw0, sw1, sh);
+                uint shi = pack4(sw1, sw2, sh);
+                for (uint is = 0u; is < 2u; is++) {
+                    uint s1 = is + 0u, s2 = is + 2u, s3 = is + 4u, s4 = is + 6u;
+                    float fs1 = float(s8v((s1 < 4u) ? ((slo >> (s1 * 8u)) & 0xFFu) : ((shi >> ((s1 - 4u) * 8u)) & 0xFFu)));
+                    float fs2 = float(s8v((s2 < 4u) ? ((slo >> (s2 * 8u)) & 0xFFu) : ((shi >> ((s2 - 4u) * 8u)) & 0xFFu)));
+                    float fs3 = float(s8v((s3 < 4u) ? ((slo >> (s3 * 8u)) & 0xFFu) : ((shi >> ((s3 - 4u) * 8u)) & 0xFFu)));
+                    float fs4 = float(s8v((s4 < 4u) ? ((slo >> (s4 * 8u)) & 0xFFu) : ((shi >> ((s4 - 4u) * 8u)) & 0xFFu)));
+                    uint l0 = is * 16u;
+                    uint al = (boff + n * 64u + l0) >> 2u;
+                    uint bl = (boff + n * 64u + 32u + l0) >> 2u;
+                    uint hl = (boff + 128u + n * 32u + l0) >> 2u;
+                    uint qla[5], qlb[5], qha[5];
+                    for (uint i = 0u; i < 5u; i++) {
+                        qla[i] = w[al + i];
+                        qlb[i] = w[bl + i];
+                        qha[i] = w[hl + i];
+                    }
+                    uint pa[4], pb[4], pc[4];
+                    for (uint g = 0u; g < 4u; g++) {
+                        pa[g] = pack4(qla[g], qla[g + 1u], sh);
+                        pb[g] = pack4(qlb[g], qlb[g + 1u], sh);
+                        pc[g] = pack4(qha[g], qha[g + 1u], sh);
+                    }
+                    for (uint g = 0u; g < 4u; g++) {
+                        uint A = pa[g], B = pb[g], C = pc[g];
+                        for (uint k = 0u; k < 4u; k++) {
+                            uint ash = k * 8u;
+                            uint qb0 = (A >> ash) & 0xFFu;
+                            uint qb1 = (B >> ash) & 0xFFu;
+                            uint qbh = (C >> ash) & 0xFFu;
+                            int q1 = int((qb0 & 0x0Fu) | (((qbh >> 0u) & 3u) << 4)) - 32;
+                            int q2 = int((qb1 & 0x0Fu) | (((qbh >> 2u) & 3u) << 4)) - 32;
+                            int q3 = int((qb0 >> 4u) | (((qbh >> 4u) & 3u) << 4)) - 32;
+                            int q4 = int((qb1 >> 4u) | (((qbh >> 6u) & 3u) << 4)) - 32;
+                            float f1 = fs1 * float(q1);
+                            float f2 = fs2 * float(q2);
+                            float f3 = fs3 * float(q3);
+                            float f4 = fs4 * float(q4);
+                            uint l = l0 + (g << 2u) + k;
+                            uint eb = n * 128u + l;
+                            uint p1 = eb * 8u + xb;
+                            uint p2 = (eb + 32u) * 8u + xb;
+                            uint p3 = (eb + 64u) * 8u + xb;
+                            uint p4 = (eb + 96u) * 8u + xb;
+                            a0 += f1 * xs[p1];
+                            b0 += f1 * xs[p1 + 1u];
+                            a1 += f2 * xs[p2];
+                            b1 += f2 * xs[p2 + 1u];
+                            a2 += f3 * xs[p3];
+                            b2 += f3 * xs[p3 + 1u];
+                            a3 += f4 * xs[p4];
+                            b3 += f4 * xs[p4 + 1u];
+                        }
+                    }
+                }
+            }
+            acc0 += d * (a0 + a1 + a2 + a3);
+            acc1 += d * (b0 + b1 + b2 + b3);
+        }
+        barrier();
+    }
+    if (v0) o[tok0 * out_dim + out_row] = acc0;
+    if (v1) o[(tok0 + 1u) * out_dim + out_row] = acc1;
+}

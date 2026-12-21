@@ -1,0 +1,35 @@
+#version 460
+// qwen4exp mHC read step 1: per-stream RMSNorm over `hidden`, scaled by the
+// per-stream gamma w_norm [hc][hidden]. One workgroup per stream (hc groups),
+// local 256. Bindings X, W, O; push [hidden, hc, eps].
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint hidden;
+    uint hc;
+    float eps;
+};
+shared float ss[256];
+void main() {
+    uint s = gl_WorkGroupID.x;
+    if (s >= hc) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = s * hidden;
+    float sum = 0.0;
+    for (uint i = tid; i < hidden; i += 256u) {
+        float v = x[base + i];
+        sum += v * v;
+    }
+    ss[tid] = sum;
+    barrier();
+    for (uint step = 128u; step > 0u; step >>= 1u) {
+        if (tid < step) ss[tid] += ss[tid + step];
+        barrier();
+    }
+    float r = inversesqrt(ss[0] / float(hidden) + eps);
+    for (uint i = tid; i < hidden; i += 256u) {
+        o[base + i] = x[base + i] * r * w[base + i];
+    }
+}

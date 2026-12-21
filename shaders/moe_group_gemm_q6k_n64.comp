@@ -1,0 +1,165 @@
+#version 460
+// Grouped MoE expert GEMM (Q6_K), 16 tokens x 64 outputs tile:
+// O[count, N] = X[count, K] @ W[N, K]^T, 128 threads, 4 tokens x 2 rows/thread
+// (tp = tid&3 -> tokens 4tp..4tp+3; oi = tid>>2 -> rows 2oi, 2oi+1).
+// Same 16 KB transposed X LDS as the 16-token tiles. Compared with the 16x32 q6
+// kernel (4 tokens x 1 row): X-LDS per FMA halves (1.0 -> 0.5), W/dequant per
+// FMA is the same; 32 accumulators (4 streams x 4 tokens x 2 rows) instead of 16.
+// Per (token, row) accumulation order identical (acc += d*(a+b+c+e) per 256-K
+// block, streams in the same order) -> bitwise unchanged. K multiple of 256.
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint in_dim;
+    uint out_dim;
+    uint m_tokens;
+};
+shared float xs[4096]; // [e][token]: e*16 + t (256 K x 16 tokens)
+uint w8(uint b) {
+    return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu;
+}
+uint w16(uint b) {
+    return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu;
+}
+float wh(uint b) {
+    return unpackHalf2x16(w16(b)).x;
+}
+int s8(uint b) {
+    uint v = w8(b);
+    return int(v) - (v >= 128u ? 256 : 0);
+}
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint tp = tid & 3u;
+    uint oi = tid >> 2u;
+    uint wg_tok = gl_WorkGroupID.y * 16u;
+    uint tok0 = wg_tok + 4u * tp;
+    uint out_row0 = gl_WorkGroupID.x * 64u + 2u * oi;
+    uint out_row1 = out_row0 + 1u;
+    bool r0 = out_row0 < out_dim;
+    bool r1 = out_row1 < out_dim;
+    bool v0 = tok0 < m_tokens;
+    bool v1 = tok0 + 1u < m_tokens;
+    bool v2 = tok0 + 2u < m_tokens;
+    bool v3 = tok0 + 3u < m_tokens;
+    uint nblocks = in_dim >> 8u;
+    uint row_bytes = nblocks * 210u;
+    uint wr0 = r0 ? out_row0 : (out_dim - 1u);
+    uint wr1 = r1 ? out_row1 : (out_dim - 1u);
+    uint base0 = w_byte_off + wr0 * row_bytes;
+    uint base1 = w_byte_off + wr1 * row_bytes;
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0; // row0 tokens 0..3
+    float bcc0 = 0.0, bcc1 = 0.0, bcc2 = 0.0, bcc3 = 0.0; // row1 tokens 0..3
+
+    uint st = tid >> 4u;
+    uint le = tid & 15u;
+    uint sgt0 = wg_tok + st;
+    uint sgt1 = wg_tok + st + 8u;
+    bool ok0 = sgt0 < m_tokens;
+    bool ok1 = sgt1 < m_tokens;
+
+    for (uint kc = 0; kc < nblocks; kc++) {
+        for (uint i = 0; i < 16u; i++) {
+            uint e = le + (i << 4u);
+            xs[e * 16u + st] = ok0 ? x[sgt0 * in_dim + (kc << 8u) + e] : 0.0;
+            xs[e * 16u + st + 8u] = ok1 ? x[sgt1 * in_dim + (kc << 8u) + e] : 0.0;
+        }
+        barrier();
+        if ((v0 || v1 || v2 || v3) && (r0 || r1)) {
+            uint boff0 = base0 + kc * 210u;
+            uint boff1 = base1 + kc * 210u;
+            float d0 = wh(boff0 + 208u);
+            float d1 = wh(boff1 + 208u);
+            uint ql0 = boff0, qh0 = boff0 + 128u, sc0 = boff0 + 192u;
+            uint ql1 = boff1, qh1 = boff1 + 128u, sc1 = boff1 + 192u;
+            // row0 stream accumulators: a0..a3 (s1), b0..b3 (s2), c0..c3 (s3), e0..e3 (s4)
+            float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+            float b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0;
+            float c0 = 0.0, c1 = 0.0, c2 = 0.0, c3 = 0.0;
+            float e0 = 0.0, e1 = 0.0, e2 = 0.0, e3 = 0.0;
+            // row1 stream accumulators: f0..f3, g0..g3, h0..h3, j0..j3
+            float f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0;
+            float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
+            float h0 = 0.0, h1 = 0.0, h2 = 0.0, h3 = 0.0;
+            float j0 = 0.0, j1 = 0.0, j2 = 0.0, j3 = 0.0;
+            uint xb = 4u * tp;
+            for (uint n = 0; n < 2u; n++) {
+                uint scn0 = sc0 + n * 8u;
+                uint scn1 = sc1 + n * 8u;
+                for (uint l = 0; l < 32u; l++) {
+                    uint is = l / 16u;
+                    uint xa0 = ql0 + n * 64u, xa1 = ql1 + n * 64u;
+                    uint p0 = w8(qh0 + n * 32u + l);
+                    uint p1 = w8(qh1 + n * 32u + l);
+                    uint p2 = w8(xa0 + l), p3 = w8(xa0 + l + 32u);
+                    uint p4 = w8(xa1 + l), p5 = w8(xa1 + l + 32u);
+                    int q10 = int((p2 & 0x0Fu) | (((p0 >> 0u) & 3u) << 4)) - 32;
+                    int q20 = int((p3 & 0x0Fu) | (((p0 >> 2u) & 3u) << 4)) - 32;
+                    int q30 = int((p2 >> 4u) | (((p0 >> 4u) & 3u) << 4)) - 32;
+                    int q40 = int((p3 >> 4u) | (((p0 >> 6u) & 3u) << 4)) - 32;
+                    int q11 = int((p4 & 0x0Fu) | (((p1 >> 0u) & 3u) << 4)) - 32;
+                    int q21 = int((p5 & 0x0Fu) | (((p1 >> 2u) & 3u) << 4)) - 32;
+                    int q31 = int((p4 >> 4u) | (((p1 >> 4u) & 3u) << 4)) - 32;
+                    int q41 = int((p5 >> 4u) | (((p1 >> 6u) & 3u) << 4)) - 32;
+                    float s10 = float(s8(scn0 + is + 0u));
+                    float s20 = float(s8(scn0 + is + 2u));
+                    float s30 = float(s8(scn0 + is + 4u));
+                    float s40 = float(s8(scn0 + is + 6u));
+                    float s11 = float(s8(scn1 + is + 0u));
+                    float s21 = float(s8(scn1 + is + 2u));
+                    float s31 = float(s8(scn1 + is + 4u));
+                    float s41 = float(s8(scn1 + is + 6u));
+                    float f10 = s10 * float(q10);
+                    float f20 = s20 * float(q20);
+                    float f30 = s30 * float(q30);
+                    float f40 = s40 * float(q40);
+                    float f11 = s11 * float(q11);
+                    float f21 = s21 * float(q21);
+                    float f31 = s31 * float(q31);
+                    float f41 = s41 * float(q41);
+                    uint eb = n * 128u + l;
+                    uint ox1 = eb * 16u + xb;
+                    uint ox2 = (eb + 32u) * 16u + xb;
+                    uint ox3 = (eb + 64u) * 16u + xb;
+                    uint ox4 = (eb + 96u) * 16u + xb;
+                    float y0 = xs[ox1], y1 = xs[ox1 + 1u], y2 = xs[ox1 + 2u], y3 = xs[ox1 + 3u];
+                    float z0 = xs[ox2], z1 = xs[ox2 + 1u], z2 = xs[ox2 + 2u], z3 = xs[ox2 + 3u];
+                    float u0 = xs[ox3], u1 = xs[ox3 + 1u], u2 = xs[ox3 + 2u], u3 = xs[ox3 + 3u];
+                    float w0 = xs[ox4], w1 = xs[ox4 + 1u], w2 = xs[ox4 + 2u], w3 = xs[ox4 + 3u];
+                    a0 += f10 * y0; a1 += f10 * y1; a2 += f10 * y2; a3 += f10 * y3;
+                    b0 += f20 * z0; b1 += f20 * z1; b2 += f20 * z2; b3 += f20 * z3;
+                    c0 += f30 * u0; c1 += f30 * u1; c2 += f30 * u2; c3 += f30 * u3;
+                    e0 += f40 * w0; e1 += f40 * w1; e2 += f40 * w2; e3 += f40 * w3;
+                    f0 += f11 * y0; f1 += f11 * y1; f2 += f11 * y2; f3 += f11 * y3;
+                    g0 += f21 * z0; g1 += f21 * z1; g2 += f21 * z2; g3 += f21 * z3;
+                    h0 += f31 * u0; h1 += f31 * u1; h2 += f31 * u2; h3 += f31 * u3;
+                    j0 += f41 * w0; j1 += f41 * w1; j2 += f41 * w2; j3 += f41 * w3;
+                }
+            }
+            acc0 += d0 * (a0 + b0 + c0 + e0);
+            acc1 += d0 * (a1 + b1 + c1 + e1);
+            acc2 += d0 * (a2 + b2 + c2 + e2);
+            acc3 += d0 * (a3 + b3 + c3 + e3);
+            bcc0 += d1 * (f0 + g0 + h0 + j0);
+            bcc1 += d1 * (f1 + g1 + h1 + j1);
+            bcc2 += d1 * (f2 + g2 + h2 + j2);
+            bcc3 += d1 * (f3 + g3 + h3 + j3);
+        }
+        barrier();
+    }
+    if (r0) {
+        if (v0) o[(tok0 + 0u) * out_dim + out_row0] = acc0;
+        if (v1) o[(tok0 + 1u) * out_dim + out_row0] = acc1;
+        if (v2) o[(tok0 + 2u) * out_dim + out_row0] = acc2;
+        if (v3) o[(tok0 + 3u) * out_dim + out_row0] = acc3;
+    }
+    if (r1) {
+        if (v0) o[(tok0 + 0u) * out_dim + out_row1] = bcc0;
+        if (v1) o[(tok0 + 1u) * out_dim + out_row1] = bcc1;
+        if (v2) o[(tok0 + 2u) * out_dim + out_row1] = bcc2;
+        if (v3) o[(tok0 + 3u) * out_dim + out_row1] = bcc3;
+    }
+}

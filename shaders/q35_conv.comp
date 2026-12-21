@@ -1,0 +1,36 @@
+#version 460
+// Qwen3.5 Gated DeltaNet causal conv1d (kernel 4) over qkv channels + SiLU.
+// Weight ssm_conv1d is f32 [k, conv_ch] (channel-major c*k + kk in the flat
+// buffer); state is [layer][channel][k-1]; the current input is the last tap.
+// Batched: QKV and Y are [count][conv_ch]; the state advances token by token
+// within each channel's thread. Grid = conv_ch/256, local_size_x = 256.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer W { float w[]; };
+layout(set = 0, binding = 1) readonly buffer QKV { float qkv[]; };
+layout(set = 0, binding = 2) buffer STATE { float state[]; };
+layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+    uint w_f32;
+    uint state_off;
+    uint conv_ch;
+    uint k;
+    uint count;
+};
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= conv_ch) return;
+    uint hist = state_off + c * (k - 1u);
+    for (uint t = 0u; t < count; t++) {
+        uint base = t * conv_ch;
+        float acc = 0.0;
+        for (uint kk = 0; kk < k; kk++) {
+            float xv = (kk + 1u == k) ? qkv[base + c] : state[hist + kk];
+            acc += w[w_f32 + c * k + kk] * xv;
+        }
+        for (uint kk = 0; kk + 1u < k; kk++) {
+            float nxt = (kk + 2u == k) ? qkv[base + c] : state[hist + kk + 1u];
+            state[hist + kk] = nxt;
+        }
+        y[base + c] = acc / (1.0 + exp(-acc));
+    }
+}

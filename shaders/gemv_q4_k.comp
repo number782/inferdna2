@@ -1,0 +1,85 @@
+#version 460
+// Quantized GEMV: out[row] = dot(W row, x) for W in Q4_K block layout.
+// One wave32 subgroup per output row. A 256-element super-block is split into
+// four 64-element sub-blocks (j = 0..3), so 8 lanes cover one super-block and
+// all 32 lanes are active for in_dim >= 2048.
+// Loads: each lane reads its 32 qs bytes as 8 uint words (was 32 byte loads, 4x
+// redundant) and its 64 x floats as 16 vec4 loads (X is vec4-aligned in every
+// caller); FMA order per lane is unchanged (l = 0..31: low nibble then high
+// nibble), so results are bitwise unchanged.
+layout(local_size_x = 32) in;
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint in_dim;
+    uint out_dim;
+};
+uint w8(uint b) {
+    return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu;
+}
+uint w16(uint b) {
+    return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu;
+}
+float wh(uint b) {
+    return unpackHalf2x16(w16(b)).x;
+}
+void scale_min(uint j, uint sbase, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = w8(sbase + j) & 63u;
+        mn = w8(sbase + j + 4u) & 63u;
+    } else {
+        sc = (w8(sbase + j + 4u) & 15u) | ((w8(sbase + j - 4u) >> 6) << 4);
+        mn = (w8(sbase + j + 4u) >> 4) | ((w8(sbase + j) >> 6) << 4);
+    }
+}
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (row >= out_dim) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint sub = lane & 3u;   // 64-element sub-block within a 256-element block
+    uint b0 = lane >> 2;    // 0..7
+    uint nblocks = in_dim / 256u;
+    uint row_bytes = nblocks * 144u;
+    uint base = w_byte_off + row * row_bytes;
+    float acc = 0.0;
+    for (uint b = b0; b < nblocks; b += 8u) {
+        uint boff = base + b * 144u;
+        float d = wh(boff + 0u);
+        float dmin = wh(boff + 2u);
+        uint sbase = boff + 4u;
+        uint sc1, mn1, sc2, mn2;
+        scale_min(sub * 2u, sbase, sc1, mn1);
+        scale_min(sub * 2u + 1u, sbase, sc2, mn2);
+        float d1 = d * float(sc1);
+        float m1 = dmin * float(mn1);
+        float d2 = d * float(sc2);
+        float m2 = dmin * float(mn2);
+        uint qw = (boff + 16u + sub * 32u) >> 2; // 8 words = 32 qs bytes
+        uint ebase = b * 256u + sub * 64u;
+        uint e4 = ebase >> 2;
+        // 8 groups of 4 l values (4 bytes of qs per group; 2 vec4 x loads).
+        for (uint g = 0; g < 8u; g++) {
+            uint word = w[qw + g];
+            vec4 xlo = xv[e4 + g];
+            vec4 xhi = xv[e4 + 8u + g];
+            uint qb = word & 0xFFu;
+            acc += (d1 * float(qb & 0x0Fu) - m1) * xlo.x;
+            acc += (d2 * float(qb >> 4u) - m2) * xhi.x;
+            qb = (word >> 8u) & 0xFFu;
+            acc += (d1 * float(qb & 0x0Fu) - m1) * xlo.y;
+            acc += (d2 * float(qb >> 4u) - m2) * xhi.y;
+            qb = (word >> 16u) & 0xFFu;
+            acc += (d1 * float(qb & 0x0Fu) - m1) * xlo.z;
+            acc += (d2 * float(qb >> 4u) - m2) * xhi.z;
+            qb = word >> 24u;
+            acc += (d1 * float(qb & 0x0Fu) - m1) * xlo.w;
+            acc += (d2 * float(qb >> 4u) - m2) * xhi.w;
+        }
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) o[row] = acc;
+}

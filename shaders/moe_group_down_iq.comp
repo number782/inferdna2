@@ -1,0 +1,133 @@
+#version 460
+// Grouped token-expert MoE down projection for IQ3_XXS / IQ4_XS:
+// for one (output row, tile) workgroup, dequantise the down row once and apply
+// it to up to 4 routed token pairs, writing weight * dot to O[pair][row].
+// TM: [down_off, pair_start, count, 0]; PW[pair] = routing weight.
+// A = activation pairs [pair][in_dim]; O = down pairs [pair][out_dim].
+// grid = (out_dim, tiles_in_batch); WG.y + tile_base indexes TM; local 32.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer A { float a[]; };
+layout(set = 0, binding = 2) readonly buffer TM { uint tm[]; };
+layout(set = 0, binding = 3) readonly buffer PW { float pw[]; };
+layout(set = 0, binding = 4) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint in_dim;
+    uint out_dim;
+    uint tab;
+    uint ty;       // 2 = IQ3_XXS, 4 = IQ4_XS
+    uint tile_base;
+};
+uint w8(uint b) { return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu; }
+float wh(uint b) {
+    uint sh = (b & 2u) * 8u;
+    return unpackHalf2x16((w[b >> 2] >> sh) & 0xFFFFu).x;
+}
+float sgnf(uint mask, uint j) { return ((mask >> j) & 1u) != 0u ? -1.0 : 1.0; }
+float byte4(uint v, uint j) { return float((v >> (8u * j)) & 0xFFu); }
+
+// 8-value dot against one pair's activation block.
+#define DOT8_PAIR(u, pwv, acc, off) \
+    if ((u) < cnt) { \
+        uint ab = (pair_start + (u)) * in_dim + (off); \
+        float a0 = a[ab + 0u], a1 = a[ab + 1u], a2 = a[ab + 2u], a3 = a[ab + 3u]; \
+        float a4 = a[ab + 4u], a5 = a[ab + 5u], a6 = a[ab + 6u], a7 = a[ab + 7u]; \
+        acc += w0 * a0 + w1 * a1 + w2 * a2 + w3 * a3 + w4 * a4 + w5 * a5 + w6 * a6 + w7 * a7; \
+    }
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tile = gl_WorkGroupID.y + tile_base;
+    if (row >= out_dim) return;
+    uint down_off = tm[4u * tile + 0u];
+    uint pair_start = tm[4u * tile + 1u];
+    uint cnt = tm[4u * tile + 2u];
+    uint lane = gl_SubgroupInvocationID;
+    uint nblocks = in_dim >> 8u;
+    uint blocksz = ty == 2u ? 98u : 136u;
+    uint row_bytes = nblocks * blocksz;
+    uint base = down_off + row * row_bytes;
+    uint nib = nblocks * 8u;
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    for (uint ib = lane; ib < nib; ib += 32u) {
+        uint b = ib >> 3u;
+        uint sub = ib & 7u;
+        uint boff = base + b * blocksz;
+        float d = wh(boff);
+        if (ty == 2u) {
+            // IQ3_XXS: d(2) qs[64] qh[8] signs[32] scales[4]
+            uint qh = w8(boff + 66u + sub);
+            uint sc = w8(boff + 106u + (sub >> 1u));
+            float db = ((sub & 1u) == 0u) ? d * (1.0 + 2.0 * float(sc & 0x0Fu))
+                                         : d * (1.0 + 2.0 * float(sc >> 4u));
+            for (uint l = 0u; l < 4u; l++) {
+                uint k1 = w8(boff + 2u + 8u * sub + 2u * l);
+                uint k2 = w8(boff + 2u + 8u * sub + 2u * l + 1u);
+                uint i1 = k1 | ((qh << (8u - 2u * l)) & 256u);
+                uint i2 = k2 | ((qh << (7u - 2u * l)) & 256u);
+                uint signs = w8(boff + 74u + 4u * sub + l);
+                uint g1 = w[tab + 288u + i1];
+                uint g2 = w[tab + 288u + i2];
+                float w0 = db * byte4(g1, 0u) * sgnf(signs, 0u);
+                float w1 = db * byte4(g1, 1u) * sgnf(signs, 1u);
+                float w2 = db * byte4(g1, 2u) * sgnf(signs, 2u);
+                float w3 = db * byte4(g1, 3u) * sgnf(signs, 3u);
+                float w4 = db * byte4(g2, 0u) * sgnf(signs, 4u);
+                float w5 = db * byte4(g2, 1u) * sgnf(signs, 5u);
+                float w6 = db * byte4(g2, 2u) * sgnf(signs, 6u);
+                float w7 = db * byte4(g2, 3u) * sgnf(signs, 7u);
+                uint off = ib * 32u + l * 8u;
+                DOT8_PAIR(0u, 0.0, acc0, off)
+                DOT8_PAIR(1u, 0.0, acc1, off)
+                DOT8_PAIR(2u, 0.0, acc2, off)
+                DOT8_PAIR(3u, 0.0, acc3, off)
+            }
+        } else {
+            // IQ4_XS: d(2) scales_h(2) scales_l[4] qs[128]
+            uint dw = w[boff >> 2u];
+            float d4 = unpackHalf2x16(dw & 0xFFFFu).x;
+            uint sh = dw >> 16u;
+            uint sl = w8(boff + 4u + (sub >> 1u));
+            uint ls = ((sl >> (4u * (sub & 1u))) & 0x0Fu)
+                    | (((sh >> (2u * sub)) & 3u) << 4u);
+            float dl = d4 * float(int(ls) - 32);
+            uint qbase = (boff + 8u + 16u * sub) >> 2u;
+            for (uint g = 0u; g < 4u; g++) {
+                uint qw = w[qbase + g];
+                for (uint k = 0u; k < 4u; k++) {
+                    uint qb = (qw >> (8u * k)) & 0xFFu;
+                    uint n0 = qb & 0x0Fu;
+                    uint n1 = qb >> 4u;
+                    uint b0 = (w[tab + 2848u + (n0 >> 2u)] >> ((n0 & 3u) * 8u)) & 0xFFu;
+                    uint b1 = (w[tab + 2848u + (n1 >> 2u)] >> ((n1 & 3u) * 8u)) & 0xFFu;
+                    float k0 = float(int(b0) - (b0 >= 128u ? 256 : 0));
+                    float k1 = float(int(b1) - (b1 >= 128u ? 256 : 0));
+                    float wl = dl * k0;
+                    float whh = dl * k1;
+                    uint j = 4u * g + k;
+                    uint off_lo = ib * 32u + j;
+                    uint off_hi = off_lo + 16u;
+                    if (0u < cnt) { uint ab = pair_start * in_dim; acc0 += wl * a[ab + off_lo] + whh * a[ab + off_hi]; }
+                    if (1u < cnt) { uint ab = (pair_start + 1u) * in_dim; acc1 += wl * a[ab + off_lo] + whh * a[ab + off_hi]; }
+                    if (2u < cnt) { uint ab = (pair_start + 2u) * in_dim; acc2 += wl * a[ab + off_lo] + whh * a[ab + off_hi]; }
+                    if (3u < cnt) { uint ab = (pair_start + 3u) * in_dim; acc3 += wl * a[ab + off_lo] + whh * a[ab + off_hi]; }
+                }
+            }
+        }
+    }
+    float p0 = pw[pair_start];
+    float p1 = cnt > 1u ? pw[pair_start + 1u] : 0.0;
+    float p2 = cnt > 2u ? pw[pair_start + 2u] : 0.0;
+    float p3 = cnt > 3u ? pw[pair_start + 3u] : 0.0;
+#define STORE_DN(u, acc, pwv) \
+    if ((u) < cnt) { \
+        float s = subgroupAdd(acc); \
+        if (lane == 0u) o[(pair_start + (u)) * out_dim + row] = s * (pwv); \
+    }
+    STORE_DN(0u, acc0, p0)
+    STORE_DN(1u, acc1, p1)
+    STORE_DN(2u, acc2, p2)
+    STORE_DN(3u, acc3, p3)
+}

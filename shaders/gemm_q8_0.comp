@@ -1,0 +1,86 @@
+#version 460
+// Batched Q8_0 GEMM: C[M,N] = X[M,K] @ W[N,K]^T, f32 in/out.
+// 16 tokens x 32 outputs per WG, 128 threads; tp = tid&7 -> tokens 2tp,2tp+1;
+// oi = tid>>3 -> rows 2oi,2oi+1; transposed X LDS as gemm_q6_k.
+// Q8_0 block = d(f16) + 32 int8 (34 B, 2-byte aligned starts).
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint in_dim;
+    uint out_dim;
+    uint m_tokens;
+};
+shared float xs[4096]; // [e][token]: e*16 + t (256 K x 16 tokens)
+uint w8(uint b) { return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu; }
+uint w16(uint b) { return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu; }
+float wh(uint b) { return unpackHalf2x16(w16(b)).x; }
+float qs8(uint b) {
+    uint v = w8(b);
+    return float(int(v) - (v >= 128u ? 256 : 0));
+}
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint tp = tid & 7u;
+    uint oi = tid >> 3u;
+    uint wg_tok = gl_WorkGroupID.y * 16u;
+    uint tok0 = wg_tok + 2u * tp;
+    uint row0 = gl_WorkGroupID.x * 32u + 2u * oi;
+    uint row1 = row0 + 1u;
+    bool v0 = tok0 < m_tokens;
+    bool v1 = tok0 + 1u < m_tokens;
+    bool r0 = row0 < out_dim;
+    bool r1 = row1 < out_dim;
+    uint wr0 = r0 ? row0 : (out_dim - 1u);
+    uint wr1 = r1 ? row1 : (out_dim - 1u);
+    uint nblocks = in_dim >> 5u;
+    uint row_bytes = nblocks * 34u;
+    uint base0 = w_byte_off + wr0 * row_bytes;
+    uint base1 = w_byte_off + wr1 * row_bytes;
+    float a00 = 0.0, a01 = 0.0; // row0 tok0/tok1
+    float a10 = 0.0, a11 = 0.0; // row1 tok0/tok1
+    uint st = tid & 15u;
+    uint sq = tid >> 4u;
+    uint sgt = wg_tok + st;
+    bool stok = sgt < m_tokens;
+    uint nk256 = in_dim >> 8u;
+    for (uint kc = 0; kc < nk256; kc++) {
+        for (uint i = 0; i < 32u; i++) {
+            uint e = sq + (i << 3u);
+            xs[e * 16u + st] = stok ? x[sgt * in_dim + (kc << 8u) + e] : 0.0;
+        }
+        barrier();
+        if ((v0 || v1) && (r0 || r1)) {
+            for (uint sub = 0; sub < 8u; sub++) {
+                uint sig = kc * 8u + sub; // 32-value block index
+                uint b0 = base0 + sig * 34u;
+                uint b1 = base1 + sig * 34u;
+                float d0 = wh(b0 + 0u);
+                float d1 = wh(b1 + 0u);
+                uint e0 = sub * 32u;
+                for (uint l = 0; l < 32u; l++) {
+                    float w0 = d0 * qs8(b0 + 2u + l);
+                    float w1 = d1 * qs8(b1 + 2u + l);
+                    uint p = (e0 + l) * 16u + 2u * tp;
+                    float x0 = xs[p];
+                    float x1 = xs[p + 1u];
+                    a00 += w0 * x0;
+                    a01 += w0 * x1;
+                    a10 += w1 * x0;
+                    a11 += w1 * x1;
+                }
+            }
+        }
+        barrier();
+    }
+    if (r0) {
+        if (v0) o[tok0 * out_dim + row0] = a00;
+        if (v1) o[(tok0 + 1u) * out_dim + row0] = a01;
+    }
+    if (r1) {
+        if (v0) o[tok0 * out_dim + row1] = a10;
+        if (v1) o[(tok0 + 1u) * out_dim + row1] = a11;
+    }
+}

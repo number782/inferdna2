@@ -1,0 +1,23 @@
+#version 460
+// Weighted scatter-add for grouped MoE: X[IDX[i], d] += W[i] * G[i, d].
+// One thread per element; each token's row is accumulated by every expert it was
+// routed to (kernels for different experts run sequentially on the same queue).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer G { float g[]; };
+layout(set = 0, binding = 1) readonly buffer IDX { uint idx[]; };
+layout(set = 0, binding = 2) readonly buffer WT { float wt[]; };
+layout(set = 0, binding = 3) buffer X { float x[]; };
+layout(push_constant) uniform PC {
+    uint row_len;
+    uint count;
+    uint idx_off;
+    uint w_off;
+};
+void main() {
+    uint d = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint i = gl_WorkGroupID.y;
+    if (d < row_len && i < count) {
+        uint row = idx[idx_off + i];
+        x[row * row_len + d] += wt[w_off + i] * g[i * row_len + d];
+    }
+}

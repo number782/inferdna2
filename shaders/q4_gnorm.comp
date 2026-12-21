@@ -1,0 +1,42 @@
+#version 460
+// qwen4exp GDN gated RMSNorm: per V head (128 dims),
+//   out = rmsnorm(delta, eps) * ssm_norm * sigmoid(z)
+// (qwen4exp's one numerical difference from Qwen3.5's SiLU output gate).
+// Bindings IN, Z, W, OUT; push [norm_f32, eps bits, n_v_heads, hd, count].
+// One workgroup per V head, 128 threads; batched over count tokens.
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer IN { float inv[]; };
+layout(set = 0, binding = 1) readonly buffer Z { float z[]; };
+layout(set = 0, binding = 2) readonly buffer W { float w[]; };
+layout(set = 0, binding = 3) writeonly buffer OUT { float outv[]; };
+layout(push_constant) uniform PC {
+    uint norm_f32;
+    float eps;
+    uint n_v_heads;
+    uint hd;
+    uint count;
+};
+shared float ss[128];
+void main() {
+    uint hv = gl_WorkGroupID.x;
+    if (hv >= n_v_heads) return;
+    uint j = gl_LocalInvocationID.x;
+    uint hd = 128u;
+    uint stride = n_v_heads * hd;
+    uint base = hv * hd;
+    for (uint t = 0u; t < count; t++) {
+        uint tb = t * stride + base;
+        float v = inv[tb + j];
+        ss[j] = v * v;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (j < s) ss[j] += ss[j + s];
+            barrier();
+        }
+        float r = inversesqrt(ss[0] / float(hd) + eps);
+        float zv = z[tb + j];
+        float sg = 1.0 / (1.0 + exp(-zv));
+        outv[tb + j] = v * r * w[norm_f32 + j] * sg;
+        barrier();
+    }
+}

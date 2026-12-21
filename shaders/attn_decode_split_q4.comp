@@ -1,0 +1,97 @@
+#version 460
+// Split-K decode attention over a paged q4 KV cache. See attn_decode_split_f16.
+// When n_splits == 1 the normalized output is written directly (skips attn_reduce).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer KC { uint kc[]; };
+layout(set = 0, binding = 2) readonly buffer VC { uint vc[]; };
+layout(set = 0, binding = 3) readonly buffer BT { uint bt[]; };
+layout(set = 0, binding = 4) writeonly buffer P { float part[]; };
+layout(set = 0, binding = 5) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint seq_len;
+    uint n_splits;
+    uint layer;
+    uint max_blocks;
+    uint pad;
+};
+float k16(uint b) {
+    uint w = kc[b >> 2u];
+    return ((b & 2u) == 0u) ? unpackHalf2x16(w).x : unpackHalf2x16(w).y;
+}
+float v16(uint b) {
+    uint w = vc[b >> 2u];
+    return ((b & 2u) == 0u) ? unpackHalf2x16(w).x : unpackHalf2x16(w).y;
+}
+// qs = byte offset of the packed 4-bit region (row start + nblocks*2 scale bytes);
+// rb = byte offset of the row (f16 scales at rb + kk*2).
+float k4(uint qs, uint rb, uint kk, uint lane) {
+    uint bo = qs + kk * 16u + (lane & 15u);
+    uint byte = (kc[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu;
+    uint nib = (lane >= 16u) ? (byte >> 4u) : (byte & 0xFu);
+    int q = int(nib) - (nib >= 8u ? 16 : 0);
+    return float(q) * k16(rb + (kk << 1u));
+}
+float v4(uint qs, uint rb, uint kk, uint lane) {
+    uint bo = qs + kk * 16u + (lane & 15u);
+    uint byte = (vc[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu;
+    uint nib = (lane >= 16u) ? (byte >> 4u) : (byte & 0xFu);
+    int q = int(nib) - (nib >= 8u ? 16 : 0);
+    return float(q) * v16(rb + (kk << 1u));
+}
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint split = gl_WorkGroupID.y;
+    uint lane = gl_SubgroupInvocationID;
+    uint kvh = head / (n_heads / n_kv_heads);
+    uint nblocks = head_dim >> 5u;
+    uint row_bytes = nblocks * 18u;
+    uint split_len = (seq_len + n_splits - 1u) / n_splits;
+    uint start = split * split_len;
+    uint end = min(seq_len, start + split_len);
+    float m = -1e30;
+    float l = 0.0;
+    float acc[8];
+    for (uint kk = 0; kk < 8u; kk++) acc[kk] = 0.0;
+    for (uint pos = start; pos < end; pos++) {
+        uint row = (((layer * max_blocks + bt[pos >> 6u]) * n_kv_heads + kvh) << 6u) + (pos & 63u);
+        uint rb = row * row_bytes;
+        uint qs = rb + nblocks * 2u;
+        float s = 0.0;
+        for (uint kk = 0; kk < nblocks; kk++) {
+            uint d = lane + kk * 32u;
+            s += q[head * head_dim + d] * k4(qs, rb, kk, lane);
+        }
+        s = subgroupAdd(s) * inversesqrt(float(head_dim));
+        float mn = max(m, s);
+        float alpha = exp(m - mn);
+        float p = exp(s - mn);
+        l = l * alpha + p;
+        for (uint kk = 0; kk < nblocks; kk++) {
+            acc[kk] = acc[kk] * alpha + p * v4(qs, rb, kk, lane);
+        }
+        m = mn;
+    }
+    if (n_splits == 1u) {
+        float inv_l = 1.0 / l;
+        for (uint kk = 0; kk < nblocks; kk++) {
+            uint d = lane + kk * 32u;
+            if (d < head_dim) o[head * head_dim + d] = acc[kk] * inv_l;
+        }
+        return;
+    }
+    uint base = (head * n_splits + split) * (head_dim + 2u);
+    if (lane == 0u) {
+        part[base] = m;
+        part[base + 1u] = l;
+    }
+    for (uint kk = 0; kk < nblocks; kk++) {
+        uint d = lane + kk * 32u;
+        part[base + 2u + d] = acc[kk];
+    }
+}

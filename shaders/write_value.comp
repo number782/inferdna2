@@ -1,0 +1,8 @@
+#version 450
+// Writes a single uint from push constants. Used for readback/sync latency tests.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) buffer Out { uint v[]; };
+layout(push_constant) uniform PC { uint value; } pc;
+void main() {
+    v[0] = pc.value;
+}

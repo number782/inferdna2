@@ -1,0 +1,23 @@
+#version 460
+// Grouped MoE reduce: X[token, i] += sum_{j=0..7} D[TP[token*8+j], i]
+// D holds routing-weighted per-pair down outputs; TP maps (token, slot) to
+// pair. grid = (ceil(hidden/64), m); local 64; push (m, hidden).
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer D { float d[]; };
+layout(set = 0, binding = 1) readonly buffer TP { uint tp[]; };
+layout(set = 0, binding = 2) buffer X { float x[]; };
+layout(push_constant) uniform PC {
+    uint m;
+    uint hidden;
+};
+void main() {
+    uint i = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    if (i >= hidden || t >= m) return;
+    float s = 0.0;
+    for (uint j = 0u; j < 8u; j++) {
+        uint p = tp[t * 8u + j];
+        s += d[p * hidden + i];
+    }
+    x[t * hidden + i] += s;
+}

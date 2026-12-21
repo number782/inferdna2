@@ -1,0 +1,45 @@
+#version 460
+// Batched F32 GEMM: C[M,N] = X[M,K] @ W[N,K]^T, all f32 row-major.
+// Used for the MoE router (W[N,K] = ffn_gate_inp weight, K = hidden, N = n_experts)
+// over a prefill chunk. 16x16 tiles (256 threads, one output element per thread);
+// 16 tokens x 256 K-chunk staged in 16 KB LDS. K must be a multiple of 256.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer W { float w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_off_f32;
+    uint in_dim;
+    uint out_dim;
+    uint m_tokens;
+};
+shared float xs[4096];
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint ti = tid & 15u;   // token within tile
+    uint oi = tid >> 4u;   // output within tile (0..15)
+    uint tok = gl_WorkGroupID.y * 16u + ti;
+    uint out_row = gl_WorkGroupID.x * 16u + oi;
+    bool valid = (tok < m_tokens) && (out_row < out_dim);
+    uint kblocks = in_dim >> 8u;
+    float acc = 0.0;
+    uint xbase = ti << 8u;
+    for (uint kc = 0; kc < kblocks; kc++) {
+        for (uint i = 0; i < 16u; i++) {
+            uint idx = tid + (i << 8u);
+            uint t = idx >> 8u;
+            uint e = idx & 255u;
+            uint gt = gl_WorkGroupID.y * 16u + t;
+            xs[idx] = (gt < m_tokens) ? x[gt * in_dim + (kc << 8u) + e] : 0.0;
+        }
+        barrier();
+        if (valid) {
+            uint wbase = w_off_f32 + out_row * in_dim + (kc << 8u);
+            for (uint j = 0; j < 256u; j++) {
+                acc += w[wbase + j] * xs[xbase + j];
+            }
+        }
+        barrier();
+    }
+    if (valid) o[tok * out_dim + out_row] = acc;
+}

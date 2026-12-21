@@ -1,0 +1,56 @@
+inf — Vulkan inference engine for the RX 6600 XT
+Copyright 2026 inf contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+It includes or depends on third-party software and draws on third-party designs;
+see THIRD_PARTY_LICENSES for the full dependency licence table.
+
+Independent implementations and references
+-------------------------------------------
+The inf engine is an independent Rust + Vulkan implementation. No source code
+from the projects below is vendored, linked, or copied into this repository.
+They were consulted as format specifications, algorithm references, or benchmark
+oracles; the projects that informed the design are documented in
+docs/PRIOR_ART.md and docs/M*.md.
+
+- llama.cpp / ggml (MIT; Copyright 2023-2024 The ggml authors)
+  Primary reference for: GGUF v3 file format and metadata conventions, K-quant
+  block layouts (Q4_K, Q6_K, Q8_0), Qwen3 tokenizer/chat-template metadata, RoPE /
+  YaRN scaling formulas, KV-cache and split-K attention algorithm patterns.
+  A prebuilt llama.cpp binary was used only as a test/benchmark oracle under
+  tools/ (gitignored, not part of this repository or its deliverables).
+
+- ik_llama.cpp (MIT) — reference for low-bit GGUF quant formats (future work).
+- ExLlamaV3 (MIT) — trellis-quantisation concepts (not implemented here).
+- Strata, PolyStrata, Basalt, BigMoeOnEdge (MIT / Apache-2.0) — MoE expert
+  placement, three-tier caching, calibration and benchmark methodology concepts.
+- RustingStrata (RustingStrata License 1.0, source-available) — architectural
+  concepts only, no code copied.
+- seppia (BUSL-1.1) and the SealKV paper — SealKV/`seal2` KV-format concepts for
+  future work, no code copied.
+- FlashAttention-2 / FlashDecoding papers — tiled attention and split-K decode
+  algorithm concepts.
+- Gufo (gufo-org/gufo, MIT) — peer Strix Halo engine; concepts only: host-planned
+  grouped MoE prefill, prompt-prefix checkpoint cache, speculative decoding,
+  benchmark methodology (see docs/PRIOR_ART.md 2.10). No code copied.
+
+Models (not redistributed)
+--------------------------
+- Qwen3-30B-A3B and Qwen3-0.6B GGUF quantisations (Qwen3 models: Apache-2.0,
+  Alibaba Qwen; GGUF conversions distributed by Unsloth) are downloaded by the
+  user into models/ (gitignored). Model weights and licences are the property of
+  their respective authors; review each model card before use.
+- The DiT/VAE/CLIP/FLUX material referenced in docs/PRIOR_ART.md belongs to its
+  own projects and is not part of this repository.
+
+Build-time tools (not linked into the binary)
+---------------------------------------------
+- glslang (Khronos Group; BSD-3-Clause / Apache-2.0 / MIT and other licences in
+  its LICENSE.txt) compiles the GLSL shaders to SPIR-V offline. A build of it
+  lives under tools/glslang (gitignored); the compiled SPIR-V bytecode embedded
+  in inf-kernels is generated from this project's own shaders/*.comp sources.
+- Rust toolchain (rustc/cargo; MIT OR Apache-2.0) and the crates listed in
+  THIRD_PARTY_LICENSES.
+- Python reference scripts (scripts/) use numpy (BSD-3-Clause), tokenizers
+  (Apache-2.0) and gguf-py (MIT, via the `gguf` Python package) for development
+  validation only; they are not part of the runtime.

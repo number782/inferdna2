@@ -1,0 +1,301 @@
+# Engine flow: features â†’ capabilities â†’ reusable modules
+
+Status: **round 67 design + round 70 Muse-Glimmer recipe (section 4b); no inference changes from this document itself**.
+Source of truth for the registry: `crates/inferdna2-engine/src/capabilities.rs`
+(`module_cards()`, `probe_features()`, `resolve()`, `build_flow()`).
+Inspect any model with:
+
+```
+inferdna2 flow <model.gguf>      # alias: inferdna2 plan <model.gguf>
+```
+
+The command prints the model's feature vector, an ordered flow of steps
+(stage, capability, chosen module, where it lives, status, notes), the gaps,
+and the reuse plan.
+
+## 1. Design thesis
+
+Model files differ; the performance levers repeat. Organise code on the
+repeating axes, not on architecture names:
+
+1. **Quant format** â€” BF16/F32/Q4_K/Q5_K/Q6_K/Q8_0/IQ1_M/IQ2_XXS/IQ2_XS/
+   IQ2_S/IQ3_S/IQ3_XXS/IQ4_XS/IQ4_NL/â€¦
+2. **Block op** â€” embedding/head, full attention, sparse/indexer attention,
+   recurrent mixer (GDN/â€¦), MoE (router, routed experts, shared expert),
+   hyper-connection residual, PLE, dense FFN.
+3. **Memory/state** â€” resident weights, expert slot cache/arena, staging,
+   KV cache, recurrent state, indexer pool, snapshots.
+4. **Schedule** â€” token-chunk GEMMs, layer-major macro-chunks, router
+   readback, grouped experts, overlap/prefetch, speculation.
+
+An architecture is then a **recipe** (which blocks, in what order, with which
+tensor names) plus a feature vector. Optimisations attach to capabilities, so
+a matching model inherits them:
+
+| Capability | Existing reusable implementation | Inherits |
+|---|---|---|
+| quant row dequant / gemv / gemm | `inferdna2-gguf::dequantize_row` CPU; `dispatch_gemv`/`dispatch_gemm`, extra IQ tables | every model and format |
+| grouped MoE | `moe.rs`: `gather_rows` + grouped GEMM + `moe_group_accum`; Q4_K/Q6_K/IQ3_XXS/IQ3_S/IQ4_XS; `gemm_iq2s_n64` already decodes IQ2_S (`ty=1`) | qwen3moe, ERNIE, and (after adding IQ2_S + wiring) qwen35moe; qwen4 needs grouped IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S added |
+| per-token routed MoE fallback | `moe.rs::append_ffn` / `append_ffn_gemv`; `qwen35moe.rs` `moe_gate_up_iq`/`moe_down_iq` | qwen35moe (fast-ish), qwen3moe/ERNIE short prompts, qwen4 primitives |
+| expert cache/arena + staging | qwen35moe per-layer LRU (98 slots, double-buffer async staging); `moe.rs` host-imported arena + calibrated preload | any MoE with matching formats |
+| batched prompt prefill | dense `Batch` (`qwen35.rs`); qwen35moe `MoeBatch` chunked layer-major; `moe.rs` grouped prefill | any decoder stack; layer-major macro-chunk is the next scheduler upgrade |
+| full attention (GQA, f32 KV) | `q35_qprep/kprep/vstore/attn` + `gemm_*`; Q4_K/Q5_K/Q6_K/Q8_0/IQ2_S/IQ3_XXS/IQ3_S/IQ4_XS | qwen3/qwen35/qwen35moe/ERNIE; qwen4 needs BF16 batched GEMM + sparse selection |
+| GDN recurrent | `q35_conv`/`q35_delta`/`q35_gnorm` + `q4_gnorm` sigmoid variant; CPU `gdn_step` | qwen35moe (wired), qwen4 (real-weight wiring) |
+| indexer scoring | `qsa_score` GPU (4Ã—128) + CPU `qsa_indexer_scores` | qwen4; scoring only |
+| sparse indexer attention | CPU `QsaKeyPool`/`qsa_select_cells`/`qsa_attention_step` | qwen4 (GPU selection + sparse GQA missing) |
+| hyper-connections (mHC) | CPU `mhc_mix`/`mhc_combine` + GPU `mhc_norm/lo/mixed/combine` | qwen4 (wiring) |
+| PLE | CPU layer + real Q8_0 table gather; GPU gate/norm/conv | qwen4 (history + layer-1 wiring) |
+| MTP / speculation | dense batched MTP verify, qwen35moe MTP staging, draft-model spec, prompt lookup | dense (speedup), qwen35moe (parity), qwen4 (blk.40 optional) |
+| state snapshot / rollback | session prefix snapshots, dense ckpt rollback, qwen35moe verify trim | any model once state kwargs exist |
+| tokenizer / loader / sampler / serve | `inf-tokenizer`, `GgufSet`, sampling, `inferdna2-serve` | every model |
+
+## 2. Flow
+
+```
+GGUF metadata + tensors
+        |
+        v
+[1] probe_features()  ->  ModelFeatures
+        |                 arch, layers (+MTP), hidden/heads, residual, mixer counts,
+        |                 expert formats/top-k/shared, PLE, indexer, KV/state needs
+        v
+[2] build_flow()      ->  ordered FlowStep[]
+        |                 each step: (stage, need, capability, formats)
+        v
+[3] resolve(cap, formats, arch)
+        |-- pick best ModuleCard per uncovered format (Fast > Generic > Partial)
+        |-- weakest covered status wins; uncovered formats -> Partial/Missing
+        |-- arch match (service reusable vs wired for this arch)
+        v
+[4] report: steps + gaps + next/reuse plan
+```
+
+`resolve()` is the same function a future dispatcher should call when choosing
+an implementation for a recipe step; the CLI is its diagnostic view today.
+
+### Status vocabulary
+
+| Status | Meaning |
+|---|---|
+| `fast` | wired fast path for this architecture |
+| `generic` | wired but slower/fallback path |
+| `partial` | primitives exist (validated kernel and/or CPU reference); engine wiring open |
+| `missing` | no implementation yet / not applicable |
+
+## 3. Example: qwen35moe today (what this exposes)
+
+`inferdna2 flow S:\qwen4\Cyber-Tiel-Coder-35B-A3B-MTP-UD-IQ3_XXS.gguf`
+(54-token prompt read 2887 ms, ~2.9 s; routed MoE ~0.66 ms/layer/token):
+
+```
+features: arch=qwen35moe blocks=40+1mtp hidden=2048 heads=16/2x256
+  mixers: full=10 gdn=30 moe=40 (8/256 experts, formats [IQ2_S, IQ3_XXS, IQ4_XS])
+  shared=true [Q6_K] mtp=true
+  ...
+moe.grouped   partial  ... [missing: IQ2_S]  moe.rs grouped IQ/Q4_K path + gemm_iq2s_n64
+moe.fallback  generic  ...                    moe_gate_up_iq/moe_down_iq + shared
+moe.cache     fast     ...                    per-layer LRU + double-buffer async staging
+schedule.read fast     ...                    chunk-16 MoeBatch
+schedule.spec generic  ...                    MTP parity; draft/prompt reusable
+```
+
+Gaps and next plan name the actual missing piece: reuse `moe.rs`
+`encode_expert_group`/`gather_rows`/`moe_group_accum` (already handles
+IQ3_XXS/IQ3_S/IQ4_XS + Q4_K/Q6_K), add IQ2_S (`gemm_iq2s_n64` with `ty=1`),
+and port the grouped prefill (plus its macro-chunk schedule) into qwen35moe.
+That is the concrete "batch experts" path and the largest remaining read lever:
+routed MoE ~1.4 s â†’ ~0.35â€“0.55 s across a 54-token layer-major chunk.
+
+## 4. Example: qwen4exp (first new recipe)
+
+`inferdna2 flow S:\qwen4\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`:
+40+1 blocks, 35,560 MiB, mHC 4/256, 30 GDN + 10 QSA full layers, 256 experts
+top-8 with shared Q8_0, PLE at layer 1, MTP block 40; expert formats
+`{IQ1_M, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS}`.
+
+Resolved flow:
+
+- `fast`: loader, tokenizer, embedding (BF16), router (F32), snapshot policy.
+- `partial`: mHC, PLE, indexer score, full attention (per-token GEMV primitives;
+  BF16 batched GEMM missing), GDN (real weights), grouped MoE
+  (`moe.rs` pattern covers IQ3_S/IQ3_XXS/IQ4_XS/Q4_K/Q6_K; missing
+  IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S), per-token fallback primitives, shared expert
+  (CPU ref), head (`output_hc` + Q6_K), KV/GDN/indexer/PLE state refs.
+- `missing`: GPU sparse indexer selection/attention; expert cache/arena +
+  staging for qwen4; batched/layer-major schedule; MTP blk.40; **forward engine
+  wiring**.
+
+So the remaining work is two genuinely new modules (generic grouped IQ MoE
+incl. IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S; QSA selection + sparse attention) plus wiring
+the existing primitives through the shared runtime and a recipe, rather than a
+third vertical engine.
+
+## 4b. Example: muse-glimmer (rounds 70-80, CPU backend)
+
+`inferdna2 flow S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf`:
+52 full layers, GQA 32/2x128, no GDN/MoE, vocab 202048; quant formats F32
+norms, IQ3_S embedding, IQ3_XXS attn_q/gate/output + FFN gate/up/down, Q4_K
+K/V, Q5_K head.
+
+Resolved flow: fast loader/tokenizer/embedding/residual/attn.full/head/
+state.kv/state.snapshot/schedule.prompt/spec_prompt/engine.forward/vision/
+dflash2 (**13 steps, 0 gaps**).
+All 13 steps are fast (`spec_prompt`: prompt-lookup speculation, round 73;
+`vision`: CPU CLIP tower + CLI run/chat + serve `image_url` data:/file:/path
+with image cache + multi-turn history, rounds 75-76; `dflash2`: Muse DFlash2
+draft runtime + anchor-verified greedy speculation, round 77); snapshots (round 71)
+enable chat/serve prefix reuse (full K+V state, 106,496 B/token), and
+`verify_drafts` batches draft verify with logits at every position for greedy
+`--spec prompt`; DFlash2 uses `verify_anchor_drafts([anchor]+drafts)` and
+`--spec draft --draft <dflash.gguf> --spec-k 1..15` (greedy; non-greedy
+falls back baseline). `flow` reports 13 fast + gaps none ("fast path complete
+for this architecture"); MTP is not available for Muse.
+
+Key recipe notes:
+
+- `MuseConfig` drives the 3:1 SWA 2048 pattern (SWA layers get NORM RoPE,
+  full layers NoPE), post-norm eps 1e-8, logit_scale 0.196116138 + tanh
+  softcap 20.
+- `MuseCpu` (crates/inferdna2-engine/src/muse_cpu.rs) is a dense CPU backend:
+  Q8_K/IQ3_XXS/Q4_K/Q5_K AVX2 kernels, batched shared-decode prefill
+  (chunk 16; grid/sign/scale decoded once per block for up to 16 tokens), f32
+  K+V KV (~416 MiB at 4096), full-state snapshots + snapshot-aware prefill;
+  Windows 11 EcoQoS disabled process-wide (see M6 2.74-2.75 / ADR-12).
+- `verify_drafts` (round 73) reuses the same batched chunk path and computes the
+  Q5_K head per draft position; round 74's `q5k_dot_q8k_many_avx2` +
+  `gemm_q5k_batch` decode each Q5_K head block once for up to 8 draft rows
+  (924 MB head read once per verify; verify k8 1.72 -> 1.54 s). Session rolls
+  back KV by `set_pos` and stores local rolled-back logits in the end snapshot.
+  p2 16-gen decode 9.2-10.0 s -> 4.8-5.3 s (k4) / 3.4-4.2 s (k8); greedy ids
+  exact; repeated serve 3.7-4.0 s.
+- Round 72 probes: `tools/ref/round72_vision_probe.md` (llama.cpp b13565 CPU
+  vision reference works; b13413 rejects `muse-glimmer-1.5`) and
+  `tools/ref/round72_spec_probe.md` (DFlash2 draft online; runtime missing).
+- Round 75 vision: `muse_vision.rs` CPU CLIP tower (PNG/JPEG -> smart_resize ->
+  Lanczos -> 50 ViT layers -> pixel shuffle -> adapter -> 1024x6656) + CLI
+  `run/chat --mmproj/--image` + `MuseCpu::image_ranges` absolute-position rows
+  (weightless RMSNorm in text embed); 896x896 encode 37-48 s; corners/sums
+  validated vs b13565 dumps (projected <=0.011, sum 0.017%); 16-gen text matches
+  reference exactly. Facts `tools/ref/r75_vision_ref_facts.md`; DFlash2 Q4_K_M
+  asset `S:\qwen4\dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` + `r75_dflash_asset.md`.
+- Round 76 vision completion: `strftime_now` date line (prompt 681 for 896x448
+  = 169 + 512; text 153), serve `--mmproj` with OpenAI content parts
+  (`image_url` data: base64 / file:// / local path; HTTP fetch refused 400),
+  per-server URL-hash image cache (8), worker `image_ranges`, multi-turn
+  history re-expansion; 896x448 -> 512 emb in 22.9 s (b13565 21.9 s), 8-gen
+  exact vs b13565 (` to=self<|message|>We need to answer:`); serve 64x64
+  first/repeat/follow-up 41.0/4.8/11.4 s. Non-square `n_out` correction 512
+  (reference table `nout` off 4x). Details M6 2.80 / `round76_handoff.md`.
+- Round 77 DFlash2: `muse_dflash.rs` loads `dflash` GGUF (`dflash-Muse-
+  Glimmer-1.5-30B-Q4_K_M.gguf`; Q4_K/BF16 -> ~11 GiB f32, 2.6-3.0 s) and runs
+  encoder/fc -> per-layer K/V ring -> 5-layer dynamic-conv block -> raw Q5_K
+  head -> top-16 selector lattice. `MuseCpu` captures target taps (layers
+  2,14,26,38,50), raw token embeddings, raw head, `verify_anchor_drafts`.
+  Session DFlash loop: anchor=argmax(logits), k<=min(spec_k,15,remaining-2,
+  ctx_room-1), verify `[anchor]+drafts` (<=16), accept prefix, emit
+  anchor+drafts+next, rollback `base+1+keep`, inject verify/decode taps;
+  snapshots/prefix reuse disabled under DFlash; non-greedy fallback; fixed k.
+  p2 16-gen ids exact, 14/14 accepted, gen 9.51 -> 3.34 s (2.85x); p2 20-gen
+  exact 12.12 -> 5.85 s (2.07x); n8 2.30 s; stop-id 92637/ctx61/image64/
+  non-greedy/auto verified; short exact but slower (2/9 accepted). Details
+  M6 2.81 / `round77_handoff.md`; `flow` = 13 fast, gaps none.
+- Round 78 prompt tiled GEMM + parallel elementwise + post-hoc snapshots:
+  `gemm_iq3xxs_tiled_avx2` (AVX2 grid/sign unpack to signed weight bytes,
+  pre-biased `q1b=q8^0x80`, row tile R=16, 8-token YMM accumulators,
+  per-block bias correction) + `par_ranges` for RMSNorm/attention/SiLU;
+  `prefill_with_snapshots` batches 64 and captures snapshots post-hoc
+  (`snapshot_state_at`) from final causal KV prefixes. p2 prompt **4.73-5.18 s
+  loaded** vs b13565 llama 4.06-4.20 s same window (1.20x; was 1.65-2.2x);
+  microbench 801-856 vs 517-471 GFLOPS; DFlash p2 n16 gen 2.41 s (wall 11.5
+  vs 12.4 s); prompt-lookup k8 gen 2.43 s; `INF_MUSE_TILED=0` keeps old many.
+  Fixed `INF_MUSE_BATCH>16` worker-panic deadlock; `MusePool` catch/re-raise.
+  Tests engine 39 (+4 ignored incl. snapshot smoke); M6 2.82 /
+  `round78_handoff.md`; flow still 13 fast, gaps none.
+- Round 79 prompt parity: parallel Q8_K row quantization (`quantize_q8k_rows`
+  for xq_norm/xq_attn/xq_ffn/xq_act; test `quantize_q8k_rows_matches_single`)
+  + hadd-tree tiled epilogue for 8-token groups (replaces 8 hsums/scalar pack).
+  Microbench m55 t16: 897.7 / 920.1 GFLOPS (ffn gate/up and down; was
+  801/856); p2 prompt **3.91-4.12 s** (profile ffn 2.88-3.03, qkv .66, wo
+  .33-.35, attn .04, other .05) vs same-window b13565 llama **4.06-4.07 s**
+  = **~1.00x**; p2 base 16-gen wall 11.7 s (prompt 4.15, gen 6.39), DFlash
+  k14 wall 10.8 s (prompt 4.33, gen 2.49, 14/14), prompt-lookup k8 gen 2.40 s
+  (15/15), short prompt 1.27 s. Serve reuse regression: completions same
+  prompt 4.13 -> 2.95 s (cached 6), chat 153-tok 13.47 -> 3.09 s (cached 153)
+  -> follow-up 178/153 cached 5.07 s. Tests engine 40 (+4 ignored); M6 2.83 /
+  `round79_handoff.md`; flow still 13 fast, gaps none.
+- Round 80 quiet-window + serve robustness: warm p2 prompt 6-run median
+  **4108.9 ms** vs same-window b13565 llama 4-run median **4087.0 ms** =
+  **1.005x** (first run after 7.5 h idle cold 24.6 s); `INF_MUSE_PROF2` fine
+  timers (qproj 555-667, wgemm 309-350, fgu 2003-2431, fdown 923-1187 ms);
+  Q4_K×Q8_K K/V AVX2 kernel opt-in only (`INF_MUSE_Q4K_Q8K=1`, flips `primes`
+  off llama); serve `--spec` verified (DFlash p2 6.43/6.08 s, prompt-lookup
+  p2 6.73/**2.40 s** cached 55); serve image multi-turn 26.72 -> 3.08 (cached
+  170) -> 5.16 s matching round 76; `dflash_long_ring_smoke` base 2049 passes
+  (encode 6.36 s, draft 0.86 s, deterministic). Tests engine 41 (+5 ignored);
+  M6 2.84 / `round80_handoff.md`.
+   - The flow's fast/missing split records the reusable capability pattern and
+  the genuine gaps now closed for Muse (`flow`: gaps none). The vertical `muse_cpu.rs` is the
+  current per-arch implementation before shared runtime extraction; a future
+  recipe should reuse the attention/GQA/KV/snapshot/schedule blocks and add
+  vision/DFlash2 as new capabilities.
+- Same-window CPU results vs llama: short prompt 1.27 s (round 70 window
+  1.84 s llama), decode ~1.14-1.23x slower; p2 prompt now **3.91-4.12 s** vs
+  same-window b13565 llama **4.06-4.07 s** = **~1.00x parity** (round 78
+  1.20x, round 77 loaded 1.65-2.2x, round 70 2.5-2.7x). Ids exact on
+  p2/short; 5-prompt text parity 4/5 vs b13565 (short = known b13565 anomaly;
+  tiled matches llama on `primes`, many did not); tiled-vs-many logits drift
+  up to 0.53 from ~5e-6 matrix rounding amplified over 52 layers. Serve
+  reuse regression (round 79): completion first 4.13 s -> repeat 2.95 s
+  (cached 6); chat 153-tok first 13.47 s -> repeat 3.09 s (cached 153) ->
+  follow-up 178/153 cached 5.07 s; identical outputs. Prompt-lookup p2
+  16-gen 2.40 s gen; DFlash p2 16-gen 2.49 s gen, wall 10.8 vs 11.7 s.
+  Round 80 quiet re-measure: warm prompt median 4108.9 ms vs llama 4087.0 ms
+  (1.005x; cold first run 24.6 s after idle). Serve `--spec` verified (DFlash
+  p2 6.43/6.08 s; prompt-lookup p2 6.73/2.40 s cached 55); serve image
+  multi-turn 26.72 -> 3.08 -> 5.16 s outputs match round 76;
+  `dflash_long_ring_smoke` base 2049 (ring wrap) deterministic. Q4_K×Q8_K K/V
+  kernel implemented but opt-in (`INF_MUSE_Q4K_Q8K=1`) because it flips
+  `primes` away from llama; default f32 K/V keeps 4/5 parity. Residual
+  optional levers: fusion polish (wq+wgate/ffn gate+up, SiLU in epilogue),
+  DFlash reuse/adaptive-k/compressed weights, pool error as Session Err,
+  semantic long-context run, Vulkan Muse path.
+
+## 5. Rules for adding work
+
+1. **New model, existing blocks/formats**: add a recipe + tensor role map +
+   oracle ids. No engine/kernel copy.
+2. **New quant format**: one format entry in the dequant/table layer +
+   generated/pushed GEMV/GEMM variants; register a `ModuleCard` with formats.
+   All models gain it; do not add a per-arch format branch.
+3. **New block type** (e.g. QSA selection/sparse attention, Mamba): one module
+   with CPU reference + oracle test + kernels; register its capability and
+   state needs; recipes pick it up.
+4. **New optimisation** (grouped experts, staging overlap, CPU-share,
+   macro-chunk): attach to the capability/service, not to an arch file; the
+   planner should select it wherever the feature vector matches.
+5. **Keep the hot path specialised**: fusion lives inside modules/kernels;
+   the recipe/registry is static and resolved once into a plan. Never trade a
+   fused fast path for generic dispatch.
+6. **Fallback + oracle first**: new primitives may start CPU/generic and
+   report `partial`; promote to `fast` only with measured numbers.
+
+## 6. Sequence (from round 67 onward)
+
+1. **Generic grouped IQ MoE + layer-major macro-chunk** (in progress next):
+   port `moe.rs` grouping pattern to qwen35moe, add IQ2_S `ty=1`; then add
+   IQ1_M/IQ2_XXS/IQ2_XS grouped kernels for qwen4. Measure qwen35moe read
+   (target â‰¤ ~2.1 s; then staging/arena next) and qwen3-30B unchanged.
+2. **Extract the shared runtime** (weight store/placement, expert cache +
+   staging, KV/state stores, batched/layer-major scheduler) out of
+   `qwen35moe.rs`/`moe.rs`; port one arch at a time, delete duplicated loops.
+3. **Recipes on the runtime**: express qwen3/qwen3moe/ERNIE/qwen35/qwen35moe
+   as first recipes; add mHC/PLE/GDN/QSA/MoE blocks and make qwen4exp the
+   first *new* recipe, validated block-by-block against the reference
+   (`S:\tandem.cpp\src\models\qwen4exp.cpp` + llama b13413 qwen4 output).
+4. **Scheduler/perf**: host arena/direct streaming, CPU-share, grouped expert
+   waves, batched BF16/indexer attention, autotune, MTP.
+
+Success metric for modularisation: adding a new architecture with existing
+blocks/formats costs a recipe + oracle, and its flow shows only genuinely new
+capabilities as gaps.
+

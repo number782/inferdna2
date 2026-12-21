@@ -1,0 +1,23 @@
+[package]
+name = "inferdna2-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "inferdna2"
+path = "src/main.rs"
+
+[[bin]]
+name = "inferdna2-qwen35-ref"
+path = "src/bin/qwen35_ref.rs"
+
+[dependencies]
+ash.workspace = true
+inferdna2-gguf = { path = "../inf-gguf" }
+inferdna2-model = { path = "../inferdna2-model" }
+inferdna2-tokenizer = { path = "../inferdna2-tokenizer" }
+inferdna2-vulkan = { path = "../inferdna2-vulkan" }
+inferdna2-engine = { path = "../inferdna2-engine" }
+inferdna2-serve = { path = "../inferdna2-serve" }
+serde_json.workspace = true

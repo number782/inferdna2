@@ -1,0 +1,57 @@
+#version 460
+// Qwen3.5 full-attention K prep: per KV head RMSNorm (256) + partial NEOX RoPE
+// on first 64 dims, written directly into the f32 KV cache. Batched over
+// `count` tokens: KRAW is [count][n_kv*256]; token t is stored at
+// kbase + t * n_kv * 256 + h * 256 and uses position base_pos + t.
+// Grid = n_kv, local_size_x = 32.
+layout(local_size_x = 32) in;
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(set = 0, binding = 0) readonly buffer W { float w[]; };
+layout(set = 0, binding = 1) readonly buffer KRAW { float kraw[]; };
+layout(set = 0, binding = 2) writeonly buffer KCACHE { float kc[]; };
+layout(push_constant) uniform PC {
+    uint knorm_f32;
+    uint kbase;
+    float base_pos;
+    float theta;
+    float eps;
+    uint n_kv;
+    uint count;
+};
+void main() {
+    uint h = gl_WorkGroupID.x;
+    if (h >= n_kv) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint kv_stride = n_kv * 256u;
+    for (uint t = 0u; t < count; t++) {
+        uint krawbase = t * kv_stride + h * 256u;
+        uint kcbase = kbase + t * kv_stride + h * 256u;
+        float pos = base_pos + float(t);
+        float v[8];
+        float s = 0.0;
+        for (uint k = 0; k < 8u; k++) {
+            uint idx = lane + k * 32u;
+            v[k] = kraw[krawbase + idx];
+            s += v[k] * v[k];
+        }
+        s = subgroupAdd(s);
+        float r = inversesqrt(s / 256.0 + eps);
+        for (uint k = 0; k < 8u; k++) {
+            uint idx = lane + k * 32u;
+            v[k] = v[k] * r * w[knorm_f32 + idx];
+        }
+        float inv = pow(theta, -2.0 * float(lane) / 64.0);
+        float ang = pos * inv;
+        float c = cos(ang);
+        float sn = sin(ang);
+        float a = v[0];
+        float b = v[1];
+        v[0] = a * c - b * sn;
+        v[1] = b * c + a * sn;
+        for (uint k = 0; k < 8u; k++) {
+            uint idx = lane + k * 32u;
+            kc[kcbase + idx] = v[k];
+        }
+    }
+}

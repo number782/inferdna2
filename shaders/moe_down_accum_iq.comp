@@ -1,0 +1,121 @@
+#version 460
+// Fused MoE expert down projection for all top-k experts of one layer:
+//   p[e*out_dim + row] = scale[e] * (W_e[row] . h[e*in_dim ..])
+// W = layer's slot buffer (tables at word offset `tab`), h = moe_h, p = moe_part.
+// grid = (out_dim, k); local 32; lane owns 32-value blocks (ib = lane, ...).
+// ty: 2 = IQ3_XXS, 3 = IQ3_S, 4 = IQ4_XS (round 23).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer H { float h[]; };
+layout(set = 0, binding = 2) writeonly buffer P { float p[]; };
+layout(push_constant) uniform PC {
+    uint woff[8];
+    float scale[8];
+    uint in_dim;
+    uint out_dim;
+    uint tab;
+    uint ty;
+};
+uint w8(uint b) { return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu; }
+uint w16(uint b) { return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu; }
+float wh(uint b) { return unpackHalf2x16(w16(b)).x; }
+uint ks(uint idx) { return (w[tab + (idx >> 2)] >> ((idx & 3u) * 8u)) & 0xFFu; }
+float sgnf(uint mask, uint j) { return ((mask >> j) & 1u) != 0u ? -1.0 : 1.0; }
+float byte4(uint v, uint j) { return float((v >> (8u * j)) & 0xFFu); }
+void main() {
+    uint e = gl_WorkGroupID.y;
+    uint row = gl_WorkGroupID.x;
+    if (row >= out_dim) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint nblocks = in_dim >> 8u;
+    uint blocksz = ty == 2u ? 98u : (ty == 3u ? 110u : 136u);
+    uint row_bytes = nblocks * blocksz;
+    uint base = woff[e] + row * row_bytes;
+    uint h_off = e * in_dim;
+    uint nib = nblocks * 8u;
+    float acc = 0.0;
+    for (uint ib = lane; ib < nib; ib += 32u) {
+        uint b = ib >> 3u;
+        uint sub = ib & 7u;
+        uint boff = base + b * blocksz;
+        float d = wh(boff + 0u);
+        uint hb = h_off + ib * 32u;
+        if (ty == 2u) {
+            uint ss = boff + 66u + 4u * sub;
+            uint aux = w8(ss) | (w8(ss + 1u) << 8u) | (w8(ss + 2u) << 16u) | (w8(ss + 3u) << 24u);
+            float db = d * (0.5 + float(aux >> 28u)) * 0.5;
+            uint qs = boff + 2u + 8u * sub;
+            for (uint l = 0u; l < 4u; l++) {
+                uint signs = ks((aux >> (7u * l)) & 127u);
+                uint g1 = w[tab + 32u + w8(qs + 2u * l)];
+                uint g2 = w[tab + 32u + w8(qs + 2u * l + 1u)];
+                uint h0 = hb + l * 8u;
+                acc += db * byte4(g1, 0u) * sgnf(signs, 0u) * h[h0 + 0u];
+                acc += db * byte4(g1, 1u) * sgnf(signs, 1u) * h[h0 + 1u];
+                acc += db * byte4(g1, 2u) * sgnf(signs, 2u) * h[h0 + 2u];
+                acc += db * byte4(g1, 3u) * sgnf(signs, 3u) * h[h0 + 3u];
+                acc += db * byte4(g2, 0u) * sgnf(signs, 4u) * h[h0 + 4u];
+                acc += db * byte4(g2, 1u) * sgnf(signs, 5u) * h[h0 + 5u];
+                acc += db * byte4(g2, 2u) * sgnf(signs, 6u) * h[h0 + 6u];
+                acc += db * byte4(g2, 3u) * sgnf(signs, 7u) * h[h0 + 7u];
+            }
+        } else if (ty == 3u) {
+            // IQ3_S: d(2) qs[64] qh[8] signs[32] scales[4]
+            uint qh = w8(boff + 66u + sub);
+            uint sc = w8(boff + 106u + (sub >> 1u));
+            float db = ((sub & 1u) == 0u ? d * (1.0 + 2.0 * float(sc & 0x0Fu))
+                                         : d * (1.0 + 2.0 * float(sc >> 4u)));
+            for (uint l = 0u; l < 4u; l++) {
+                uint k1 = w8(boff + 2u + 8u * sub + 2u * l);
+                uint k2 = w8(boff + 2u + 8u * sub + 2u * l + 1u);
+                uint i1 = k1 | ((qh << (8u - 2u * l)) & 256u);
+                uint i2 = k2 | ((qh << (7u - 2u * l)) & 256u);
+                uint signs = w8(boff + 74u + 4u * sub + l);
+                uint g1 = w[tab + 288u + i1];
+                uint g2 = w[tab + 288u + i2];
+                uint h0 = hb + l * 8u;
+                acc += db * byte4(g1, 0u) * sgnf(signs, 0u) * h[h0 + 0u];
+                acc += db * byte4(g1, 1u) * sgnf(signs, 1u) * h[h0 + 1u];
+                acc += db * byte4(g1, 2u) * sgnf(signs, 2u) * h[h0 + 2u];
+                acc += db * byte4(g1, 3u) * sgnf(signs, 3u) * h[h0 + 3u];
+                acc += db * byte4(g2, 0u) * sgnf(signs, 4u) * h[h0 + 4u];
+                acc += db * byte4(g2, 1u) * sgnf(signs, 5u) * h[h0 + 5u];
+                acc += db * byte4(g2, 2u) * sgnf(signs, 6u) * h[h0 + 6u];
+                acc += db * byte4(g2, 3u) * sgnf(signs, 7u) * h[h0 + 7u];
+            }
+        } else {
+            // IQ4_XS: d(2) scales_h(2) scales_l[4] qs[128] (4-aligned)
+            uint dw = w[boff >> 2u];
+            float d4 = unpackHalf2x16(dw & 0xFFFFu).x;
+            uint sh = dw >> 16u;
+            // scales_l is 4 bytes (8 x 4-bit scales): subblock `sub` uses the
+            // byte at scales_l[sub/2] (low nibble for even, high for odd).
+            // (Round 27 fix: previous whole-word shift duplicated byte 0 for
+            // subblocks 2..7 and diverged from gemm_iq4xs/gemv_iq/ggml.)
+            uint sl = w8(boff + 4u + (sub >> 1u));
+            uint ls = ((sl >> (4u * (sub & 1u))) & 0x0Fu)
+                    | (((sh >> (2u * sub)) & 3u) << 4u);
+            float dl = d4 * float(int(ls) - 32);
+            uint qbase = (boff + 8u + 16u * sub) >> 2u;
+            for (uint g = 0u; g < 4u; g++) {
+                uint qw = w[qbase + g];
+                for (uint k = 0u; k < 4u; k++) {
+                    uint qb = (qw >> (8u * k)) & 0xFFu;
+                    uint n0 = qb & 0x0Fu;
+                    uint n1 = qb >> 4u;
+                    uint b0 = (w[tab + 2848u + (n0 >> 2u)] >> ((n0 & 3u) * 8u)) & 0xFFu;
+                    uint b1 = (w[tab + 2848u + (n1 >> 2u)] >> ((n1 & 3u) * 8u)) & 0xFFu;
+                    float k0 = float(int(b0) - (b0 >= 128u ? 256 : 0));
+                    float k1 = float(int(b1) - (b1 >= 128u ? 256 : 0));
+                    uint j = 4u * g + k;
+                    acc += dl * k0 * h[hb + j];
+                    acc += dl * k1 * h[hb + 16u + j];
+                }
+            }
+        }
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) p[e * out_dim + row] = scale[e] * acc;
+}

@@ -1,0 +1,168 @@
+Third-party licences and attributions
+=====================================
+
+This repository's own source is licensed under the Apache License, Version 2.0
+(see LICENSE). This file lists third-party software that inf depends on,
+references, or was built/tested with, and the licence terms that apply.
+
+The full licence texts for the Rust crates below are distributed with each
+crate in the Cargo registry sources (and on crates.io); the standard MIT, ISC
+and BSD-3-Clause texts are included at the end of this file. The Apache-2.0
+text is in LICENSE.
+
+1. Rust crate dependencies (Cargo.lock, 27 third-party packages)
+----------------------------------------------------------------
+Collected from each crate's Cargo.toml in the local registry
+(Cargo.lock is the authoritative resolved set; versions shown are those in the
+M5 build).
+
+Direct dependencies used by the inf crates:
+  ash 0.38.0+1.3.281            MIT OR Apache-2.0   Vulkan bindings (ash-rs)
+  memmap2 0.9.12                MIT OR Apache-2.0   GGUF mmap (inf-gguf)
+  fancy-regex 0.14.0            MIT                 Qwen2/Qwen3 pre-tokenizer regex
+  minijinja 2.24.0              Apache-2.0          GGUF chat_template rendering
+  serde 1.0.230 (derive)        MIT OR Apache-2.0   serialisation for templates/profiles
+  serde_json 1.0.157            MIT OR Apache-2.0   profile/bench JSON, OpenAI API JSON
+  libc 0.2.191                  MIT OR Apache-2.0   (transitive; platform calls)
+
+Transitive dependencies (resolved in Cargo.lock):
+  aho-corasick 1.1.5            Unlicense OR MIT
+  bit-set 0.8.0                 Apache-2.0 OR MIT
+  bit-vec 0.8.0                 Apache-2.0 OR MIT
+  cfg-if 1.0.5                  MIT OR Apache-2.0
+  itoa 1.0.19                   MIT OR Apache-2.0
+  libc 0.2.191                  MIT OR Apache-2.0
+  libloading 0.8.9              ISC
+  memchr 2.8.4                  Unlicense OR MIT
+  memo-map 0.3.4                Apache-2.0
+  proc-macro2 1.0.107           MIT OR Apache-2.0
+  quote 1.0.47                  MIT OR Apache-2.0
+  regex-automata 0.4.19         MIT OR Apache-2.0
+  regex-syntax 0.8.12           MIT OR Apache-2.0
+  serde_core 1.0.230            MIT OR Apache-2.0
+  serde_derive 1.0.230          MIT OR Apache-2.0
+  syn 3.0.10                    MIT OR Apache-2.0
+  unicode-ident 1.0.27          (MIT OR Apache-2.0) AND Unicode-3.0
+  windows-link 0.2.1            MIT OR Apache-2.0
+  zmij 1.0.23                   MIT
+
+Notes:
+  - `ash` bundles Vulkan API header-derived definitions (Khronos; Apache-2.0 /
+    MIT as stated by the crate).
+  - `minijinja` is (c) Armin Ronacher and contributors, Apache-2.0.
+  - `serde`/`serde_json` are (c) Erick Tryzelaar and contributors, MIT OR
+    Apache-2.0.
+  - `unicode-ident` includes Unicode Character Database tables under the
+    Unicode-3.0 licence; `windows-link` is (c) Microsoft, MIT OR Apache-2.0.
+  - Each crate's full copyright/licence text is in its source directory under
+    `%USERPROFILE%\.cargo\registry\src\index.crates.io-*\` after a build, or at
+    https://crates.io/crates/<name>/<version>.
+
+2. Build-time and test-time tools (not linked into the inf binaries)
+--------------------------------------------------------------------
+  glslang / SPIR-V tools (Khronos Group) — BSD-3-Clause (core), Apache-2.0,
+    MIT and other licences in its LICENSE.txt. Used offline to compile the
+    project's own shaders/*.comp to SPIR-V; vendored build under tools/glslang
+    (gitignored). https://github.com/KhronosGroup/glslang
+  llama.cpp / ggml (MIT; Copyright 2023-2024 The ggml authors) — used only as a
+    download-prebuilt benchmark/parity oracle under tools/llama.cpp (gitignored);
+    no llama.cpp code is linked, vendored, or copied into this repository.
+    https://github.com/ggml-org/llama.cpp
+  Python validation scripts (scripts/) — numpy (BSD-3-Clause), tokenizers
+    (Apache-2.0), gguf Python package (MIT). Development-only.
+  Rust toolchain — rustc/cargo (MIT OR Apache-2.0).
+
+3. Models and model files (not redistributed; downloaded by the user)
+--------------------------------------------------------------------
+  Qwen3-30B-A3B and Qwen3-0.6B — Qwen team, Alibaba; Apache-2.0. GGUF
+    quantisations (Q4_K_M) from Unsloth; see each model card for terms.
+  Models live in models/ (gitignored) and are not part of the repository or
+    its licence.
+
+4. Design references (concepts only; no code copied)
+-----------------------------------------------------
+  llama.cpp / ggml (MIT): GGUF v3 format, K-quant layouts (Q4_K/Q6_K/Q8_0),
+    Qwen3 tokenizer metadata/chat template, RoPE/YaRN formulas, split-K decode
+    attention and KV-cache patterns, MoE expert-cache flags.
+  ik_llama.cpp (MIT), ExLlamaV3 (MIT), Strata / PolyStrata / Basalt /
+    BigMoeOnEdge (MIT / Apache-2.0), FlashAttention-2 / FlashDecoding papers:
+    quantization, MoE placement/streaming, calibration, attention algorithm
+    concepts.
+  RustingStrata (RustingStrata License 1.0 — source-available) and seppia
+    (BUSL-1.1) plus the SealKV paper: architectural and KV-format concepts only;
+    no code was copied (see docs/PRIOR_ART.md). SealKV/`seal2` is not yet
+    implemented; future implementations will be written from the published
+    algorithm description.
+  Hugging Face transformers Qwen3 `modeling_rope_utils` — reference for the
+    documented YaRN parameter formulas (Apache-2.0); our implementation is an
+    independent Rust/GLSL re-derivation.
+  Gufo (gufo-org/gufo, MIT) — peer Strix Halo HIP engine; concepts only, no code:
+    grouped MoE prefill planned from host per-layer expert counts, prompt-prefix
+    checkpoint cache for coding agents, speculative decoding / n-gram prompt
+    lookup, quality-first optimization rule, depth/prefill benchmark methodology.
+    https://github.com/gufo-org/gufo
+
+5. Standard licence texts
+-------------------------
+
+MIT License (applies to crates marked MIT or "MIT OR Apache-2.0"):
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+ISC License (libloading):
+
+  Permission to use, copy, modify, and/or distribute this software for any
+  purpose with or without fee is hereby granted, provided that the above
+  copyright notice and this permission notice appear in all copies.
+
+  THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+  REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
+  AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+  INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+  LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+  OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+  PERFORMANCE OF THIS SOFTWARE.
+
+BSD 3-Clause License (glslang core; also numpy used by dev scripts):
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions are met:
+  1. Redistributions of source code must retain the above copyright notice,
+     this list of conditions and the following disclaimer.
+  2. Redistributions in binary form must reproduce the above copyright notice,
+     this list of conditions and the following disclaimer in the documentation
+     and/or other materials provided with the distribution.
+  3. Neither the name of the copyright holder nor the names of its contributors
+     may be used to endorse or promote products derived from this software
+     without specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+  AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+  ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+  LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+  CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+  SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+  INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+  CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+  ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+  POSSIBILITY OF SUCH DAMAGE.
+
+Apache License 2.0: see LICENSE in this repository (also applies to minijinja,
+memo-map, and the crates marked "MIT OR Apache-2.0").

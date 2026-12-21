@@ -1,0 +1,38 @@
+#version 460
+// Append f32 K and V into paged f16 KV caches in one dispatch.
+// Layout: [layer][phys_block][kv_head][tok_in_block][head_dim] f16, 64-token blocks.
+// bindings: K src, V src, K cache, V cache, block table. Grid = n_tokens*n_kv_heads.
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer KS { float ksrc[]; };
+layout(set = 0, binding = 1) readonly buffer VS { float vsrc[]; };
+layout(set = 0, binding = 2) buffer KC { uint kc[]; };
+layout(set = 0, binding = 3) buffer VC { uint vc[]; };
+layout(set = 0, binding = 4) readonly buffer BT { uint bt[]; };
+layout(push_constant) uniform PC {
+    uint layer;
+    uint base_pos;
+    uint n_tokens;
+    uint n_kv_heads;
+    uint head_dim;
+    uint max_blocks;
+};
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint tok = wg / n_kv_heads;
+    uint head = wg % n_kv_heads;
+    if (tok >= n_tokens) return;
+    uint pos = base_pos + tok;
+    uint phys = bt[pos >> 6u];
+    uint off = pos & 63u;
+    uint row = (((layer * max_blocks + phys) * n_kv_heads + head) << 6u) + off;
+    uint row_word = row * (head_dim >> 1u);
+    uint lane = gl_LocalInvocationID.x;
+    for (uint d = lane * 4u; d < head_dim; d += 128u) {
+        uint si = (tok * n_kv_heads + head) * head_dim + d;
+        uint wi = row_word + (d >> 1u);
+        kc[wi] = packHalf2x16(vec2(ksrc[si], ksrc[si + 1u]));
+        kc[wi + 1u] = packHalf2x16(vec2(ksrc[si + 2u], ksrc[si + 3u]));
+        vc[wi] = packHalf2x16(vec2(vsrc[si], vsrc[si + 1u]));
+        vc[wi + 1u] = packHalf2x16(vec2(vsrc[si + 2u], vsrc[si + 3u]));
+    }
+}

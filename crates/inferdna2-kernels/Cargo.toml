@@ -1,0 +1,9 @@
+[package]
+name = "inferdna2-kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ash.workspace = true
+inferdna2-vulkan = { path = "../inferdna2-vulkan" }

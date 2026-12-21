@@ -1,0 +1,127 @@
+#version 460
+// Grouped token-expert MoE gate+up+SiLU for IQ2_S (qwen35moe):
+// for one (output row, tile) workgroup, dequantise the gate and up rows once
+// and apply them to up to 4 routed token pairs in the tile.
+//   O[pair * out_dim + row] = silu(gate_row . x[tok]) * (up_row . x[tok])
+// Tile meta (TM): [gate_off, up_off, pair_start, count]; pair token (PT).
+// grid = (out_dim, tiles_in_batch); WG.y + tile_base indexes TM.
+// local 32, wave32; lane owns 32-value IQ2_S subblocks (ib = lane, lane+32, ..).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) readonly buffer TM { uint tm[]; };
+layout(set = 0, binding = 3) readonly buffer PT { uint pt[]; };
+layout(set = 0, binding = 4) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint in_dim;
+    uint out_dim;
+    uint tab;
+    uint tile_base;
+};
+uint w8(uint b) { return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu; }
+float whe(uint b) {
+    uint sh = (b & 2u) * 8u;
+    uint v = (w[b >> 2] >> sh) & 0xFFFFu;
+    return unpackHalf2x16(v).x;
+}
+float sgnf(uint mask, uint j) { return ((mask >> j) & 1u) != 0u ? -1.0 : 1.0; }
+float byte4(uint v, uint j) { return float((v >> (8u * j)) & 0xFFu); }
+
+// Accumulate the 8 weight values against 8 input values for one tile member.
+#define ACC_TOK(u, tokv, ga, ua) \
+    if ((u) < cnt) { \
+        uint xb = (tokv) * in_dim + off; \
+        float a0 = x[xb + 0u], a1 = x[xb + 1u], a2 = x[xb + 2u], a3 = x[xb + 3u]; \
+        float a4 = x[xb + 4u], a5 = x[xb + 5u], a6 = x[xb + 6u], a7 = x[xb + 7u]; \
+        ga += wg0 * a0 + wg1 * a1 + wg2 * a2 + wg3 * a3 + wg4 * a4 + wg5 * a5 + wg6 * a6 + wg7 * a7; \
+        ua += wu0 * a0 + wu1 * a1 + wu2 * a2 + wu3 * a3 + wu4 * a4 + wu5 * a5 + wu6 * a6 + wu7 * a7; \
+    }
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tile = gl_WorkGroupID.y + tile_base;
+    if (row >= out_dim) return;
+    uint gate_off = tm[4u * tile + 0u];
+    uint up_off = tm[4u * tile + 1u];
+    uint pair_start = tm[4u * tile + 2u];
+    uint cnt = tm[4u * tile + 3u];
+    uint lane = gl_SubgroupInvocationID;
+    uint nblocks = in_dim >> 8u;
+    uint blocksz = 82u;
+    uint row_bytes = nblocks * blocksz;
+    uint gbase = gate_off + row * row_bytes;
+    uint ubase = up_off + row * row_bytes;
+    uint nib = nblocks * 8u;
+    uint t0 = pt[pair_start];
+    uint t1 = cnt > 1u ? pt[pair_start + 1u] : t0;
+    uint t2 = cnt > 2u ? pt[pair_start + 2u] : t0;
+    uint t3 = cnt > 3u ? pt[pair_start + 3u] : t0;
+    float g0 = 0.0, u0 = 0.0, g1 = 0.0, u1 = 0.0;
+    float g2 = 0.0, u2 = 0.0, g3 = 0.0, u3 = 0.0;
+    for (uint ib = lane; ib < nib; ib += 32u) {
+        uint b = ib >> 3u;
+        uint sub = ib & 7u;
+        uint gb = gbase + b * blocksz;
+        uint ub = ubase + b * blocksz;
+        float gd = whe(gb);
+        float ud = whe(ub);
+        uint gsc = w8(gb + 74u + sub);
+        uint usc = w8(ub + 74u + sub);
+        float gdb0 = gd * (0.5 + float(gsc & 0x0Fu)) * 0.25;
+        float gdb1 = gd * (0.5 + float(gsc >> 4u)) * 0.25;
+        float udb0 = ud * (0.5 + float(usc & 0x0Fu)) * 0.25;
+        float udb1 = ud * (0.5 + float(usc >> 4u)) * 0.25;
+        uint gqh = w8(gb + 66u + sub);
+        uint uqh = w8(ub + 66u + sub);
+        for (uint l = 0u; l < 4u; l++) {
+            uint gqb = w8(gb + 2u + 4u * sub + l);
+            uint uqb = w8(ub + 2u + 4u * sub + l);
+            uint gidx = gqb | ((gqh << (8u - 2u * l)) & 0x300u);
+            uint uidx = uqb | ((uqh << (8u - 2u * l)) & 0x300u);
+            uint gs = w8(gb + 2u + 32u + 4u * sub + l);
+            uint us = w8(ub + 2u + 32u + 4u * sub + l);
+            uint gg0 = w[tab + 800u + 2u * gidx];
+            uint gg1 = w[tab + 800u + 2u * gidx + 1u];
+            uint ug0 = w[tab + 800u + 2u * uidx];
+            uint ug1 = w[tab + 800u + 2u * uidx + 1u];
+            float gdb = l < 2u ? gdb0 : gdb1;
+            float udb = l < 2u ? udb0 : udb1;
+            float wg0 = gdb * byte4(gg0, 0u) * sgnf(gs, 0u);
+            float wg1 = gdb * byte4(gg0, 1u) * sgnf(gs, 1u);
+            float wg2 = gdb * byte4(gg0, 2u) * sgnf(gs, 2u);
+            float wg3 = gdb * byte4(gg0, 3u) * sgnf(gs, 3u);
+            float wg4 = gdb * byte4(gg1, 0u) * sgnf(gs, 4u);
+            float wg5 = gdb * byte4(gg1, 1u) * sgnf(gs, 5u);
+            float wg6 = gdb * byte4(gg1, 2u) * sgnf(gs, 6u);
+            float wg7 = gdb * byte4(gg1, 3u) * sgnf(gs, 7u);
+            float wu0 = udb * byte4(ug0, 0u) * sgnf(us, 0u);
+            float wu1 = udb * byte4(ug0, 1u) * sgnf(us, 1u);
+            float wu2 = udb * byte4(ug0, 2u) * sgnf(us, 2u);
+            float wu3 = udb * byte4(ug0, 3u) * sgnf(us, 3u);
+            float wu4 = udb * byte4(ug1, 0u) * sgnf(us, 4u);
+            float wu5 = udb * byte4(ug1, 1u) * sgnf(us, 5u);
+            float wu6 = udb * byte4(ug1, 2u) * sgnf(us, 6u);
+            float wu7 = udb * byte4(ug1, 3u) * sgnf(us, 7u);
+            uint off = ib * 32u + l * 8u;
+            ACC_TOK(0u, t0, g0, u0)
+            ACC_TOK(1u, t1, g1, u1)
+            ACC_TOK(2u, t2, g2, u2)
+            ACC_TOK(3u, t3, g3, u3)
+        }
+    }
+#define STORE_PAIR(u, ga, ua) \
+    if ((u) < cnt) { \
+        float gg = subgroupAdd(ga); \
+        float uu = subgroupAdd(ua); \
+        if (lane == 0u) { \
+            float s = gg / (1.0 + exp(-gg)); \
+            o[(pair_start + (u)) * out_dim + row] = s * uu; \
+        } \
+    }
+    STORE_PAIR(0u, g0, u0)
+    STORE_PAIR(1u, g1, u1)
+    STORE_PAIR(2u, g2, u2)
+    STORE_PAIR(3u, g3, u3)
+}

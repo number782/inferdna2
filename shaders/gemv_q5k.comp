@@ -1,0 +1,89 @@
+#version 460
+// Quantized GEMV (Q5_K): out[row] = dot(W row, x). One wave32 per row.
+// Lane mapping as gemv_q4_k: sub = lane&3 = 64-value sub-block j, b0 = lane>>2.
+// Q5_K block: d(2) dmin(2) scales[12] qh[32] qs[128] = 176 B. High bit of each
+// value is qh[j*32+l] & (1 << (2*j + half)); qh/qs offsets are 4-aligned.
+layout(local_size_x = 32) in;
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint in_dim;
+    uint out_dim;
+};
+float wh(uint b) {
+    return unpackHalf2x16((w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu).x;
+}
+void scmn_at(uint j, uint sw, uint sh, out uint sc, out uint mn) {
+    uint s1 = (w[sw] >> sh) | (sh == 0u ? 0u : (w[sw + 1u] << (32u - sh)));
+    uint s2 = (w[sw + 1u] >> sh) | (sh == 0u ? 0u : (w[sw + 2u] << (32u - sh)));
+    uint s3 = (w[sw + 2u] >> sh) | (sh == 0u ? 0u : (w[sw + 3u] << (32u - sh)));
+    uint shb = (j & 3u) * 8u;
+    uint a = (s1 >> shb) & 0xFFu;
+    uint b = (s2 >> shb) & 0xFFu;
+    uint c = (s3 >> shb) & 0xFFu;
+    sc = (j < 4u) ? (a & 63u) : ((c & 15u) | ((a >> 6u) << 4u));
+    mn = (j < 4u) ? (b & 63u) : ((c >> 4u) | ((b >> 6u) << 4u));
+}
+uint pack4(uint a, uint b, uint sh) {
+    return sh == 0u ? a : ((a >> sh) | (b << (32u - sh)));
+}
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (row >= out_dim) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint sub = lane & 3u;
+    uint b0 = lane >> 2u;
+    uint nblocks = in_dim >> 8u;
+    uint row_bytes = nblocks * 176u;
+    uint base = w_byte_off + row * row_bytes;
+    // Q5_K block start is always 4-aligned (176 B/block, row_bytes % 4 == 0).
+    float acc = 0.0;
+    for (uint b = b0; b < nblocks; b += 8u) {
+        uint boff = base + b * 176u;
+        float d = wh(boff + 0u);
+        float dmin = wh(boff + 2u);
+        uint sbase = boff + 4u;
+        uint sw = sbase >> 2u;
+        uint sh = (sbase & 3u) * 8u;
+        uint sc1, mn1, sc2, mn2;
+        scmn_at(sub * 2u, sw, sh, sc1, mn1);
+        scmn_at(sub * 2u + 1u, sw, sh, sc2, mn2);
+        float d1 = d * float(sc1);
+        float m1 = dmin * float(mn1);
+        float d2 = d * float(sc2);
+        float m2 = dmin * float(mn2);
+        uint qlw = (boff + 48u + sub * 32u) >> 2u;
+        uint qhw = (boff + 16u) >> 2u; // qh[32]: qh[l] holds bits for all 4 j-groups
+        uint e4 = b * 64u + sub * 16u;
+        uint u1 = 1u << (2u * sub);
+        uint u2 = 1u << (2u * sub + 1u);
+        for (uint g = 0; g < 8u; g++) {
+            uint wl = w[qlw + g];
+            uint wh_ = w[qhw + g];
+            vec4 xlo = xv[e4 + g];
+            vec4 xhi = xv[e4 + 8u + g];
+            uint qb = wl & 0xFFu;
+            uint hb = wh_ & 0xFFu;
+            acc += (d1 * float((qb & 0x0Fu) + ((hb & u1) != 0u ? 16u : 0u)) - m1) * xlo.x;
+            acc += (d2 * float((qb >> 4u) + ((hb & u2) != 0u ? 16u : 0u)) - m2) * xhi.x;
+            qb = (wl >> 8u) & 0xFFu;
+            hb = (wh_ >> 8u) & 0xFFu;
+            acc += (d1 * float((qb & 0x0Fu) + ((hb & u1) != 0u ? 16u : 0u)) - m1) * xlo.y;
+            acc += (d2 * float((qb >> 4u) + ((hb & u2) != 0u ? 16u : 0u)) - m2) * xhi.y;
+            qb = (wl >> 16u) & 0xFFu;
+            hb = (wh_ >> 16u) & 0xFFu;
+            acc += (d1 * float((qb & 0x0Fu) + ((hb & u1) != 0u ? 16u : 0u)) - m1) * xlo.z;
+            acc += (d2 * float((qb >> 4u) + ((hb & u2) != 0u ? 16u : 0u)) - m2) * xhi.z;
+            qb = wl >> 24u;
+            hb = wh_ >> 24u;
+            acc += (d1 * float((qb & 0x0Fu) + ((hb & u1) != 0u ? 16u : 0u)) - m1) * xlo.w;
+            acc += (d2 * float((qb >> 4u) + ((hb & u2) != 0u ? 16u : 0u)) - m2) * xhi.w;
+        }
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) o[row] = acc;
+}

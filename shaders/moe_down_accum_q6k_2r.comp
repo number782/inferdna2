@@ -1,0 +1,120 @@
+﻿#version 460
+// Fused MoE expert down projection (Q6_K), 2 output rows per wave32 workgroup.
+// p[e*out_dim + row] = scale[e] * (W_e[row] . h[e*in_dim ..]).
+// Rationale: K = 768 = 3 blocks x 4 sub-blocks = 12 lane units per row; the
+// one-row kernel leaves 20/32 lanes idle. Here lanes 0..15 compute row0 and
+// lanes 16..27 row1 (local = lane&15: b = local>>2 (blocks 0..2), sub =
+// local&3), so 24/32 lanes are okrow and grid.x halves. Per-lane work and the
+// row0 reduction lane positions are identical to moe_down_accum_q6k; row1's
+// reduction uses the same subgroupAdd over lanes 16..27. Output order/values
+// may differ from the one-row kernel only by FP reduction association.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer H { vec4 hv[]; };
+layout(set = 0, binding = 2) writeonly buffer P { float p[]; };
+layout(push_constant) uniform PC {
+    uint woff[8];
+    float scale[8];
+    uint in_dim;
+    uint out_dim;
+};
+uint w8(uint b) { return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu; }
+uint w16(uint b) { return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu; }
+float wh(uint b) { return unpackHalf2x16(w16(b)).x; }
+int s8(uint b) { uint v = w8(b); return int(v) - (v >= 128u ? 256 : 0); }
+uint pack4(uint a, uint b, uint sh) {
+    return sh == 0u ? a : ((a >> sh) | (b << ((32u - sh) & 31u)));
+}
+void q6_dot4(uint qa, uint qb, uint qh, vec4 x0, vec4 x1, vec4 x2, vec4 x3,
+             float d, float s1, float s2, float s3, float s4, inout float acc) {
+    uint qlb0, qlb1, qhb;
+    int q1, q2, q3, q4;
+    qlb0 = qa & 0xFFu; qlb1 = qb & 0xFFu; qhb = qh & 0xFFu;
+    q1 = int((qlb0 & 0x0Fu) | (((qhb >> 0u) & 3u) << 4)) - 32;
+    q2 = int((qlb1 & 0x0Fu) | (((qhb >> 2u) & 3u) << 4)) - 32;
+    q3 = int((qlb0 >> 4u) | (((qhb >> 4u) & 3u) << 4)) - 32;
+    q4 = int((qlb1 >> 4u) | (((qhb >> 6u) & 3u) << 4)) - 32;
+    acc += d * (s1 * float(q1) * x0.x + s2 * float(q2) * x1.x
+              + s3 * float(q3) * x2.x + s4 * float(q4) * x3.x);
+    qlb0 = (qa >> 8u) & 0xFFu; qlb1 = (qb >> 8u) & 0xFFu; qhb = (qh >> 8u) & 0xFFu;
+    q1 = int((qlb0 & 0x0Fu) | (((qhb >> 0u) & 3u) << 4)) - 32;
+    q2 = int((qlb1 & 0x0Fu) | (((qhb >> 2u) & 3u) << 4)) - 32;
+    q3 = int((qlb0 >> 4u) | (((qhb >> 4u) & 3u) << 4)) - 32;
+    q4 = int((qlb1 >> 4u) | (((qhb >> 6u) & 3u) << 4)) - 32;
+    acc += d * (s1 * float(q1) * x0.y + s2 * float(q2) * x1.y
+              + s3 * float(q3) * x2.y + s4 * float(q4) * x3.y);
+    qlb0 = (qa >> 16u) & 0xFFu; qlb1 = (qb >> 16u) & 0xFFu; qhb = (qh >> 16u) & 0xFFu;
+    q1 = int((qlb0 & 0x0Fu) | (((qhb >> 0u) & 3u) << 4)) - 32;
+    q2 = int((qlb1 & 0x0Fu) | (((qhb >> 2u) & 3u) << 4)) - 32;
+    q3 = int((qlb0 >> 4u) | (((qhb >> 4u) & 3u) << 4)) - 32;
+    q4 = int((qlb1 >> 4u) | (((qhb >> 6u) & 3u) << 4)) - 32;
+    acc += d * (s1 * float(q1) * x0.z + s2 * float(q2) * x1.z
+              + s3 * float(q3) * x2.z + s4 * float(q4) * x3.z);
+    qlb0 = qa >> 24u; qlb1 = qb >> 24u; qhb = qh >> 24u;
+    q1 = int((qlb0 & 0x0Fu) | (((qhb >> 0u) & 3u) << 4)) - 32;
+    q2 = int((qlb1 & 0x0Fu) | (((qhb >> 2u) & 3u) << 4)) - 32;
+    q3 = int((qlb0 >> 4u) | (((qhb >> 4u) & 3u) << 4)) - 32;
+    q4 = int((qlb1 >> 4u) | (((qhb >> 6u) & 3u) << 4)) - 32;
+    acc += d * (s1 * float(q1) * x0.w + s2 * float(q2) * x1.w
+              + s3 * float(q3) * x2.w + s4 * float(q4) * x3.w);
+}
+void main() {
+    uint e = gl_WorkGroupID.y;
+    uint row_pair = gl_WorkGroupID.x * 2u;
+    uint lane = gl_SubgroupInvocationID;
+    uint which = lane >> 4u;          // 0 = row0 (lanes 0..15), 1 = row1 (16..31)
+    uint local = lane & 15u;
+    uint row = row_pair + which;
+    bool okrow = row < out_dim;
+    uint rrow = okrow ? row : (out_dim - 1u);
+    uint b = local >> 2u;             // 0..3 (b == 3 idle when nblocks == 3)
+    uint sub = local & 3u;
+    uint n = sub >> 1u;
+    uint hi = sub & 1u;
+    uint l_start = hi * 16u;
+    uint is = hi;
+    uint nblocks = in_dim >> 8u;
+    uint row_bytes = nblocks * 210u;
+    uint base = woff[e] + rrow * row_bytes;
+    uint h_off = e * in_dim;
+    float acc = 0.0;
+    if (okrow) {
+        for (uint bb = b; bb < nblocks; bb += 4u) {
+            uint boff = base + bb * 210u;
+            float d = wh(boff + 208u);
+            uint ql = boff + n * 64u + l_start;
+            uint qh = boff + 128u + n * 32u + l_start;
+            uint scn = boff + 192u + n * 8u + is;
+            float s1 = float(s8(scn + 0u));
+            float s2 = float(s8(scn + 2u));
+            float s3 = float(s8(scn + 4u));
+            float s4 = float(s8(scn + 6u));
+            uint hb = h_off + bb * 256u + n * 128u + l_start;
+            uint hq = hb >> 2;
+            uint sh = (ql & 3u) << 3u;
+            uint wl0 = ql >> 2u;
+            uint wl1 = (ql + 32u) >> 2u;
+            uint whb = qh >> 2u;
+            uint l0 = w[wl0 + 0u], l1 = w[wl0 + 1u], l2 = w[wl0 + 2u], l3 = w[wl0 + 3u], l4 = w[wl0 + 4u];
+            uint m0 = w[wl1 + 0u], m1 = w[wl1 + 1u], m2 = w[wl1 + 2u], m3 = w[wl1 + 3u], m4 = w[wl1 + 4u];
+            uint h0 = w[whb + 0u], h1 = w[whb + 1u], h2 = w[whb + 2u], h3 = w[whb + 3u], h4 = w[whb + 4u];
+            vec4 a0 = hv[hq + 0u], b0v = hv[hq + 8u], c0 = hv[hq + 16u], e0 = hv[hq + 24u];
+            q6_dot4(pack4(l0, l1, sh), pack4(m0, m1, sh), pack4(h0, h1, sh), a0, b0v, c0, e0, d, s1, s2, s3, s4, acc);
+            vec4 a1 = hv[hq + 1u], b1v = hv[hq + 9u], c1 = hv[hq + 17u], e1 = hv[hq + 25u];
+            q6_dot4(pack4(l1, l2, sh), pack4(m1, m2, sh), pack4(h1, h2, sh), a1, b1v, c1, e1, d, s1, s2, s3, s4, acc);
+            vec4 a2 = hv[hq + 2u], b2v = hv[hq + 10u], c2 = hv[hq + 18u], e2 = hv[hq + 26u];
+            q6_dot4(pack4(l2, l3, sh), pack4(m2, m3, sh), pack4(h2, h3, sh), a2, b2v, c2, e2, d, s1, s2, s3, s4, acc);
+            vec4 a3 = hv[hq + 3u], b3v = hv[hq + 11u], c3 = hv[hq + 19u], e3 = hv[hq + 27u];
+            q6_dot4(pack4(l3, l4, sh), pack4(m3, m4, sh), pack4(h3, h4, sh), a3, b3v, c3, e3, d, s1, s2, s3, s4, acc);
+        }
+    }
+    float acc0 = (which == 0u) ? acc : 0.0;
+    float acc1 = (which == 1u) ? acc : 0.0;
+    float s0 = subgroupAdd(acc0);
+    float s1 = subgroupAdd(acc1);
+    if (local == 0u) {
+        if (row < out_dim) p[e * out_dim + row] = scale[e] * (which == 0u ? s0 : s1);
+    }
+}
