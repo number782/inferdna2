@@ -3568,3 +3568,30 @@ Round 93 (Qwen4 GEMV small-in_dim lane utilization; f16 mHC reverted)
 - Tests: workspace green (engine 43+7 ignored, gguf 7, model 1, serve 6,
   tokenizer 2); GPU oracle 11.91 s; CPU oracle 46.32 s; serve correct; no
   leftovers.
+
+
+Round 94 (MTP/prompt-batching assessment; probes rejected; no engine change)
+- blk.40 parsed: 29 tensors = full MTP QSA layer (Q4_K attn_q 2048x8192, k/v
+  2048x512, output 4096x2048; BF16 indexer; 256 Q4_K experts + shared ff 512;
+  mHC Q4_K 8192x260/256x8192) + nextn eh_proj [4096,2048] Q4_K, enorm [2048],
+  hnorm [8192] (one RMS over hc*hidden on Qwen4), hc_head_norm [8192],
+  hc_head_down [8192,256], hc_head_up [256,8192].
+- Cost: draft ~3.2-3.7 ms/token (layer 1.1-1.4 + lm_head ~2.0); sequential
+  verify = 40.8 ms/token -> no win; batched k=3-4 verify + state
+  snapshot/rollback + 41st-layer engine = 3-5 rounds, expected 1.2-1.35x
+  greedy (tandem 2.78-2.81 acceptance; llama.cpp #33626 1.1-1.3x; llama MTP
+  wrong on this IQ3_XXS). Prompt batching same batched forward. Documented in
+  docs/QWEN4_MTP_PREFILL_ASSESSMENT.md; no code added.
+- BF16 PLE key/value: logits unchanged 6 dp, PLE stayed ~0.98 ms, warm
+  228.2-229.1 / 40.9-41.0 ms -> reverted (qwen4_gpu.rs HEAD-identical).
+- INF_GEMV_R4=0: warm decode 41.2 ms vs 41.1 ms -> r4 not a limiter; Q5_K/Q6_K/
+  IQ r4 not pursued.
+- Baseline re-confirmed (rebuilt binary, HEAD-identical): bench runs 1-2
+  prompt 230.0-231.5 ms, decode 40.8-40.9 ms/step; run0 prompt 400.2 ms.
+  Round-93 final numbers stand: warm prompt 227.9-229.8 ms (45.6-46.0 ms/tok,
+  21.8-21.9 t/s), decode 40.6-41.0 ms/step (24.4-24.6 t/s), total ~0.558-0.566
+  s; cold prompt 457.3/398.7/380.5 ms, decode 51.4/50.5/55.0 ms/step, total
+  0.87/0.80/0.82 s; serve 0.847/0.561 s; logits 17.591295/16.203794/16.121710/
+  15.904131/15.318512; ids 8/8.
+- Tests (round 93, code unchanged): workspace green (43+7 ignored, gguf 7,
+  model 1, serve 6, tokenizer 2); GPU oracle 11.91 s; CPU oracle 46.32 s.

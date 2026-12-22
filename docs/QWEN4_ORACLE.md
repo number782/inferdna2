@@ -274,3 +274,19 @@ first; host dense 4,948 → 0 MiB; load ~9.1 s); cache 80 tested no gain → 64.
 - vs llama CPU-only: cold prompt 1.11-1.38x slower; cold decode 1.87-2.14x /
   total 1.27-1.41x faster; warm prompt 1.44-1.50x / decode 2.51-2.67x / total
   1.95-2.03x faster.
+
+## Round 94: MTP/prompt-batching assessment (no engine change)
+- `docs/QWEN4_MTP_PREFILL_ASSESSMENT.md`: blk.40 is a complete MTP QSA+MoE
+  layer (29 tensors, Q4_K attn/MoE/mHC + nextn eh_proj/enorm/hnorm/hc_head_*);
+  draft step ~3.2-3.7 ms/token, but sequential target verify is 40.8 ms/token,
+  so MTP needs a batched k=3-4 verify + GDN/QSA state snapshot/rollback +
+  41st-layer engine (3-5 rounds; expected 1.2-1.35x greedy at tandem's
+  2.78-2.81 acceptance; llama MTP is wrong on this IQ3_XXS model). Prompt
+  batching needs the same batched forward. Deferred; no code added.
+- Rejected probes: BF16 PLE key/value (identical logits, PLE stayed ~0.98 ms,
+  no gain -> reverted); Q4_K r4 vs one-row (`INF_GEMV_R4=0` 41.2 ms vs
+  41.1 ms -> r4 not a limiter; Q5_K/Q6_K/IQ r4 not pursued).
+- Engine unchanged from round 93 (`562e4bc`); baseline re-confirmed: warm
+  prompt 228-231.5 ms, decode 40.6-41.0 ms/step; cold prompt 380-457 ms,
+  decode 50.5-55.0 ms/step; serve 0.847/0.561 s; logits 17.591295/16.203794/
+  16.121710/15.904131/15.318512; ids 8/8.

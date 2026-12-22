@@ -130,7 +130,7 @@ incl. IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S; QSA selection + sparse attention) plus wiring
 the existing primitives through the shared runtime and a recipe, rather than a
 third vertical engine.
 
-## 4b. Example: muse-glimmer (rounds 70-93, CPU backend)
+## 4b. Example: muse-glimmer (rounds 70-94, CPU backend)
 
 `inferdna2 flow S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf`:
 52 full layers, GQA 32/2x128, no GDN/MoE, vocab 202048; quant formats F32
@@ -321,6 +321,12 @@ Key recipe notes:
   prompt, 1.40-1.43x warm prompt, 3.42-3.45x decode; vs CPU-only cold prompt
   1.11-1.38x slower, cold decode 1.87-2.14x, warm 1.44-1.50x / 2.51-2.67x /
   1.95-2.03x faster. M6 2.97 / `round93_handoff.md`.
+- Round 94 Qwen4 MTP/prompt-batching assessment (no engine change): blk.40 is
+  a full MTP QSA+MoE layer + nextn head; draft ~3.2-3.7 ms, but sequential
+  verify costs 40.8 ms/token -> needs batched verify k=3-4 + state
+  snapshot/rollback (3-5 rounds, 1.2-1.35x greedy). Prompt batching needs the
+  same batched forward. PLE-BF16 and Q4_K-r4 probes rejected. Details in
+  `docs/QWEN4_MTP_PREFILL_ASSESSMENT.md`; M6 2.98 / `round94_handoff.md`.
    - The flow's fast/missing split records the reusable capability pattern and
   the genuine gaps now closed for Muse (`flow`: gaps none). The vertical `muse_cpu.rs` is the
   current per-arch implementation before shared runtime extraction; a future

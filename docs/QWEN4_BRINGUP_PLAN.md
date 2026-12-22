@@ -3,6 +3,18 @@
 Status: **no forward engine yet** — `inferdna2` can load/plan/tokenize the
 2-shard `S:\qwen4\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf`
 (35,560 MiB, 912 tensors, 40 main layers + blk.40 MTP) but cannot generate.
+**Round 94 progress (MTP/prompt-batching assessment; probes rejected):**
+`docs/QWEN4_MTP_PREFILL_ASSESSMENT.md` documents blk.40 (29 tensors: Q4_K
+attn/MoE/mHC + BF16 indexer + nextn eh_proj/enorm/hnorm/hc_head_*), draft cost
+~3.2-3.7 ms/token, sequential-verify blocker, batched k=3-4 verify + GDN/QSA
+snapshot/rollback + 41st-layer engine (3-5 rounds, expected 1.2-1.35x greedy;
+tandem acceptance 2.78-2.81; llama MTP wrong on this IQ3_XXS model), and
+prompt batching needing the same batched forward. Not implemented; no decode
+code changes vs round 93. Rejected probes: BF16 PLE key/value (no gain,
+reverted), Q4_K r4 (`INF_GEMV_R4=0` 41.2 vs 41.1 ms -> not a limiter).
+Baseline unchanged: warm prompt 228-231 ms, decode 40.6-41.0 ms/step; cold
+380-457 ms / 50.5-55.0 ms/step; serve 0.847/0.561 s. Phase-2 summary in
+`round94_handoff.md`.
 **Round 93 progress (GEMV small-in_dim lane utilization):** Q8_0 mHC up
 (in_dim=256) 4 rows/wave (was 8/32 lanes); IQ/IQ-extra MoE down (in_dim=512)
 2 rows/wave (was 16/32 lanes). Gain ~1 ms: warm prompt 227.9-229.8 ms

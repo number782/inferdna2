@@ -1735,3 +1735,21 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
   1.40-1.43x warm prompt, 3.42-3.45x decode; vs best CPU-only: cold prompt
   1.11-1.38x slower, cold decode 1.87-2.14x / total 1.27-1.41x, warm
   1.44-1.50x / 2.51-2.67x / 1.95-2.03x faster.
+
+- **ADR-31 — MTP (`blk.40`) / GPU prompt batching: assessed, deferred (round
+  94).** `blk.40` contains a full MTP QSA+MoE layer and `nextn` head (29
+  tensors: Q4_K attn/MoE/mHC, BF16 indexer, `eh_proj` 4096×2048, `enorm`,
+  `hnorm` over hc*hidden, `hc_head_norm/down/up`). Draft step ≈3.2–3.7 ms
+  (MTP layer 1.1–1.4 + lm_head ~2.0). Sequential target verification costs the
+  same 40.8 ms/token, so MTP cannot speed decode without a batched
+  verification forward (k=3–4 tokens) across the stateful GDN/QSA/mHC/MoE
+  stack, plus state snapshot/rollback for rejected drafts, batched GEMV→GEMM
+  for every target quant type, and a 41st-layer engine — estimated 3–5 focused
+  rounds for ~1.2–1.35× greedy decode (tandem acceptance 2.78–2.81; llama.cpp
+  #33626 1.1–1.3×; llama's own MTP is wrong on this IQ3_XXS model). Prompt
+  batching needs the same batched forward (5-token demo gain small). Deferred
+  with a concrete continuation plan in `docs/QWEN4_MTP_PREFILL_ASSESSMENT.md`.
+  Rejected probes: BF16 PLE key/value (no gain, reverted); Q4_K r4 variants
+  (`INF_GEMV_R4=0` 41.2 vs 41.1 ms -> r4 not a limiter). Phase-2 result stays:
+  warm decode 40.6–41.0 ms/step, warm prompt 228–231 ms, faster than llama GPU
+  on every metric.

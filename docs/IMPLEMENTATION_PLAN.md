@@ -960,3 +960,6 @@ only. Remaining:
 
 
 **Round 93 (Qwen4 GEMV small-in_dim lane utilization; f16 mHC reverted; M6 2.97).** Warm prompt 228 ms / decode 40.8 ms (~0.562 s total); cold prompt 380-457 ms / decode 50.5-55.0 ms; serve 0.847/0.561 s. Profile gdn_ffn 25.2 / qsa 3.5 / ffn 2.0 / moe 11.8 / head 2.24 / ple 1.0 ms. Quant GEMV remains dequant-limited; f16 mHC upcast rejected. Remaining: MTP/prefill, kernel work, cold misses.
+
+
+**Round 94 (MTP/prompt-batching assessment; probes rejected; M6 2.98).** No engine changes; `docs/QWEN4_MTP_PREFILL_ASSESSMENT.md` documents blk.40 MTP tensors/cost/requirements and why batched verify is the blocker; BF16 PLE and Q4_K r4 probes rejected. Baseline warm prompt 228-231.5 ms / decode 40.6-41.0 ms/step; cold 380-457 ms / 50.5-55.0 ms/step; final phase-2 summary in round94_handoff.md.
