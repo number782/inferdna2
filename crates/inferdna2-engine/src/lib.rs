@@ -19,6 +19,7 @@ mod cpu_share;
 mod capabilities;
 mod qwen35_cpu;
 mod muse_cpu;
+mod muse_gpu;
 mod muse_dflash;
 mod muse_vision;
 mod qwen35;

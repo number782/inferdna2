@@ -3595,3 +3595,31 @@ Round 94 (MTP/prompt-batching assessment; probes rejected; no engine change)
   15.904131/15.318512; ids 8/8.
 - Tests (round 93, code unchanged): workspace green (43+7 ignored, gguf 7,
   model 1, serve 6, tokenizer 2); GPU oracle 11.91 s; CPU oracle 46.32 s.
+
+
+Round 95 (Muse-Glimmer layer offload; M6 2.99)
+- New muse_gpu.rs: first `ngl` layers' projections/FFN (wq/wgate/wo+ffn gate/up/down
+  IQ3_XXS, wk/wv Q4_K) + optional Q5_K head on Vulkan; host attention/qk-norm/RoPE/f32
+  KV/snapshots; CPU batched prefill + spec verify unchanged. One 185.8 MB packed VRAM
+  buffer per layer; 3 submits/layer; persistent I/O mappings.
+- CLI `--ngl N` (default auto 31; 0 = CPU-only; INF_MUSE_NGL / INF_MUSE_GPU_HEAD=0);
+  auto fallback: requested split -> same with CPU head -> ngl-4/ngl-8 ... -> CPU-only;
+  first attempt retried once after 350 ms. `serve` accepts --ngl.
+- gemv_iq.comp: IQ3_XXS ksigns+grid in LDS; ~50-59 -> ~107 GB/s effective on Muse
+  feed-forward matrices; Qwen4 GPU oracle re-run: ids [11751,13,561,6511,314,9338,369,
+  11751], cold run prompt 396.9 ms / 52.9 ms per step.
+- Measurements (same window): CPU run 450-460 ms/step; CPU bench 490-547 ms/tok.
+  Hybrid --ngl 31 + GPU head (VRAM free): 251-257 ms/step run, 278-281 ms/tok bench.
+  --ngl 36 + CPU head: 247 ms/step. 24-gen --ngl 32: 277 ms/step vs CPU 433 (1.57x).
+  VRAM busy (Chrome/Steam ~2.3 GiB): auto 27 layers + CPU head, bench 326-334 ms/tok
+  (1.64x vs CPU bench). llama b13171 Vulkan -ngl 31 -c 2048: prompt 197-202 ms/tok,
+  decode 200-216 ms/step; -ngl 0 387-406 ms/step; -ngl 32+ regress. Prompt prefill
+  unchanged by offload (1.39-1.45 s for 14 tokens).
+- Correctness: short ids exact across ngl 0/4/8/16/24/28/31/32/36 and CPU/GPU head;
+  24-gen greedy run 24/24 ids; p2 DFlash ids exact; prompt-lookup 15/15 accepted
+  (16-gen 2555 ms); DFlash k14 p2 14/14, 16-gen 2375 ms vs CPU-only 2032 ms (verify
+  CPU); serve req1 3271 ms / req2 1994 ms; text correct.
+- Tests: cargo test --release --workspace green (engine 43 + 7 ignored, gguf 7, model 1,
+  serve 6, tokenizer 2); Qwen4 GPU oracle passed; no leftover processes.
+- Docs: docs/MUSE_LAYER_OFFLOAD.md, M6 2.99, README/STRETCH/ARCHITECTURE ADR-32/
+  ENGINE_FLOW/ORACLE/REQUIREMENTS/IMPLEMENTATION_PLAN/capabilities, round95_handoff.md.

@@ -103,6 +103,9 @@ fn print_help() {
     println!("      --spec-ngram <n>             prompt-lookup n-gram length (default 3)");
     println!("      --cpu-share <n>              CPU-share missed MoE experts on n worker threads (0 = off; Q4_K/Q6_K layers)");
     println!("                                   e.g. --cpu-share 4: default max 1 miss/layer; INF_CPU_SHARE_MIN/MAX override");
+    println!("      --ngl <n>                    Muse-Glimmer: offload the first n decoder layers' projections/FFN (and LM head)");
+    println!("                                   to Vulkan; default 31 with automatic fallback, 0 = CPU-only;");
+    println!("                                   INF_MUSE_GPU_HEAD=0 keeps the 924 MiB Q5_K head on CPU (fits more layers: e.g. 36)");
     println!("      --max-new <n>                generated tokens per request (run default 8; chat 512; bench 32)");
     println!();
     println!("sampling flags (run/chat/bench/serve where applicable):");
@@ -211,6 +214,7 @@ struct ModelFlags {
     spec_k: u32,
     spec_ngram: u32,
     cpu_share: u32,
+    ngl: Option<u32>,
 }
 
 impl Default for ModelFlags {
@@ -236,6 +240,7 @@ impl Default for ModelFlags {
             spec_k: 4,
             spec_ngram: 3,
             cpu_share: 0,
+            ngl: None,
         }
     }
 }
@@ -263,6 +268,7 @@ impl ModelFlags {
             spec_k: self.spec_k,
             spec_ngram: self.spec_ngram,
             cpu_share: self.cpu_share,
+            ngl: self.ngl,
         }
     }
 }
@@ -290,6 +296,7 @@ fn try_model_flag(mf: &mut ModelFlags, args: &[String], i: &mut usize) -> Result
         "--spec-k" | "--spec-draft-k" => mf.spec_k = p_u32(val(args, i, a)?, a)?,
         "--spec-ngram" => mf.spec_ngram = p_u32(val(args, i, a)?, a)?,
         "--cpu-share" => mf.cpu_share = p_u32(val(args, i, a)?, a)?,
+        "--ngl" | "-ngl" => mf.ngl = Some(p_u32(val(args, i, a)?, a)?),
         _ => return Ok(false),
     }
     Ok(true)
@@ -735,7 +742,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     }
     if cfg.arch == "muse-glimmer" || cfg.arch == "muse_glimmer" {
         eprintln!(
-        "[inferdna2] muse-glimmer CPU backend (mmap weights, Q8_K AVX2 GEMV; shared-decode many-token IQ3_XXS prefill; prompt-lookup / DFlash2 spec via --spec prompt|draft; token decode)"
+        "[inferdna2] muse-glimmer backend (mmap weights, Q8_K AVX2 GEMV; shared-decode many-token IQ3_XXS prefill; Vulkan layer offload via --ngl; prompt-lookup / DFlash2 spec via --spec prompt|draft)"
         );
     }
     if dump_logits {

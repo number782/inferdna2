@@ -90,6 +90,10 @@ pub struct ModelConfigOpts {
     pub spec_ngram: u32,
     /// CPU-share worker threads for missed MoE experts during decode (0 = off).
     pub cpu_share: u32,
+    /// Muse-Glimmer: decoder layers whose projections/FFN (and LM head) run on
+    /// Vulkan instead of the AVX2 CPU path. `None` = default (31 layers, with
+    /// automatic fallback); `Some(0)` = CPU-only.
+    pub ngl: Option<u32>,
 }
 
 impl Default for ModelConfigOpts {
@@ -115,6 +119,7 @@ impl Default for ModelConfigOpts {
             spec_k: 4,
             spec_ngram: 3,
             cpu_share: 0,
+            ngl: None,
         }
     }
 }
@@ -666,7 +671,15 @@ impl Session {
         },
             )?)
         } else if is_muse {
-            Runner::MuseCpu(MuseCpu::new(g, ctx)?)
+            let ngl = o
+                .ngl
+                .or_else(|| {
+                    std::env::var("INF_MUSE_NGL")
+                        .ok()
+                        .and_then(|v| v.parse::<u32>().ok())
+                })
+                .unwrap_or(31);
+            Runner::MuseCpu(MuseCpu::new_with_ngl(g, ctx, ngl as usize)?)
         } else if is_qwen35 {
             // Vulkan hybrid engine by default; the validated CPU forward is the
             // fallback (INF_QWEN35_CPU=1) until the Vulkan path is fully

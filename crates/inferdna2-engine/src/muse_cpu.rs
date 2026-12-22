@@ -1718,48 +1718,48 @@ fn sigmoid(x: f32) -> f32 {
 // ------------------------------------------------------------- tensor locs
 
 #[derive(Clone, Copy, Debug)]
-struct MatLoc {
-    off: usize,
-    in_dim: usize,
-    out_dim: usize,
-    row_bytes: usize,
-    ty: GgmlType,
+pub(crate) struct MatLoc {
+    pub(crate) off: usize,
+    pub(crate) in_dim: usize,
+    pub(crate) out_dim: usize,
+    pub(crate) row_bytes: usize,
+    pub(crate) ty: GgmlType,
 }
 
-struct MuseLayer {
-    swa: bool,
-    attn_norm: Vec<f32>,
-    post_attn_norm: Vec<f32>,
-    ffn_norm: Vec<f32>,
-    post_ffn_norm: Vec<f32>,
-    q_norm: Vec<f32>,
-    k_norm: Vec<f32>,
-    wq: MatLoc,
-    wk: MatLoc,
-    wv: MatLoc,
-    wgate: MatLoc,
-    wo: MatLoc,
-    ffn_gate: MatLoc,
-    ffn_up: MatLoc,
-    ffn_down: MatLoc,
+pub(crate) struct MuseLayer {
+    pub(crate) swa: bool,
+    pub(crate) attn_norm: Vec<f32>,
+    pub(crate) post_attn_norm: Vec<f32>,
+    pub(crate) ffn_norm: Vec<f32>,
+    pub(crate) post_ffn_norm: Vec<f32>,
+    pub(crate) q_norm: Vec<f32>,
+    pub(crate) k_norm: Vec<f32>,
+    pub(crate) wq: MatLoc,
+    pub(crate) wk: MatLoc,
+    pub(crate) wv: MatLoc,
+    pub(crate) wgate: MatLoc,
+    pub(crate) wo: MatLoc,
+    pub(crate) ffn_gate: MatLoc,
+    pub(crate) ffn_up: MatLoc,
+    pub(crate) ffn_down: MatLoc,
 }
 
-struct MuseParams {
-    n_layers: usize,
-    hidden: usize,
-    ffn: usize,
-    n_heads: usize,
-    n_kv: usize,
-    hd: usize,
-    q_dim: usize,
-    kv_dim: usize,
-    vocab: usize,
-    eps: f32,
-    post_eps: f32,
-    swa_window: u32,
-    logit_scale: f32,
-    logit_softcap: f32,
-    inv_freq: Vec<f32>,
+pub(crate) struct MuseParams {
+    pub(crate) n_layers: usize,
+    pub(crate) hidden: usize,
+    pub(crate) ffn: usize,
+    pub(crate) n_heads: usize,
+    pub(crate) n_kv: usize,
+    pub(crate) hd: usize,
+    pub(crate) q_dim: usize,
+    pub(crate) kv_dim: usize,
+    pub(crate) vocab: usize,
+    pub(crate) eps: f32,
+    pub(crate) post_eps: f32,
+    pub(crate) swa_window: u32,
+    pub(crate) logit_scale: f32,
+    pub(crate) logit_softcap: f32,
+    pub(crate) inv_freq: Vec<f32>,
 }
 
 fn mat_loc(g: &Gguf, name: &str, in_dim: usize, out_dim: usize, ty: GgmlType) -> Result<MatLoc, String> {
@@ -2124,6 +2124,9 @@ pub struct MuseCpu {
     /// target layers (0-based 2,14,26,38,50) as `[token][5][hidden]` f32.
     tap_capture: bool,
     taps: Vec<f32>,
+    /// Optional Vulkan projection/FFN/head offload for layers `0..ngl`.
+    gpu: Option<crate::muse_gpu::MuseGpu>,
+    ngl: usize,
 }
 
 /// 0-based layer indices whose residual **inputs** (before attn_norm) are the
@@ -2132,6 +2135,17 @@ pub(crate) const TARGET_TAP_LAYERS: [usize; 5] = [2, 14, 26, 38, 50];
 
 impl MuseCpu {
     pub fn new(g: Gguf, max_ctx: u32) -> Result<Self, String> {
+        let ngl = std::env::var("INF_MUSE_NGL")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        Self::new_with_ngl(g, max_ctx, ngl)
+    }
+
+    /// Open the Muse backend with `ngl` decoder layers' projections/FFN (and
+    /// the LM head when enabled) offloaded to Vulkan; `ngl = 0` is CPU-only.
+    /// Attention, norms, KV state and snapshots stay on the host path.
+    pub fn new_with_ngl(g: Gguf, max_ctx: u32, ngl: usize) -> Result<Self, String> {
         if std::env::var_os("INF_MUSE_ECOQOS").is_none() {
             disable_power_throttling();
         }
@@ -2255,6 +2269,74 @@ impl MuseCpu {
             .map_err(|e| format!("MuseCpu: KV cache reserve failed ({e})"))?;
         kcache.resize(kv_len, 0.0);
         vcache.resize(kv_len, 0.0);
+        let ngl = ngl.min(n_layers);
+        let want_head = std::env::var("INF_MUSE_GPU_HEAD")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let gpu = if ngl > 0 {
+            // Try the requested split, then the same split with the head on
+            // CPU (the Q5_K head is 924 MiB), then progressively fewer layers.
+            // A failed allocation drops its partial device buffers, so the
+            // retry starts from a clean VRAM budget.
+            let mut tries: Vec<(usize, bool)> = vec![(ngl, want_head)];
+            if want_head {
+                tries.push((ngl, false));
+            }
+            let mut n = ngl.saturating_sub(4);
+            while n >= 8 {
+                tries.push((n, want_head));
+                if want_head {
+                    tries.push((n, false));
+                }
+                n -= 4;
+            }
+            let mut gpu = None;
+            let mut last_err = String::new();
+            for (idx, (n, head)) in tries.into_iter().enumerate() {
+                // The Windows driver can take a moment to release VRAM from a
+                // just-exited process; retry the first (highest) split once
+                // before falling back to a smaller one.
+                let attempts = if idx == 0 { 2 } else { 1 };
+                for attempt in 0..attempts {
+                    match crate::muse_gpu::MuseGpu::open(&g, &p, &layers, &output, n, head) {
+                        Ok(g) => {
+                            gpu = Some(g);
+                            break;
+                        }
+                        Err(e) => {
+                            if std::env::var_os("INF_MUSE_GPU_DEBUG").is_some() {
+                                eprintln!("[muse] GPU offload attempt ngl={n} head={head} failed: {e}");
+                            }
+                            last_err = e;
+                            if attempt + 1 < attempts && last_err.contains("vkAllocateMemory") {
+                                std::thread::sleep(std::time::Duration::from_millis(350));
+                            }
+                        }
+                    }
+                }
+                if gpu.is_some() {
+                    break;
+                }
+            }
+            match gpu {
+                Some(gpu) => {
+                    eprintln!(
+                        "[muse] GPU offload: {}/{} layers + {} head (Vulkan; attention/norms/KV on host)",
+                        gpu.ngl(),
+                        n_layers,
+                        if gpu.has_head() { "GPU" } else { "CPU" }
+                    );
+                    Some(gpu)
+                }
+                None => {
+                    eprintln!("[muse] GPU offload unavailable ({last_err}); running CPU-only");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let ngl = gpu.as_ref().map(|g| g.ngl()).unwrap_or(0);
         Ok(Self {
             cfg,
             p,
@@ -2287,7 +2369,14 @@ impl MuseCpu {
             image_ranges: Vec::new(),
             tap_capture: false,
             taps: Vec::new(),
+            gpu,
+            ngl,
         })
+    }
+
+    /// Effective number of Vulkan-offloaded decoder layers (0 = CPU-only).
+    pub fn gpu_ngl(&self) -> usize {
+        self.ngl
     }
 
     pub fn config(&self) -> &ModelConfig {
@@ -2629,6 +2718,26 @@ impl MuseCpu {
     /// `INF_MUSE_TOP=1` prints the top-5 log-softmax entries (parity probes).
     fn head_from_x(&mut self, _pos: u32) {
         rmsnorm(&self.x, Some(&self.out_norm), self.p.eps, &mut self.normed);
+        if self.gpu.as_ref().map(|g| g.has_head()).unwrap_or(false) {
+            let gpu = self.gpu.as_ref().expect("gpu checked above");
+            match gpu.head(&self.normed, &mut self.last_logits) {
+                Ok(()) => {
+                    let scale = self.p.logit_scale;
+                    let cap = self.p.logit_softcap;
+                    if scale != 1.0 || cap > 0.0 {
+                        for v in self.last_logits.iter_mut() {
+                            let mut x = *v * scale;
+                            if cap > 0.0 {
+                                x = cap * (x / cap).tanh();
+                            }
+                            *v = x;
+                        }
+                    }
+                    return;
+                }
+                Err(e) => eprintln!("[muse] GPU head failed ({e}); using CPU head"),
+            }
+        }
         let xq = quantize_q8k(&self.normed);
         let base = self.g.tensor_data_section().as_ptr();
         gemm_q5k(&self.pool, self.output, base, &xq, &mut self.last_logits);
@@ -2643,6 +2752,97 @@ impl MuseCpu {
                 *v = x;
             }
         }
+    }
+
+    /// One decoder layer through the Vulkan projection/FFN/head path. The host
+    /// keeps RMSNorm, qk-norm, RoPE, KV cache, attention, output gate and the
+    /// residual/post-norm updates, so snapshots/prefix state stay identical to
+    /// the CPU path.
+    fn forward_layer_gpu(&mut self, l: usize, pos: usize) -> Result<(f64, f64, f64), String> {
+        let gpu = self
+            .gpu
+            .as_ref()
+            .ok_or("muse: GPU offload not loaded")?;
+        let layer = &self.layers[l];
+        let t0 = Instant::now();
+        rmsnorm(&self.x, Some(&layer.attn_norm), self.p.eps, &mut self.normed);
+        gpu.qkv(
+            l,
+            &self.normed,
+            &mut self.q,
+            &mut self.k,
+            &mut self.v,
+            &mut self.gate,
+        )?;
+        let t_qkv = t0.elapsed().as_secs_f64() * 1000.0;
+
+        qk_norm(&mut self.q, &layer.q_norm, self.p.n_heads, self.p.hd, self.p.eps);
+        qk_norm(&mut self.k, &layer.k_norm, self.p.n_kv, self.p.hd, self.p.eps);
+        if layer.swa {
+            rope(&mut self.q, self.pos, self.p.n_heads, self.p.hd, &self.p.inv_freq);
+            rope(&mut self.k, self.pos, self.p.n_kv, self.p.hd, &self.p.inv_freq);
+        }
+        {
+            let max_ctx = self.max_ctx as usize;
+            let hd = self.p.hd;
+            let row_base = l * self.p.n_kv * max_ctx * hd;
+            for kvh in 0..self.p.n_kv {
+                let src = &self.k[kvh * hd..(kvh + 1) * hd];
+                let dst = row_base + (kvh * max_ctx + pos) * hd;
+                self.kcache[dst..dst + hd].copy_from_slice(src);
+                let srcv = &self.v[kvh * hd..(kvh + 1) * hd];
+                self.vcache[dst..dst + hd].copy_from_slice(srcv);
+            }
+        }
+        {
+            let max_ctx = self.max_ctx as usize;
+            let hd = self.p.hd;
+            let l_off = l * self.p.n_kv * max_ctx * hd;
+            let l_len = self.p.n_kv * max_ctx * hd;
+            attention(
+                &self.q,
+                &self.kcache[l_off..l_off + l_len],
+                &self.vcache[l_off..l_off + l_len],
+                &mut self.attn,
+                &mut self.scores,
+                pos,
+                self.p.n_heads,
+                self.p.n_kv,
+                hd,
+                max_ctx,
+                layer.swa,
+                self.p.swa_window as usize,
+            );
+        }
+        for i in 0..self.p.q_dim {
+            self.attn[i] *= sigmoid(self.gate[i]);
+        }
+        gpu.wo(l, &self.attn, &mut self.proj)?;
+        rmsnorm(
+            &self.proj,
+            Some(&layer.post_attn_norm),
+            self.p.post_eps,
+            &mut self.normed,
+        );
+        for i in 0..self.p.hidden {
+            self.x[i] += self.normed[i];
+        }
+        let t_attn = t0.elapsed().as_secs_f64() * 1000.0 - t_qkv;
+
+        let ts = Instant::now();
+        rmsnorm(&self.x, Some(&layer.ffn_norm), self.p.eps, &mut self.normed);
+        gpu.ffn(l, &self.normed, &mut self.ffn_down)?;
+        rmsnorm(
+            &self.ffn_down,
+            Some(&layer.post_ffn_norm),
+            self.p.post_eps,
+            &mut self.normed,
+        );
+        for i in 0..self.p.hidden {
+            self.x[i] += self.normed[i];
+        }
+        let t_ffn = ts.elapsed().as_secs_f64() * 1000.0;
+        Ok((t_qkv, t_attn, t_ffn))
     }
 
     /// Batched prompt chunk: `1..=128` tokens through all 52 layers, one pass
@@ -3158,13 +3358,24 @@ impl MuseCpu {
                 .resize(self.taps.len() + TARGET_TAP_LAYERS.len() * self.p.hidden, 0.0);
         }
         for l in 0..self.p.n_layers {
-            let layer = &self.layers[l];
             if self.tap_capture {
                 if let Some(k) = TARGET_TAP_LAYERS.iter().position(|&x| x == l) {
                     let dst = tap_tok0 * TARGET_TAP_LAYERS.len() * self.p.hidden + k * self.p.hidden;
                     self.taps[dst..dst + self.p.hidden].copy_from_slice(&self.x);
                 }
             }
+            if l < self.ngl && self.gpu.is_some() {
+                let (dq, da, df) = self.forward_layer_gpu(l, pos)?;
+                if prof {
+                    // `forward_layer_gpu` returns milliseconds; the CPU path
+                    // accumulates seconds (and t_attn includes the qkv stage).
+                    t_qkv += dq / 1000.0;
+                    t_attn += (dq + da) / 1000.0;
+                    t_ffn += df / 1000.0;
+                }
+                continue;
+            }
+            let layer = &self.layers[l];
             // --- attention block
             let ts = Instant::now();
             rmsnorm(&self.x, Some(&layer.attn_norm), self.p.eps, &mut self.normed);

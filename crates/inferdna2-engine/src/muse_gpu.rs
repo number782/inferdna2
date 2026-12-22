@@ -1,0 +1,516 @@
+//! Vulkan projection/FFN/LM-head offload for the Muse-Glimmer decoder.
+//!
+//! The dense 52-layer Muse body (IQ3_XXS/Q4_K, ~10.4 GiB) does not fit the
+//! 8 GiB RX 6600M, so the first `ngl` decoder layers' heavy GEMVs are kept
+//! resident in VRAM while the remaining layers stay on the AVX2 CPU backend.
+//! Everything stateful and cheap stays on the host: RMSNorm, qk-norm, RoPE,
+//! causal SWA/GQA attention, the sigmoid output gate, the f32 KV cache and
+//! snapshots. Prompt prefill and speculative verification also stay on the
+//! CPU path; `MuseCpu::forward_one` routes the decode layers `0..ngl` here.
+//!
+//! Per offloaded layer the host performs three submits:
+//!  1. q/k/v/gate projections (shared input vector) -> host
+//!  2. host attention, then `wo` -> host
+//!  3. host FFN norm, then gate+up -> SiLU*up -> down -> host
+//! The Q5_K LM head (924 MiB) can also live in VRAM (8.3 ms vs ~30 ms CPU).
+
+use std::time::Instant;
+
+use ash::vk;
+
+use inferdna2_gguf::{GgmlType, Gguf};
+use inferdna2_kernels::FwdKernels;
+use inferdna2_vulkan::{Buffer, Vulkan, push_u32s};
+
+use crate::muse_cpu::{MatLoc, MuseLayer, MuseParams};
+
+use super::{
+    MatRef, alloc_bytes, alloc_f32, barrier, dispatch_gemv, gemv_r4_on, iq_ty_code, mk_set,
+    upload_bytes,
+};
+
+#[derive(Clone, Copy)]
+struct GMat {
+    m: MatRef,
+    /// Word offset of the IQ lookup tables inside the matrix' weight buffer.
+    tab: u32,
+}
+
+struct GpuHead {
+    mat: GMat,
+    set: vk::DescriptorSet,
+    _buf: Buffer,
+}
+
+struct GpuLayer {
+    wq: GMat,
+    wk: GMat,
+    wv: GMat,
+    wgate: GMat,
+    wo: GMat,
+    ffn_gate: GMat,
+    ffn_up: GMat,
+    ffn_down: GMat,
+    set_q: vk::DescriptorSet,
+    set_k: vk::DescriptorSet,
+    set_v: vk::DescriptorSet,
+    set_gate: vk::DescriptorSet,
+    set_wo: vk::DescriptorSet,
+    set_fg: vk::DescriptorSet,
+    set_fu: vk::DescriptorSet,
+    set_fd: vk::DescriptorSet,
+    _bufs: Vec<Buffer>,
+}
+
+pub(crate) struct MuseGpu {
+    vk: Vulkan,
+    kernels: FwdKernels,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    layers: Vec<GpuLayer>,
+    head: Option<GpuHead>,
+    ffn: usize,
+    // Host-visible scratch (mapped on demand).
+    xin: Buffer,
+    q: Buffer,
+    k: Buffer,
+    v: Buffer,
+    gate: Buffer,
+    proj: Buffer,
+    ffn_out: Buffer,
+    logits: Buffer,
+    // Device-local FFN intermediates for the fused SiLU block.
+    ffn_g: Buffer,
+    ffn_u: Buffer,
+    ffn_act: Buffer,
+    set_silu: vk::DescriptorSet,
+    // Persistent host mappings for the small I/O buffers (map once, not per
+    // layer; `vkMapMemory`/`vkUnmapMemory` per stage was measurable overhead).
+    xin_p: *mut f32,
+    q_p: *mut f32,
+    k_p: *mut f32,
+    v_p: *mut f32,
+    gate_p: *mut f32,
+    proj_p: *mut f32,
+    ffn_out_p: *mut f32,
+    logits_p: *mut f32,
+}
+
+// The mapped pointers are only dereferenced by the session thread that owns
+// `MuseCpu`; the surrounding Session serialises access with a Mutex.
+unsafe impl Send for MuseGpu {}
+
+fn tensor_slice<'a>(g: &'a Gguf, loc: &MatLoc) -> Result<&'a [u8], String> {
+    let base = g.tensor_data_section();
+    let wbytes = loc
+        .row_bytes
+        .checked_mul(loc.out_dim)
+        .ok_or("muse: matrix size overflow")?;
+    let end = loc
+        .off
+        .checked_add(wbytes)
+        .ok_or("muse: matrix offset overflow")?;
+    if end > base.len() {
+        return Err(format!(
+            "muse: tensor at {}..{} outside data section ({})",
+            loc.off,
+            end,
+            base.len()
+        ));
+    }
+    Ok(&base[loc.off..end])
+}
+
+/// Pack all eight projection/FFN matrices of one decoder layer into a single
+/// device allocation (256-byte aligned slices) with the IQ lookup tables
+/// appended once. One allocation per layer keeps VRAM from fragmenting (the
+/// per-matrix version could fail to fit 31 layers on this 8 GiB card) and
+/// makes each layer's weight upload a single transfer.
+fn load_layer(
+    vk: &Vulkan,
+    g: &Gguf,
+    ly: &MuseLayer,
+    tbytes: &[u8],
+) -> Result<(Vec<GMat>, Buffer), String> {
+    let locs: [&MatLoc; 8] = [
+        &ly.wq,
+        &ly.wk,
+        &ly.wv,
+        &ly.wgate,
+        &ly.wo,
+        &ly.ffn_gate,
+        &ly.ffn_up,
+        &ly.ffn_down,
+    ];
+    let mut offs = [0usize; 8];
+    let mut end = 0usize;
+    for (i, loc) in locs.iter().enumerate() {
+        offs[i] = end;
+        let wbytes = loc
+            .row_bytes
+            .checked_mul(loc.out_dim)
+            .ok_or("muse: matrix size overflow")?;
+        end = (end + wbytes + 255) & !255usize;
+    }
+    let tab_off = end;
+    let size = tab_off
+        .checked_add(tbytes.len())
+        .ok_or("muse: layer buffer overflow")?;
+    let mut host = vec![0u8; size];
+    let mut mats = Vec::with_capacity(8);
+    for (i, loc) in locs.iter().enumerate() {
+        let data = tensor_slice(g, loc)?;
+        let wbytes = data.len();
+        host[offs[i]..offs[i] + wbytes].copy_from_slice(data);
+        let is_iq = iq_ty_code(loc.ty).is_some();
+        mats.push(GMat {
+            m: MatRef {
+                off: offs[i] as u32,
+                ty: loc.ty,
+                in_dim: loc.in_dim as u32,
+                out_dim: loc.out_dim as u32,
+            },
+            tab: if is_iq { (tab_off / 4) as u32 } else { 0 },
+        });
+    }
+    host[tab_off..tab_off + tbytes.len()].copy_from_slice(tbytes);
+    let buf = alloc_bytes(vk, size as u64)?;
+    upload_bytes(vk, &buf, &host)?;
+    Ok((mats, buf))
+}
+
+fn load_one(vk: &Vulkan, g: &Gguf, loc: &MatLoc) -> Result<(GMat, Buffer), String> {
+    let data = tensor_slice(g, loc)?;
+    let buf = alloc_bytes(vk, data.len() as u64)?;
+    upload_bytes(vk, &buf, data)?;
+    Ok((
+        GMat {
+            m: MatRef {
+                off: 0,
+                ty: loc.ty,
+                in_dim: loc.in_dim as u32,
+                out_dim: loc.out_dim as u32,
+            },
+            tab: 0,
+        },
+        buf,
+    ))
+}
+
+fn set_for(
+    vk: &Vulkan,
+    k: &FwdKernels,
+    mat: &GMat,
+    w: &Buffer,
+    x: &Buffer,
+    o: &Buffer,
+) -> vk::DescriptorSet {
+    let kernel = match mat.m.ty {
+        GgmlType::Q4_K if gemv_r4_on() => &k.gemv_q4k_r4,
+        GgmlType::Q4_K => &k.gemv_q4k,
+        GgmlType::Q5_K => &k.gemv_q5k,
+        GgmlType::Q6_K => &k.gemv_q6k,
+        GgmlType::Q8_0 => &k.gemv_q8k0,
+        _ => &k.gemv_iq,
+    };
+    mk_set(vk, kernel, &[(w, 0), (x, 0), (o, 0)])
+}
+
+impl MuseGpu {
+    pub(crate) fn open(
+        g: &Gguf,
+        p: &MuseParams,
+        layers: &[MuseLayer],
+        output: &MatLoc,
+        ngl: usize,
+        want_head: bool,
+    ) -> Result<Self, String> {
+        let ngl = ngl.min(layers.len());
+        if ngl == 0 {
+            return Err("ngl=0".into());
+        }
+        let t0 = Instant::now();
+        let vk = Vulkan::new()?;
+        let kernels = FwdKernels::new(&vk)?;
+        let pool = vk.create_command_pool(vk.compute.family);
+        let cmd = vk.allocate_command_buffers(pool, 1)[0];
+        let fence = vk.create_fence();
+
+        let tw = inferdna2_gguf::iq_tables::table_words();
+        let mut tbytes = vec![0u8; tw.len() * 4];
+        for (i, w) in tw.iter().enumerate() {
+            tbytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let max_dim = p.hidden.max(p.q_dim).max(p.ffn);
+        let xin = alloc_f32(&vk, max_dim as u64, true)?;
+        let q = alloc_f32(&vk, p.q_dim as u64, true)?;
+        let k = alloc_f32(&vk, p.kv_dim as u64, true)?;
+        let v = alloc_f32(&vk, p.kv_dim as u64, true)?;
+        let gate = alloc_f32(&vk, p.q_dim as u64, true)?;
+        let proj = alloc_f32(&vk, p.hidden as u64, true)?;
+        let ffn_out = alloc_f32(&vk, p.hidden as u64, true)?;
+        let logits = alloc_f32(&vk, p.vocab as u64, true)?;
+        let ffn_g = alloc_f32(&vk, p.ffn as u64, false)?;
+        let ffn_u = alloc_f32(&vk, p.ffn as u64, false)?;
+        let ffn_act = alloc_f32(&vk, p.ffn as u64, false)?;
+        let set_silu = mk_set(
+            &vk,
+            &kernels.silu_mul,
+            &[(&ffn_g, 0), (&ffn_u, 0), (&ffn_act, 0)],
+        );
+
+        let mut out_layers = Vec::with_capacity(ngl);
+        for l in 0..ngl {
+            let ly = &layers[l];
+            let (mats, wbuf) = load_layer(&vk, g, ly, &tbytes)?;
+            let mk = |i: usize, xb: &Buffer, ob: &Buffer| {
+                set_for(&vk, &kernels, &mats[i], &wbuf, xb, ob)
+            };
+            // Layout: 0 wq, 1 wk, 2 wv, 3 wgate, 4 wo, 5 ffn_gate,
+            // 6 ffn_up, 7 ffn_down.
+            let set_q = mk(0, &xin, &q);
+            let set_k = mk(1, &xin, &k);
+            let set_v = mk(2, &xin, &v);
+            let set_gate = mk(3, &xin, &gate);
+            let set_wo = mk(4, &xin, &proj);
+            let set_fg = mk(5, &xin, &ffn_g);
+            let set_fu = mk(6, &xin, &ffn_u);
+            let set_fd = mk(7, &ffn_act, &ffn_out);
+            out_layers.push(GpuLayer {
+                wq: mats[0],
+                wk: mats[1],
+                wv: mats[2],
+                wgate: mats[3],
+                wo: mats[4],
+                ffn_gate: mats[5],
+                ffn_up: mats[6],
+                ffn_down: mats[7],
+                set_q,
+                set_k,
+                set_v,
+                set_gate,
+                set_wo,
+                set_fg,
+                set_fu,
+                set_fd,
+                _bufs: vec![wbuf],
+            });
+        }
+
+        let head = if want_head {
+            let (m, b) = load_one(&vk, g, output).map_err(|e| format!("muse head: {e}"))?;
+            let set = mk_set(&vk, &kernels.gemv_q5k, &[(&b, 0), (&xin, 0), (&logits, 0)]);
+            Some(GpuHead {
+                mat: m,
+                set,
+                _buf: b,
+            })
+        } else {
+            None
+        };
+
+        let xin_p = unsafe { vk.map_raw(&xin) as *mut f32 };
+        let q_p = unsafe { vk.map_raw(&q) as *mut f32 };
+        let k_p = unsafe { vk.map_raw(&k) as *mut f32 };
+        let v_p = unsafe { vk.map_raw(&v) as *mut f32 };
+        let gate_p = unsafe { vk.map_raw(&gate) as *mut f32 };
+        let proj_p = unsafe { vk.map_raw(&proj) as *mut f32 };
+        let ffn_out_p = unsafe { vk.map_raw(&ffn_out) as *mut f32 };
+        let logits_p = unsafe { vk.map_raw(&logits) as *mut f32 };
+        let gpu = Self {
+            vk,
+            kernels,
+            cmd,
+            fence,
+            layers: out_layers,
+            head,
+            ffn: p.ffn,
+            xin,
+            q,
+            k,
+            v,
+            gate,
+            proj,
+            ffn_out,
+            logits,
+            ffn_g,
+            ffn_u,
+            ffn_act,
+            set_silu,
+            xin_p,
+            q_p,
+            k_p,
+            v_p,
+            gate_p,
+            proj_p,
+            ffn_out_p,
+            logits_p,
+        };
+        if std::env::var_os("INF_MUSE_GPU_PROF").is_some() {
+            eprintln!(
+                "[muse] GPU offload loaded in {:.0} ms ({} layers, head={})",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                gpu.layers.len(),
+                gpu.has_head()
+            );
+        }
+        Ok(gpu)
+    }
+
+    pub(crate) fn ngl(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub(crate) fn has_head(&self) -> bool {
+        self.head.is_some()
+    }
+
+    fn write_x(&self, data: &[f32]) {
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), self.xin_p, data.len());
+        }
+    }
+
+    fn read_buf(&self, src: *const f32, dst: &mut [f32]) {
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
+        }
+    }
+
+    fn submit(&self) {
+        self.vk.end_cmd(self.cmd);
+        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+    }
+
+    /// q/k/v/gate projections of layer `l` from the host attention-normed input.
+    pub(crate) fn qkv(
+        &self,
+        l: usize,
+        x: &[f32],
+        q: &mut [f32],
+        k: &mut [f32],
+        v: &mut [f32],
+        gate: &mut [f32],
+    ) -> Result<(), String> {
+        let ly = &self.layers[l];
+        self.write_x(x);
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        for (set, mat) in [
+            (&ly.set_q, &ly.wq),
+            (&ly.set_gate, &ly.wgate),
+            (&ly.set_k, &ly.wk),
+            (&ly.set_v, &ly.wv),
+        ] {
+            dispatch_gemv(&self.vk, &self.kernels, self.cmd, *set, &mat.m, mat.tab)?;
+        }
+        self.submit();
+        self.read_buf(self.q_p, q);
+        self.read_buf(self.gate_p, gate);
+        self.read_buf(self.k_p, k);
+        self.read_buf(self.v_p, v);
+        Ok(())
+    }
+
+    /// `wo` projection from the host gated-attention output.
+    pub(crate) fn wo(&self, l: usize, attn: &[f32], proj: &mut [f32]) -> Result<(), String> {
+        let ly = &self.layers[l];
+        self.write_x(attn);
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            self.cmd,
+            ly.set_wo,
+            &ly.wo.m,
+            ly.wo.tab,
+        )?;
+        self.submit();
+        self.read_buf(self.proj_p, proj);
+        Ok(())
+    }
+
+    /// gate/up -> SiLU*up -> down for layer `l`, from the host FFN-normed input.
+    pub(crate) fn ffn(&self, l: usize, x: &[f32], down: &mut [f32]) -> Result<(), String> {
+        let ly = &self.layers[l];
+        self.write_x(x);
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            self.cmd,
+            ly.set_fg,
+            &ly.ffn_gate.m,
+            ly.ffn_gate.tab,
+        )?;
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            self.cmd,
+            ly.set_fu,
+            &ly.ffn_up.m,
+            ly.ffn_up.tab,
+        )?;
+        barrier(&self.vk, self.cmd);
+        self.kernels.silu_mul.dispatch(
+            &self.vk,
+            self.cmd,
+            self.set_silu,
+            &push_u32s(&[self.ffn as u32]),
+            [(self.ffn as u32 + 63) / 64, 1, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            self.cmd,
+            ly.set_fd,
+            &ly.ffn_down.m,
+            ly.ffn_down.tab,
+        )?;
+        self.submit();
+        self.read_buf(self.ffn_out_p, down);
+        Ok(())
+    }
+
+    /// Q5_K LM head from the host output-normed hidden vector.
+    pub(crate) fn head(&self, x: &[f32], logits: &mut [f32]) -> Result<(), String> {
+        let h = self.head.as_ref().ok_or("muse: GPU head not loaded")?;
+        self.write_x(x);
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            self.cmd,
+            h.set,
+            &h.mat.m,
+            h.mat.tab,
+        )?;
+        self.submit();
+        self.read_buf(self.logits_p, logits);
+        Ok(())
+    }
+}
+
+impl Drop for MuseGpu {
+    fn drop(&mut self) {
+        unsafe {
+            for b in [
+                &self.xin,
+                &self.q,
+                &self.k,
+                &self.v,
+                &self.gate,
+                &self.proj,
+                &self.ffn_out,
+                &self.logits,
+            ] {
+                self.vk.unmap(b);
+            }
+        }
+    }
+}

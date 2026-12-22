@@ -290,3 +290,11 @@ first; host dense 4,948 → 0 MiB; load ~9.1 s); cache 80 tested no gain → 64.
   prompt 228-231.5 ms, decode 40.6-41.0 ms/step; cold prompt 380-457 ms,
   decode 50.5-55.0 ms/step; serve 0.847/0.561 s; logits 17.591295/16.203794/
   16.121710/15.904131/15.318512; ids 8/8.
+
+## Round 95: shared `gemv_iq` LDS-table change re-verified on Qwen4 (no Qwen4 code change)
+- `shaders/gemv_iq.comp` now caches the IQ3_XXS ksigns/grid tables in shared
+  memory (Muse offload round; also used by Qwen4 IQ paths). Re-ran the Qwen4
+  GPU oracle: ids `[11751,13,561,6511,314,9338,369,11751]` (expected want
+  `524` accepted), logits unchanged; cold `run` prompt 396.9 ms / 52.9 ms per
+  step (round-94 cold range 380-457 ms / 50.5-55.0). Workspace tests green.
+  Details: `docs/MUSE_LAYER_OFFLOAD.md`, M6 §2.99.

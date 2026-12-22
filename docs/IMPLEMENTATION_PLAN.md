@@ -963,3 +963,6 @@ only. Remaining:
 
 
 **Round 94 (MTP/prompt-batching assessment; probes rejected; M6 2.98).** No engine changes; `docs/QWEN4_MTP_PREFILL_ASSESSMENT.md` documents blk.40 MTP tensors/cost/requirements and why batched verify is the blocker; BF16 PLE and Q4_K r4 probes rejected. Baseline warm prompt 228-231.5 ms / decode 40.6-41.0 ms/step; cold 380-457 ms / 50.5-55.0 ms/step; final phase-2 summary in round94_handoff.md.
+
+
+**Round 95 (Muse-Glimmer layer offload; M6 2.99).** `muse_gpu.rs` + `muse_cpu.rs`/`session.rs`/`main.rs`/`capabilities.rs` + `gemv_iq.comp` LDS tables: `--ngl` (default 31 auto) Vulkan projection/FFN/head offload for the first n Muse layers, host attention/KV/snapshots, CPU prefill/spec verify, auto fallback; decode 450-460 -> 247-259 ms/step (VRAM free) / 326-334 ms/tok bench under VRAM pressure, 278-281 ms/tok when free; llama -ngl 31 200-216 ms/step; ids exact; Qwen4 oracle re-verified; docs/MUSE_LAYER_OFFLOAD.md + round95_handoff.md.

@@ -1753,3 +1753,24 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
   (`INF_GEMV_R4=0` 41.2 vs 41.1 ms -> r4 not a limiter). Phase-2 result stays:
   warm decode 40.6–41.0 ms/step, warm prompt 228–231 ms, faster than llama GPU
   on every metric.
+
+- **ADR-32 — Muse-Glimmer layer offload: Vulkan projections/FFN/head + AVX2
+  remaining layers (round 95).** For a dense 30B model (~10.4 GiB) there is no
+  expert sparsity: the useful tier is a layer offload. `muse_gpu.rs` keeps the
+  first `ngl` decoder layers' projections and FFN in VRAM (one 185.8 MB packed
+  buffer per layer) plus an optional 924.6 MB Q5_K head; the host keeps
+  attention, qk-norm, RoPE, f32 KV cache and snapshots (so prefix reuse,
+  vision and DFlash2/prompt-lookup state are unchanged), and CPU prompt
+  prefill / spec verify stay on AVX2. Per offloaded layer decode does three
+  submits (q/k/v/gate -> host attention -> wo -> host FFN norm -> gate/up +
+  `silu_mul` + down). `--ngl N` selects the split (default 31 with automatic
+  fallback to a CPU head and smaller splits; 0 = CPU-only); the Q5_K head is
+  also offloaded by default (`INF_MUSE_GPU_HEAD=0` keeps it on CPU and lets 36
+  layers fit when VRAM is free). `gemv_iq.comp` caches the IQ3_XXS ksigns/grid
+  tables in LDS (~50-59 -> ~107 GB/s), which also benefits Qwen4. Results on
+  the RX 6600M: Muse decode 450-460 -> 247-259 ms/step (run, VRAM free);
+  bench 278-281 ms/tok vs 490-547 CPU; under ~2.3 GiB desktop VRAM the auto
+  split falls back to 27 layers + CPU head (326-334 ms/tok); ids exact (short,
+  24-gen, p2 DFlash); llama b13171 Vulkan `-ngl 31` remains 200-216 ms/step.
+  Deferred: GPU prompt pass, GPU attention/KV, GPU spec verify, faster IQ3_XXS
+  layout. Details: `docs/MUSE_LAYER_OFFLOAD.md`, M6 §2.99.
