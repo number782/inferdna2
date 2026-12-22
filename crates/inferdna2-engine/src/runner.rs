@@ -5,6 +5,7 @@ use inferdna2_model::ModelConfig;
 
 use crate::{
     Engine, KvFormat, MoeEngine, MoeStats, MuseCpu, Qwen35Cpu, Qwen35Engine, Qwen35MoeEngine,
+    Qwen4Cpu,
 };
 
 /// Calibrated routing profile: per-layer expert order from hottest to coldest.
@@ -51,6 +52,9 @@ pub enum Runner<'a> {
     Qwen35Moe(Qwen35MoeEngine),
     /// CPU backend for Meta Muse-Glimmer dense 30B (mmap + AVX2 Q8_K kernels).
     MuseCpu(MuseCpu),
+    /// Qwen4-35B-A3B (`qwen4exp`): host mHC/GDN/QSA/PLE state + Vulkan
+    /// dense/MoE/head projections (CPU reference fallback via `INF_QWEN4_GPU=0`).
+    Qwen4(Qwen4Cpu),
 }
 
 impl Runner<'_> {
@@ -62,6 +66,7 @@ impl Runner<'_> {
             Runner::Qwen35(e) => e.config(),
             Runner::Qwen35Moe(e) => e.config(),
             Runner::MuseCpu(e) => e.config(),
+            Runner::Qwen4(e) => &e.cfg,
         }
     }
     pub fn kv_format(&self) -> KvFormat {
@@ -72,6 +77,7 @@ impl Runner<'_> {
             Runner::Qwen35(e) => e.kv_format(),
             Runner::Qwen35Moe(e) => e.kv_format(),
             Runner::MuseCpu(_) => KvFormat::F16,
+            Runner::Qwen4(_) => KvFormat::F16,
         }
     }
     pub fn max_ctx(&self) -> u32 {
@@ -82,6 +88,7 @@ impl Runner<'_> {
             Runner::Qwen35(e) => e.max_ctx(),
             Runner::Qwen35Moe(e) => e.max_ctx(),
             Runner::MuseCpu(e) => e.max_ctx(),
+            Runner::Qwen4(e) => e.max_ctx(),
         }
     }
     pub fn chunk_size(&self) -> u32 {
@@ -94,6 +101,7 @@ impl Runner<'_> {
             // MuseCpu internally runs batched prompt prefill (default chunk 16)
             // and token-by-token decode; the reported chunk is the prompt batch.
             Runner::MuseCpu(_) => 16,
+            Runner::Qwen4(_) => 1,
         }
     }
     pub fn prefill(&mut self, ids: &[u32]) -> Result<(), String> {
@@ -104,6 +112,7 @@ impl Runner<'_> {
             Runner::Qwen35(e) => e.prefill(ids),
             Runner::Qwen35Moe(e) => e.prefill(ids),
             Runner::MuseCpu(e) => e.prefill(ids),
+            Runner::Qwen4(e) => e.prefill(ids),
         }
     }
     /// Prefill and capture full-state snapshots after the given token counts
@@ -131,6 +140,7 @@ impl Runner<'_> {
             Runner::Qwen35(e) => e.decode_token(t),
             Runner::Qwen35Moe(e) => e.decode_token(t),
             Runner::MuseCpu(e) => e.decode_token(t),
+            Runner::Qwen4(e) => e.decode_token(t),
         }
     }
     /// Speculative verification: run `drafts` as one batch and return target
@@ -146,6 +156,9 @@ impl Runner<'_> {
             Runner::Qwen35(e) => e.verify_drafts(drafts),
             Runner::Qwen35Moe(e) => e.verify_drafts(drafts),
             Runner::MuseCpu(e) => e.verify_drafts(drafts),
+            Runner::Qwen4(_) => {
+                Err("speculative decoding is not yet supported with the qwen4exp backend".into())
+            }
         }
     }
     /// Muse DFlash2: enable/disable target-tap capture (residual inputs of
@@ -218,6 +231,7 @@ impl Runner<'_> {
             Runner::Qwen35(e) => e.logits(),
             Runner::Qwen35Moe(e) => e.logits(),
             Runner::MuseCpu(e) => e.logits(),
+            Runner::Qwen4(e) => e.logits(),
         }
     }
     pub fn stats(&self) -> Option<MoeStats> {
@@ -227,7 +241,8 @@ impl Runner<'_> {
             | Runner::Qwen35Cpu(_)
             | Runner::Qwen35(_)
             | Runner::Qwen35Moe(_)
-            | Runner::MuseCpu(_) => None,
+            | Runner::MuseCpu(_)
+            | Runner::Qwen4(_) => None,
         }
     }
     pub fn reset(&mut self) {
@@ -238,6 +253,7 @@ impl Runner<'_> {
             Runner::Qwen35(e) => e.reset(),
             Runner::Qwen35Moe(e) => e.reset(),
             Runner::MuseCpu(e) => e.reset(),
+            Runner::Qwen4(e) => e.reset(),
         }
     }
     /// Current KV sequence position (tokens already in the KV cache).
@@ -249,6 +265,7 @@ impl Runner<'_> {
             Runner::Qwen35(e) => e.pos(),
             Runner::Qwen35Moe(e) => e.pos(),
             Runner::MuseCpu(e) => e.pos(),
+            Runner::Qwen4(e) => e.pos(),
         }
     }
     /// Move the sequence position (resume prefill from a cached prefix).
@@ -260,6 +277,7 @@ impl Runner<'_> {
             Runner::Qwen35(e) => e.set_pos(pos),
             Runner::Qwen35Moe(e) => e.set_pos(pos),
             Runner::MuseCpu(e) => e.set_pos(pos),
+            Runner::Qwen4(e) => e.set_pos(pos),
         }
     }
     pub fn start_calibration(&mut self) {
@@ -274,7 +292,8 @@ impl Runner<'_> {
             | Runner::Qwen35Cpu(_)
             | Runner::Qwen35(_)
             | Runner::Qwen35Moe(_)
-            | Runner::MuseCpu(_) => None,
+            | Runner::MuseCpu(_)
+            | Runner::Qwen4(_) => None,
         }
     }
     /// Apply a calibrated hot-set profile; returns true if it was applied (MoE only).
@@ -288,7 +307,8 @@ impl Runner<'_> {
             | Runner::Qwen35Cpu(_)
             | Runner::Qwen35(_)
             | Runner::Qwen35Moe(_)
-            | Runner::MuseCpu(_) => Ok(false),
+            | Runner::MuseCpu(_)
+            | Runner::Qwen4(_) => Ok(false),
         }
     }
 
@@ -301,7 +321,8 @@ impl Runner<'_> {
             | Runner::Qwen35Cpu(_)
             | Runner::Qwen35(_)
             | Runner::Qwen35Moe(_)
-            | Runner::MuseCpu(_) => Ok(0),
+            | Runner::MuseCpu(_)
+            | Runner::Qwen4(_) => Ok(0),
         }
     }
 

@@ -3,6 +3,15 @@
 Status: **no forward engine yet** — `inferdna2` can load/plan/tokenize the
 2-shard `S:\qwen4\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf`
 (35,560 MiB, 912 tensors, 40 main layers + blk.40 MTP) but cannot generate.
+**Round 87 progress (Runner/Session/CLI wired):** `Runner::Qwen4`
+(`Qwen4Cpu::prefill/decode_token/logits/pos/set_pos/max_ctx`) +
+`Session::open_qwen4`; CLI `run` now goes through Session; `bench`, `serve`,
+`chat` work. Spec off only, full prompt replay (stateful GDN/QSA), Qwen4 chat
+uses built-in ChatML fallback until its Jinja template methods are supported.
+Same-window vs llama `-t 16`: prompt 2.65-3.2x, decode 1.30-1.33x, total
+1.85-2.08x; ids unchanged; workspace green; CPU oracle 46.6 s / GPU oracle
+14.1 s. Optional next: prefix reuse/snapshots, MTP, full chat template,
+server logprobs, more decode margin.
 **Round 86 progress (faster than llama reached):** dense GPU (1,173 MiB) +
 batched GEMVs (MoE 18+9, GDN/QSA batches) + 32-slot VRAM expert cache
 (1,444 MiB); GPU default. Prompt 169-179 ms/tok vs llama `-t 16` 391.3

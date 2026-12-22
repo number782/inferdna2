@@ -756,3 +756,6 @@ esolve_and_stage used protect_n = slots_per_layer (all 37 hot experts protected)
 
 
 **Round 86 (Qwen4 faster than llama; M6 2.90).** Dense GPU (1,173 MiB), batched GEMVs (MoE 18 gate/up + 9 down per submit; GDN qkv+beta; QSA 5 projections), 32-slot VRAM expert cache (1,444 MiB), GPU default (`INF_QWEN4_GPU=0` CPU). Default CLI oracle ids unchanged; prompt 169-179 ms/tok vs llama `-t 16` 391.3 (2.2-2.3x), decode 123-125 ms/step vs 141.35 (1.13-1.15x), prompt+gen 1.83-1.89 s vs 2.95 s (1.56-1.61x); ready ~10.3 s. GPU oracle 14.2 s, CPU oracle 46.5 s, workspace green. Remaining: Runner/Session/serve/chat/bench wiring.
+
+
+**Round 87 (Qwen4 Runner/Session/CLI; M6 2.91).** `Runner::Qwen4` + `Session::open_qwen4`; `run`/`bench`/`serve`/`chat` wired for qwen4exp; spec off only, full prompt replay (stateful GDN/QSA), Qwen4 chat falls back to built-in ChatML. Same-window vs llama b13413 `-t 16`: prompt 458.4 -> 143-172 ms/tok (2.65-3.2x), decode 160.6 -> 121-125 ms/step (1.30-1.33x), prompt+gen 3.42 -> 1.64-1.85 s (1.85-2.08x); oracle ids unchanged. Workspace green; CPU oracle 46.6 s, GPU oracle 14.1 s.

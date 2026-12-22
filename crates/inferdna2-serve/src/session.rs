@@ -10,10 +10,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use inferdna2_engine::{
     Engine, EngineOpts, KvFormat, MoeEngine, MoeOpts, MoeProfile, RopeScale, Runner, Sampler,
     SamplingParams, argmax, build_dist, prob_of, residual_dist, yarn_params, MuseCpu, Qwen35Cpu,
-    Qwen35Engine, Qwen35MoeEngine, MuseDraft, DFLASH_TAP_ROW, SPEC_MAX_DRAFTS,
+    Qwen35Engine, Qwen35MoeEngine, Qwen4Cpu, MuseDraft, DFLASH_TAP_ROW, SPEC_MAX_DRAFTS,
 };
 
-use inferdna2_gguf::Gguf;
+use inferdna2_gguf::{Gguf, GgufSet};
 use inferdna2_model::ModelConfig;
 use inferdna2_tokenizer::{ChatMessage, Tokenizer};
 use inferdna2_vulkan::Vulkan;
@@ -429,11 +429,66 @@ pub struct SendSession(pub Session);
 unsafe impl Send for SendSession {}
 
 impl Session {
+    /// Qwen4-35B-A3B (`qwen4exp`, split GGUF): the engine opens the shard set
+    /// itself; host mHC/GDN/QSA/PLE state + Vulkan dense/MoE/head projections.
+    /// Stateful GDN/QSA means no prompt-prefix reuse (full replay per call),
+    /// and speculative decoding is not wired yet.
+    fn open_qwen4(
+        model: &str,
+        o: &ModelConfigOpts,
+        tok: Arc<Tokenizer>,
+        cfg: ModelConfig,
+    ) -> Result<Self, String> {
+        if !matches!(o.spec_mode, SpecMode::Off | SpecMode::Auto) {
+            return Err(
+                "qwen4exp supports --spec off only (prompt/draft/MTP speculation not yet wired)"
+                    .into(),
+            );
+        }
+        let native_ctx = cfg.context_length.max(1);
+        let ctx = o.ctx.unwrap_or(16384).max(1).min(native_ctx);
+        let mut eng = Qwen4Cpu::open(model)?;
+        eng.set_max_ctx(ctx as usize);
+        eprintln!(
+            "[inferdna2] qwen4exp {} backend; ctx={} (stateful GDN/QSA: no prompt-prefix reuse yet)",
+            if eng.gpu_enabled() {
+                "GPU dense+MoE+head"
+            } else {
+                "CPU reference"
+            },
+            ctx
+        );
+        let spec_k = o.spec_k.max(1).min(SPEC_MAX_DRAFTS as u32);
+        Ok(Self {
+            model: model.to_string(),
+            runner: Runner::Qwen4(eng),
+            cfg,
+            tok,
+            kv: KvFormat::F16,
+            ctx,
+            yarn: RopeScale::default(),
+            profile_loaded: None,
+            kv_tokens: Vec::new(),
+            prefill_snapshot: None,
+            end_snapshot: None,
+            boundary_snapshots: Vec::new(),
+            draft: None,
+            muse_draft: None,
+            spec_mode: SpecMode::Off,
+            spec_k,
+            spec_k_cur: spec_k,
+            spec_ngram: o.spec_ngram.max(1),
+        })
+    }
+
     pub fn open(model: &str, o: &ModelConfigOpts) -> Result<Self, String> {
-        let vk: &'static Vulkan = Box::leak(Box::new(Vulkan::new()?));
         let g = Gguf::open(model)?;
         let tok = Arc::new(Tokenizer::from_gguf(&g)?);
         let cfg0 = ModelConfig::from_gguf(&g)?;
+        if cfg0.arch == "qwen4exp" {
+            return Self::open_qwen4(model, o, tok, cfg0);
+        }
+        let vk: &'static Vulkan = Box::leak(Box::new(Vulkan::new()?));
         let is_qwen35 = cfg0.arch == "qwen35" || cfg0.arch == "qwen35moe";
         let is_muse = cfg0.arch == "muse-glimmer" || cfg0.arch == "muse_glimmer";
         if is_muse {
@@ -822,6 +877,11 @@ impl Session {
         } else {
             lcp
         };
+        // Qwen4 keeps GDN/QSA recurrent state and has no snapshot/rollback
+        // support yet: always replay the full prompt from position 0.
+        if matches!(self.runner, Runner::Qwen4(_)) {
+            reuse = 0;
+        }
         let hybrid = (matches!(self.cfg.arch.as_str(), "qwen35" | "qwen35moe")
             || self.runner.supports_state_snapshot())
             && self.muse_draft.is_none();

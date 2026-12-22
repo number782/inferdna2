@@ -638,6 +638,8 @@ impl Tokenizer {
             .replace("{% generation %}", "{# generation #}")
             .replace("{%- endgeneration %}", "{#- endgeneration -#}")
             .replace("{% endgeneration %}", "{# endgeneration #}")
+            .replace("{%- generation -%}", "{#- generation -#}")
+            .replace("{%- endgeneration -%}", "{#- endgeneration -#}")
             // minijinja maps have no `.get(key)` method; rewrite single-arg
             // lookups to item access (undefined when absent, like Jinja).
             .replace(".get('render_timestamp')", "['render_timestamp']")
@@ -693,9 +695,10 @@ impl Tokenizer {
             // assistant messages containing </think>; minijinja has no string
             // methods. Fall back to the built-in Qwen3 ChatML formatter for
             // this family instead of failing the whole request.
-            Err(e) if self.pre == "qwen35" => {
+            Err(e) if self.pre == "qwen35" || self.pre == "qwen4" => {
                 eprintln!(
-                    "[tokenizer] qwen35 chat template render failed ({e}); using built-in ChatML fallback"
+                    "[tokenizer] {} chat template render failed ({e}); using built-in ChatML fallback",
+                    self.pre
                 );
                 Ok(format_chat_qwen3(messages, enable_thinking))
             }

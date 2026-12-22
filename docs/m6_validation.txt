@@ -3390,3 +3390,20 @@ Round 86 (Qwen4 faster than llama b13413)
   prompt+gen 1.56-1.61x.
 - Tests: CPU oracle 46.5 s pass; GPU oracle 14.2 s pass; workspace engine
   43 + 7 ignored, gguf 7, model 1, serve 6, tokenizer 2.
+
+
+Round 87 (Qwen4 Runner/Session/CLI)
+- Runner::Qwen4(Qwen4Cpu), Session::open_qwen4 (split GGUF, ctx
+  default 16384 clamped, spec off only, full replay), CLI run/bench/serve/chat.
+- run oracle: ids [11751,13,561,6511,314,9338,369,11751]; prompt 643.6 ms
+  (7.8 t/s), gen 1000.2 ms/8 (125.0 ms/step, 8.0 t/s).
+- bench: prefill 863.3/717.4 ms (5.8/7.0 t/s), gen 123.2/120.9 ms/tok
+  (8.11/8.27 t/s); overall 6.3 prefill / 8.19 gen t/s.
+- serve: 5 prompt (869 ms) + 8 gen (987 ms, 8.1 t/s), wall 1.9 s, text
+  ' Paris. The capital of France is Paris'; logprobs null.
+- chat: ChatML fallback; 18 prompt tok 2788 ms + 4 gen 434 ms, output
+  'The capital of France'.
+- same-window llama b13413 -t 16: prompt 2291.8 ms/5 (458.4 ms/tok, 2.18
+  t/s), decode 1123.9 ms/8 (160.56 ms/tok, 6.23 t/s), wall 3.474 s.
+- tests: workspace exit 0 (engine 43 + 7 ignored, gguf 7, model 1, serve 6,
+  tokenizer 2); CPU oracle 46.63 s, GPU oracle 14.11 s.

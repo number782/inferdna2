@@ -1584,3 +1584,28 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
   near-tie), logits within 1e-5. Remaining: Runner/Session/serve/chat/bench
   wiring; optional QSA GPU/MTP. Tests engine 43 + 7 ignored (GPU oracle
   14.2 s, CPU oracle 46.5 s).
+
+- **ADR-24 — Qwen4 in Runner/Session/CLI (`run`, `bench`, `serve`, `chat`)
+  (round 87).** `Qwen4Cpu` exposes the stateful forward as a Runner backend:
+  `prefill(ids)`, `decode_token(t)`, `logits()`, `pos()`, `set_pos(pos)`
+  (only 0/reset is meaningful), `max_ctx`/`set_max_ctx`. `Runner::Qwen4`
+  forwards the shared Runner methods; speculation/snapshot/profile/image are
+  unsupported and return errors/no-ops. `Session::open` first reads shard-1
+  GGUF metadata: if `arch == "qwen4exp"`, `open_qwen4` builds the session
+  directly (before the shared `Vulkan` context): ctx default 16384 clamped
+  to native, spec only Off/Auto (others rejected), `Qwen4Cpu::open(model)`
+  opens the 2-shard `GgufSet` + default GPU offload, `max_ctx` set. Because
+  GDN/QSA state is recurrent and has no snapshot/rollback yet,
+  `Session::generate` forces `reuse = 0` for `Runner::Qwen4`; each request
+  replays the full prompt and chat/multi-turn works without prefix reuse.
+  CLI `run` no longer has a qwen4 special case: it goes through `Session`
+  (sampling, stops, `--prompt-ids`, `--dump-logits`); `bench`, `serve` and
+  `chat` use Session as for other models. Tokenizer strips Qwen4's
+  `{%- generation -%}`/`{%- endgeneration -%}` tags and falls back to the
+  built-in ChatML formatter for qwen4 Jinja (unsupported map `.get` calls);
+  raw prompts and `/v1/completions` bypass the template. Same-window
+  evidence vs llama b13413 `-t 16`: prompt 458.4 -> 143-172 ms/tok (2.65-3.2x
+  faster), decode 160.6 -> 121-125 ms/step (1.30-1.33x), prompt+gen 3.42 ->
+  1.64-1.85 s (1.85-2.08x); oracle ids unchanged (7/8 exact, 8th top-2
+  near-tie). Workspace green: engine 43 + 7 ignored, gguf 7, model 1,
+  serve 6, tokenizer 2; CPU oracle 46.6 s, GPU oracle 14.1 s.

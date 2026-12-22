@@ -1,0 +1,7 @@
+﻿a=open(r'tools/ref/r87_docs.py','rb').read()
+b=open(r'README.md','rb').read()
+i=a.find(b'M6 ')
+print('script around:',a[a.find(b'M6 ')-5:a.find(b'M6 ')+30])
+j=b.find(b'M6 ')
+print('readme around:',b[b.find(b'round86_handoff'):b.find(b'round86_handoff')+30])
+print('readme M6 bytes:',b.find(b'M6 \xc2\xa7'), 'script M6 c2a7:', a.find(b'M6 \xc2\xa7'), 'script M6 c382:', a.find(b'M6 \xc3\x82'))

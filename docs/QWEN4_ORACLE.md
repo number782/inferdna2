@@ -95,3 +95,19 @@ Default CLI (GPU auto; `INF_QWEN4_GPU=0` disables), prompt ids
   `141.35 ms/token, 7.07 t/s`; we use its reported per-token and t/s values.
   Runs are single-shot on the RX 6600M, Windows, GW2 not running; variance
   ~5%.
+
+## Round 87 same-window benchmark (Runner/Session/CLI wired)
+llama b13413 `-t 16` (server, `-c 512 -ngl 99 --no-warmup`, port 8100):
+prompt 2291.8 ms/5 = 458.4 ms/tok (2.18 t/s); decode 1123.9 ms/8 = 160.56
+ms/tok (6.23 t/s); wall 3.474 s; ids `[11751,13,561,6511,314,9338,369,524]`.
+Qwen4 default (Session path):
+- `run`: prompt 643.6 ms (7.8 t/s), gen 1000.2 ms/8 (125.0 ms/step, 8.0 t/s).
+- `bench` (2 runs): prompt 863.3 / 717.4 ms (5.8 / 7.0 t/s; 143-172 ms/tok),
+  gen 123.2 / 120.9 ms/tok (8.11 / 8.27 t/s); overall 6.3 / 8.19 t/s.
+- `serve`: `/v1/completions` 5 prompt (869 ms) + 8 gen (987 ms, 8.1 t/s),
+  wall 1.9 s, text ` Paris. The capital of France is Paris`; `logprobs` null.
+- `chat`: 18 prompt tok (2788 ms) + 4 gen (434 ms), ChatML fallback.
+Speedups vs llama `-t 16`: prompt **2.65-3.2x**, decode **1.30-1.33x**,
+prompt+gen **1.85-2.08x**. Load: 2.4-2.5 s CPU + 7.6-7.8 s GPU.
+Known limits: spec (prompt/draft/MTP) rejected; no prompt-prefix reuse;
+server logprobs unsupported; Qwen4 Jinja chat template uses ChatML fallback.

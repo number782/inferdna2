@@ -939,3 +939,6 @@ only. Remaining:
 
 
 **Round 86 (Qwen4 faster than llama; M6 2.90).** Dense GPU 1,173 MiB + batch slots/descriptor cache + 32-slot expert cache (1,444 MiB); GPU default; prompt 169-179 ms/tok, decode 123-125 ms/step (llama -t16 391/141); ids unchanged; Runner/Session/serve next. Tests engine 43+7 ignored.
+
+
+**Round 87 (Qwen4 Runner/Session/CLI; M6 2.91).** Runner::Qwen4, Session::open_qwen4, run/bench/serve/chat; same-window prompt 2.65-3.2x / decode 1.30-1.33x / total 1.85-2.08x vs llama -t16; ids unchanged; tests green.

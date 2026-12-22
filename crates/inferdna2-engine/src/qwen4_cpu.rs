@@ -434,6 +434,8 @@ pub struct Qwen4Cpu {
     gdn: Vec<Option<GdnState>>,
     qsa: Vec<Option<QsaState>>,
     gpu: Option<Qwen4Gpu>,
+    last_logits: Vec<f32>,
+    max_ctx: usize,
     pub trace: bool,
 }
 
@@ -660,6 +662,7 @@ impl Qwen4Cpu {
         } else {
             None
         };
+        let default_max_ctx = cfg.context_length.max(1) as usize;
         Ok(Self {
             cfg,
             q4,
@@ -676,8 +679,55 @@ impl Qwen4Cpu {
             gdn,
             qsa,
             gpu,
+            last_logits: Vec::new(),
+            max_ctx: default_max_ctx,
             trace: std::env::var("INF_QWEN4_CPU_TRACE").is_ok(),
         })
+    }
+
+    /// Limit the number of context tokens (`Session` passes its `--ctx`).
+    pub fn set_max_ctx(&mut self, n: usize) {
+        self.max_ctx = n.clamp(1, self.cfg.context_length.max(1) as usize);
+    }
+
+    /// Context limit in tokens.
+    pub fn max_ctx(&self) -> u32 {
+        self.max_ctx.min(u32::MAX as usize) as u32
+    }
+
+    /// Prefill a prompt token sequence; leaves logits for the last token.
+    pub fn prefill(&mut self, ids: &[u32]) -> Result<(), String> {
+        for &t in ids {
+            self.step(t)?;
+        }
+        Ok(())
+    }
+
+    /// Decode one token; leaves logits for the next position.
+    pub fn decode_token(&mut self, token: u32) -> Result<(), String> {
+        self.step(token).map(|_| ())
+    }
+
+    /// Logits produced by the most recent `step`/`prefill`/`decode_token`.
+    pub fn logits(&self) -> Vec<f32> {
+        self.last_logits.clone()
+    }
+
+    /// Number of tokens currently held in the sequence state.
+    pub fn pos(&self) -> u32 {
+        self.tokens.len() as u32
+    }
+
+    /// Qwen4 keeps GDN/QSA recurrent state, so only full reset (position 0) is
+    /// supported; other positions are ignored (the caller must replay).
+    pub fn set_pos(&mut self, pos: u32) {
+        if pos == 0 {
+            self.reset();
+        } else if pos as usize != self.tokens.len() {
+            eprintln!(
+                "[qwen4] set_pos({pos}) ignored: stateful GDN/QSA engine supports only prefix replay"
+            );
+        }
     }
 
     /// Whether the GPU MoE/head offload is active for this engine.
@@ -688,6 +738,7 @@ impl Qwen4Cpu {
     /// Clear position/state for a new sequence.
     pub fn reset(&mut self) {
         self.tokens.clear();
+        self.last_logits.clear();
         self.ple_hist.iter_mut().for_each(|v| *v = 0.0);
         let hc = self.q4.hc_count as usize;
         let hidden = self.cfg.hidden as usize;
@@ -841,7 +892,7 @@ impl Qwen4Cpu {
         let eps = self.cfg.rms_eps;
         let lo_rank = self.q4.hc_low_rank as usize;
         let nt = qwen4_threads();
-        if self.tokens.len() >= self.cfg.context_length as usize {
+        if self.tokens.len() >= self.max_ctx {
             return Err("context length reached".into());
         }
         let emb = self.embed_row(token)?;
@@ -1141,6 +1192,7 @@ impl Qwen4Cpu {
                 t_comb
             );
         }
+        self.last_logits = logits.clone();
         Ok(logits)
     }
 }
