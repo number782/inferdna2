@@ -130,7 +130,7 @@ incl. IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S; QSA selection + sparse attention) plus wiring
 the existing primitives through the shared runtime and a recipe, rather than a
 third vertical engine.
 
-## 4b. Example: muse-glimmer (rounds 70-89, CPU backend)
+## 4b. Example: muse-glimmer (rounds 70-90, CPU backend)
 
 `inferdna2 flow S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf`:
 52 full layers, GQA 32/2x128, no GDN/MoE, vocab 202048; quant formats F32
@@ -289,6 +289,15 @@ Key recipe notes:
   1.55-1.64x / total 1.09-1.13x faster (cold prompt 1.38-1.43x slower); warm
   1.06-1.10x / 1.86-1.95x / 1.46-1.50x faster; ids 8/8 match llama CPU-only.
   Objective met (cold-prompt caveat). M6 2.93 / `round89_handoff.md`.
+- Round 90 Qwen4 single-submit MoE + fused mHC/GDN/QSA + lazy dequant; GPU
+  llama baselines (`-ngl 99` / user `-ngl 42 -ot`): cold wall 3.19-3.25 s,
+  prompt 433-444 ms/tok, decode 140.3 ms/step; warm wall 1.27 s (64.4-65.8 /
+  140.1-140.3). Ours: cold prompt 419-512 ms (median ~495), decode 57.3-57.8,
+  total 0.88-0.98 s; warm prompt 270.6-273.7, decode 47.9-48.5, total
+  0.66-0.70 s; load ~9.1 s. Faster than llama GPU on every metric; vs best
+  llama CPU-only cold decode 1.78-1.89x / total 1.13-1.28x faster, warm
+  1.21-1.27x / 2.14-2.26x / 1.6-1.7x, cold prompt 1.22-1.49x slower. M6 2.94 /
+  `round90_handoff.md`.
    - The flow's fast/missing split records the reusable capability pattern and
   the genuine gaps now closed for Muse (`flow`: gaps none). The vertical `muse_cpu.rs` is the
   current per-arch implementation before shared runtime extraction; a future

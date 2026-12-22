@@ -3,6 +3,23 @@
 Status: **no forward engine yet** — `inferdna2` can load/plan/tokenize the
 2-shard `S:\qwen4\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf`
 (35,560 MiB, 912 tensors, 40 main layers + blk.40 MTP) but cannot generate.
+**Round 90 progress (user 1/2/3): GPU-vs-GPU baselines + fused MoE/attn +
+lazy dequant.** llama b13413 GPU `-ngl 99 -t 16` and user-style `-ngl 42 -lm
+auto -ot "blk.11..40 exps=CPU"` are equivalent: cold req0 wall 3.19-3.25 s
+(prompt 433-444 ms/tok, decode 140.3 ms/step), warm req1 wall 1.27 s (prompt
+64.4-65.8, decode 140.1-140.3), ids ending 524 (Vulkan near-tie), text `... is
+not`. Qwen4: MoE one submit (merged copies + gate/up + silu_mul + down); attn
+mHC+GDN/QSA one submit; lazy host dequant (host dense 0 MiB vs 4,948 MiB; load
+~9.1 s); cache 80 no gain. Cold prompt 419-512 ms (median ~495; 83.9-102.4
+ms/tok), decode 57.3-57.8 ms/step, total 0.88-0.98 s; warm prompt 270.6-273.7
+ms (54.1-54.7 ms/tok), decode 47.9-48.5 ms/step (20.6-20.9 t/s), total 0.66-0.70
+s; serve 0.936/0.675 s. **Faster than llama GPU on every metric** (cold prompt
+4.2-5.3x, warm prompt 1.18-1.22x, decode 2.4-2.9x, cold total 3.3-3.7x, warm
+total 1.8-1.9x). vs best llama CPU-only: cold prompt 1.22-1.49x slower; cold
+decode 1.78-1.89x / total 1.13-1.28x faster; warm 1.21-1.27x / 2.14-2.26x /
+1.6-1.7x faster. Next: residual-on-GPU/combine, QSA wo chaining, host QSA
+attention, MoE reduction on GPU, MTP/prefill batching, cold misses. Qwen3.8:
+`docs/QWEN3.8_FLASH_NEXT.md`. Muse: CPU AVX2 smoke 1196.5/359.6 ms.
 **Round 89 progress (GPU router + GPU PLE + pre-warm — objective met):**
 Router F32 `gemv_f32` appended to the ffn mHC submit; full PLE GPU pipeline
 one submit (f32 key/value; conv encoded as BF16 pairs — fixed a logit-shift

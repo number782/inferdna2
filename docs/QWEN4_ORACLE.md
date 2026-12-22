@@ -170,3 +170,36 @@ Systematic check (same window, RX 6600M, 96 GB RAM):
   cold prompt+gen 1.09-1.13x faster; warm prompt 1.06-1.10x faster, decode
   1.86-1.95x faster, total 1.46-1.50x faster; vs `-ngl 99` prompt 4.8-7.4x,
   decode 2.4-2.9x faster. Goal complete; only cold first-query prompt slower.
+
+## Round 90: GPU-vs-GPU baseline and single-submit/fused/lazy optimizations
+**llama b13413 GPU same-window baseline** (no MTP; MTP is invalid on this
+IQ3_XXS model):
+- `-ngl 99 -c 512 -t 16 --no-warmup`: req0 wall 3.252 s, prompt 444.07 ms/tok,
+  decode 140.31 ms/step; req1 wall 1.267 s, prompt 64.36 ms/tok, decode
+  140.32 ms/step; ids `[11751,13,561,6511,314,9338,369,524]`; text
+  ` Paris. The capital of France is not`.
+- user-style `-ngl 42 -lm auto -c 4096 -np 1 -t 8 -tb 16 -b 2048 -ub 512
+  -ctk f16 -ctv f16 -fa on -ot "blk.11..40 ffn exps=CPU"` with
+  `GGML_VK_DISABLE_COOPMAT=1`: req0 wall 3.190 s, prompt 433.48 ms/tok, decode
+  140.29 ms/step; req1 wall 1.276 s, prompt 65.84 ms/tok, decode 140.14
+  ms/step; same ids/text.
+
+**Qwen4 round-90 changes**: MoE one submit (merged cache copies + 18 gate/up
+GEMVs + 9 `silu_mul` + 9 down GEMVs; 72 KiB D2H); attention mHC fused into the
+GDN layer or QSA input projections in one submit (`mhc_mix_dev`, dedicated GDN
+`gdn_qkvz`/`gdn_ba` dev sets, QSA `dev_set`); lazy host dequant (GPU opened
+first; host dense 4,948 → 0 MiB; load ~9.1 s); cache 80 tested no gain → 64.
+
+**Qwen4 final (same window)**: cold `run` x5 prompt 419.3 / 420.8 / 495.3 /
+509.3 / 512.1 ms (83.9-102.4 ms/tok, median ~495), decode 57.3-57.8 ms/step
+(17.3-17.5 t/s), prompt+gen 0.88-0.98 s; bench run0 487.0/499.8 ms prompt,
+57.4-59.6 ms/tok; warm bench run1+ prompt 270.6-273.7 ms (54.1-54.7 ms/tok,
+18.3-18.5 t/s), decode 47.9-48.5 ms/step (20.6-20.9 t/s), prompt+gen
+0.66-0.70 s; serve req0 0.936 s cold / req1 0.675 s warm. Logits 17.591293 /
+16.203793 / 16.121712 / 15.904129 / 15.318512; ids
+`[11751,13,561,6511,314,9338,369,11751]` 8/8 match llama CPU-only.
+- vs llama GPU: colder prompt 4.2-5.3x, warm prompt 1.18-1.22x, decode
+  2.4-2.9x, cold total 3.3-3.7x, warm total 1.8-1.9x faster.
+- vs llama CPU-only: cold prompt 1.22-1.49x slower; cold decode 1.78-1.89x /
+  cold total 1.13-1.28x faster; warm prompt 1.21-1.27x / warm decode
+  2.14-2.26x / warm total 1.6-1.7x faster.

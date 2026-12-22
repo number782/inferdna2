@@ -1650,3 +1650,25 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
   ms/step, 0.755-0.757 s (1.06-1.10x / 1.86-1.95x / 1.46-1.50x faster);
   vs `-ngl 99` 4.8-7.4x/2.4-2.9x faster. Ids 8/8 match llama CPU-only.
   Objective met; only the cold first prompt remains slower.
+
+- **ADR-27 — Qwen4 single-submit MoE + fused attention + lazy host dequant;
+  GPU-vs-GPU baseline (round 90).** MoE now runs as one command buffer: merged
+  expert-cache DMA copies, 18 gate/up GEMVs, 9 fixed `silu_mul` sets
+  (O slot 2k/2k+1 → X slot k), 9 down GEMVs, then host weighted sum + shared
+  gate on the 9 down outputs (72 KiB). The attention mHC read is fused into the
+  GDN layer or QSA input projections in one submit: `mhc_stage` writes
+  `mhc_mix_dev` (device-local); GDN qkv/beta GEMVs read it through dedicated
+  sets into `gdn_qkvz`/`gdn_ba` (the first attempt wrote into O slots and
+  produced wrong logits — conv/delta expect the dedicated buffers), QSA's five
+  projections read it via `dev_set` into O slots 0..4. `Qwen4Cpu::open_impl`
+  opens the GPU before host dequant and, on the GPU path, dequantizes only HC/QSA
+  norms and `shexp_gate_inp` (host dense 4,948 → 0 MiB; load ~10.8 → ~9.1 s).
+  Baseline: llama b13413 GPU configs (`-ngl 99 -t 16` and user-style
+  `-ngl 42 -lm auto -ot "blk.11..40 exps=CPU"`) are equivalent (cold wall
+  3.19-3.25 s, prompt 433-444 ms/tok, decode 140.3 ms/step; warm wall 1.27 s,
+  prompt 64.4-65.8 ms/tok, decode 140.1-140.3 ms/step); Qwen4 is faster on every
+  metric (cold prompt 4.2-5.3×, warm prompt 1.18-1.22×, decode 2.4-2.9×, cold
+  total 3.3-3.7×, warm total 1.8-1.9×). vs best llama CPU-only: cold prompt
+  1.22-1.49× slower; cold decode 1.78-1.89× / total 1.13-1.28×; warm 1.21-1.27×
+  / 2.14-2.26× / 1.6-1.7× faster. Qwen3.8-Flash-Next feasibility in
+  `docs/QWEN3.8_FLASH_NEXT.md`.

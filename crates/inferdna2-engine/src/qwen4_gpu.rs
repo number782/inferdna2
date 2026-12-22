@@ -245,6 +245,14 @@ pub struct Qwen4Gpu {
     o_cap: usize,
     batch_sets:
         std::cell::RefCell<std::collections::HashMap<(u8, u8, u16, u16), vk::DescriptorSet>>,
+    /// Fixed `silu_mul` sets for the fused MoE submit: O slot 2k (gate) and
+    /// O slot 2k+1 (up) -> X slot k (h); k=0..8 (8 experts + shared at k=8).
+    silu_sets: Vec<vk::DescriptorSet>,
+    /// Device-local mixed output for the fused attn-mHC + GDN/QSA submits,
+    /// plus a cache of GEMV sets reading their X directly from it.
+    mhc_mix_dev: Buffer,
+    mhc_mixed_set_dev: vk::DescriptorSet,
+    dev_sets: std::cell::RefCell<std::collections::HashMap<(u8, u16), vk::DescriptorSet>>,
     head: WBuf,
     head_mat: MatRef,
     shared: WBuf,
@@ -306,6 +314,10 @@ pub struct Qwen4Gpu {
     gdn_convk: usize,
     gdn_sets: Vec<Option<GdnSets>>,
     gdn_ba_set: vk::DescriptorSet,
+    /// Fused mHC+GDN variants: qkv and beta/alpha GEMVs read X from
+    /// `mhc_mix_dev` and write the dedicated `gdn_qkvz`/`gdn_ba` buffers.
+    gdn_qkv_dev: Vec<Option<vk::DescriptorSet>>,
+    gdn_ba_dev_set: vk::DescriptorSet,
     gdn_conv_set: vk::DescriptorSet,
     gdn_delta_set: vk::DescriptorSet,
     gdn_gnorm_set: vk::DescriptorSet,
@@ -415,6 +427,17 @@ impl Qwen4Gpu {
         let o_cap = vocab.max(O_SLOT * N_OSLOT);
         let x_buf = alloc_f32(&vk, (X_SLOT * N_XSLOT) as u64, true)?;
         let o_buf = alloc_f32(&vk, o_cap as u64, true)?;
+        let mut silu_sets = Vec::with_capacity(9);
+        for k in 0..9usize {
+            let g_off = (2 * k * O_SLOT * 4) as u64;
+            let u_off = ((2 * k + 1) * O_SLOT * 4) as u64;
+            let h_off = (k * X_SLOT * 4) as u64;
+            silu_sets.push(mk_set(
+                &vk,
+                &kernels.silu_mul,
+                &[(&o_buf, g_off), (&o_buf, u_off), (&x_buf, h_off)],
+            ));
+        }
         let tw = table_words();
         let table_bytes = (tw.len() * 4) as u64;
         // Extra-IQ table buffer.
@@ -605,6 +628,12 @@ impl Qwen4Gpu {
             &kernels.mhc_mixed,
             &[(&mhc_xn, 0), (&mhc_gate, 0), (&mhc_mix, 0)],
         );
+        let mhc_mix_dev = alloc_f32(&vk, hidden as u64, false)?;
+        let mhc_mixed_set_dev = mk_set(
+            &vk,
+            &kernels.mhc_mixed,
+            &[(&mhc_xn, 0), (&mhc_gate, 0), (&mhc_mix_dev, 0)],
+        );
         let mhc_down_set = mk_set(
             &vk,
             &kernels.gemv_q8k0,
@@ -731,9 +760,11 @@ impl Qwen4Gpu {
             ],
         );
         let mut gdn_sets: Vec<Option<GdnSets>> = Vec::with_capacity(n_layer);
+        let mut gdn_qkv_dev: Vec<Option<vk::DescriptorSet>> = Vec::with_capacity(n_layer);
         for l in 0..n_layer {
             if !recurrent.get(l).copied().unwrap_or(false) {
                 gdn_sets.push(None);
+                gdn_qkv_dev.push(None);
                 continue;
             }
             let qkv_t = g
@@ -749,7 +780,18 @@ impl Qwen4Gpu {
             let qkv = mk_set(&vk, kq, &[(&dense_wb.buf, 0), (&gdn_x, 0), (&gdn_qkvz, 0)]);
             let out = mk_set(&vk, ko, &[(&dense_wb.buf, 0), (&gdn_gn, 0), (&gdn_out, 0)]);
             gdn_sets.push(Some(GdnSets { qkv, out }));
+            let qkv_dev = mk_set(
+                &vk,
+                kq,
+                &[(&dense_wb.buf, 0), (&mhc_mix_dev, 0), (&gdn_qkvz, 0)],
+            );
+            gdn_qkv_dev.push(Some(qkv_dev));
         }
+        let gdn_ba_dev_set = mk_set(
+            &vk,
+            &kernels.gemv_bf16,
+            &[(&dense_wb.buf, 0), (&mhc_mix_dev, 0), (&gdn_ba, 0)],
+        );
 
         // ---- routed expert arena (host-imported) + scratch layout
         let mut exp = Vec::with_capacity(n_layer);
@@ -880,6 +922,10 @@ impl Qwen4Gpu {
             x_cap,
             o_cap,
             batch_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
+            silu_sets,
+            mhc_mix_dev,
+            mhc_mixed_set_dev,
+            dev_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
             head: head_wb,
             head_mat,
             shared: shared_wb,
@@ -935,6 +981,8 @@ impl Qwen4Gpu {
             gdn_convk,
             gdn_sets,
             gdn_ba_set,
+            gdn_qkv_dev,
+            gdn_ba_dev_set,
             gdn_conv_set,
             gdn_delta_set,
             gdn_gnorm_set,
@@ -1682,6 +1730,333 @@ impl Qwen4Gpu {
         Ok((HcMix { mixed, inject }, rlogits))
     }
 
+    fn read_host(&self, b: &Buffer, n: usize) -> Vec<f32> {
+        let mut v = vec![0f32; n];
+        unsafe {
+            let p = self.vk.map_raw(b) as *const f32;
+            std::ptr::copy_nonoverlapping(p, v.as_mut_ptr(), n);
+            self.vk.unmap(b);
+        }
+        v
+    }
+
+    /// Cached GEMV descriptor set reading X directly from `mhc_mix_dev` and
+    /// writing O slot `os` (dense weights). Supports the same quant types as
+    /// `dispatch_gemv` including extra-IQ tables.
+    fn dev_set(&self, ty: GgmlType, os: usize) -> Result<vk::DescriptorSet, String> {
+        let (kid, is_extra) = if iq_extra_ty_code(ty).is_some() {
+            (7u8, true)
+        } else {
+            match ty {
+                GgmlType::Q4_K => (0, false),
+                GgmlType::Q5_K => (1, false),
+                GgmlType::Q6_K => (2, false),
+                GgmlType::Q8_0 => (3, false),
+                GgmlType::BF16 => (4, false),
+                GgmlType::IQ2_S
+                | GgmlType::IQ3_XXS
+                | GgmlType::IQ3_S
+                | GgmlType::IQ4_XS
+                | GgmlType::IQ4_NL => (5, false),
+                other => {
+                    return Err(format!("dev_set: unsupported type {}", other.name()));
+                }
+            }
+        };
+        let key = (kid, os as u16);
+        if let Some(&s) = self.dev_sets.borrow().get(&key) {
+            return Ok(s);
+        }
+        let ooff = (os * O_SLOT * 4) as u64;
+        let set = if is_extra {
+            mk_set(
+                &self.vk,
+                &self.kernels.gemv_iq_extra,
+                &[
+                    (&self.dense.buf, 0),
+                    (&self.mhc_mix_dev, 0),
+                    (&self.o_buf, ooff),
+                    (&self.extra_tab, 0),
+                ],
+            )
+        } else {
+            let k = match kid {
+                0 => {
+                    if gemv_r4_on() {
+                        &self.kernels.gemv_q4k_r4
+                    } else {
+                        &self.kernels.gemv_q4k
+                    }
+                }
+                1 => &self.kernels.gemv_q5k,
+                2 => &self.kernels.gemv_q6k,
+                3 => &self.kernels.gemv_q8k0,
+                4 => &self.kernels.gemv_bf16,
+                5 => &self.kernels.gemv_iq,
+                _ => return Err("dev_set: bad kernel id".into()),
+            };
+            mk_set(
+                &self.vk,
+                k,
+                &[
+                    (&self.dense.buf, 0),
+                    (&self.mhc_mix_dev, 0),
+                    (&self.o_buf, ooff),
+                ],
+            )
+        };
+        self.dev_sets.borrow_mut().insert(key, set);
+        Ok(set)
+    }
+
+    fn dispatch_dev(&self, mat: &MatRef, os: usize) -> Result<(), String> {
+        let set = self.dev_set(mat.ty, os)?;
+        if let Some(code) = iq_extra_ty_code(mat.ty) {
+            dispatch_gemv_extra(&self.vk, &self.kernels, self.cmd, set, mat, code, 0)
+        } else {
+            dispatch_gemv(
+                &self.vk,
+                &self.kernels,
+                self.cmd,
+                set,
+                mat,
+                self.dense.tab_word,
+            )
+        }
+    }
+
+    /// Append the mHC read (norm -> down -> SiLU/inject -> up -> gated stream
+    /// mean) to `cmd`, leaving `mixed` in `mhc_mix_dev` (for GDN/QSA) or in the
+    /// host-visible `mhc_mix` (for the ffn read + router).
+    fn mhc_stage(
+        &self,
+        cmd: vk::CommandBuffer,
+        mats: (MatRef, MatRef),
+        w_norm: &[f32],
+        x: &[f32],
+        dev_out: bool,
+    ) -> Result<(), String> {
+        let hc = self.mhc_hc;
+        let lo_rank = self.mhc_lo_rank;
+        if x.len() % hc != 0 {
+            return Err(format!("mhc_stage: x len {} not divisible by hc {hc}", x.len()));
+        }
+        let hidden = x.len() / hc;
+        let dim = hc * hidden;
+        if w_norm.len() != dim {
+            return Err(format!(
+                "mhc_stage: w_norm len {} != dim {dim}",
+                w_norm.len()
+            ));
+        }
+        for (name, mat) in [("down", mats.0), ("up", mats.1)] {
+            if mat.ty != GgmlType::Q8_0 {
+                return Err(format!(
+                    "mhc_stage: {name} weight type {} is not Q8_0",
+                    mat.ty.name()
+                ));
+            }
+        }
+        unsafe {
+            let p = self.vk.map_raw(&self.mhc_res) as *mut f32;
+            std::ptr::copy_nonoverlapping(x.as_ptr(), p, dim);
+            self.vk.unmap(&self.mhc_res);
+            let p = self.vk.map_raw(&self.mhc_normw) as *mut f32;
+            std::ptr::copy_nonoverlapping(w_norm.as_ptr(), p, dim);
+            self.vk.unmap(&self.mhc_normw);
+        }
+        let eps_bits = self.mhc_eps.to_bits();
+        self.kernels.mhc_norm.dispatch(
+            &self.vk,
+            cmd,
+            self.mhc_norm_set,
+            &push_u32s(&[hidden as u32, hc as u32, eps_bits]),
+            [hc as u32, 1, 1],
+        );
+        barrier(&self.vk, cmd);
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            cmd,
+            self.mhc_down_set,
+            &mats.0,
+            self.mhc_tab,
+        )?;
+        barrier(&self.vk, cmd);
+        self.kernels.mhc_lo.dispatch(
+            &self.vk,
+            cmd,
+            self.mhc_lo_set,
+            &push_u32s(&[lo_rank as u32, hc as u32, (1.0f32 / hc as f32).to_bits()]),
+            [lo_rank.div_ceil(256) as u32, 1, 1],
+        );
+        barrier(&self.vk, cmd);
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            cmd,
+            self.mhc_up_set,
+            &mats.1,
+            self.mhc_tab,
+        )?;
+        barrier(&self.vk, cmd);
+        self.kernels.mhc_mixed.dispatch(
+            &self.vk,
+            cmd,
+            if dev_out {
+                self.mhc_mixed_set_dev
+            } else {
+                self.mhc_mixed_set
+            },
+            &push_u32s(&[hidden as u32, hc as u32]),
+            [hidden.div_ceil(256) as u32, 1, 1],
+        );
+        Ok(())
+    }
+
+    /// Fused attention mHC read + GDN layer in ONE submit: the mixed vector
+    /// stays on device (`mhc_mix_dev`) and feeds the GDN qkv/beta GEMVs
+    /// directly; returns `(gdn_out[hidden], inject[hc])`.
+    pub fn gdn_mix_pipe(
+        &self,
+        l: usize,
+        mhc_mats: (MatRef, MatRef),
+        w_norm: &[f32],
+        x: &[f32],
+        eps: f32,
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let gm = self.gdn_mats(l).ok_or("gdn_mix_pipe: GDN layer missing")?;
+        let gs = self
+            .gdn_sets
+            .get(l)
+            .and_then(|o| o.as_ref())
+            .ok_or("gdn_mix_pipe: GDN sets missing")?;
+        let off = self.gdn_aux_off[l];
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        self.mhc_stage(self.cmd, mhc_mats, w_norm, x, true)?;
+        barrier(&self.vk, self.cmd);
+        let qkv_dev = self
+            .gdn_qkv_dev
+            .get(l)
+            .and_then(|o| *o)
+            .ok_or("gdn_mix_pipe: GDN qkv dev set missing")?;
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            self.cmd,
+            qkv_dev,
+            &gm[0],
+            self.dense.tab_word,
+        )?;
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            self.cmd,
+            self.gdn_ba_dev_set,
+            &gm[1],
+            self.dense.tab_word,
+        )?;
+        barrier(&self.vk, self.cmd);
+        self.kernels.q35_conv.dispatch(
+            &self.vk,
+            self.cmd,
+            self.gdn_conv_set,
+            &push_u32s(&[
+                off[0],
+                l as u32 * self.gdn_conv_stride,
+                self.gdn_conv_ch as u32,
+                self.gdn_convk as u32,
+                1,
+            ]),
+            [(self.gdn_conv_ch as u32).div_ceil(256), 1, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        self.kernels.q35_delta.dispatch(
+            &self.vk,
+            self.cmd,
+            self.gdn_delta_set,
+            &push_u32s(&[
+                l as u32 * self.gdn_delta_stride,
+                off[1],
+                off[2],
+                eps.to_bits(),
+                self.gdn_groups as u32,
+                self.gdn_rank as u32,
+                self.gdn_state as u32,
+                1,
+            ]),
+            [self.gdn_rank as u32, 1, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        self.kernels.q4_gnorm.dispatch(
+            &self.vk,
+            self.cmd,
+            self.gdn_gnorm_set,
+            &push_u32s(&[
+                off[3],
+                eps.to_bits(),
+                self.gdn_rank as u32,
+                self.gdn_state as u32,
+                1,
+            ]),
+            [self.gdn_rank as u32, 1, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            self.cmd,
+            gs.out,
+            &gm[2],
+            self.dense.tab_word,
+        )?;
+        self.vk.end_cmd(self.cmd);
+        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.calls.set(self.calls.get() + 4);
+        let out = self.read_host(&self.gdn_out, self.gdn_hidden);
+        let inj = self.read_host(&self.mhc_inj, self.mhc_hc);
+        Ok((out, inj))
+    }
+
+    /// Fused attention mHC read + QSA input projections in ONE submit: the
+    /// five GEMVs (`idx_q, idx_k, wq, wk, wv`) read `mhc_mix_dev` and write
+    /// O slots 0..4; returns those five vectors plus `inject[hc]` for the
+    /// host-side QSA attention / `wo`.
+    pub fn qsa_mix_pipe(
+        &self,
+        l: usize,
+        qsa_mats: [MatRef; 6],
+        mhc_mats: (MatRef, MatRef),
+        w_norm: &[f32],
+        x: &[f32],
+    ) -> Result<(Vec<Vec<f32>>, Vec<f32>), String> {
+        let _ = l;
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        self.mhc_stage(self.cmd, mhc_mats, w_norm, x, true)?;
+        barrier(&self.vk, self.cmd);
+        for (i, mat) in qsa_mats.iter().take(5).enumerate() {
+            self.dispatch_dev(mat, i)?;
+        }
+        self.vk.end_cmd(self.cmd);
+        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.calls.set(self.calls.get() + 6);
+        let mut outs = Vec::with_capacity(5);
+        unsafe {
+            let p = self.vk.map_raw(&self.o_buf) as *const f32;
+            for (i, mat) in qsa_mats.iter().take(5).enumerate() {
+                let n = mat.out_dim as usize;
+                let mut v = vec![0f32; n];
+                std::ptr::copy_nonoverlapping(p.add(i * O_SLOT), v.as_mut_ptr(), n);
+                outs.push(v);
+            }
+            self.vk.unmap(&self.o_buf);
+        }
+        let inj = self.read_host(&self.mhc_inj, self.mhc_hc);
+        Ok((outs, inj))
+    }
+
     /// mHC read projections for layer `l`: `(down, up)`; `attn` selects the
     /// attention or FFN mHC pair.
     pub fn mhc_mats(&self, l: usize, attn: bool) -> (MatRef, MatRef) {
@@ -1768,50 +2143,12 @@ impl Qwen4Gpu {
                 slots.push(slot);
             }
         }
-        if !gc.is_empty() {
-            let mb = vk::MemoryBarrier {
-                src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
-                dst_access_mask: vk::AccessFlags::SHADER_READ,
-                ..Default::default()
-            };
-            self.vk.reset_cmd(self.cmd);
-            self.vk.begin_cmd(self.cmd);
-            unsafe {
-                self.vk.device.cmd_copy_buffer(
-                    self.cmd,
-                    self.arena[self.arena_idx[l][0]].buffer,
-                    self.cache.buf.buffer,
-                    &gc,
-                );
-                self.vk.device.cmd_copy_buffer(
-                    self.cmd,
-                    self.arena[self.arena_idx[l][1]].buffer,
-                    self.cache.buf.buffer,
-                    &uc,
-                );
-                self.vk.device.cmd_copy_buffer(
-                    self.cmd,
-                    self.arena[self.arena_idx[l][2]].buffer,
-                    self.cache.buf.buffer,
-                    &dc,
-                );
-                self.vk.device.cmd_pipeline_barrier(
-                    self.cmd,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[mb],
-                    &[],
-                    &[],
-                );
-            }
-            self.vk.end_cmd(self.cmd);
-            self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
-        }
         let t_copy = t_moe.elapsed().as_secs_f64() * 1000.0;
 
-        // ---- batched routed+shared experts: all 18 gate/up GEMVs share x
-        //      (one submit), then all 9 down GEMVs share h (one submit).
+        // ---- One submit for the whole MoE layer: merged expert-cache DMA
+        //      copies -> 18 gate/up GEMVs -> GPU SiLU*mul -> 9 down GEMVs.
+        //      Only the 9 down outputs (72 KiB) return to the host for the
+        //      weighted sum + shared-expert gate.
         let mut out = vec![0f32; hidden];
         self.put_x(0, x)?;
         let [sg, su, sd] = self.shared_mats[l];
@@ -1845,22 +2182,6 @@ impl Qwen4Gpu {
         }
         jobs_a.push((WKind::Shared, sg, 0, 16));
         jobs_a.push((WKind::Shared, su, 0, 17));
-        let outs_a = self.run_jobs(&jobs_a)?;
-        for k in 0..ids.len() {
-            let gv = &outs_a[2 * k];
-            let uv = &outs_a[2 * k + 1];
-            let mut h = vec![0f32; ff];
-            for j in 0..ff {
-                h[j] = (gv[j] / (1.0 + (-gv[j]).exp())) * uv[j];
-            }
-            self.put_x(k, &h)?;
-        }
-        let mut sh = vec![0f32; ff];
-        for j in 0..ff {
-            let gv = outs_a[16][j];
-            sh[j] = (gv / (1.0 + (-gv).exp())) * outs_a[17][j];
-        }
-        self.put_x(8, &sh)?;
         let mut jobs_b: Vec<(WKind, MatRef, usize, usize)> =
             Vec::with_capacity(ids.len() + 1);
         for (k, &ex) in ids.iter().enumerate() {
@@ -1879,7 +2200,88 @@ impl Qwen4Gpu {
             ));
         }
         jobs_b.push((WKind::Shared, sd, 8, 8));
-        let outs_b = self.run_jobs(&jobs_b)?;
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        if !gc.is_empty() {
+            let mb = vk::MemoryBarrier {
+                src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                dst_access_mask: vk::AccessFlags::SHADER_READ,
+                ..Default::default()
+            };
+            unsafe {
+                self.vk.device.cmd_copy_buffer(
+                    self.cmd,
+                    self.arena[self.arena_idx[l][0]].buffer,
+                    self.cache.buf.buffer,
+                    &gc,
+                );
+                self.vk.device.cmd_copy_buffer(
+                    self.cmd,
+                    self.arena[self.arena_idx[l][1]].buffer,
+                    self.cache.buf.buffer,
+                    &uc,
+                );
+                self.vk.device.cmd_copy_buffer(
+                    self.cmd,
+                    self.arena[self.arena_idx[l][2]].buffer,
+                    self.cache.buf.buffer,
+                    &dc,
+                );
+                self.vk.device.cmd_pipeline_barrier(
+                    self.cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[mb],
+                    &[],
+                    &[],
+                );
+            }
+        }
+        for &(kind, mat, xs, os) in &jobs_a {
+            let wb = self.wbuf(kind);
+            if let Some(code) = iq_extra_ty_code(mat.ty) {
+                let set = self.batch_set(kind, mat.ty, xs, os)?;
+                dispatch_gemv_extra(&self.vk, &self.kernels, self.cmd, set, &mat, code, 0)?;
+            } else {
+                let set = self.batch_set(kind, mat.ty, xs, os)?;
+                dispatch_gemv(&self.vk, &self.kernels, self.cmd, set, &mat, wb.tab_word)?;
+            }
+        }
+        barrier(&self.vk, self.cmd);
+        for set in &self.silu_sets {
+            self.kernels.silu_mul.dispatch(
+                &self.vk,
+                self.cmd,
+                *set,
+                &push_u32s(&[ff as u32]),
+                [(ff as u32).div_ceil(64), 1, 1],
+            );
+        }
+        barrier(&self.vk, self.cmd);
+        for &(kind, mat, xs, os) in &jobs_b {
+            let wb = self.wbuf(kind);
+            if let Some(code) = iq_extra_ty_code(mat.ty) {
+                let set = self.batch_set(kind, mat.ty, xs, os)?;
+                dispatch_gemv_extra(&self.vk, &self.kernels, self.cmd, set, &mat, code, 0)?;
+            } else {
+                let set = self.batch_set(kind, mat.ty, xs, os)?;
+                dispatch_gemv(&self.vk, &self.kernels, self.cmd, set, &mat, wb.tab_word)?;
+            }
+        }
+        self.vk.end_cmd(self.cmd);
+        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.calls.set(self.calls.get() + (jobs_a.len() + jobs_b.len() + 9) as u64);
+        let mut outs_b: Vec<Vec<f32>> = Vec::with_capacity(ids.len() + 1);
+        unsafe {
+            let p = self.vk.map_raw(&self.o_buf) as *const f32;
+            for k in 0..=ids.len() {
+                let mut v = vec![0f32; hidden];
+                std::ptr::copy_nonoverlapping(p.add(k * O_SLOT), v.as_mut_ptr(), hidden);
+                outs_b.push(v);
+            }
+            self.vk.unmap(&self.o_buf);
+        }
         for k in 0..ids.len() {
             let d = &outs_b[k];
             for i in 0..hidden {

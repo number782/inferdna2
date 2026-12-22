@@ -3459,3 +3459,38 @@ Round 89 (Qwen4 GPU router + GPU PLE + load pre-warm; goal complete)
 - Tests: workspace green (engine 43 + 7 ignored, gguf 7, model 1, serve 6,
   tokenizer 2); GPU oracle 14.03 s; CPU oracle 45.62 s; serve multi-request
   verified; no leftover processes.
+
+
+Round 90 (Qwen4 GPU-vs-GPU baseline + single-submit MoE/fused attn + lazy dequant)
+- llama b13413 GPU same window: `-ngl 99 -c 512 -t 16 --no-warmup`: req0 wall
+  3.252 s (prompt 444.07 ms/tok, decode 140.31 ms/step); req1 wall 1.267 s
+  (64.36 / 140.32). User-style `-ngl 42 -lm auto -c 4096 -np 1 -t 8 -tb 16
+  -b 2048 -ub 512 -ctk f16 -ctv f16 -fa on -ot "blk.11..40 ffn exps=CPU"` +
+  GGML_VK_DISABLE_COOPMAT=1: req0 wall 3.190 s (433.48 / 140.29); req1 wall
+  1.276 s (65.84 / 140.14). Both ids ending 524, text `... is not`; no MTP.
+- llama CPU-only: t8 68.49/102.94 wall 1.103; t16 66.33/108.34 wall 1.134;
+  ids ending 11751.
+- MoE fused: one submit (copies + 18 gate/up GEMVs + 9 silu_mul + 9 down
+  GEMVs); 72 KiB D2H; cold prompt 473->434, decode 66.2->59.9; warm 312->287 /
+  55.4->51.1 ms.
+- Attn fused: mhc_stage -> mhc_mix_dev; GDN dedicated gdn_qkv_dev/gdn_ba_dev;
+  QSA dev_set slots 0..4; one submit/layer (saves 40 submits/token). Bug: GDN
+  qkv/ba first sent to O slots -> wrong logits; fixed. Cold prompt -> 420 ms,
+  decode -> 57.3-57.8; warm 272 / 48.0.
+- Lazy host dequant: GPU opened before host weights; host dense 4,948 -> 0 MiB;
+  load ready 8.9-9.1 s + 0.1 s (was 2.4 s CPU + 8.4 s GPU); cold process wall
+  12.35-12.46 s; cache 80 (3,609 MiB) no gain -> 64.
+- Final: cold prompt 419.3/420.8/495.3/509.3/512.1 ms (83.9-102.4 ms/tok);
+  decode 57.3-57.8 ms/step; total 0.88-0.98 s. Warm prompt 270.6-273.7 ms
+  (54.1-54.7 ms/tok); decode 47.9-48.5 ms/step (20.6-20.9 t/s); total
+  0.66-0.70 s. Serve 0.936 s cold / 0.675 s warm. Logits 17.591293/16.203793/
+  16.121712/15.904129/15.318512; ids 8/8 match llama CPU-only.
+- Verdict: faster than llama GPU on all; vs CPU-only cold prompt 1.22-1.49x
+  slower, cold decode 1.78-1.89x / total 1.13-1.28x faster, warm 1.21-1.27x /
+  2.14-2.26x / 1.6-1.7x faster.
+- Tests: workspace green (engine 43 + 7 ignored, gguf 7, model 1, serve 6,
+  tokenizer 2); GPU oracle 11.99 s; CPU oracle 45.39 s; serve correct; no
+  leftovers.
+- Qwen3.8-Flash-Next assessment: docs/QWEN3.8_FLASH_NEXT.md. Muse short smoke:
+  prompt 1196.5 ms, gen 2877 ms (359.6 ms/step), text `Paris. The capital of
+  Italy is Rome`.
