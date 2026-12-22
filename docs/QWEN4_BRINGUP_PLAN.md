@@ -3,6 +3,16 @@
 Status: **no forward engine yet** — `inferdna2` can load/plan/tokenize the
 2-shard `S:\qwen4\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf`
 (35,560 MiB, 912 tensors, 40 main layers + blk.40 MTP) but cannot generate.
+**Round 88 progress (GDN/mHC GPU pipelines + baseline correction):** GDN
+layer one submit with VRAM conv/delta state; mHC read one submit; PLE
+key/value parallel; expert cache 64 slots (2,887 MiB; 96 fails alloc). Ids
+8/8 match llama CPU-only (`-ngl 0`); llama Vulkan (`-ngl 99`) differs at the
+step-8 near-tie. Timing: prompt 97-99 ms/tok, decode 98.8-100.1 ms/step,
+total 1.28-1.30 s. Best llama here is CPU-only: prompt 66-70 ms/tok, decode
+104-109 ms/step, wall 1.13 s (`--spec-type draft-mtp` wrong on this model).
+So decode is 1.04-1.07x faster, prompt 1.4x slower, prompt+gen ~1.13x
+slower; overall target still open. Next: PLE on GPU, merge MoE miss copy
+into gate/up submit, pre-warm, 80-slot cache, QSA/grouped MoE.
 **Round 87 progress (Runner/Session/CLI wired):** `Runner::Qwen4`
 (`Qwen4Cpu::prefill/decode_token/logits/pos/set_pos/max_ctx`) +
 `Session::open_qwen4`; CLI `run` now goes through Session; `bench`, `serve`,

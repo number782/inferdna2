@@ -759,3 +759,6 @@ esolve_and_stage used protect_n = slots_per_layer (all 37 hot experts protected)
 
 
 **Round 87 (Qwen4 Runner/Session/CLI; M6 2.91).** `Runner::Qwen4` + `Session::open_qwen4`; `run`/`bench`/`serve`/`chat` wired for qwen4exp; spec off only, full prompt replay (stateful GDN/QSA), Qwen4 chat falls back to built-in ChatML. Same-window vs llama b13413 `-t 16`: prompt 458.4 -> 143-172 ms/tok (2.65-3.2x), decode 160.6 -> 121-125 ms/step (1.30-1.33x), prompt+gen 3.42 -> 1.64-1.85 s (1.85-2.08x); oracle ids unchanged. Workspace green; CPU oracle 46.6 s, GPU oracle 14.1 s.
+
+
+**Round 88 (Qwen4 GDN/mHC GPU pipelines + cache64; M6 2.92).** GDN layer one submit (VRAM state), mHC read one submit, PLE key/value parallel, cache 64 slots (2,887 MiB; 96 fails alloc). Oracle ids 8/8 match llama CPU-only (`-ngl 0`); llama Vulkan `-ngl 99` picks 524 at the near-tie; `--spec-type draft-mtp` wrong on this model. Timing: prompt 97-99 ms/tok, decode 98.8-100.1 ms/step, total 1.28-1.30 s. Best llama CPU-only: prompt 66-70 ms/tok, decode 104-109 ms/step, wall 1.13 s -> decode 1.04-1.07x faster, prompt 1.4x slower, total 1.13x slower. Baseline correction for rounds 86/87 (`-ngl 99`). Tests: workspace green, CPU oracle 46.2 s, GPU oracle 14.4 s.

@@ -111,3 +111,30 @@ Speedups vs llama `-t 16`: prompt **2.65-3.2x**, decode **1.30-1.33x**,
 prompt+gen **1.85-2.08x**. Load: 2.4-2.5 s CPU + 7.6-7.8 s GPU.
 Known limits: spec (prompt/draft/MTP) rejected; no prompt-prefix reuse;
 server logprobs unsupported; Qwen4 Jinja chat template uses ChatML fallback.
+
+## Round 88 baseline correction: llama CPU-only is the best valid Qwen4 reference
+Systematic check (same window, RX 6600M, 96 GB RAM):
+- llama b13413 **CPU-only** `-ngl 0 -t 8 -c 512 --no-warmup`: prompt
+  **70.31 ms/tok** (14.22 t/s), decode **103.81 ms/tok** (9.63 t/s), wall
+  1.128 s; ids `[11751,13,561,6511,314,9338,369,11751]` (8/8, final `11751`).
+- llama CPU-only `-ngl 0 -t 16`: prompt **66.16 ms/tok** (15.12 t/s), decode
+  **107.34 ms/tok** (9.32 t/s), wall 1.139 s; same 8/8 ids.
+- llama `-ngl 99 -t 16`: prompt 458.4 ms/tok, decode 160.6 ms/tok, wall
+  3.474 s; ids ending `524` (step-8 near-tie).
+- `--spec-type draft-mtp` in b13413 on this IQ3_XXS model emits wrong
+  tokens (` Paris. The capital of Germany is Berlin`, ids ending
+  `[9564,369,19241]`) at both `-ngl 0` (prompt 116.1, decode 92.9 ms/tok)
+  and `-ngl 42` (prompt 866, decode 241 ms/tok); excluded.
+- Our engine ids match llama CPU-only 8/8; at step 8 our top5 is
+  `11751 -0.980`, `524 -1.109`; llama CPU top5 `11751 -1.094`, `524 -1.359`
+  (same order). llama Vulkan `-ngl 99` picks `524` at this near-tie.
+
+### Round 88 Qwen4 timing
+- 2 runs default: prompt 485.7/495.7 ms for 5 tok (97.1/99.1 ms/tok,
+  10.3/10.1 t/s); decode 790.8/800.9 ms for 8 (98.8/100.1 ms/step,
+  10.1/10.0 t/s); total 1.28-1.30 s; ready 8.4-8.5 s GPU (arena 11.28 GiB,
+  cache 2,887 MiB, head 398 MiB, shared 128 MiB, dense 1,173 MiB) + 2.4 s
+  CPU dense. Decode is **1.04-1.07x faster** than best llama CPU-only;
+  prompt is **1.4x slower**; prompt+gen is **~1.13x slower**. Vs llama
+  `-ngl 99` ours is 4.6-4.7x faster prompt, 1.6x faster decode, ~2.7x faster
+  prompt+gen.

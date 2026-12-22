@@ -18,11 +18,13 @@ use ash::vk;
 
 use inferdna2_gguf::{GgmlType, GgufSet};
 use inferdna2_kernels::FwdKernels;
-use inferdna2_vulkan::{Buffer, Vulkan};
+use inferdna2_vulkan::{Buffer, Kernel, Vulkan, push_u32s};
+
+use crate::qwen4exp::HcMix;
 
 use super::{
-    MatRef, alloc_bytes, alloc_f32, dispatch_gemv, dispatch_gemv_extra, extra_iq_table_bytes,
-    gemv_r4_on, iq_extra_ty_code, mk_set, upload_bytes,
+    MatRef, alloc_bytes, alloc_f32, barrier, dispatch_gemv, dispatch_gemv_extra,
+    extra_iq_table_bytes, gemv_r4_on, iq_extra_ty_code, mk_set, upload_bytes,
 };
 
 #[link(name = "kernel32")]
@@ -50,7 +52,7 @@ const O_SLOT: usize = 12288;
 const N_OSLOT: usize = 20;
 /// Per-layer VRAM expert cache slots (selected experts are copied here from
 /// the host arena on misses; LRU eviction).
-const CACHE_SLOTS: usize = 32;
+const CACHE_SLOTS: usize = 64;
 
 fn align_up(v: u64, a: u64) -> u64 {
     v.div_ceil(a) * a
@@ -147,6 +149,44 @@ struct WBuf {
     sets: KSets,
 }
 
+/// Per-GDN-layer descriptor sets: qkv projection (X=x) and ssm_out (X=gn).
+struct GdnSets {
+    qkv: vk::DescriptorSet,
+    out: vk::DescriptorSet,
+}
+
+fn gemv_kernel<'a>(k: &'a FwdKernels, ty: GgmlType) -> Result<&'a Kernel, String> {
+    match ty {
+        GgmlType::Q4_K => Ok(if gemv_r4_on() {
+            &k.gemv_q4k_r4
+        } else {
+            &k.gemv_q4k
+        }),
+        GgmlType::Q5_K => Ok(&k.gemv_q5k),
+        GgmlType::Q6_K => Ok(&k.gemv_q6k),
+        GgmlType::Q8_0 => Ok(&k.gemv_q8k0),
+        GgmlType::BF16 => Ok(&k.gemv_bf16),
+        GgmlType::IQ2_S
+        | GgmlType::IQ3_XXS
+        | GgmlType::IQ3_S
+        | GgmlType::IQ4_XS
+        | GgmlType::IQ4_NL => Ok(&k.gemv_iq),
+        other => Err(format!("unsupported gemv weight type {}", other.name())),
+    }
+}
+
+fn fill_zero(vk: &Vulkan, cmd: vk::CommandBuffer, fence: vk::Fence, b: &Buffer) -> Result<(), String> {
+    vk.reset_cmd(cmd);
+    vk.begin_cmd(cmd);
+    unsafe {
+        vk.device
+            .cmd_fill_buffer(cmd, b.buffer, 0, b.size, 0u32);
+    }
+    vk.end_cmd(cmd);
+    vk.submit_wait(vk.compute.handle, cmd, fence);
+    Ok(())
+}
+
 /// GPU offload context owned by `Qwen4Cpu` (`INF_QWEN4_GPU=1`).
 pub struct Qwen4Gpu {
     vk: Vulkan,
@@ -171,6 +211,52 @@ pub struct Qwen4Gpu {
     cache_ids: std::cell::RefCell<Vec<[u32; CACHE_SLOTS]>>,
     cache_tick: std::cell::RefCell<Vec<[u64; CACHE_SLOTS]>>,
     cache_clock: std::cell::Cell<u64>,
+    // mHC GPU pipeline scratch (residual/norm input host-visible; intermediate
+    // buffers device-local; mixed/inject read back).
+    mhc_res: Buffer,
+    mhc_normw: Buffer,
+    mhc_xn: Buffer,
+    mhc_proj: Buffer,
+    mhc_lo: Buffer,
+    mhc_gate: Buffer,
+    mhc_mix: Buffer,
+    mhc_inj: Buffer,
+    mhc_hc: usize,
+    mhc_lo_rank: usize,
+    mhc_eps: f32,
+    mhc_tab: u32,
+    mhc_norm_set: vk::DescriptorSet,
+    mhc_lo_set: vk::DescriptorSet,
+    mhc_mixed_set: vk::DescriptorSet,
+    mhc_down_set: vk::DescriptorSet,
+    mhc_up_set: vk::DescriptorSet,
+    // GDN GPU pipeline: f32 aux (conv/dt/a/norm), projections from dense,
+    // recurrent state on device, one submit per GDN layer.
+    gdn_aux: Buffer,
+    gdn_aux_off: Vec<[u32; 4]>,
+    gdn_x: Buffer,
+    gdn_out: Buffer,
+    gdn_qkvz: Buffer,
+    gdn_ba: Buffer,
+    gdn_y: Buffer,
+    gdn_dout: Buffer,
+    gdn_gn: Buffer,
+    gdn_conv_state: Buffer,
+    gdn_delta_state: Buffer,
+    gdn_conv_stride: u32,
+    gdn_delta_stride: u32,
+    gdn_hidden: usize,
+    gdn_conv_ch: usize,
+    gdn_value_dim: usize,
+    gdn_rank: usize,
+    gdn_state: usize,
+    gdn_groups: usize,
+    gdn_convk: usize,
+    gdn_sets: Vec<Option<GdnSets>>,
+    gdn_ba_set: vk::DescriptorSet,
+    gdn_conv_set: vk::DescriptorSet,
+    gdn_delta_set: vk::DescriptorSet,
+    gdn_gnorm_set: vk::DescriptorSet,
     mhc: Vec<[MatRef; 4]>,
     head_down: MatRef,
     head_up: MatRef,
@@ -257,6 +343,13 @@ impl Qwen4Gpu {
         n_experts: usize,
         vocab: usize,
         recurrent: &[bool],
+        hc: usize,
+        lo_rank: usize,
+        eps: f32,
+        ssm_groups: usize,
+        ssm_rank: usize,
+        ssm_state: usize,
+        ssm_conv: usize,
     ) -> Result<Self, String> {
         let t0 = Instant::now();
         let vk = Vulkan::new()?;
@@ -434,6 +527,150 @@ impl Qwen4Gpu {
         let head_down = mkm(hdi);
         let head_up = mkm(hui);
 
+        // ---- mHC GPU read pipeline scratch + descriptor sets
+        let mhc_dim = hc * hidden;
+        let mhc_res = alloc_f32(&vk, mhc_dim as u64, true)?;
+        let mhc_normw = alloc_f32(&vk, mhc_dim as u64, true)?;
+        let mhc_xn = alloc_f32(&vk, mhc_dim as u64, false)?;
+        let mhc_proj = alloc_f32(&vk, (lo_rank + hc) as u64, false)?;
+        let mhc_lo = alloc_f32(&vk, lo_rank as u64, false)?;
+        let mhc_gate = alloc_f32(&vk, mhc_dim as u64, false)?;
+        let mhc_mix = alloc_f32(&vk, hidden as u64, true)?;
+        let mhc_inj = alloc_f32(&vk, hc as u64, true)?;
+        let mhc_norm_set = mk_set(
+            &vk,
+            &kernels.mhc_norm,
+            &[(&mhc_res, 0), (&mhc_normw, 0), (&mhc_xn, 0)],
+        );
+        let mhc_lo_set = mk_set(
+            &vk,
+            &kernels.mhc_lo,
+            &[(&mhc_proj, 0), (&mhc_lo, 0), (&mhc_inj, 0)],
+        );
+        let mhc_mixed_set = mk_set(
+            &vk,
+            &kernels.mhc_mixed,
+            &[(&mhc_xn, 0), (&mhc_gate, 0), (&mhc_mix, 0)],
+        );
+        let mhc_down_set = mk_set(
+            &vk,
+            &kernels.gemv_q8k0,
+            &[(&dense_wb.buf, 0), (&mhc_xn, 0), (&mhc_proj, 0)],
+        );
+        let mhc_up_set = mk_set(
+            &vk,
+            &kernels.gemv_q8k0,
+            &[(&dense_wb.buf, 0), (&mhc_lo, 0), (&mhc_gate, 0)],
+        );
+        let mhc_tab = dense_wb.tab_word;
+
+        // ---- GDN GPU pipeline setup (per-layer f32 aux + device state).
+        let gdn_hidden = hidden;
+        let gdn_value_dim = ssm_rank * ssm_state;
+        let gdn_conv_ch = 2 * ssm_groups * ssm_state + gdn_value_dim;
+        let gdn_convk = ssm_conv;
+        let gdn_conv_stride = (gdn_conv_ch * (gdn_convk - 1)) as u32;
+        let gdn_delta_stride = (ssm_rank * ssm_state * ssm_state) as u32;
+        let mut gbytes: Vec<u8> = Vec::new();
+        let mut gdn_aux_off = vec![[0u32; 4]; n_layer];
+        for l in 0..n_layer {
+            if !recurrent.get(l).copied().unwrap_or(false) {
+                continue;
+            }
+            for (k, name) in [
+                "ssm_conv1d.weight",
+                "ssm_dt.bias",
+                "ssm_a",
+                "ssm_norm.weight",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let nm = format!("blk.{l}.{name}");
+                let t = g.tensor(&nm).ok_or_else(|| format!("missing {nm}"))?;
+                if t.ty != GgmlType::F32 {
+                    return Err(format!("{nm}: expected F32, got {}", t.ty.name()));
+                }
+                let b = g.tensor_bytes(&nm).ok_or_else(|| format!("cannot read {nm}"))?;
+                while gbytes.len() % 256 != 0 {
+                    gbytes.push(0);
+                }
+                let off = gbytes.len() as u32;
+                gbytes.extend_from_slice(b);
+                gdn_aux_off[l][k] = off / 4;
+            }
+        }
+        let gdn_aux = alloc_bytes(&vk, gbytes.len().max(256) as u64)?;
+        if !gbytes.is_empty() {
+            upload_bytes(&vk, &gdn_aux, &gbytes)?;
+        }
+        drop(gbytes);
+        let gdn_x = alloc_f32(&vk, gdn_hidden as u64, true)?;
+        let gdn_out = alloc_f32(&vk, gdn_hidden as u64, true)?;
+        let gdn_qkvz = alloc_f32(&vk, (gdn_conv_ch + gdn_value_dim) as u64, false)?;
+        let gdn_ba = alloc_f32(&vk, (2 * ssm_rank) as u64, false)?;
+        let gdn_y = alloc_f32(&vk, gdn_conv_ch as u64, false)?;
+        let gdn_dout = alloc_f32(&vk, gdn_value_dim as u64, false)?;
+        let gdn_gn = alloc_f32(&vk, gdn_value_dim as u64, false)?;
+        let gdn_conv_state =
+            alloc_f32(&vk, (n_layer * gdn_conv_stride as usize + 64) as u64, false)?;
+        let gdn_delta_state =
+            alloc_f32(&vk, (n_layer * gdn_delta_stride as usize + 64) as u64, false)?;
+        fill_zero(&vk, cmd, fence, &gdn_conv_state)?;
+        fill_zero(&vk, cmd, fence, &gdn_delta_state)?;
+        let gdn_ba_set = mk_set(
+            &vk,
+            &kernels.gemv_bf16,
+            &[(&dense_wb.buf, 0), (&gdn_x, 0), (&gdn_ba, 0)],
+        );
+        let gdn_conv_set = mk_set(
+            &vk,
+            &kernels.q35_conv,
+            &[(&gdn_aux, 0), (&gdn_qkvz, 0), (&gdn_conv_state, 0), (&gdn_y, 0)],
+        );
+        let gdn_delta_set = mk_set(
+            &vk,
+            &kernels.q35_delta,
+            &[
+                (&gdn_aux, 0),
+                (&gdn_y, 0),
+                (&gdn_ba, (ssm_rank * 4) as u64),
+                (&gdn_ba, 0),
+                (&gdn_delta_state, 0),
+                (&gdn_dout, 0),
+            ],
+        );
+        let gdn_gnorm_set = mk_set(
+            &vk,
+            &kernels.q4_gnorm,
+            &[
+                (&gdn_dout, 0),
+                (&gdn_qkvz, (gdn_conv_ch * 4) as u64),
+                (&gdn_aux, 0),
+                (&gdn_gn, 0),
+            ],
+        );
+        let mut gdn_sets: Vec<Option<GdnSets>> = Vec::with_capacity(n_layer);
+        for l in 0..n_layer {
+            if !recurrent.get(l).copied().unwrap_or(false) {
+                gdn_sets.push(None);
+                continue;
+            }
+            let qkv_t = g
+                .tensor(&format!("blk.{l}.attn_qkv_gate.weight"))
+                .ok_or("missing attn_qkv_gate.weight")?
+                .ty;
+            let out_t = g
+                .tensor(&format!("blk.{l}.ssm_out.weight"))
+                .ok_or("missing ssm_out.weight")?
+                .ty;
+            let kq = gemv_kernel(&kernels, qkv_t)?;
+            let ko = gemv_kernel(&kernels, out_t)?;
+            let qkv = mk_set(&vk, kq, &[(&dense_wb.buf, 0), (&gdn_x, 0), (&gdn_qkvz, 0)]);
+            let out = mk_set(&vk, ko, &[(&dense_wb.buf, 0), (&gdn_gn, 0), (&gdn_out, 0)]);
+            gdn_sets.push(Some(GdnSets { qkv, out }));
+        }
+
         // ---- routed expert arena (host-imported) + scratch layout
         let mut exp = Vec::with_capacity(n_layer);
         let mut arena = Vec::with_capacity(n_layer * 3);
@@ -574,6 +811,48 @@ impl Qwen4Gpu {
             cache_ids: std::cell::RefCell::new(cache_ids),
             cache_tick: std::cell::RefCell::new(cache_tick),
             cache_clock: std::cell::Cell::new(0),
+            mhc_res,
+            mhc_normw,
+            mhc_xn,
+            mhc_proj,
+            mhc_lo,
+            mhc_gate,
+            mhc_mix,
+            mhc_inj,
+            mhc_hc: hc,
+            mhc_lo_rank: lo_rank,
+            mhc_eps: eps,
+            mhc_tab,
+            mhc_norm_set,
+            mhc_lo_set,
+            mhc_mixed_set,
+            mhc_down_set,
+            mhc_up_set,
+            gdn_aux,
+            gdn_aux_off,
+            gdn_x,
+            gdn_out,
+            gdn_qkvz,
+            gdn_ba,
+            gdn_y,
+            gdn_dout,
+            gdn_gn,
+            gdn_conv_state,
+            gdn_delta_state,
+            gdn_conv_stride,
+            gdn_delta_stride,
+            gdn_hidden,
+            gdn_conv_ch,
+            gdn_value_dim,
+            gdn_rank: ssm_rank,
+            gdn_state: ssm_state,
+            gdn_groups: ssm_groups,
+            gdn_convk,
+            gdn_sets,
+            gdn_ba_set,
+            gdn_conv_set,
+            gdn_delta_set,
+            gdn_gnorm_set,
             mhc: mhc_mats,
             head_down,
             head_up,
@@ -835,6 +1114,120 @@ impl Qwen4Gpu {
         self.run_jobs(&gjobs)
     }
 
+    /// Zero the GDN recurrent conv/delta state on device.
+    pub fn reset_gdn(&self) -> Result<(), String> {
+        fill_zero(&self.vk, self.cmd, self.fence, &self.gdn_conv_state)?;
+        fill_zero(&self.vk, self.cmd, self.fence, &self.gdn_delta_state)?;
+        Ok(())
+    }
+
+    /// Full GDN layer on GPU in one submit: qkv/beta-alpha projections from
+    /// the dense buffer, causal conv+SiLU, gated delta rule, sigmoid-gated
+    /// RMSNorm and ssm_out. Recurrent state stays in VRAM across calls.
+    pub fn gdn_step_pipe(&self, l: usize, x: &[f32], eps: f32) -> Result<Vec<f32>, String> {
+        let mats = self.gdn_mats(l).ok_or("GPU GDN layer missing")?;
+        if x.len() != self.gdn_hidden {
+            return Err(format!(
+                "gdn_step_pipe: x len {} != hidden {}",
+                x.len(),
+                self.gdn_hidden
+            ));
+        }
+        let gs = self
+            .gdn_sets
+            .get(l)
+            .and_then(|o| o.as_ref())
+            .ok_or("GPU GDN sets missing")?;
+        let off = self.gdn_aux_off[l];
+        unsafe {
+            let p = self.vk.map_raw(&self.gdn_x) as *mut f32;
+            std::ptr::copy_nonoverlapping(x.as_ptr(), p, self.gdn_hidden);
+            self.vk.unmap(&self.gdn_x);
+        }
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            self.cmd,
+            gs.qkv,
+            &mats[0],
+            self.dense.tab_word,
+        )?;
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            self.cmd,
+            self.gdn_ba_set,
+            &mats[1],
+            self.dense.tab_word,
+        )?;
+        barrier(&self.vk, self.cmd);
+        self.kernels.q35_conv.dispatch(
+            &self.vk,
+            self.cmd,
+            self.gdn_conv_set,
+            &push_u32s(&[
+                off[0],
+                l as u32 * self.gdn_conv_stride,
+                self.gdn_conv_ch as u32,
+                self.gdn_convk as u32,
+                1,
+            ]),
+            [(self.gdn_conv_ch as u32).div_ceil(256), 1, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        self.kernels.q35_delta.dispatch(
+            &self.vk,
+            self.cmd,
+            self.gdn_delta_set,
+            &push_u32s(&[
+                l as u32 * self.gdn_delta_stride,
+                off[1],
+                off[2],
+                eps.to_bits(),
+                self.gdn_groups as u32,
+                self.gdn_rank as u32,
+                self.gdn_state as u32,
+                1,
+            ]),
+            [self.gdn_rank as u32, 1, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        self.kernels.q4_gnorm.dispatch(
+            &self.vk,
+            self.cmd,
+            self.gdn_gnorm_set,
+            &push_u32s(&[
+                off[3],
+                eps.to_bits(),
+                self.gdn_rank as u32,
+                self.gdn_state as u32,
+                1,
+            ]),
+            [self.gdn_rank as u32, 1, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            self.cmd,
+            gs.out,
+            &mats[2],
+            self.dense.tab_word,
+        )?;
+        self.vk.end_cmd(self.cmd);
+        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.calls.set(self.calls.get() + 1);
+        let mut out = vec![0f32; self.gdn_hidden];
+        unsafe {
+            let p = self.vk.map_raw(&self.gdn_out) as *const f32;
+            std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), self.gdn_hidden);
+            self.vk.unmap(&self.gdn_out);
+        }
+        Ok(out)
+    }
+
     /// lm_head: logits = output.weight * h.
     pub fn head(&self, h: &[f32]) -> Result<Vec<f32>, String> {
         self.gemv(WKind::Head, &self.head_mat, h)
@@ -843,6 +1236,105 @@ impl Qwen4Gpu {
     /// Dense projection GEMV from the resident dense buffer.
     pub fn gemv_dense(&self, m: &MatRef, x: &[f32]) -> Result<Vec<f32>, String> {
         self.gemv(WKind::Dense, m, x)
+    }
+
+    /// Full mHC read on GPU in one submit: grouped RMSNorm -> down GEMV ->
+    /// SiLU/inject split -> up GEMV -> gated stream mean. Host supplies the
+    /// residual `[hc*hidden]` and per-stream norm gamma; returns `mixed` and
+    /// `inject` for the host-side `mhc_combine`.
+    pub fn mhc_mix_pipe(
+        &self,
+        mats: (MatRef, MatRef),
+        w_norm: &[f32],
+        x: &[f32],
+    ) -> Result<HcMix, String> {
+        let hc = self.mhc_hc;
+        let lo_rank = self.mhc_lo_rank;
+        if x.len() % hc != 0 {
+            return Err(format!("mhc_mix_pipe: x len {} not divisible by hc {hc}", x.len()));
+        }
+        let hidden = x.len() / hc;
+        let dim = hc * hidden;
+        if w_norm.len() != dim {
+            return Err(format!(
+                "mhc_mix_pipe: w_norm len {} != dim {dim}",
+                w_norm.len()
+            ));
+        }
+        for (name, mat) in [("down", mats.0), ("up", mats.1)] {
+            if mat.ty != GgmlType::Q8_0 {
+                return Err(format!(
+                    "mhc_mix_pipe: {name} weight type {} is not Q8_0",
+                    mat.ty.name()
+                ));
+            }
+        }
+        unsafe {
+            let p = self.vk.map_raw(&self.mhc_res) as *mut f32;
+            std::ptr::copy_nonoverlapping(x.as_ptr(), p, dim);
+            self.vk.unmap(&self.mhc_res);
+            let p = self.vk.map_raw(&self.mhc_normw) as *mut f32;
+            std::ptr::copy_nonoverlapping(w_norm.as_ptr(), p, dim);
+            self.vk.unmap(&self.mhc_normw);
+        }
+        let eps_bits = self.mhc_eps.to_bits();
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        self.kernels.mhc_norm.dispatch(
+            &self.vk,
+            self.cmd,
+            self.mhc_norm_set,
+            &push_u32s(&[hidden as u32, hc as u32, eps_bits]),
+            [hc as u32, 1, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            self.cmd,
+            self.mhc_down_set,
+            &mats.0,
+            self.mhc_tab,
+        )?;
+        barrier(&self.vk, self.cmd);
+        self.kernels.mhc_lo.dispatch(
+            &self.vk,
+            self.cmd,
+            self.mhc_lo_set,
+            &push_u32s(&[lo_rank as u32, hc as u32, (1.0f32 / hc as f32).to_bits()]),
+            [lo_rank.div_ceil(256) as u32, 1, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            self.cmd,
+            self.mhc_up_set,
+            &mats.1,
+            self.mhc_tab,
+        )?;
+        barrier(&self.vk, self.cmd);
+        self.kernels.mhc_mixed.dispatch(
+            &self.vk,
+            self.cmd,
+            self.mhc_mixed_set,
+            &push_u32s(&[hidden as u32, hc as u32]),
+            [hidden.div_ceil(256) as u32, 1, 1],
+        );
+        self.vk.end_cmd(self.cmd);
+        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.calls.set(self.calls.get() + 1);
+        let mut mixed = vec![0f32; hidden];
+        let mut inject = vec![0f32; hc];
+        unsafe {
+            let p = self.vk.map_raw(&self.mhc_mix) as *const f32;
+            std::ptr::copy_nonoverlapping(p, mixed.as_mut_ptr(), hidden);
+            self.vk.unmap(&self.mhc_mix);
+            let p = self.vk.map_raw(&self.mhc_inj) as *const f32;
+            std::ptr::copy_nonoverlapping(p, inject.as_mut_ptr(), hc);
+            self.vk.unmap(&self.mhc_inj);
+        }
+        Ok(HcMix { mixed, inject })
     }
 
     /// mHC read projections for layer `l`: `(down, up)`; `attn` selects the

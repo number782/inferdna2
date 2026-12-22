@@ -326,24 +326,10 @@ pub fn ple_layer(
     let hist = (kern - 1) * ngram;
     assert_eq!(conv_hist.len(), hc_dim * hist);
 
-    let mut key_out = vec![0f32; hc_dim];
-    for r in 0..hc_dim {
-        let mut acc = 0f32;
-        let row = &w.key[r * emb_dim..(r + 1) * emb_dim];
-        for j in 0..emb_dim {
-            acc += row[j] * emb[j];
-        }
-        key_out[r] = acc;
-    }
-    let mut val_out = vec![0f32; hidden];
-    for r in 0..hidden {
-        let mut acc = 0f32;
-        let row = &w.value[r * emb_dim..(r + 1) * emb_dim];
-        for j in 0..emb_dim {
-            acc += row[j] * emb[j];
-        }
-        val_out[r] = acc;
-    }
+    // Key/value projections dominate PLE: use the row-parallel matvec (same
+    // per-row accumulation order as the scalar loop).
+    let key_out = matvec_rows(&w.key, hc_dim, emb_dim, emb);
+    let val_out = matvec_rows(&w.value, hidden, emb_dim, emb);
     let kn = grouped_rmsnorm(&key_out, w.norm_key, hc, hidden, eps);
     let qn = grouped_rmsnorm(hidden_state, w.norm_query, hc, hidden, eps);
     let mut gate = vec![0f32; hc];

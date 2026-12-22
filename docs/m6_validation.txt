@@ -3407,3 +3407,21 @@ Round 87 (Qwen4 Runner/Session/CLI)
   t/s), decode 1123.9 ms/8 (160.56 ms/tok, 6.23 t/s), wall 3.474 s.
 - tests: workspace exit 0 (engine 43 + 7 ignored, gguf 7, model 1, serve 6,
   tokenizer 2); CPU oracle 46.63 s, GPU oracle 14.11 s.
+
+
+Round 88 (Qwen4 GDN/mHC GPU + PLE parallel + cache64)
+- GDN one-submit pipeline (qkv/beta/conv/delta/gnorm/out; VRAM state 2.95 +
+  62.9 MiB, zeroed cmd_fill_buffer, reset_gdn); mHC read one submit; PLE
+  key/value parallel; cache 64 slots (2,887 MiB; 96 fails 4.23 GiB alloc).
+- Oracle ids [11751,13,561,6511,314,9338,369,11751]; top5 logits 17.591293,
+  16.203793, 16.121712, 15.904129, 15.318514. Matches llama CPU-only 8/8;
+  llama -ngl 99 differs at step8 (524).
+- Timing 2 runs: prompt 485.7/495.7 ms (97.1/99.1 ms/tok); gen 790.8/800.9
+  ms (98.8/100.1 ms/step); ready 8.4-8.5 s; cache 2,887 MiB.
+- llama CPU-only: -t8 prompt 70.31 ms/tok, decode 103.81 ms/tok, wall 1.128
+  s; -t16 prompt 66.16, decode 107.34, wall 1.139 s; ids same 8/8.
+  --spec-type draft-mtp wrong tokens ('Germany is Berlin') -> excluded.
+- Status: decode 1.04-1.07x faster, prompt 1.4x slower, prompt+gen 1.13x
+  slower than best llama; goal open.
+- Tests: workspace green (engine 43 + 7 ignored, gguf 7, model 1, serve 6,
+  tokenizer 2); CPU oracle 46.16 s; GPU oracle 14.44 s.

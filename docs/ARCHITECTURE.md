@@ -1609,3 +1609,23 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
   1.64-1.85 s (1.85-2.08x); oracle ids unchanged (7/8 exact, 8th top-2
   near-tie). Workspace green: engine 43 + 7 ignored, gguf 7, model 1,
   serve 6, tokenizer 2; CPU oracle 46.6 s, GPU oracle 14.1 s.
+
+- **ADR-25 — Qwen4 GDN/mHC GPU pipelines, PLE parallel, 64-slot cache, and
+  the baseline correction (round 88).** `qwen4_gpu.rs` now runs the mHC read
+  as one submit (`mhc_norm` -> down GEMV -> `mhc_lo` -> up GEMV ->
+  `mhc_mixed`) and the whole GDN layer as one submit (f32 aux conv/dt/a/norm,
+  dense-buffer qkv/beta-alpha/ssm_out GEMVs, `q35_conv`, `q35_delta`,
+  `q4_gnorm`, ssm_out) with conv/delta state resident in VRAM and zeroed at
+  open/reset; `ple_layer` key/value run row-parallel on host; expert cache
+  is 64 slots/layer (2,887 MiB; 96 slots fails the 4.23 GiB allocation).
+  Result: prompt 97-99 ms/tok, decode 98.8-100.1 ms/step, total 1.28-1.30 s;
+  ids 8/8 match llama's CPU backend (`-ngl 0`) including the step-8 token
+  `11751`; llama Vulkan (`-ngl 99`) picks `524` at that near-tie. A
+  systematic baseline check found llama **CPU-only** is the fastest valid
+  llama configuration here (prompt 66-70 ms/tok, decode 104-109 ms/step, wall
+  1.13 s), and `--spec-type draft-mtp` in b13413 emits wrong tokens on this
+  model; rounds 86/87's "faster than llama" compared against `-ngl 99` and
+  is corrected. Against best llama, decode is 1.04-1.07x faster, prompt 1.4x
+  slower, prompt+gen ~1.13x slower — overall target still open, remaining
+  ideas PLE-on-GPU, merged MoE copy+gate/up submit, pre-warm, 80-slot cache,
+  QSA/grouped MoE.

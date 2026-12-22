@@ -942,3 +942,6 @@ only. Remaining:
 
 
 **Round 87 (Qwen4 Runner/Session/CLI; M6 2.91).** Runner::Qwen4, Session::open_qwen4, run/bench/serve/chat; same-window prompt 2.65-3.2x / decode 1.30-1.33x / total 1.85-2.08x vs llama -t16; ids unchanged; tests green.
+
+
+**Round 88 (Qwen4 GDN/mHC GPU + cache64; M6 2.92).** One-submit GDN/mHC pipelines, PLE parallel, cache 64; ids 8/8 match llama CPU-only; decode 98.8-100.1 vs llama 104-109 ms/step (faster), prompt 97-99 vs 66-70 (slower), total 1.28 vs 1.13 s; baseline corrected; overall target open.

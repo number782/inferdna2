@@ -233,7 +233,7 @@ fn topk_softmax(logits: &[f32], k: usize) -> (Vec<usize>, Vec<f32>) {
     (ids, ws)
 }
 
-/// GPU mHC read (`mhc_mix` with down/up projections on Vulkan).
+/// GPU mHC read: full pipeline on Vulkan in one submit (`mhc_mix_pipe`).
 fn mhc_mix_gpu(
     gpu: &Qwen4Gpu,
     mats: (MatRef, MatRef),
@@ -244,59 +244,8 @@ fn mhc_mix_gpu(
     lo_rank: usize,
     eps: f32,
 ) -> Result<HcMix, String> {
-    let dim = hc * hidden;
-    assert_eq!(x.len(), dim);
-    assert_eq!(w_norm.len(), dim);
-    let mut xn = vec![0f32; dim];
-    for s in 0..hc {
-        let off = s * hidden;
-        let mut ms = 0f32;
-        for i in 0..hidden {
-            let v = x[off + i];
-            ms += v * v;
-        }
-        let r = 1.0 / (ms / hidden as f32 + eps).sqrt();
-        for i in 0..hidden {
-            xn[off + i] = x[off + i] * r * w_norm[off + i];
-        }
-    }
-    let mut proj = gpu.gemv_dense(&mats.0, &xn)?;
-    let rows = lo_rank + hc;
-    if proj.len() != rows {
-        return Err(format!(
-            "mhc_mix_gpu: down projection returned {} rows, expected {rows}",
-            proj.len()
-        ));
-    }
-    for p in &mut proj {
-        *p /= hc as f32;
-    }
-    let mut lo = vec![0f32; lo_rank];
-    for r in 0..lo_rank {
-        let v = proj[r];
-        lo[r] = v / (1.0 + (-v).exp());
-    }
-    let inject = proj[lo_rank..rows].to_vec();
-    let gate = gpu.gemv_dense(&mats.1, &lo)?;
-    if gate.len() != dim {
-        return Err(format!(
-            "mhc_mix_gpu: up projection returned {} rows, expected {dim}",
-            gate.len()
-        ));
-    }
-    let mut mixed = vec![0f32; hidden];
-    for s in 0..hc {
-        let off = s * hidden;
-        for i in 0..hidden {
-            let r = off + i;
-            let sig = 1.0 / (1.0 + (-gate[r]).exp());
-            mixed[i] += xn[r] * sig;
-        }
-    }
-    for v in &mut mixed {
-        *v /= hc as f32;
-    }
-    Ok(HcMix { mixed, inject })
+    let _ = (hc, hidden, lo_rank, eps);
+    gpu.mhc_mix_pipe(mats, w_norm, x)
 }
 
 /// GPU head mixer (`mhc_head_mix` with down/up projections on Vulkan).
@@ -473,6 +422,7 @@ impl Qwen4Cpu {
         let hidden = cfg.hidden as usize;
         let n_layer = cfg.n_layers as usize;
         let eps = cfg.rms_eps;
+        let lo_rank = q4.hc_low_rank as usize;
         let n_rot = q4.rope_dim as usize;
         let theta = cfg.rope_theta;
 
@@ -649,6 +599,13 @@ impl Qwen4Cpu {
                 cfg.n_experts as usize,
                 cfg.vocab as usize,
                 &q4.recurrent_layers,
+                hc,
+                lo_rank,
+                eps,
+                q4.ssm_groups as usize,
+                q4.ssm_rank as usize,
+                q4.ssm_state as usize,
+                q4.ssm_conv as usize,
             ) {
                 Ok(gp) => Some(gp),
                 Err(err) => {
@@ -770,6 +727,9 @@ impl Qwen4Cpu {
                     ),
                 });
             }
+        }
+        if let Some(gpu) = &self.gpu {
+            let _ = gpu.reset_gdn();
         }
         let _ = hc;
     }
@@ -989,28 +949,7 @@ impl Qwen4Cpu {
             };
             let block = if let Some(gpu) = &self.gpu {
                 match &self.layers[l].mixer {
-                    MixerW::Gdn(w) => {
-                        let mats = gpu.gdn_mats(l).ok_or("GPU GDN projections missing")?;
-                        let outs = gpu.dense_batch(
-                            &[(mats[0], 0, 0), (mats[1], 0, 1)],
-                            &[(0, &attn_mix.mixed)],
-                        )?;
-                        let qkvz = &outs[0];
-                        let ba = &outs[1];
-                        let st = self.gdn[l].as_mut().ok_or("GDN state missing")?;
-                        let gn = gdn_pre(
-                            qkvz,
-                            ba,
-                            &w.conv,
-                            &w.dt,
-                            &w.a,
-                            &w.norm,
-                            &gdn_shape,
-                            st,
-                            eps,
-                        );
-                        gpu.gemv_dense(&mats[2], &gn)?
-                    }
+                    MixerW::Gdn(_) => gpu.gdn_step_pipe(l, &attn_mix.mixed, eps)?,
                     MixerW::Qsa(w) => {
                         let mats = gpu.qsa_mats(l).ok_or("GPU QSA projections missing")?;
                         let outs = gpu.dense_batch(
