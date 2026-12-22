@@ -3345,3 +3345,17 @@ Round 83 (Qwen4 CPU forward + CLI, oracle-checked)
 - Tests: workspace exit 0; engine 43 + 6 ignored (ignored oracle test passes
   in 75.3 s), gguf 7, model 1, serve 6, tokenizer 2 (r83_workspace_tests.txt);
   CLI r83_cli_qwen4_oracle.txt.
+
+
+Round 84 (Qwen4 CPU parallel; bit-identical)
+- matvec_rows_par row chunks (>=2M MAC) + qwen4_threads(); mhc_mix_par/
+  mhc_head_mix_par; parallel head; 8 scoped routed expert threads; stage
+  timers.
+- CLI oracle: wall 43.5 s; prompt 16.45 s (5 tok, 3.29 s/tok); gen 23.76 s
+  (8 tok, 2.97 s/step); ids [11751,13,561,6511,314,9338,369,11751] unchanged;
+  dump-logits top5 identical (11751 17.591288, 31586 16.203773, 1259 16.121675,
+  3750 15.904111, 7201 15.318502).
+- Stage profile 16t: attn 0.68, ffn_mix+head 0.30, moe 2.41, ple 0.01 s;
+  1t: step 3.89 s (attn 1.01, ffn 0.45, moe 2.41).
+- Tests: workspace exit 0; engine 43 + 6 ignored, gguf 7, model 1, serve 6,
+  tokenizer 2 (r84_workspace_tests.txt); ignored oracle test 46.0 s pass.

@@ -930,3 +930,6 @@ only. Remaining:
 
 
 **Round 83 (Qwen4 CPU forward + CLI; M6 2.87).** `Qwen4Cpu` full token graph + CLI `run` greedy; oracle 7/8 exact + step8 near-tie; 4.87 s/step; next Vulkan Qwen4Engine + Runner/Session. Tests engine 43+6 ignored.
+
+
+**Round 84 (Qwen4 CPU parallel; M6 2.88).** `INF_QWEN4_THREADS` matvec/mHC/head/expert parallelism; bit-identical; prompt 16.45 s, gen 2.97 s/step; MoE 2.41 s dequant bound; next Vulkan engine. Tests engine 43+6 ignored.

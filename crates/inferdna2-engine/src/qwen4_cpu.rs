@@ -15,9 +15,9 @@ use inferdna2_gguf::{dequantize_row, GgufSet, TensorInfo};
 use inferdna2_model::{ModelConfig, Qwen4Config};
 
 use crate::qwen4exp::{
-    GdnShape, GdnState, GdnWeights, PleShape, PleWeights, QsaAttnShape, QsaAttnWeights,
-    QsaKeyPool, gdn_step, mhc_combine, mhc_head_mix, mhc_mix, ple_embedding, ple_layer,
-    ple_rows_for_tokens, qsa_attention_step_hist,
+    GdnShape, GdnState, GdnWeights, HcMix, PleShape, PleWeights, QsaAttnShape, QsaAttnWeights,
+    QsaKeyPool, gdn_step, matvec_rows_par, mhc_combine, ple_embedding, ple_layer,
+    ple_rows_for_tokens, qsa_attention_step_hist, qwen4_threads,
 };
 
 /// Dequantize a whole 1-D/2-D tensor to row-major f32 (`rows = n_elements /
@@ -108,6 +108,111 @@ fn matvec(w: &[f32], out_dim: usize, in_dim: usize, x: &[f32]) -> Vec<f32> {
         out[r] = acc;
     }
     out
+}
+
+/// Row-parallel mHC read (`mhc_mix` with the same per-row accumulation order).
+fn mhc_mix_par(
+    x: &[f32],
+    hc: usize,
+    hidden: usize,
+    w_norm: &[f32],
+    w_down_inject: &[f32],
+    lo_rank: usize,
+    w_up: &[f32],
+    eps: f32,
+    nt: usize,
+) -> HcMix {
+    let dim = hc * hidden;
+    assert_eq!(x.len(), dim);
+    assert_eq!(w_norm.len(), dim);
+    let rows = lo_rank + hc;
+    assert_eq!(w_down_inject.len(), rows * dim);
+    assert_eq!(w_up.len(), dim * lo_rank);
+    let mut xn = vec![0f32; dim];
+    for s in 0..hc {
+        let off = s * hidden;
+        let mut ms = 0f32;
+        for i in 0..hidden {
+            let v = x[off + i];
+            ms += v * v;
+        }
+        let r = 1.0 / (ms / hidden as f32 + eps).sqrt();
+        for i in 0..hidden {
+            xn[off + i] = x[off + i] * r * w_norm[off + i];
+        }
+    }
+    let mut proj = matvec_rows_par(w_down_inject, rows, dim, &xn, nt);
+    for p in &mut proj {
+        *p /= hc as f32;
+    }
+    let mut lo = vec![0f32; lo_rank];
+    for r in 0..lo_rank {
+        let v = proj[r];
+        lo[r] = v / (1.0 + (-v).exp());
+    }
+    let inject = proj[lo_rank..rows].to_vec();
+    let gate = matvec_rows_par(w_up, dim, lo_rank, &lo, nt);
+    let mut mixed = vec![0f32; hidden];
+    for s in 0..hc {
+        let off = s * hidden;
+        for i in 0..hidden {
+            let r = off + i;
+            let sig = 1.0 / (1.0 + (-gate[r]).exp());
+            mixed[i] += xn[r] * sig;
+        }
+    }
+    for v in &mut mixed {
+        *v /= hc as f32;
+    }
+    HcMix { mixed, inject }
+}
+
+/// Row-parallel head mixer (= `mhc_head_mix` with the same per-row order).
+fn mhc_head_mix_par(
+    x: &[f32],
+    hc: usize,
+    hidden: usize,
+    w_norm: &[f32],
+    w_down: &[f32],
+    lo_rank: usize,
+    w_up: &[f32],
+    eps: f32,
+    nt: usize,
+) -> Vec<f32> {
+    let dim = hc * hidden;
+    assert_eq!(x.len(), dim);
+    let mut xn = vec![0f32; dim];
+    for s in 0..hc {
+        let off = s * hidden;
+        let mut ms = 0f32;
+        for i in 0..hidden {
+            let v = x[off + i];
+            ms += v * v;
+        }
+        let r = 1.0 / (ms / hidden as f32 + eps).sqrt();
+        for i in 0..hidden {
+            xn[off + i] = x[off + i] * r * w_norm[off + i];
+        }
+    }
+    let mut lo = matvec_rows_par(w_down, lo_rank, dim, &xn, nt);
+    for v in &mut lo {
+        *v /= hc as f32;
+        *v = *v / (1.0 + (-*v).exp());
+    }
+    let gate = matvec_rows_par(w_up, dim, lo_rank, &lo, nt);
+    let mut mixed = vec![0f32; hidden];
+    for s in 0..hc {
+        let off = s * hidden;
+        for i in 0..hidden {
+            let r = off + i;
+            let sig = 1.0 / (1.0 + (-gate[r]).exp());
+            mixed[i] += xn[r] * sig;
+        }
+    }
+    for v in &mut mixed {
+        *v /= hc as f32;
+    }
+    mixed
 }
 
 fn topk_softmax(logits: &[f32], k: usize) -> (Vec<usize>, Vec<f32>) {
@@ -478,19 +583,44 @@ impl Qwen4Cpu {
         let ub = self.g.tensor_bytes(&uname).ok_or_else(|| format!("cannot read {uname}"))?;
         let dt = self.g.tensor(&dname).ok_or_else(|| format!("missing {dname}"))?;
         let db = self.g.tensor_bytes(&dname).ok_or_else(|| format!("cannot read {dname}"))?;
-        for (k, &e) in ids.iter().enumerate() {
-            let gmat = dequant_expert(gt, gb, e, ff, hidden)?;
-            let umat = dequant_expert(ut, ub, e, ff, hidden)?;
-            let dmat = dequant_expert(dt, db, e, hidden, ff)?;
-            let gv = matvec(&gmat, ff, hidden, x);
-            let uv = matvec(&umat, ff, hidden, x);
-            let mut h = vec![0f32; ff];
-            for j in 0..ff {
-                h[j] = (gv[j] / (1.0 + (-gv[j]).exp())) * uv[j];
+        // The 8 routed experts touch disjoint data and are independent; run
+        // them in parallel, then accumulate in slot order (same f32 order as
+        // the sequential loop).
+        let results: Vec<Result<(usize, Vec<f32>), String>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(ids.len());
+            for (k, &e) in ids.iter().enumerate() {
+                let wk = ws[k];
+                handles.push(s.spawn(move || -> Result<(usize, Vec<f32>), String> {
+                    let gmat = dequant_expert(gt, gb, e, ff, hidden)?;
+                    let umat = dequant_expert(ut, ub, e, ff, hidden)?;
+                    let dmat = dequant_expert(dt, db, e, hidden, ff)?;
+                    let gv = matvec(&gmat, ff, hidden, x);
+                    let uv = matvec(&umat, ff, hidden, x);
+                    let mut h = vec![0f32; ff];
+                    for j in 0..ff {
+                        h[j] = (gv[j] / (1.0 + (-gv[j]).exp())) * uv[j];
+                    }
+                    let d = matvec(&dmat, hidden, ff, &h);
+                    let mut acc = vec![0f32; hidden];
+                    for i in 0..hidden {
+                        acc[i] = wk * d[i];
+                    }
+                    Ok((k, acc))
+                }));
             }
-            let d = matvec(&dmat, hidden, ff, &h);
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("expert worker panicked"))
+                .collect()
+        });
+        let mut per_expert: Vec<Vec<f32>> = vec![Vec::new(); ids.len()];
+        for r in results {
+            let (k, acc) = r?;
+            per_expert[k] = acc;
+        }
+        for acc in per_expert {
             for i in 0..hidden {
-                out[i] += ws[k] * d[i];
+                out[i] += acc[i];
             }
         }
         // Shared expert + sigmoid gate.
@@ -519,6 +649,7 @@ impl Qwen4Cpu {
         let hidden = self.cfg.hidden as usize;
         let eps = self.cfg.rms_eps;
         let lo_rank = self.q4.hc_low_rank as usize;
+        let nt = qwen4_threads();
         if self.tokens.len() >= self.cfg.context_length as usize {
             return Err("context length reached".into());
         }
@@ -531,6 +662,11 @@ impl Qwen4Cpu {
         let pos = self.tokens.len() - 1;
         let n_rot = self.q4.rope_dim as usize;
         let theta = self.cfg.rope_theta;
+        let mut t_ple = 0f64;
+        let mut t_attn = 0f64;
+        let mut t_mix_ffn = 0f64;
+        let mut t_moe = 0f64;
+        let mut t_comb = 0f64;
         let gdn_shape = GdnShape {
             hidden,
             groups: self.q4.ssm_groups as usize,
@@ -562,6 +698,7 @@ impl Qwen4Cpu {
         for l in 0..self.layers.len() {
             // PLE acts on the wide residual before the layer's attention mix.
             if self.q4.ple_layers.contains(&(l as u32)) {
+                let ts = Instant::now();
                 let rows = ple_rows_for_tokens(&self.tokens, self.q4.ple_eos, &self.q4)
                     .last()
                     .cloned()
@@ -577,11 +714,13 @@ impl Qwen4Cpu {
                     conv: &pw.conv,
                 };
                 ple_layer(&mut res, &emb_ng, &w, &ple_shape, &mut self.ple_hist, eps);
+                t_ple += ts.elapsed().as_secs_f64();
             }
             // Attention/linear mixer via mHC read.
+            let ts = Instant::now();
             let attn_mix = {
                 let lw = &self.layers[l];
-                mhc_mix(
+                mhc_mix_par(
                     &res,
                     hc,
                     hidden,
@@ -590,6 +729,7 @@ impl Qwen4Cpu {
                     lo_rank,
                     &lw.hc_attn_up,
                     eps,
+                    nt,
                 )
             };
             let block = match &self.layers[l].mixer {
@@ -638,11 +778,15 @@ impl Qwen4Cpu {
                     out
                 }
             };
+            t_attn += ts.elapsed().as_secs_f64();
+            let ts = Instant::now();
             mhc_combine(&mut res, &block, &attn_mix.inject, hc, hidden);
+            t_comb += ts.elapsed().as_secs_f64();
             // FFN via mHC read.
+            let ts = Instant::now();
             let ffn_mix = {
                 let lw = &self.layers[l];
-                mhc_mix(
+                mhc_mix_par(
                     &res,
                     hc,
                     hidden,
@@ -651,12 +795,19 @@ impl Qwen4Cpu {
                     lo_rank,
                     &lw.hc_ffn_up,
                     eps,
+                    nt,
                 )
             };
+            t_mix_ffn += ts.elapsed().as_secs_f64();
+            let ts = Instant::now();
             let moe_out = self.moe_layer(l, &ffn_mix.mixed)?;
+            t_moe += ts.elapsed().as_secs_f64();
+            let ts = Instant::now();
             mhc_combine(&mut res, &moe_out, &ffn_mix.inject, hc, hidden);
+            t_comb += ts.elapsed().as_secs_f64();
         }
-        let hvec = mhc_head_mix(
+        let ts = Instant::now();
+        let hvec = mhc_head_mix_par(
             &res,
             hc,
             hidden,
@@ -665,13 +816,28 @@ impl Qwen4Cpu {
             lo_rank,
             &self.head_up,
             eps,
+            nt,
         );
-        let logits = matvec(&self.out_w, self.cfg.vocab as usize, hidden, &hvec);
+        t_mix_ffn += ts.elapsed().as_secs_f64();
+        let ts = Instant::now();
+        let logits = matvec_rows_par(
+            &self.out_w,
+            self.cfg.vocab as usize,
+            hidden,
+            &hvec,
+            nt,
+        );
+        t_mix_ffn += ts.elapsed().as_secs_f64();
         if self.trace {
             eprintln!(
-                "[qwen4-cpu] pos={pos} token={token} step={:.2}s (best={})",
+                "[qwen4-cpu] pos={pos} token={token} step={:.2}s (best={}) ple={:.2} attn={:.2} ffn_mix={:.2} moe={:.2} comb={:.2}",
                 t0.elapsed().as_secs_f64(),
-                argmax(&logits)
+                argmax(&logits),
+                t_ple,
+                t_attn,
+                t_mix_ffn,
+                t_moe,
+                t_comb
             );
         }
         Ok(logits)

@@ -617,17 +617,66 @@ impl GdnState {
     }
 }
 
-fn matvec_rows(w: &[f32], out_dim: usize, in_dim: usize, x: &[f32]) -> Vec<f32> {
+/// Thread count for the Qwen4 CPU reference (`INF_QWEN4_THREADS`, default all
+/// logical CPUs up to 16). Rows are independent so results are bit-identical
+/// to the sequential path.
+pub(crate) fn qwen4_threads() -> usize {
+    std::env::var("INF_QWEN4_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        })
+        .clamp(1, 16)
+}
+
+/// Row-parallel f32 matvec (same per-row accumulation order as the scalar
+/// loop; only large matrices are split, small ones stay inline).
+pub(crate) fn matvec_rows_par(
+    w: &[f32],
+    out_dim: usize,
+    in_dim: usize,
+    x: &[f32],
+    nt: usize,
+) -> Vec<f32> {
     let mut out = vec![0f32; out_dim];
-    for r in 0..out_dim {
-        let row = &w[r * in_dim..(r + 1) * in_dim];
-        let mut acc = 0f32;
-        for i in 0..in_dim {
-            acc += row[i] * x[i];
+    if nt <= 1 || out_dim * in_dim < 2_000_000 || out_dim < 2 {
+        for r in 0..out_dim {
+            let row = &w[r * in_dim..(r + 1) * in_dim];
+            let mut acc = 0f32;
+            for i in 0..in_dim {
+                acc += row[i] * x[i];
+            }
+            out[r] = acc;
         }
-        out[r] = acc;
+        return out;
     }
+    let chunk = out_dim.div_ceil(nt);
+    std::thread::scope(|s| {
+        for (ci, chunk_out) in out.chunks_mut(chunk).enumerate() {
+            let a = ci * chunk;
+            let len = chunk_out.len();
+            s.spawn(move || {
+                for (k, slot) in chunk_out.iter_mut().enumerate() {
+                    let r = a + k;
+                    let row = &w[r * in_dim..(r + 1) * in_dim];
+                    let mut acc = 0f32;
+                    for i in 0..in_dim {
+                        acc += row[i] * x[i];
+                    }
+                    *slot = acc;
+                }
+            });
+            let _ = len;
+        }
+    });
     out
+}
+
+fn matvec_rows(w: &[f32], out_dim: usize, in_dim: usize, x: &[f32]) -> Vec<f32> {
+    matvec_rows_par(w, out_dim, in_dim, x, qwen4_threads())
 }
 
 /// CPU reference for one qwen4exp Gated DeltaNet layer step

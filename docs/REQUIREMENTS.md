@@ -747,3 +747,6 @@ esolve_and_stage used protect_n = slots_per_layer (all 37 hot experts protected)
 
 
 **Round 83 (Qwen4 CPU forward + CLI; M6 2.87).** New `qwen4_cpu.rs` (`Qwen4Cpu`) implements the full token graph on CPU (dense f32 4,948 MiB; selected experts on-demand; PLE/mHC/GDN/QSA/MoE/head/lm_head); CLI `run` dispatches qwen4exp greedily. Oracle: prompt ids `[760,6511,314,9338,369]` -> 7/8 generated ids exact `[11751,13,561,6511,314,9338,369]`, 8th top-2 near-tie (`11751` vs llama `524`, logprobs within ~0.1-0.2 on steps 1-7); CPU 4.87 s/step vs llama 141 ms/tok (`-t 16`); working, not yet faster. Tests engine 43 + 6 ignored, model 1.
+
+
+**Round 84 (Qwen4 CPU parallel; M6 2.88).** Row-parallel f32 matvecs (`INF_QWEN4_THREADS`), parallel mHC/head, 8-thread routed experts; bit-identical logits/ids. CLI oracle: prompt 16.45 s (was 28.0), gen 2.97 s/step (was 4.87), wall 43.5 s; stage profile attn 0.68, ffn+head 0.30, MoE 2.41 s (scalar dequant bound). Still ~8x/21x slower than llama `-t 16`; Vulkan Qwen4Engine next. Tests engine 43 + 6 ignored.

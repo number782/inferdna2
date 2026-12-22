@@ -1,4 +1,4 @@
-# Stretch objective status (rounds 1-83)
+# Stretch objective status (rounds 1-84)
 
 Scope: MTP speculative drafting (dense qwen35 `blk.32` + qwen35moe `blk.40`),
 advancing qwen4exp beyond the split-GGUF loader (mHC/PLE/QSA/BF16/IQ kernels),
@@ -42,7 +42,7 @@ measurements.
   unit tests), **gguf 7**
   (3 IQ golden), model 1, serve 4, tokenizer 1.
 - Dense baseline/MTP ids exact (`[561,3841,13477,37550,33075,888,279,15217,5388,1345,279,6797,7062,13569,4661,279]`); qwen35moe p2/MTP ids exact; q4 plan exit 0; `--ple-sample` exit 0. No `inferdna2` processes left running.
-- Docs: README rounds 1-68 + 70-81, M6_RESULTS 2.29-2.87 (+3 tables), ENGINE_FLOW.md, m6_validation.txt, ARCHITECTURE, REQUIREMENTS, IMPLEMENTATION_PLAN, `docs/QWEN4_BRINGUP_PLAN.md`, per-round handoffs `tools/ref/round*_handoff.md` (81 Muse 1.19x faster/qwen35moe grouped MoE/Qwen4 scout/Reddit/GitHub; 80 quiet parity/Q4K opt-in/serve spec+image/long-ring; 79 prompt parity/serve regression; 78 tiled prompt GEMM/snapshots; 77 DFlash2 runtime; 76 vision serve/date/non-square; 75 vision + DFlash asset; `r81_reddit_scout.md`, `round81_handoff.md`).
+- Docs: README rounds 1-68 + 70-81, M6_RESULTS 2.29-2.88 (+3 tables), ENGINE_FLOW.md, m6_validation.txt, ARCHITECTURE, REQUIREMENTS, IMPLEMENTATION_PLAN, `docs/QWEN4_BRINGUP_PLAN.md`, per-round handoffs `tools/ref/round*_handoff.md` (81 Muse 1.19x faster/qwen35moe grouped MoE/Qwen4 scout/Reddit/GitHub; 80 quiet parity/Q4K opt-in/serve spec+image/long-ring; 79 prompt parity/serve regression; 78 tiled prompt GEMM/snapshots; 77 DFlash2 runtime; 76 vision serve/date/non-square; 75 vision + DFlash asset; `r81_reddit_scout.md`, `round81_handoff.md`).
 
 ## 5. Engine flow / modularisation (round 67)
 
@@ -91,6 +91,6 @@ measurements.
 | Qwen3.5-MoE p2 16-gen | prompt 1.97 + gen 0.66 s = 2.63 s | prompt 2.07 + gen 2.63 s = 4.71 s | **1.79x faster total; 4.0x gen** |
 | Qwen3-30B-A3B MoE (IQ3_XXS, Vulkan) p2 prompt | **0.734-0.738 s** | b13413 4.102-4.106 s | **5.6x faster** |
 | Qwen3-30B-A3B MoE p2 8-gen | 227-232 ms (28-29 ms/step) | b13413 1045-1073 ms (149-153 ms/step) | **5.2x faster** |
-| Qwen4-35B-A3B GSQ-RCO (IQ3_XXS, 2 shards) | **CPU forward works (round 83)**: `Qwen4Cpu` + CLI `run` greedy; prompt 28.0 s/5 tok, gen 4.87 s/step; ids 7/8 exact, 8th top-2 near-tie | b13413 `-t 16`: prompt 391 ms/tok, decode 141 ms/tok; 8th oracle id 524; `docs/QWEN4_ORACLE.md` | **working but ~13x/35x slower; Vulkan engine next** |
+| Qwen4-35B-A3B GSQ-RCO (IQ3_XXS, 2 shards) | **CPU forward works + parallel (rounds 83-84)**: `Qwen4Cpu` + CLI `run`; prompt 16.45 s/5 tok, gen 2.97 s/step; ids 7/8 exact, 8th top-2 near-tie | b13413 `-t 16`: prompt 391 ms/tok, decode 141 ms/tok; 8th oracle id 524; `docs/QWEN4_ORACLE.md` | **working but ~8x/21x slower; CPU wall → Vulkan engine next** |
 
 Notes: Muse block-major q1b is bit-identical; `INF_MUSE_TILED=0` old many path unchanged. qwen35moe grouped fix: `moe_group_down_iq.comp` IQ3_XXS layout; `INF_Q35MOE_GROUP=0` restores per-token. Qwen3-30B-A3B measured with b13413 `-ngl 99 -t 8`; qwen35moe with b13413 `-ngl 99 -t 8 -c 4096 --no-warmup -no-cnv`. Qwen4 reference run is CPU-bound on 8 GB VRAM and has no saved ids/logits; see `docs/QWEN4_BRINGUP_PLAN.md`. r/LocalLLaMA read via Wayback (`tools/ref/r81_reddit_scout.md`); GitHub repo `number782/inferdna2` (SHA-256).

@@ -58,6 +58,7 @@ Top-5 logprobs at each step are in `tools/ref/r82_llama_q4_result.json`
   Steps 1-7 top-5 agree to ~0.1-0.2 nats (f32 CPU vs llama quantized path).
 - `--dump-logits` first-token logits: `11751 17.591288, 31586 16.203773,
   1259 16.121675, 3750 15.904111, 7201 15.318502`.
-- CPU timing: 5-token prompt 28.0 s, 8 gen 39.0 s (4.87 s/step), load 2.4 s.
+- CPU timing (round 83): 5-token prompt 28.0 s, 8 gen 39.0 s (4.87 s/step), load 2.4 s.
+- CPU timing (round 84, parallel `INF_QWEN4_THREADS`): prompt 16.45 s, 8 gen 23.76 s (2.97 s/step), wall 43.5 s; logits/ids bit-identical.
   llama b13413 `-t 16`: prompt 391 ms/tok, decode 141 ms/tok; `-t 8`:
   prompt 1255 ms/tok, decode 141 ms/tok. f32 KV llama run: same ids/logprobs.

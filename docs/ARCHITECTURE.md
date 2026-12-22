@@ -1526,3 +1526,20 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
   `Qwen4Engine` (GPU GEMV/GDN/mHC/PLE, host QSA/router, grouped MoE) and
   Runner/Session wiring are next. Ignored oracle test passes; tests engine
   43 + 6 ignored, model 1, workspace green.
+
+- **ADR-21 — Qwen4 CPU parallelization: bit-identical speedup, then CPU wall
+  (round 84).** `matvec_rows`/`matvec_rows_par` split large matrices
+  (>=2M MAC) into row chunks on scoped threads (`INF_QWEN4_THREADS`, default
+  available CPUs <=16); `mhc_mix_par`/`mhc_head_mix_par` do the same for the
+  mHC/head projections; routed MoE experts run on 8 scoped threads. Because
+  rows and experts are independent and accumulation order is preserved,
+  logits/ids are bit-identical. CLI oracle run: 70.3 -> 43.5 s; prompt
+  28.0 -> 16.45 s; gen 4.87 -> 2.97 s/step. Stage profile (16 threads): attn
+  0.68 s, ffn+head 0.30 s, MoE **2.41 s** (unchanged from 1 thread: only 8
+  expert workers, scalar `dequantize_row` + sequential matvecs, dequant/
+  memory bound), PLE 0.01 s. Versus llama b13413 `-t 16` (391 ms/tok prompt,
+  141 ms/tok decode) the CPU path is still ~8.4x/21x slower — CPU tuning has
+  hit its wall (dense f32 ~9 GiB read + ~1 GiB expert dequant per token), so
+  the Vulkan `Qwen4Engine` (resident quantized dense weights, host-imported
+  expert arena/cache, GPU GEMV/GDN/mHC/MoE, host QSA for short context) is
+  the required next step for the "faster than llama" objective.

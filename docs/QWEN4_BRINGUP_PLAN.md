@@ -3,6 +3,10 @@
 Status: **no forward engine yet** — `inferdna2` can load/plan/tokenize the
 2-shard `S:\qwen4\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf`
 (35,560 MiB, 912 tensors, 40 main layers + blk.40 MTP) but cannot generate.
+**Round 84 progress (CPU parallel):** `INF_QWEN4_THREADS` row-parallel
+matvecs, parallel mHC/head, 8-thread routed experts; bit-identical; CLI
+oracle prompt 16.45 s, gen 2.97 s/step (MoE 2.41 s dequant bound). Still
+~8x/21x slower than llama `-t 16`; Vulkan `Qwen4Engine` is the next step.
 **Round 83 progress (CPU forward works):** new `qwen4_cpu.rs` implements a
 token-by-token CPU reference forward (dense f32 weights 4,948 MiB; selected
 experts dequantized on demand from mmap; full layer graph incl. PLE, mHC,
