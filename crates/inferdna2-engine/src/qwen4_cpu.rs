@@ -814,15 +814,8 @@ impl Qwen4Cpu {
                 None => return Err("moe_layer: GPU path requires router logits".into()),
             };
             let (ids, ws) = topk_softmax(&logits, n_used);
-            return gpu.moe(
-                l,
-                &ids,
-                &ws,
-                x,
-                hidden,
-                ff,
-                &lw.shexp_gate_inp,
-            );
+            gpu.moe(l, &ids, &ws, hidden, ff)?;
+            return Ok(Vec::new());
         }
         let logits = matvec(&lw.router, n_experts, hidden, x);
         let (ids, ws) = topk_softmax(&logits, n_used);
@@ -920,6 +913,9 @@ impl Qwen4Cpu {
         let mut t_mix_ffn = 0f64;
         let mut t_moe = 0f64;
         let mut t_comb = 0f64;
+        let mut t_qsa_proj = 0f64;
+        let mut t_qsa_host = 0f64;
+        let mut t_gdn = 0f64;
         let t_step_start = Instant::now();
         let gdn_shape = GdnShape {
             hidden,
@@ -951,10 +947,12 @@ impl Qwen4Cpu {
         if let Some(gpu) = &self.gpu {
             gpu.write_residual(&res)?;
         }
-        // GPU path keeps the residual on `mhc_res`; the previous layer's MoE
-        // output is combined by the next layer's fused submit (or standalone at
-        // the PLE boundary / head).
-        let mut pending_block: Option<Vec<f32>> = None;
+        // GPU path keeps the residual on `mhc_res` and the previous layer's
+        // MoE output in `moe_out_dev`; `pending_moe` says an uncombined MoE
+        // block is waiting (consumed by the next attn submit, the PLE submit,
+        // or the head submit).
+        let mut pending_moe = false;
+        let mut gpu_router_logits: Option<Vec<f32>> = None;
 
         for l in 0..self.layers.len() {
             let t_layer = Instant::now();
@@ -968,10 +966,8 @@ impl Qwen4Cpu {
                 let emb_ng = ple_embedding(&self.g, &rows)?;
                 if self.gpu.as_ref().map(|g| g.ple_ready()).unwrap_or(false) {
                     let gpu = self.gpu.as_ref().unwrap();
-                    if let Some(b) = pending_block.take() {
-                        gpu.combine_block(&b)?;
-                    }
-                    gpu.ple_pipe(&emb_ng)?;
+                    gpu.ple_pipe(&emb_ng, pending_moe)?;
+                    pending_moe = false;
                 } else {
                     let pw = self.ple.as_ref().ok_or("PLE weights missing")?;
                     let w = PleWeights {
@@ -996,20 +992,27 @@ impl Qwen4Cpu {
                 // The PLE layer already combined the previous MoE block before
                 // updating the residual; all other layers fuse that combine
                 // into this attn submit.
-                let comb: Option<Vec<f32>> = if self.q4.ple_layers.contains(&(l as u32)) {
-                    None
+                let comb = if self.q4.ple_layers.contains(&(l as u32)) {
+                    false
                 } else {
-                    pending_block.take()
+                    let c = pending_moe;
+                    pending_moe = false;
+                    c
                 };
                 match &lw.mixer {
-                    MixerW::Gdn(_) => (
-                        gpu.gdn_mix_pipe(l, mhc_mats, comb.as_deref(), eps)?,
-                        Vec::new(),
-                    ),
+                    MixerW::Gdn(_) => {
+                        let tsg = Instant::now();
+                        gpu_router_logits =
+                            gpu.gdn_mix_pipe(l, mhc_mats, comb, eps, Some(gpu.mhc_mats(l, false)))?;
+                        t_gdn += tsg.elapsed().as_secs_f64();
+                        (Vec::new(), Vec::new())
+                    }
                     MixerW::Qsa(w) => {
                         let mats = gpu.qsa_mats(l).ok_or("GPU QSA projections missing")?;
-                        let outs =
-                            gpu.qsa_mix_pipe(l, mats, mhc_mats, comb.as_deref())?;
+                        let tsq = Instant::now();
+                        let outs = gpu.qsa_mix_pipe(l, mats, mhc_mats, comb)?;
+                        t_qsa_proj += tsq.elapsed().as_secs_f64();
+                        let tsh = Instant::now();
                         let (iq, raw_key, qg, kraw, vraw) =
                             (&outs[0], &outs[1], &outs[2], &outs[3], &outs[4]);
                         let st = self.qsa[l].as_mut().ok_or("QSA state missing")?;
@@ -1031,6 +1034,7 @@ impl Qwen4Cpu {
                         );
                         st.k_hist.extend_from_slice(&knew);
                         st.v_hist.extend_from_slice(&vnew);
+                        t_qsa_host += tsh.elapsed().as_secs_f64();
                         // wo is fused into the combine+ffn submit.
                         let _ = mats;
                         (attn, Vec::new())
@@ -1106,16 +1110,18 @@ impl Qwen4Cpu {
             // FFN via mHC read (GPU: fused combine(attn) + read + router).
             let ts = Instant::now();
             let (ffn_mix, router_logits): (HcMix, Option<Vec<f32>>) = if let Some(gpu) = &self.gpu {
-                let (mixed, logits) = match &self.layers[l].mixer {
+                let logits = match &self.layers[l].mixer {
                     MixerW::Qsa(_) => {
                         let mats = gpu.qsa_mats(l).ok_or("GPU QSA projections missing")?;
-                        gpu.mhc_ffn_pipe(l, None, Some((mats[5], &block)))?
+                        gpu.mhc_ffn_pipe(l, Some((mats[5], &block)), false)?
                     }
-                    MixerW::Gdn(_) => gpu.mhc_ffn_pipe(l, Some(&block), None)?,
+                    // GDN layer: ffn mHC + router already ran in the fused
+                    // attn+ffn submit (gdn_mix_pipe).
+                    MixerW::Gdn(_) => gpu_router_logits.take().unwrap_or_default(),
                 };
                 (
                     HcMix {
-                        mixed,
+                        mixed: Vec::new(),
                         inject: Vec::new(),
                     },
                     Some(logits),
@@ -1143,7 +1149,7 @@ impl Qwen4Cpu {
             t_moe += ts.elapsed().as_secs_f64();
             let ts = Instant::now();
             if self.gpu.is_some() {
-                pending_block = Some(moe_out);
+                pending_moe = true;
             } else {
                 mhc_combine(&mut res, &moe_out, &ffn_mix.inject, hc, hidden);
             }
@@ -1157,8 +1163,7 @@ impl Qwen4Cpu {
         }
         let ts_head = Instant::now();
         let logits = if let Some(gpu) = &self.gpu {
-            let last = pending_block.take().unwrap_or_else(|| vec![0.0f32; hidden]);
-            gpu.finish_head(&last)?
+            gpu.finish_head()?
         } else {
             let hvec = mhc_head_mix_par(
                 &res,
@@ -1183,10 +1188,13 @@ impl Qwen4Cpu {
         t_mix_ffn += t_head;
         if std::env::var_os("INF_QWEN4_PROF").is_some() {
             eprintln!(
-                "[qwen4-prof] pos={pos} token={token} step={:.2}ms ple={:.2} attn={:.2} ffn_mix={:.2} moe={:.2} comb={:.2} head={:.2}",
+                "[qwen4-prof] pos={pos} token={token} step={:.2}ms ple={:.2} attn={:.2} (gdn={:.2} qsa_proj={:.2} qsa_host={:.2}) ffn_mix={:.2} moe={:.2} comb={:.2} head={:.2}",
                 t_step_start.elapsed().as_secs_f64() * 1000.0,
                 t_ple * 1000.0,
                 t_attn * 1000.0,
+                t_gdn * 1000.0,
+                t_qsa_proj * 1000.0,
+                t_qsa_host * 1000.0,
                 (t_mix_ffn - t_head) * 1000.0,
                 t_moe * 1000.0,
                 t_comb * 1000.0,

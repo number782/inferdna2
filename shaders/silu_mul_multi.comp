@@ -1,0 +1,30 @@
+#version 460
+// dst[k][i] = silu(gate[k][i]) * up[k][i], for k = 0..8.
+// Experts k=0..7: gate|up are contiguous in O slot k (gate at i, up at ff+i;
+// the combined GEMV writes 2*ff rows into O slot k). Shared expert k=8 keeps
+// separate gate/up in O slots 16/17. dst goes to X slot k (stride 8192 f32).
+// One dispatch instead of nine.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer OB { float ob[]; };
+layout(set = 0, binding = 1) writeonly buffer XB { float xb[]; };
+layout(push_constant) uniform PC {
+    uint ff;
+};
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint k = gl_GlobalInvocationID.y;
+    if (i < ff && k < 9u) {
+        uint gi;
+        uint ui;
+        if (k < 8u) {
+            uint base = k * 12288u;
+            gi = base + i;
+            ui = base + ff + i;
+        } else {
+            gi = 16u * 12288u + i;
+            ui = 17u * 12288u + i;
+        }
+        float gv = ob[gi];
+        xb[k * 8192u + i] = (gv / (1.0 + exp(-gv))) * ob[ui];
+    }
+}

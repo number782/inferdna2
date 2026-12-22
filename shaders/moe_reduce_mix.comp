@@ -1,0 +1,42 @@
+#version 460
+// MoE output reduction on GPU: OUT[i] = sum_k ws[k] * D[k][i] +
+// sigmoid(dot(X, GV)) * D[8][i], where D slots are down-projection outputs
+// (stride 12288 f32), X is the ffn mHC mixed vector (device), GV is the
+// shared-expert gate vector for this layer, and D[8] is the shared expert.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer DB { float d[]; };
+layout(set = 0, binding = 1) readonly buffer XB { float x[]; };
+layout(set = 0, binding = 2) readonly buffer GB { float gv[]; };
+layout(set = 0, binding = 3) writeonly buffer OB { float outv[]; };
+layout(push_constant) uniform PC {
+    uint hidden;
+    uint n_used;
+    uint goff;
+    float ws[8];
+};
+shared float sdata[256];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint i = gl_WorkGroupID.x * 256u + tid;
+    float acc = 0.0;
+    for (uint j = tid; j < hidden; j += 256u) {
+        acc += x[j] * gv[goff + j];
+    }
+    sdata[tid] = acc;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            sdata[tid] += sdata[tid + stride];
+        }
+        barrier();
+    }
+    float gate = 1.0 / (1.0 + exp(-sdata[0]));
+    if (i < hidden) {
+        float o = 0.0;
+        for (uint k = 0u; k < n_used; k++) {
+            o += ws[k] * d[k * 12288u + i];
+        }
+        o += gate * d[8u * 12288u + i];
+        outv[i] = o;
+    }
+}

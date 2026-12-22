@@ -3,6 +3,20 @@
 Status: **no forward engine yet** — `inferdna2` can load/plan/tokenize the
 2-shard `S:\qwen4\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf`
 (35,560 MiB, 912 tensors, 40 main layers + blk.40 MTP) but cannot generate.
+**Round 92 progress (all-device blocks/MoE + fused GDN attn/FFN):** blocks and
+MoE output on device; combine sets read them; ffn mixed device for router/MoE;
+`silu_mul_multi` + `moe_reduce_mix` (shared gates on GPU); expert gate|up one
+`[2*ff]` GEMV; `gdn_mix_pipe(..., ffn_mats)` fuses GDN attn+combine+FFN+router
+(30 fewer submits); PLE combines; `finish_head()` from `moe_out_dev`. Warm
+prompt 234.6-235.8 ms (46.9-47.2 ms/tok, 21.2-21.3 t/s), decode 41.7-42.0
+ms/step (23.8-24.0 t/s), total ~0.577 s; cold prompt 384-464 ms (77-93 ms/tok),
+decode 51.0-51.5 ms/step (one 61.9 outlier), total 0.79-0.88 s; serve
+0.849/0.576 s. Profile gdn_ffn 25.8 / qsa 3.7 / ffn 2.1 / moe 12.0 / head 2.2 /
+ple 1.0 ms. Vs llama GPU: 4.7-5.8x cold prompt, 1.37-1.40x warm prompt,
+3.34-3.36x decode, 3.6-4.1x cold total, 2.19-2.21x warm total. Vs CPU-only: cold
+prompt 1.12-1.40x slower; cold decode 2.0-2.1x / total 1.25-1.43x faster; warm
+1.40-1.46x / 2.45-2.60x / 1.90-1.97x faster. Next: kernel efficiency (Q8_0/Q4_K/
+IQ GEMV dequant-bound), MTP/prefill batching, cold misses.
 **Round 91 progress (device residual + GPU combine/norm cache + fused wo/head):**
 `mhc_res` device-local (+staging); all HC/head norms cached on GPU;
 `mhc_combine` fused into next attn/ffn submit; QSA `wo` fused into combine+ffn

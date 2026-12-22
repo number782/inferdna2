@@ -954,3 +954,6 @@ only. Remaining:
 
 
 **Round 91 (Qwen4 device residual + GPU combine/norms + fused wo/head; M6 2.95).** Device-local residual, cached norms, fused mhc_combine, fused QSA wo and head. Warm prompt 260 ms / decode 46.1 ms (~0.63 s total); cold prompt 421-498 ms / decode 55.3-55.6 ms; serve 0.917/0.648 s. Profile attn 26.7 / moe 12.8 / ffn 9.0 / head 2.25 / ple 1.1 ms. Remaining: QSA host math, MTP/prefill batching, cold misses.
+
+
+**Round 92 (Qwen4 all-device blocks + GPU MoE reduce + fused GDN attn/FFN; M6 2.96).** All-device blocks/MoE, GPU reduce+shared gate, combined gate/up, fused GDN attn+FFN. Warm prompt 235 ms / decode 41.7 ms (~0.577 s total); cold prompt 384-464 ms / decode ~51 ms; serve 0.849/0.576 s. Profile gdn_ffn 25.8 / qsa 3.7 / ffn 2.1 / moe 12.0 / head 2.2 / ple 1.0 ms. Remaining: kernel efficiency, MTP/prefill batching, cold misses.

@@ -3517,3 +3517,32 @@ Round 91 (Qwen4 device residual + GPU combine/norm cache + fused QSA wo/head)
 - Tests: workspace green (engine 43+7 ignored, gguf 7, model 1, serve 6,
   tokenizer 2); GPU oracle 12.09 s; CPU oracle 45.48 s; serve correct; no
   leftovers.
+
+
+Round 92 (Qwen4 all-device blocks + GPU MoE reduce + combined gate/up + fused GDN attn/FFN)
+- Device blocks: gdn_blk_dev/wo_out/moe_out_dev; combine_gdn/wo/moe sets;
+  removed comb_blk/upload_comb_blk/combine_block. ffn mixed stays mhc_mix_dev;
+  router + MoE gate/up read it (mhc_router_dev_set, moe_gate_set); no mixed
+  D2H / x upload.
+- MoE: expert gate|up same type + contiguous (gate_b==ag, all 40 layers) -> one
+  [2*ff] GEMV per expert (8 vs 16); silu_mul_multi (grid [ff/64,9,1], experts
+  O slot k gate/up, shared O 16/17); moe_reduce_mix (weighted sum + shared
+  sigmoid gate from shexp_gate_gpu -> moe_out_dev); 21 calls vs 29, no host
+  reduce/D2H. MoE ~12.0 ms (compute-bound; combining gate/up saved ~0.2 ms;
+  trace build 0.0/wait 0.3 ms per layer).
+- gdn_mix_pipe(..., ffn_mats): GDN attn -> combine -> FFN mHC -> router one
+  submit (30 fewer submits). PLE ple_pipe(emb, comb_moe); finish_head() from
+  moe_out_dev.
+- Bug: router read before submit_wait in fused GDN -> NaN/panic; fixed (read
+  after wait). Shader push blocks must be bare; reduce push via push_u32s.
+- Profile (traced 47.1 ms vs 41.7 untraced): attn 29.5 = gdn_ffn 25.8 + qsa_proj
+  2.95 + qsa_host 0.7; ffn_mix 2.1; moe 12.0; head 2.2; ple 1.0.
+- Final: cold x3 prompt 384.1/388.1/464.1 ms (76.8/77.6/92.8 ms/tok), decode
+  51.3/61.9*/51.0 ms/step, prompt+gen 0.79/0.88/0.87 s; bench run0 prompt
+  383.6 ms, gen 51.5; warm prompt 234.6-235.8 ms (46.9-47.2 ms/tok, 21.2-21.3
+  t/s), decode 41.7-42.0 ms/step (23.8-24.0 t/s), total ~0.575-0.580 s; serve
+  0.849 s cold / 0.576 s warm. Logits 17.591297/16.203796/16.121716/15.904131/
+  15.318514; ids 8/8.
+- Tests: workspace green (engine 43+7 ignored, gguf 7, model 1, serve 6,
+  tokenizer 2); GPU oracle 11.97 s; CPU oracle 45.38 s; serve correct; no
+  leftovers. (* one cold gen outlier 61.9 ms/step.)

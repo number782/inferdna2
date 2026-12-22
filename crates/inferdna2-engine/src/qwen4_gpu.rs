@@ -293,8 +293,13 @@ pub struct Qwen4Gpu {
     head_up_set: vk::DescriptorSet,
     head_x_set: vk::DescriptorSet,
     hc_norm_gpu: Buffer,
-    comb_blk: Buffer,
-    mhc_combine_set: vk::DescriptorSet,
+    /// Device-local attention blocks / MoE output and their combine sources:
+    /// GDN `ssm_out` writes `gdn_blk_dev`; QSA `wo` writes `wo_out`; MoE
+    /// reduction writes `moe_out_dev`. No per-layer block D2H/U.
+    gdn_blk_dev: Buffer,
+    moe_out_dev: Buffer,
+    mhc_combine_moe_set: vk::DescriptorSet,
+    mhc_combine_gdn_set: vk::DescriptorSet,
     /// QSA wo fusion: attn (host) -> wo GEMV (dense @ wo_in -> wo_out dev)
     /// -> combine -> ffn mHC read + router, in one submit.
     wo_in: Buffer,
@@ -311,7 +316,16 @@ pub struct Qwen4Gpu {
     router_off: Vec<u32>,
     router_out: Buffer,
     mhc_router_set: vk::DescriptorSet,
+    mhc_router_dev_set: vk::DescriptorSet,
     router_n: usize,
+    /// Shared-expert gate vectors for all layers (f32, device) and the MoE
+    /// reduce dispatch set: O(down slots), X(mixed dev), GV, OUT(moe_out_dev).
+    shexp_gate_gpu: Buffer,
+    moe_reduce_set: vk::DescriptorSet,
+    moe_silu_set: vk::DescriptorSet,
+    /// Gate/up GEMV sets reading X from `mhc_mix_dev` (ffn mixed, device),
+    /// keyed (WKind, kernel id, O slot).
+    moe_gate_sets: std::cell::RefCell<std::collections::HashMap<(u8, u8, u16), vk::DescriptorSet>>,
     // GDN GPU pipeline: f32 aux (conv/dt/a/norm), projections from dense,
     // recurrent state on device, one submit per GDN layer.
     gdn_aux: Buffer,
@@ -717,11 +731,17 @@ impl Qwen4Gpu {
             gemv_kernel(&kernels, head_mat.ty)?,
             &[(&head_wb.buf, 0), (&mhc_mix, 0), (&o_buf, 0)],
         );
-        let comb_blk = alloc_f32(&vk, hidden as u64, true)?;
-        let mhc_combine_set = mk_set(
+        let gdn_blk_dev = alloc_f32(&vk, hidden as u64, false)?;
+        let moe_out_dev = alloc_f32(&vk, hidden as u64, false)?;
+        let mhc_combine_moe_set = mk_set(
             &vk,
             &kernels.mhc_combine,
-            &[(&mhc_res, 0), (&comb_blk, 0), (&mhc_inj, 0)],
+            &[(&mhc_res, 0), (&moe_out_dev, 0), (&mhc_inj, 0)],
+        );
+        let mhc_combine_gdn_set = mk_set(
+            &vk,
+            &kernels.mhc_combine,
+            &[(&mhc_res, 0), (&gdn_blk_dev, 0), (&mhc_inj, 0)],
         );
         // QSA attention output is n_head*hd = 2*hidden on Qwen4 (4096).
         let wo_in = alloc_f32(&vk, (hidden * 2) as u64, true)?;
@@ -730,6 +750,11 @@ impl Qwen4Gpu {
             &vk,
             &kernels.mhc_combine,
             &[(&mhc_res, 0), (&wo_out, 0), (&mhc_inj, 0)],
+        );
+        let moe_silu_set = mk_set(
+            &vk,
+            &kernels.silu_mul_multi,
+            &[(&o_buf, 0), (&x_buf, 0)],
         );
         let mhc_lo_set = mk_set(
             &vk,
@@ -784,6 +809,38 @@ impl Qwen4Gpu {
             &vk,
             &kernels.gemv_f32,
             &[(&router_w, 0), (&mhc_mix, 0), (&router_out, 0)],
+        );
+        let mhc_router_dev_set = mk_set(
+            &vk,
+            &kernels.gemv_f32,
+            &[(&router_w, 0), (&mhc_mix_dev, 0), (&router_out, 0)],
+        );
+        // Shared-expert gate vectors (f32, device) for the GPU MoE reduction.
+        let mut sgbytes: Vec<u8> = Vec::with_capacity(n_layer * hidden * 4);
+        for l in 0..n_layer {
+            let gv = load_tensor_f32(&g, &format!("blk.{l}.ffn_gate_inp_shexp.weight"))?;
+            if gv.len() != hidden {
+                return Err(format!(
+                    "blk.{l}.ffn_gate_inp_shexp.weight: len {} != hidden {hidden}",
+                    gv.len()
+                ));
+            }
+            for v in &gv {
+                sgbytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let shexp_gate_gpu = alloc_bytes(&vk, sgbytes.len().max(256) as u64)?;
+        upload_bytes(&vk, &shexp_gate_gpu, &sgbytes)?;
+        drop(sgbytes);
+        let moe_reduce_set = mk_set(
+            &vk,
+            &kernels.moe_reduce_mix,
+            &[
+                (&o_buf, 0),
+                (&mhc_mix_dev, 0),
+                (&shexp_gate_gpu, 0),
+                (&moe_out_dev, 0),
+            ],
         );
 
         // ---- GDN GPU pipeline setup (per-layer f32 aux + device state).
@@ -891,7 +948,10 @@ impl Qwen4Gpu {
             let kq = gemv_kernel(&kernels, qkv_t)?;
             let ko = gemv_kernel(&kernels, out_t)?;
             let qkv = mk_set(&vk, kq, &[(&dense_wb.buf, 0), (&gdn_x, 0), (&gdn_qkvz, 0)]);
-            let out = mk_set(&vk, ko, &[(&dense_wb.buf, 0), (&gdn_gn, 0), (&gdn_out, 0)]);
+            if std::env::var_os("INF_QWEN4_EXP_TYPES").is_some() {
+                eprintln!("[qwen4-gdn] l={l} qkv={} out={}", qkv_t.name(), out_t.name());
+            }
+            let out = mk_set(&vk, ko, &[(&dense_wb.buf, 0), (&gdn_gn, 0), (&gdn_blk_dev, 0)]);
             gdn_sets.push(Some(GdnSets { qkv, out }));
             let qkv_dev = mk_set(
                 &vk,
@@ -972,6 +1032,19 @@ impl Qwen4Gpu {
                 au,
                 stride,
             });
+        }
+        if std::env::var_os("INF_QWEN4_EXP_TYPES").is_some() {
+            for l in 0..n_layer {
+                eprintln!(
+                    "[qwen4-exp] l={} gate={} up={} down={} gate_b={} ag={}",
+                    l,
+                    exp[l].gate_ty.name(),
+                    exp[l].up_ty.name(),
+                    exp[l].down_ty.name(),
+                    exp[l].gate_b,
+                    exp[l].ag
+                );
+            }
         }
         let scratch_cap = align_up(max_stride * 8, ALIGN);
         // Scratch buffer: data region + standard IQ tables at scratch_cap.
@@ -1068,8 +1141,10 @@ impl Qwen4Gpu {
             head_up_set,
             head_x_set,
             hc_norm_gpu,
-            comb_blk,
-            mhc_combine_set,
+            gdn_blk_dev,
+            moe_out_dev,
+            mhc_combine_moe_set,
+            mhc_combine_gdn_set,
             wo_in,
             wo_out,
             wo_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -1082,7 +1157,12 @@ impl Qwen4Gpu {
             router_off,
             router_out,
             mhc_router_set,
+            mhc_router_dev_set,
             router_n: n_experts,
+            shexp_gate_gpu,
+            moe_reduce_set,
+            moe_silu_set,
+            moe_gate_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
             gdn_aux,
             gdn_aux_off,
             gdn_x,
@@ -1514,7 +1594,7 @@ impl Qwen4Gpu {
     /// key/query, gate, gated norm, dilated conv + SiLU + residual add.
     /// `x` (residual `[hc*hidden]`) is updated in place; conv history stays on
     /// device across calls.
-    pub fn ple_pipe(&self, emb: &[f32]) -> Result<(), String> {
+    pub fn ple_pipe(&self, emb: &[f32], comb_moe: bool) -> Result<(), String> {
         let p = self.ple.as_ref().ok_or("PLE GPU pipeline not initialized")?;
         let hc_dim = p.hc * p.hidden;
         if emb.len() != p.emb_dim {
@@ -1536,6 +1616,10 @@ impl Qwen4Gpu {
         let hist_len = (p.kern - 1) * p.ngram;
         self.vk.reset_cmd(self.cmd);
         self.vk.begin_cmd(self.cmd);
+        if comb_moe {
+            self.dispatch_combine(self.cmd, self.mhc_combine_moe_set);
+            barrier(&self.vk, self.cmd);
+        }
         self.kernels.gemv_f32.dispatch(
             &self.vk,
             self.cmd,
@@ -1720,46 +1804,92 @@ impl Qwen4Gpu {
         self.gemv(WKind::Dense, m, x)
     }
 
-    fn upload_comb_blk(&self, blk: &[f32]) -> Result<(), String> {
-        let hidden = self.gdn_hidden;
-        if blk.len() != hidden {
-            return Err(format!(
-                "upload_comb_blk: len {} != hidden {hidden}",
-                blk.len()
-            ));
+    fn gemv_kid(ty: GgmlType) -> Result<(u8, bool), String> {
+        if iq_extra_ty_code(ty).is_some() {
+            return Ok((7, true));
         }
-        unsafe {
-            let p = self.vk.map_raw(&self.comb_blk) as *mut f32;
-            std::ptr::copy_nonoverlapping(blk.as_ptr(), p, hidden);
-            self.vk.unmap(&self.comb_blk);
+        match ty {
+            GgmlType::Q4_K => Ok((0, false)),
+            GgmlType::Q5_K => Ok((1, false)),
+            GgmlType::Q6_K => Ok((2, false)),
+            GgmlType::Q8_0 => Ok((3, false)),
+            GgmlType::BF16 => Ok((4, false)),
+            GgmlType::IQ2_S
+            | GgmlType::IQ3_XXS
+            | GgmlType::IQ3_S
+            | GgmlType::IQ4_XS
+            | GgmlType::IQ4_NL => Ok((5, false)),
+            other => Err(format!("unsupported GEMV type {}", other.name())),
+        }
+    }
+
+    /// Gate/up GEMV set reading X from `mhc_mix_dev` (device ffn mixed) and
+    /// writing O slot `os`.
+    fn moe_gate_set(&self, kind: WKind, ty: GgmlType, os: usize) -> Result<vk::DescriptorSet, String> {
+        let (kid, is_extra) = Self::gemv_kid(ty)?;
+        let key = (kind.id(), kid, os as u16);
+        if let Some(&set) = self.moe_gate_sets.borrow().get(&key) {
+            return Ok(set);
+        }
+        let wb = self.wbuf(kind);
+        let ooff = (os * O_SLOT * 4) as u64;
+        let set = if is_extra {
+            mk_set(
+                &self.vk,
+                &self.kernels.gemv_iq_extra,
+                &[
+                    (&wb.buf, 0),
+                    (&self.mhc_mix_dev, 0),
+                    (&self.o_buf, ooff),
+                    (&self.extra_tab, 0),
+                ],
+            )
+        } else {
+            let k = match kid {
+                0 => {
+                    if gemv_r4_on() {
+                        &self.kernels.gemv_q4k_r4
+                    } else {
+                        &self.kernels.gemv_q4k
+                    }
+                }
+                1 => &self.kernels.gemv_q5k,
+                2 => &self.kernels.gemv_q6k,
+                3 => &self.kernels.gemv_q8k0,
+                4 => &self.kernels.gemv_bf16,
+                _ => &self.kernels.gemv_iq,
+            };
+            mk_set(
+                &self.vk,
+                k,
+                &[(&wb.buf, 0), (&self.mhc_mix_dev, 0), (&self.o_buf, ooff)],
+            )
+        };
+        self.moe_gate_sets.borrow_mut().insert(key, set);
+        Ok(set)
+    }
+
+    fn moe_gate_dispatch(&self, kind: WKind, mat: &MatRef, os: usize) -> Result<(), String> {
+        let set = self.moe_gate_set(kind, mat.ty, os)?;
+        if let Some(code) = iq_extra_ty_code(mat.ty) {
+            dispatch_gemv_extra(&self.vk, &self.kernels, self.cmd, set, mat, code, 0)?;
+        } else {
+            let wb = self.wbuf(kind);
+            dispatch_gemv(&self.vk, &self.kernels, self.cmd, set, mat, wb.tab_word)?;
         }
         Ok(())
     }
 
-    fn dispatch_combine(&self, cmd: vk::CommandBuffer) {
+    fn dispatch_combine(&self, cmd: vk::CommandBuffer, set: vk::DescriptorSet) {
         let hidden = self.gdn_hidden;
         let hc = self.mhc_hc;
         self.kernels.mhc_combine.dispatch(
             &self.vk,
             cmd,
-            self.mhc_combine_set,
+            set,
             &push_u32s(&[hidden as u32, hc as u32]),
             [hidden.div_ceil(256) as u32, hc as u32, 1],
         );
-    }
-
-    /// Standalone `res += blk * 2*sigmoid(mhc_inj)` submit (used at the PLE
-    /// boundary and at head time; all other combines are fused into the next
-    /// mHC read submit).
-    pub fn combine_block(&self, blk: &[f32]) -> Result<(), String> {
-        self.upload_comb_blk(blk)?;
-        self.vk.reset_cmd(self.cmd);
-        self.vk.begin_cmd(self.cmd);
-        self.dispatch_combine(self.cmd);
-        self.vk.end_cmd(self.cmd);
-        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
-        self.calls.set(self.calls.get() + 1);
-        Ok(())
     }
 
     /// Initialise the device-local GPU residual for a token (host staging ->
@@ -1808,7 +1938,8 @@ impl Qwen4Gpu {
         Ok(())
     }
 
-    /// Download the final device-local residual for the host-side head mixer.
+    /// Download the final device-local residual (debug/tests only; the fused
+    /// head reads it on device).
     pub fn read_residual(&self) -> Vec<f32> {
         let dim = self.mhc_hc * self.gdn_hidden;
         self.vk.reset_cmd(self.cmd);
@@ -1831,17 +1962,17 @@ impl Qwen4Gpu {
         self.read_host(&self.res_host, dim)
     }
 
-    /// Fused FFN mHC read: optional leading `wo GEMV -> combine` or
-    /// `combine(block, mhc_inj)` -> mHC read (norm from cached GPU gamma,
-    /// residual from `mhc_res`) -> router GEMV, all in one submit. Returns
-    /// `(mixed[hidden], router_logits[n_experts])`; the new inject stays in
-    /// `mhc_inj` for the next combine.
+    /// Fused FFN mHC read: either QSA `wo` GEMV (attn -> wo_in -> device
+    /// `wo_out`) -> combine, or GDN block combine (`gdn_blk_dev`), then mHC
+    /// read onto device `mhc_mix_dev`, then router GEMV reading it directly.
+    /// One submit; returns only `router_logits[n_experts]`. The ffn mixed
+    /// vector stays on device for the MoE gate/up GEMVs and shared gate.
     pub fn mhc_ffn_pipe(
         &self,
         l: usize,
-        comb_block: Option<&[f32]>,
         wo: Option<(MatRef, &[f32])>,
-    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        comb_gdn: bool,
+    ) -> Result<Vec<f32>, String> {
         let hidden = self.gdn_hidden;
         let mats = self.mhc_mats(l, false);
         let roff = *self
@@ -1861,8 +1992,6 @@ impl Qwen4Gpu {
                 std::ptr::copy_nonoverlapping(attn.as_ptr(), p, attn.len());
                 self.vk.unmap(&self.wo_in);
             }
-        } else if let Some(b) = comb_block {
-            self.upload_comb_blk(b)?;
         }
         self.vk.reset_cmd(self.cmd);
         self.vk.begin_cmd(self.cmd);
@@ -1881,48 +2010,40 @@ impl Qwen4Gpu {
                 )?;
             }
             barrier(&self.vk, self.cmd);
-            self.kernels.mhc_combine.dispatch(
-                &self.vk,
-                self.cmd,
-                self.mhc_combine_wo_set,
-                &push_u32s(&[hidden as u32, self.mhc_hc as u32]),
-                [hidden.div_ceil(256) as u32, self.mhc_hc as u32, 1],
-            );
+            self.dispatch_combine(self.cmd, self.mhc_combine_wo_set);
             barrier(&self.vk, self.cmd);
-        } else if comb_block.is_some() {
-            self.dispatch_combine(self.cmd);
+        } else if comb_gdn {
+            self.dispatch_combine(self.cmd, self.mhc_combine_gdn_set);
             barrier(&self.vk, self.cmd);
         }
-        self.mhc_stage(self.cmd, mats, self.mhc_norm_sets[l][1], false)?;
+        self.mhc_stage(self.cmd, mats, self.mhc_norm_sets[l][1], true)?;
         barrier(&self.vk, self.cmd);
         self.kernels.gemv_f32.dispatch(
             &self.vk,
             self.cmd,
-            self.mhc_router_set,
+            self.mhc_router_dev_set,
             &push_u32s(&[roff, hidden as u32, self.router_n as u32]),
             [self.router_n as u32, 1, 1],
         );
         self.vk.end_cmd(self.cmd);
         self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
         self.calls.set(self.calls.get() + 3);
-        let mixed = self.read_host(&self.mhc_mix, hidden);
-        let logits = self.read_host(&self.router_out, self.router_n);
-        Ok((mixed, logits))
+        Ok(self.read_host(&self.router_out, self.router_n))
     }
 
-    /// Finish a token in one submit: combine the last MoE block into the
-    /// device residual -> head mHC read (cached norm, down/lo/up/mixed on
-    /// device) -> lm_head GEMV into `o_buf`; returns `logits[vocab]`.
-    pub fn finish_head(&self, last_block: &[f32]) -> Result<Vec<f32>, String> {
+    /// Finish a token in one submit: combine the last MoE output
+    /// (`moe_out_dev`, `mhc_inj`) into the device residual -> head mHC read
+    /// (cached norm, head down -> `mhc_lo` -> head up -> `mhc_mixed`) ->
+    /// lm_head GEMV into `o_buf`; returns `logits[vocab]`.
+    pub fn finish_head(&self) -> Result<Vec<f32>, String> {
         let hidden = self.gdn_hidden;
         let hc = self.mhc_hc;
         let lo_rank = self.mhc_lo_rank;
         let vocab = self.o_cap;
-        self.upload_comb_blk(last_block)?;
         let eps_bits = self.mhc_eps.to_bits();
         self.vk.reset_cmd(self.cmd);
         self.vk.begin_cmd(self.cmd);
-        self.dispatch_combine(self.cmd);
+        self.dispatch_combine(self.cmd, self.mhc_combine_moe_set);
         barrier(&self.vk, self.cmd);
         self.kernels.mhc_norm.dispatch(
             &self.vk,
@@ -2205,16 +2326,22 @@ impl Qwen4Gpu {
     }
 
     /// Fused attention mHC read + GDN layer in ONE submit: optional leading
-    /// `combine(previous block, mhc_inj)` -> mHC read into `mhc_mix_dev` -> GDN
-    /// (qkv/beta dev sets -> conv -> delta -> gnorm -> ssm_out). Returns the
-    /// attention block (gdn_out); the new inject stays in `mhc_inj`.
+    /// `combine(previous MoE output, mhc_inj)` from `moe_out_dev` -> mHC read
+    /// into `mhc_mix_dev` -> GDN (qkv/beta dev sets -> conv -> delta -> gnorm
+    /// -> ssm_out into device `gdn_blk_dev`). One submit; no host read.
+    /// When `ffn_mats` is `Some`, the same submit continues with
+    /// combine(GDN block) -> FFN mHC read -> router GEMV and returns the router
+    /// logits; otherwise it ends after the GDN block. GDN layers have no host
+    /// work between attention and FFN, so the default path is one submit for
+    /// both instead of two.
     pub fn gdn_mix_pipe(
         &self,
         l: usize,
         mhc_mats: (MatRef, MatRef),
-        comb_block: Option<&[f32]>,
+        comb_moe: bool,
         eps: f32,
-    ) -> Result<Vec<f32>, String> {
+        ffn_mats: Option<(MatRef, MatRef)>,
+    ) -> Result<Option<Vec<f32>>, String> {
         let gm = self.gdn_mats(l).ok_or("gdn_mix_pipe: GDN layer missing")?;
         let gs = self
             .gdn_sets
@@ -2222,13 +2349,10 @@ impl Qwen4Gpu {
             .and_then(|o| o.as_ref())
             .ok_or("gdn_mix_pipe: GDN sets missing")?;
         let off = self.gdn_aux_off[l];
-        if let Some(b) = comb_block {
-            self.upload_comb_blk(b)?;
-        }
         self.vk.reset_cmd(self.cmd);
         self.vk.begin_cmd(self.cmd);
-        if comb_block.is_some() {
-            self.dispatch_combine(self.cmd);
+        if comb_moe {
+            self.dispatch_combine(self.cmd, self.mhc_combine_moe_set);
             barrier(&self.vk, self.cmd);
         }
         self.mhc_stage(self.cmd, mhc_mats, self.mhc_norm_sets[l][0], true)?;
@@ -2308,30 +2432,50 @@ impl Qwen4Gpu {
             &gm[2],
             self.dense.tab_word,
         )?;
+        if let Some(ffn_mats) = ffn_mats {
+            let roff = *self
+                .router_off
+                .get(l)
+                .ok_or_else(|| format!("gdn_mix_pipe: layer {l} out of range"))?;
+            barrier(&self.vk, self.cmd);
+            self.dispatch_combine(self.cmd, self.mhc_combine_gdn_set);
+            barrier(&self.vk, self.cmd);
+            self.mhc_stage(self.cmd, ffn_mats, self.mhc_norm_sets[l][1], true)?;
+            barrier(&self.vk, self.cmd);
+            self.kernels.gemv_f32.dispatch(
+                &self.vk,
+                self.cmd,
+                self.mhc_router_dev_set,
+                &push_u32s(&[roff, self.gdn_hidden as u32, self.router_n as u32]),
+                [self.router_n as u32, 1, 1],
+            );
+        }
         self.vk.end_cmd(self.cmd);
         self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
-        self.calls.set(self.calls.get() + 4);
-        Ok(self.read_host(&self.gdn_out, self.gdn_hidden))
+        if ffn_mats.is_some() {
+            self.calls.set(self.calls.get() + 7);
+            Ok(Some(self.read_host(&self.router_out, self.router_n)))
+        } else {
+            self.calls.set(self.calls.get() + 4);
+            Ok(None)
+        }
     }
 
     /// Fused attention mHC read + QSA input projections in ONE submit:
-    /// optional leading combine -> mHC read into `mhc_mix_dev` -> five GEMVs
-    /// (`idx_q, idx_k, wq, wk, wv`) into O slots 0..4. Returns the five
-    /// vectors; the new inject stays in `mhc_inj`.
+    /// optional leading combine(previous MoE, `moe_out_dev`) -> mHC read into
+    /// `mhc_mix_dev` -> five GEMVs (`idx_q, idx_k, wq, wk, wv`) into O slots
+    /// 0..4. Returns the five vectors; the new inject stays in `mhc_inj`.
     pub fn qsa_mix_pipe(
         &self,
         l: usize,
         qsa_mats: [MatRef; 6],
         mhc_mats: (MatRef, MatRef),
-        comb_block: Option<&[f32]>,
+        comb_moe: bool,
     ) -> Result<Vec<Vec<f32>>, String> {
-        if let Some(b) = comb_block {
-            self.upload_comb_blk(b)?;
-        }
         self.vk.reset_cmd(self.cmd);
         self.vk.begin_cmd(self.cmd);
-        if comb_block.is_some() {
-            self.dispatch_combine(self.cmd);
+        if comb_moe {
+            self.dispatch_combine(self.cmd, self.mhc_combine_moe_set);
             barrier(&self.vk, self.cmd);
         }
         self.mhc_stage(self.cmd, mhc_mats, self.mhc_norm_sets[l][0], true)?;
@@ -2382,21 +2526,22 @@ impl Qwen4Gpu {
         self.qsa.get(l).copied().flatten()
     }
 
-    /// MoE FFN for one layer: copy the 8 selected experts to scratch, run
-    /// gate/up/down per expert, add shared expert (sigmoid gated).
+    /// MoE FFN for one layer, all on device: merged expert-cache DMA copies ->
+    /// 18 gate/up GEMVs reading X from `mhc_mix_dev` -> one 9-way
+    /// `silu_mul_multi` -> 9 down GEMVs -> `moe_reduce_mix` (weighted sum +
+    /// shared-expert sigmoid gate) into `moe_out_dev`. No host I/O; the shared
+    /// gate vector lives in `shexp_gate_gpu`.
     pub fn moe(
         &self,
         l: usize,
         ids: &[usize],
         ws: &[f32],
-        x: &[f32],
         hidden: usize,
         ff: usize,
-        shexp_gate_inp: &[f32],
-    ) -> Result<Vec<f32>, String> {
+    ) -> Result<(), String> {
         let t_moe = Instant::now();
         let e = &self.exp[l];
-        // ---- expert cache lookup (16 LRU slots/layer) + DMA misses from the
+        // ---- expert cache lookup (64 LRU slots/layer) + DMA misses from the
         //      imported host arena into cache slots.
         let mut slots: Vec<usize> = Vec::with_capacity(ids.len());
         let mut gc: Vec<vk::BufferCopy> = Vec::new();
@@ -2442,63 +2587,9 @@ impl Qwen4Gpu {
                 slots.push(slot);
             }
         }
-        let t_copy = t_moe.elapsed().as_secs_f64() * 1000.0;
-
-        // ---- One submit for the whole MoE layer: merged expert-cache DMA
-        //      copies -> 18 gate/up GEMVs -> GPU SiLU*mul -> 9 down GEMVs.
-        //      Only the 9 down outputs (72 KiB) return to the host for the
-        //      weighted sum + shared-expert gate.
-        let mut out = vec![0f32; hidden];
-        self.put_x(0, x)?;
         let [sg, su, sd] = self.shared_mats[l];
-        let mut jobs_a: Vec<(WKind, MatRef, usize, usize)> =
-            Vec::with_capacity(2 * ids.len() + 2);
-        for (k, &ex) in ids.iter().enumerate() {
-            let _ = ex;
-            let base = self.cache_base[l] + slots[k] as u64 * e.stride;
-            jobs_a.push((
-                WKind::Cache,
-                MatRef {
-                    off: base as u32,
-                    ty: e.gate_ty,
-                    in_dim: hidden as u32,
-                    out_dim: ff as u32,
-                },
-                0,
-                2 * k,
-            ));
-            jobs_a.push((
-                WKind::Cache,
-                MatRef {
-                    off: (base + e.ag) as u32,
-                    ty: e.up_ty,
-                    in_dim: hidden as u32,
-                    out_dim: ff as u32,
-                },
-                0,
-                2 * k + 1,
-            ));
-        }
-        jobs_a.push((WKind::Shared, sg, 0, 16));
-        jobs_a.push((WKind::Shared, su, 0, 17));
-        let mut jobs_b: Vec<(WKind, MatRef, usize, usize)> =
-            Vec::with_capacity(ids.len() + 1);
-        for (k, &ex) in ids.iter().enumerate() {
-            let _ = ex;
-            let base = self.cache_base[l] + slots[k] as u64 * e.stride + e.ag + e.au;
-            jobs_b.push((
-                WKind::Cache,
-                MatRef {
-                    off: base as u32,
-                    ty: e.down_ty,
-                    in_dim: ff as u32,
-                    out_dim: hidden as u32,
-                },
-                k,
-                k,
-            ));
-        }
-        jobs_b.push((WKind::Shared, sd, 8, 8));
+        let t_copy = t_moe.elapsed().as_secs_f64() * 1000.0;
+        let t_build = Instant::now();
         self.vk.reset_cmd(self.cmd);
         self.vk.begin_cmd(self.cmd);
         if !gc.is_empty() {
@@ -2537,75 +2628,117 @@ impl Qwen4Gpu {
                 );
             }
         }
-        for &(kind, mat, xs, os) in &jobs_a {
-            let wb = self.wbuf(kind);
+        // Gate/up for the 8 routed experts: gate and up are the same quant
+        // type and contiguous in the cache slot (gate_b == ag), so one
+        // [2*ff, hidden] GEMV per expert writes [gate|up] into O slot k.
+        for (k, &ex) in ids.iter().enumerate() {
+            let _ = ex;
+            let base = self.cache_base[l] + slots[k] as u64 * e.stride;
+            if e.gate_ty != e.up_ty || e.ag != e.gate_b {
+                return Err(format!(
+                    "moe layer {l}: expert gate/up not contiguous/same type ({} vs {}, {} vs {})",
+                    e.gate_ty.name(),
+                    e.up_ty.name(),
+                    e.gate_b,
+                    e.ag
+                ));
+            }
+            let mat = MatRef {
+                off: base as u32,
+                ty: e.gate_ty,
+                in_dim: hidden as u32,
+                out_dim: (2 * ff) as u32,
+            };
+            self.moe_gate_dispatch(WKind::Cache, &mat, k)?;
+        }
+        // Shared expert gate/up stay separate (O slots 16/17).
+        self.moe_gate_dispatch(WKind::Shared, &sg, 16)?;
+        self.moe_gate_dispatch(WKind::Shared, &su, 17)?;
+        barrier(&self.vk, self.cmd);
+        // One dispatch for all 9 SiLU*mul (O slots -> X slots 0..8).
+        self.kernels.silu_mul_multi.dispatch(
+            &self.vk,
+            self.cmd,
+            self.moe_silu_set,
+            &push_u32s(&[ff as u32]),
+            [(ff as u32).div_ceil(64), 9, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        // Down projections read X slot k and write O slot k (shared at 8).
+        for (k, &ex) in ids.iter().enumerate() {
+            let _ = ex;
+            let base = self.cache_base[l] + slots[k] as u64 * e.stride + e.ag + e.au;
+            let mat = MatRef {
+                off: base as u32,
+                ty: e.down_ty,
+                in_dim: ff as u32,
+                out_dim: hidden as u32,
+            };
+            let set = self.batch_set(WKind::Cache, mat.ty, k, k)?;
             if let Some(code) = iq_extra_ty_code(mat.ty) {
-                let set = self.batch_set(kind, mat.ty, xs, os)?;
                 dispatch_gemv_extra(&self.vk, &self.kernels, self.cmd, set, &mat, code, 0)?;
             } else {
-                let set = self.batch_set(kind, mat.ty, xs, os)?;
-                dispatch_gemv(&self.vk, &self.kernels, self.cmd, set, &mat, wb.tab_word)?;
+                dispatch_gemv(
+                    &self.vk,
+                    &self.kernels,
+                    self.cmd,
+                    set,
+                    &mat,
+                    self.cache.tab_word,
+                )?;
+            }
+        }
+        {
+            let mut mat = sd;
+            mat.in_dim = ff as u32;
+            mat.out_dim = hidden as u32;
+            let set = self.batch_set(WKind::Shared, mat.ty, 8, 8)?;
+            if let Some(code) = iq_extra_ty_code(mat.ty) {
+                dispatch_gemv_extra(&self.vk, &self.kernels, self.cmd, set, &mat, code, 0)?;
+            } else {
+                dispatch_gemv(
+                    &self.vk,
+                    &self.kernels,
+                    self.cmd,
+                    set,
+                    &mat,
+                    self.shared.tab_word,
+                )?;
             }
         }
         barrier(&self.vk, self.cmd);
-        for set in &self.silu_sets {
-            self.kernels.silu_mul.dispatch(
-                &self.vk,
-                self.cmd,
-                *set,
-                &push_u32s(&[ff as u32]),
-                [(ff as u32).div_ceil(64), 1, 1],
-            );
+        // Weighted sum + shared-expert sigmoid gate -> moe_out_dev.
+        let mut pc: Vec<u32> = Vec::with_capacity(11);
+        pc.push(hidden as u32);
+        pc.push(8u32);
+        pc.push((l * hidden) as u32);
+        for k in 0..8 {
+            pc.push(ws.get(k).copied().unwrap_or(0.0).to_bits());
         }
-        barrier(&self.vk, self.cmd);
-        for &(kind, mat, xs, os) in &jobs_b {
-            let wb = self.wbuf(kind);
-            if let Some(code) = iq_extra_ty_code(mat.ty) {
-                let set = self.batch_set(kind, mat.ty, xs, os)?;
-                dispatch_gemv_extra(&self.vk, &self.kernels, self.cmd, set, &mat, code, 0)?;
-            } else {
-                let set = self.batch_set(kind, mat.ty, xs, os)?;
-                dispatch_gemv(&self.vk, &self.kernels, self.cmd, set, &mat, wb.tab_word)?;
-            }
-        }
+        self.kernels.moe_reduce_mix.dispatch(
+            &self.vk,
+            self.cmd,
+            self.moe_reduce_set,
+            &push_u32s(&pc),
+            [(hidden as u32).div_ceil(256), 1, 1],
+        );
         self.vk.end_cmd(self.cmd);
+        let t_pre_submit = t_build.elapsed().as_secs_f64() * 1000.0;
+        let t_wait0 = Instant::now();
         self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
-        self.calls.set(self.calls.get() + (jobs_a.len() + jobs_b.len() + 9) as u64);
-        let mut outs_b: Vec<Vec<f32>> = Vec::with_capacity(ids.len() + 1);
-        unsafe {
-            let p = self.vk.map_raw(&self.o_buf) as *const f32;
-            for k in 0..=ids.len() {
-                let mut v = vec![0f32; hidden];
-                std::ptr::copy_nonoverlapping(p.add(k * O_SLOT), v.as_mut_ptr(), hidden);
-                outs_b.push(v);
-            }
-            self.vk.unmap(&self.o_buf);
-        }
-        for k in 0..ids.len() {
-            let d = &outs_b[k];
-            for i in 0..hidden {
-                out[i] += ws[k] * d[i];
-            }
-        }
-        let so = &outs_b[ids.len()];
-        let mut dot = 0f32;
-        for i in 0..hidden {
-            dot += x[i] * shexp_gate_inp[i];
-        }
-        let gate = 1.0 / (1.0 + (-dot).exp());
-        for i in 0..hidden {
-            out[i] += gate * so[i];
-        }
+        self.calls.set(self.calls.get() + 21);
         if std::env::var("INF_QWEN4_GPU_TRACE").is_ok() {
             eprintln!(
-                "[qwen4-gpu] moe l={} ids={:?} copy={:.1}ms total={:.1}ms",
+                "[qwen4-gpu] moe l={} ids={:?} copy={:.1}ms build={:.1}ms wait={:.1}ms total={:.1}ms",
                 l,
                 ids,
                 t_copy,
+                t_pre_submit,
+                t_wait0.elapsed().as_secs_f64() * 1000.0,
                 t_moe.elapsed().as_secs_f64() * 1000.0
             );
         }
-        Ok(out)
+        Ok(())
     }
 }
 

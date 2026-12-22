@@ -175,6 +175,12 @@ pub struct FwdKernels {
     pub ple_conv_add: Kernel,
     /// qwen4exp QSA lightning-indexer scores: Q,K,MASK,O; wave32/key; push 16
     pub qsa_score: Kernel,
+    /// qwen4exp MoE 9-way SiLU*mul: O(gate/up slots 0..17), X(out slots 0..8);
+    /// grid [ff/64, 9, 1]; push 4 (ff)
+    pub silu_mul_multi: Kernel,
+    /// qwen4exp MoE reduce+shared gate: D(down slots), X(mixed), GV(gate),
+    /// OUT; local 256; push 44 (hidden, n_used, goff, ws[8])
+    pub moe_reduce_mix: Kernel,
     /// qwen4exp GDN gated RMSNorm with sigmoid(z) gate: IN,Z,W,OUT; push 20
     pub q4_gnorm: Kernel,
     /// fused MoE gate+up+SiLU for Q3_K experts (one token): W(stage uint[]), X(vec4), H; local 32; push 72
@@ -191,6 +197,8 @@ impl FwdKernels {
             rope_norm: vk.create_kernel(shaders::ROPE_NORM, None, 1, 36)?,
             add: vk.create_kernel(shaders::ADD_INPLACE, None, 2, 4)?,
             silu_mul: vk.create_kernel(shaders::SILU_MUL, None, 3, 4)?,
+            silu_mul_multi: vk.create_kernel(shaders::SILU_MUL_MULTI, None, 2, 4)?,
+            moe_reduce_mix: vk.create_kernel(shaders::MOE_REDUCE_MIX, None, 4, 44)?,
             gemv_q4k: vk.create_kernel(shaders::GEMV_Q4_K, Some(32), 3, 12)?,
             gemv_q6k: vk.create_kernel(shaders::GEMV_Q6_K, Some(32), 3, 12)?,
             gemv_q8k0: vk.create_kernel(shaders::GEMV_Q8_0, Some(32), 3, 12)?,

@@ -224,3 +224,28 @@ first; host dense 4,948 → 0 MiB; load ~9.1 s); cache 80 tested no gain → 64.
 - vs llama CPU-only: cold prompt 1.22-1.50x slower; cold decode 1.85-1.96x /
   total 1.15-1.30x faster; warm prompt 1.27-1.32x / decode 2.23-2.35x / total
   1.75-1.80x faster.
+
+## Round 92: all-device blocks + GPU MoE reduce + combined gate/up + fused GDN attn/FFN
+- Blocks on device (`gdn_blk_dev`, `wo_out`, `moe_out_dev`), combine sets read
+  them; ffn mixed stays in `mhc_mix_dev` for router + MoE; `silu_mul_multi` +
+  `moe_reduce_mix` (shared gate vectors on GPU); expert `gate|up` contiguous
+  -> one `[2*ff]` GEMV per expert; `gdn_mix_pipe(..., ffn_mats)` fuses GDN
+  attn+combine+FFN+router; PLE combines; `finish_head()` from `moe_out_dev`.
+- Profile (traced 47.1 ms vs 41.7 untraced): attn 29.5 = gdn_ffn 25.8 + qsa_proj
+  2.95 + qsa_host 0.7; ffn_mix 2.1 (QSA); moe 12.0; head 2.2; ple 1.0.
+- Cold `run` x3: prompt 384.1 / 388.1 / 464.1 ms (76.8 / 77.6 / 92.8 ms/tok);
+  decode 51.3 / 61.9* / 51.0 ms/step; prompt+gen 0.79 / 0.88 / 0.87 s. bench
+  run0 prompt 383.6 ms (76.7 ms/tok), gen 51.5.
+- Warm bench run1-4: prompt 234.6-235.8 ms (46.9-47.2 ms/tok, 21.2-21.3 t/s);
+  decode 41.7-42.0 ms/step (23.8-24.0 t/s); total ~0.575-0.580 s.
+- serve: req0 0.849 s cold, req1 0.576 s warm.
+- Logits 17.591297 / 16.203796 / 16.121716 / 15.904131 / 15.318514 (tiny +4e-6
+  drift from combined gate/up reduction order); ids
+  `[11751,13,561,6511,314,9338,369,11751]` 8/8 match llama CPU-only.
+- vs llama GPU (`-ngl 99` or user `-ngl 42 -ot`: cold 3.19-3.25 s, 433-444
+  ms/tok prompt, 140.3 ms/step; warm 1.27 s, 64.4-65.8 ms/tok, 140.1-140.3):
+  cold prompt 4.7-5.8x, warm prompt 1.37-1.40x, decode 3.34-3.36x, cold total
+  3.6-4.1x, warm total 2.19-2.21x faster.
+- vs llama CPU-only: cold prompt 1.12-1.40x slower; cold decode 2.0-2.1x
+  (outlier 1.66x) / total 1.25-1.43x faster; warm prompt 1.40-1.46x / decode
+  2.45-2.60x / total 1.90-1.97x faster.

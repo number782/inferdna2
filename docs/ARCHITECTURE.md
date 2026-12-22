@@ -1692,3 +1692,25 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
   ple 1.1 ms. vs llama GPU: 4.3-5.4x cold prompt / 1.24-1.27x warm prompt /
   2.5-3.0x decode; vs best llama CPU-only: cold prompt 1.22-1.50x slower, cold
   decode 1.85-1.96x, warm 1.27-1.32x / 2.23-2.35x / 1.75-1.80x faster.
+
+- **ADR-29 — Qwen4 all-device blocks/MoE + fused GDN attn/FFN (round 92).**
+  Attention blocks and MoE output are device buffers (`gdn_blk_dev`, `wo_out`,
+  `moe_out_dev`); `mhc_combine` binds them directly (`_gdn/_wo/_moe` sets), so
+  no block D2H or upload. FFN mixed stays in `mhc_mix_dev`; router and MoE
+  gate/up GEMVs read it. MoE is all-device: expert `gate|up` are the same type
+  and contiguous (`gate_b == ag`, verified all 40 layers), so one `[2*ff]` GEMV
+  per expert; `silu_mul_multi.comp` does all nine SiLU*mul in one dispatch;
+  `moe_reduce_mix.comp` computes the weighted sum + shared-expert sigmoid gate
+  (`shexp_gate_gpu`) into `moe_out_dev`. `gdn_mix_pipe(..., ffn_mats)` fuses GDN
+  attn -> combine -> FFN mHC -> router in one submit; PLE fuses its leading
+  combine; `finish_head()` combines from `moe_out_dev`. Result: warm prompt
+  234.6-235.8 ms (46.9-47.2 ms/tok, 21.2-21.3 t/s), decode 41.7-42.0 ms/step
+  (23.8-24.0 t/s), total ~0.577 s; cold prompt 384-464 ms, decode 51.0-51.5
+  ms/step (one 61.9 outlier); serve 0.849/0.576 s. Profile (traced 47.1 ms):
+  gdn_ffn 25.8, qsa 3.7, ffn_mix 2.1, moe 12.0, head 2.2, ple 1.0. MoE is now
+  compute/dequant-bound (~12 ms for ~320 MB IQ weights); the next big lever is
+  kernel efficiency (subgroup/int8 dot, grouped IQ MoE), not launch overhead
+  (build ~0.0 ms, wait ~0.3 ms/layer). vs llama GPU: 4.7-5.8x cold prompt /
+  1.37-1.40x warm prompt / 3.34-3.36x decode; vs best CPU-only: cold prompt
+  1.12-1.40x slower, cold decode 2.0-2.1x / total 1.25-1.43x, warm 1.40-1.46x /
+  2.45-2.60x / 1.90-1.97x faster.
