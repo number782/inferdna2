@@ -16,11 +16,10 @@ use std::time::Instant;
 
 use ash::vk;
 
-use inferdna2_gguf::{GgmlType, GgufSet};
+use inferdna2_gguf::{GgmlType, GgufSet, dequantize_row};
 use inferdna2_kernels::FwdKernels;
 use inferdna2_vulkan::{Buffer, Kernel, Vulkan, push_u32s};
 
-use crate::qwen4exp::HcMix;
 use crate::qwen4exp::f32_to_bf16;
 
 use super::{
@@ -167,7 +166,6 @@ struct PleGpu {
     gq: Buffer,
     gconv: Buffer,
     emb: Buffer,
-    hid: Buffer,
     key_out: Buffer,
     val_out: Buffer,
     kn: Buffer,
@@ -222,6 +220,14 @@ fn fill_zero(vk: &Vulkan, cmd: vk::CommandBuffer, fence: vk::Fence, b: &Buffer) 
     Ok(())
 }
 
+fn load_tensor_f32(g: &GgufSet, name: &str) -> Result<Vec<f32>, String> {
+    let t = g.tensor(name).ok_or_else(|| format!("missing {name}"))?;
+    let b = g.tensor_bytes(name).ok_or_else(|| format!("cannot read {name}"))?;
+    let mut out = vec![0f32; t.n_elements as usize];
+    dequantize_row(t.ty, b, &mut out).map_err(|e| format!("{name}: {e}"))?;
+    Ok(out)
+}
+
 fn upload_f32_device(vk: &Vulkan, data: &[f32]) -> Result<Buffer, String> {
     let mut bytes = vec![0u8; data.len() * 4];
     for (i, v) in data.iter().enumerate() {
@@ -267,7 +273,7 @@ pub struct Qwen4Gpu {
     // mHC GPU pipeline scratch (residual/norm input host-visible; intermediate
     // buffers device-local; mixed/inject read back).
     mhc_res: Buffer,
-    mhc_normw: Buffer,
+    res_host: Buffer,
     mhc_xn: Buffer,
     mhc_proj: Buffer,
     mhc_lo: Buffer,
@@ -278,7 +284,23 @@ pub struct Qwen4Gpu {
     mhc_lo_rank: usize,
     mhc_eps: f32,
     mhc_tab: u32,
-    mhc_norm_set: vk::DescriptorSet,
+    /// Per-(layer,mix) mHC norm sets: [attn, ffn]; bind the persistent
+    /// host-visible residual `mhc_res`, the layer's norm gamma in `hc_norm_gpu`,
+    /// and `mhc_xn`.
+    mhc_norm_sets: Vec<[vk::DescriptorSet; 2]>,
+    mhc_head_norm_set: vk::DescriptorSet,
+    head_down_set: vk::DescriptorSet,
+    head_up_set: vk::DescriptorSet,
+    head_x_set: vk::DescriptorSet,
+    hc_norm_gpu: Buffer,
+    comb_blk: Buffer,
+    mhc_combine_set: vk::DescriptorSet,
+    /// QSA wo fusion: attn (host) -> wo GEMV (dense @ wo_in -> wo_out dev)
+    /// -> combine -> ffn mHC read + router, in one submit.
+    wo_in: Buffer,
+    wo_out: Buffer,
+    wo_sets: std::cell::RefCell<std::collections::HashMap<u8, vk::DescriptorSet>>,
+    mhc_combine_wo_set: vk::DescriptorSet,
     mhc_lo_set: vk::DescriptorSet,
     mhc_mixed_set: vk::DescriptorSet,
     mhc_down_set: vk::DescriptorSet,
@@ -605,18 +627,109 @@ impl Qwen4Gpu {
 
         // ---- mHC GPU read pipeline scratch + descriptor sets
         let mhc_dim = hc * hidden;
-        let mhc_res = alloc_f32(&vk, mhc_dim as u64, true)?;
-        let mhc_normw = alloc_f32(&vk, mhc_dim as u64, true)?;
+        // Persistent host-visible residual: GPU PLE/combine/mHC read/write it
+        // directly; host only initialises it per token and reads it for the
+        // head mixer (no per-layer residual uploads).
+        let mhc_res = alloc_f32(&vk, mhc_dim as u64, false)?;
+        let res_host = alloc_f32(&vk, mhc_dim as u64, true)?;
         let mhc_xn = alloc_f32(&vk, mhc_dim as u64, false)?;
         let mhc_proj = alloc_f32(&vk, (lo_rank + hc) as u64, false)?;
         let mhc_lo = alloc_f32(&vk, lo_rank as u64, false)?;
         let mhc_gate = alloc_f32(&vk, mhc_dim as u64, false)?;
         let mhc_mix = alloc_f32(&vk, hidden as u64, true)?;
         let mhc_inj = alloc_f32(&vk, hc as u64, true)?;
-        let mhc_norm_set = mk_set(
+        // HC norm gammas for all layers packed in one device buffer; one
+        // mhc_norm set per (layer, attn/ffn) so no per-read norm upload.
+        let mut norm_bytes: Vec<u8> = Vec::new();
+        let mut norm_off: Vec<[u64; 2]> = vec![[0; 2]; n_layer];
+        for l in 0..n_layer {
+            for (k, nm) in [
+                "hc_attn_norm.weight",
+                "hc_ffn_norm.weight",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let vals = load_tensor_f32(&g, &format!("blk.{l}.{nm}"))?;
+                if vals.len() != mhc_dim {
+                    return Err(format!(
+                        "blk.{l}.{nm}: len {} != mhc_dim {mhc_dim}",
+                        vals.len()
+                    ));
+                }
+                while norm_bytes.len() % 256 != 0 {
+                    norm_bytes.push(0);
+                }
+                norm_off[l][k] = norm_bytes.len() as u64;
+                for v in &vals {
+                    norm_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        let hv = load_tensor_f32(&g, "output_hc_norm.weight")?;
+        if hv.len() != mhc_dim {
+            return Err(format!(
+                "output_hc_norm.weight: len {} != mhc_dim {mhc_dim}",
+                hv.len()
+            ));
+        }
+        while norm_bytes.len() % 256 != 0 {
+            norm_bytes.push(0);
+        }
+        let head_norm_off = norm_bytes.len() as u64;
+        for v in &hv {
+            norm_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let hc_norm_gpu = alloc_bytes(&vk, norm_bytes.len().max(256) as u64)?;
+        upload_bytes(&vk, &hc_norm_gpu, &norm_bytes)?;
+        drop(norm_bytes);
+        let mut mhc_norm_sets: Vec<[vk::DescriptorSet; 2]> = Vec::with_capacity(n_layer);
+        for l in 0..n_layer {
+            let a = mk_set(
+                &vk,
+                &kernels.mhc_norm,
+                &[(&mhc_res, 0), (&hc_norm_gpu, norm_off[l][0]), (&mhc_xn, 0)],
+            );
+            let f = mk_set(
+                &vk,
+                &kernels.mhc_norm,
+                &[(&mhc_res, 0), (&hc_norm_gpu, norm_off[l][1]), (&mhc_xn, 0)],
+            );
+            mhc_norm_sets.push([a, f]);
+        }
+        let mhc_head_norm_set = mk_set(
             &vk,
             &kernels.mhc_norm,
-            &[(&mhc_res, 0), (&mhc_normw, 0), (&mhc_xn, 0)],
+            &[(&mhc_res, 0), (&hc_norm_gpu, head_norm_off), (&mhc_xn, 0)],
+        );
+        let head_down_set = mk_set(
+            &vk,
+            gemv_kernel(&kernels, head_down.ty)?,
+            &[(&dense_wb.buf, 0), (&mhc_xn, 0), (&mhc_proj, 0)],
+        );
+        let head_up_set = mk_set(
+            &vk,
+            gemv_kernel(&kernels, head_up.ty)?,
+            &[(&dense_wb.buf, 0), (&mhc_lo, 0), (&mhc_gate, 0)],
+        );
+        let head_x_set = mk_set(
+            &vk,
+            gemv_kernel(&kernels, head_mat.ty)?,
+            &[(&head_wb.buf, 0), (&mhc_mix, 0), (&o_buf, 0)],
+        );
+        let comb_blk = alloc_f32(&vk, hidden as u64, true)?;
+        let mhc_combine_set = mk_set(
+            &vk,
+            &kernels.mhc_combine,
+            &[(&mhc_res, 0), (&comb_blk, 0), (&mhc_inj, 0)],
+        );
+        // QSA attention output is n_head*hd = 2*hidden on Qwen4 (4096).
+        let wo_in = alloc_f32(&vk, (hidden * 2) as u64, true)?;
+        let wo_out = alloc_f32(&vk, hidden as u64, false)?;
+        let mhc_combine_wo_set = mk_set(
+            &vk,
+            &kernels.mhc_combine,
+            &[(&mhc_res, 0), (&wo_out, 0), (&mhc_inj, 0)],
         );
         let mhc_lo_set = mk_set(
             &vk,
@@ -938,7 +1051,7 @@ impl Qwen4Gpu {
             cache_tick: std::cell::RefCell::new(cache_tick),
             cache_clock: std::cell::Cell::new(0),
             mhc_res,
-            mhc_normw,
+            res_host,
             mhc_xn,
             mhc_proj,
             mhc_lo,
@@ -949,7 +1062,18 @@ impl Qwen4Gpu {
             mhc_lo_rank: lo_rank,
             mhc_eps: eps,
             mhc_tab,
-            mhc_norm_set,
+            mhc_norm_sets,
+            mhc_head_norm_set,
+            head_down_set,
+            head_up_set,
+            head_x_set,
+            hc_norm_gpu,
+            comb_blk,
+            mhc_combine_set,
+            wo_in,
+            wo_out,
+            wo_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
+            mhc_combine_wo_set,
             mhc_lo_set,
             mhc_mixed_set,
             mhc_down_set,
@@ -1300,7 +1424,6 @@ impl Qwen4Gpu {
         let gq_b = upload_f32_device(&self.vk, norm_query)?;
         let gconv_b = upload_f32_device(&self.vk, norm_conv)?;
         let emb_b = alloc_f32(&self.vk, emb_dim as u64, true)?;
-        let hid_b = alloc_f32(&self.vk, hc_dim as u64, true)?;
         let key_out = alloc_f32(&self.vk, hc_dim as u64, false)?;
         let val_out = alloc_f32(&self.vk, hidden as u64, false)?;
         let kn_b = alloc_f32(&self.vk, hc_dim as u64, false)?;
@@ -1327,7 +1450,7 @@ impl Qwen4Gpu {
         let set_norm_q = mk_set(
             &self.vk,
             &self.kernels.mhc_norm,
-            &[(&hid_b, 0), (&gq_b, 0), (&qn_b, 0)],
+            &[(&self.mhc_res, 0), (&gq_b, 0), (&qn_b, 0)],
         );
         let set_gate = mk_set(
             &self.vk,
@@ -1348,7 +1471,7 @@ impl Qwen4Gpu {
                 (&wconv_b, 0),
                 (&val_out, 0),
                 (&gate_b, 0),
-                (&hid_b, 0),
+                (&self.mhc_res, 0),
             ],
         );
         self.ple = Some(PleGpu {
@@ -1359,7 +1482,6 @@ impl Qwen4Gpu {
             gq: gq_b,
             gconv: gconv_b,
             emb: emb_b,
-            hid: hid_b,
             key_out,
             val_out,
             kn: kn_b,
@@ -1392,24 +1514,22 @@ impl Qwen4Gpu {
     /// key/query, gate, gated norm, dilated conv + SiLU + residual add.
     /// `x` (residual `[hc*hidden]`) is updated in place; conv history stays on
     /// device across calls.
-    pub fn ple_pipe(&self, x: &mut [f32], emb: &[f32]) -> Result<(), String> {
+    pub fn ple_pipe(&self, emb: &[f32]) -> Result<(), String> {
         let p = self.ple.as_ref().ok_or("PLE GPU pipeline not initialized")?;
         let hc_dim = p.hc * p.hidden;
-        if x.len() != hc_dim || emb.len() != p.emb_dim {
+        if emb.len() != p.emb_dim {
             return Err(format!(
-                "ple_pipe: x {} vs {hc_dim} / emb {} vs {}",
-                x.len(),
+                "ple_pipe: emb {} vs {}",
                 emb.len(),
                 p.emb_dim
             ));
         }
+        // Residual lives in `mhc_res` (device-visible via mhc_res sets); PLE
+        // reads/writes it there directly.
         unsafe {
             let q = self.vk.map_raw(&p.emb) as *mut f32;
             std::ptr::copy_nonoverlapping(emb.as_ptr(), q, p.emb_dim);
             self.vk.unmap(&p.emb);
-            let q = self.vk.map_raw(&p.hid) as *mut f32;
-            std::ptr::copy_nonoverlapping(x.as_ptr(), q, hc_dim);
-            self.vk.unmap(&p.hid);
         }
         let eps_bits = p.eps.to_bits();
         let inv_sqrt = (1.0f32 / (p.hidden as f32).sqrt()).to_bits();
@@ -1480,11 +1600,6 @@ impl Qwen4Gpu {
         self.vk.end_cmd(self.cmd);
         self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
         self.calls.set(self.calls.get() + 1);
-        unsafe {
-            let q = self.vk.map_raw(&p.hid) as *const f32;
-            std::ptr::copy_nonoverlapping(q, x.as_mut_ptr(), hc_dim);
-            self.vk.unmap(&p.hid);
-        }
         Ok(())
     }
 
@@ -1605,53 +1720,214 @@ impl Qwen4Gpu {
         self.gemv(WKind::Dense, m, x)
     }
 
-    /// Full mHC read on GPU in one submit: grouped RMSNorm -> down GEMV ->
-    /// SiLU/inject split -> up GEMV -> gated stream mean. Host supplies the
-    /// residual `[hc*hidden]` and per-stream norm gamma; returns `mixed` and
-    /// `inject` for the host-side `mhc_combine`.
-    pub fn mhc_mix_pipe(
-        &self,
-        mats: (MatRef, MatRef),
-        w_norm: &[f32],
-        x: &[f32],
-        router_layer: Option<usize>,
-    ) -> Result<(HcMix, Option<Vec<f32>>), String> {
-        let hc = self.mhc_hc;
-        let lo_rank = self.mhc_lo_rank;
-        if x.len() % hc != 0 {
-            return Err(format!("mhc_mix_pipe: x len {} not divisible by hc {hc}", x.len()));
-        }
-        let hidden = x.len() / hc;
-        let dim = hc * hidden;
-        if w_norm.len() != dim {
+    fn upload_comb_blk(&self, blk: &[f32]) -> Result<(), String> {
+        let hidden = self.gdn_hidden;
+        if blk.len() != hidden {
             return Err(format!(
-                "mhc_mix_pipe: w_norm len {} != dim {dim}",
-                w_norm.len()
+                "upload_comb_blk: len {} != hidden {hidden}",
+                blk.len()
             ));
         }
-        for (name, mat) in [("down", mats.0), ("up", mats.1)] {
-            if mat.ty != GgmlType::Q8_0 {
-                return Err(format!(
-                    "mhc_mix_pipe: {name} weight type {} is not Q8_0",
-                    mat.ty.name()
-                ));
-            }
+        unsafe {
+            let p = self.vk.map_raw(&self.comb_blk) as *mut f32;
+            std::ptr::copy_nonoverlapping(blk.as_ptr(), p, hidden);
+            self.vk.unmap(&self.comb_blk);
+        }
+        Ok(())
+    }
+
+    fn dispatch_combine(&self, cmd: vk::CommandBuffer) {
+        let hidden = self.gdn_hidden;
+        let hc = self.mhc_hc;
+        self.kernels.mhc_combine.dispatch(
+            &self.vk,
+            cmd,
+            self.mhc_combine_set,
+            &push_u32s(&[hidden as u32, hc as u32]),
+            [hidden.div_ceil(256) as u32, hc as u32, 1],
+        );
+    }
+
+    /// Standalone `res += blk * 2*sigmoid(mhc_inj)` submit (used at the PLE
+    /// boundary and at head time; all other combines are fused into the next
+    /// mHC read submit).
+    pub fn combine_block(&self, blk: &[f32]) -> Result<(), String> {
+        self.upload_comb_blk(blk)?;
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        self.dispatch_combine(self.cmd);
+        self.vk.end_cmd(self.cmd);
+        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.calls.set(self.calls.get() + 1);
+        Ok(())
+    }
+
+    /// Initialise the device-local GPU residual for a token (host staging ->
+    /// VRAM copy, one small submit).
+    pub fn write_residual(&self, x: &[f32]) -> Result<(), String> {
+        let dim = self.mhc_hc * self.gdn_hidden;
+        if x.len() != dim {
+            return Err(format!("write_residual: len {} != {dim}", x.len()));
         }
         unsafe {
-            let p = self.vk.map_raw(&self.mhc_res) as *mut f32;
+            let p = self.vk.map_raw(&self.res_host) as *mut f32;
             std::ptr::copy_nonoverlapping(x.as_ptr(), p, dim);
-            self.vk.unmap(&self.mhc_res);
-            let p = self.vk.map_raw(&self.mhc_normw) as *mut f32;
-            std::ptr::copy_nonoverlapping(w_norm.as_ptr(), p, dim);
-            self.vk.unmap(&self.mhc_normw);
+            self.vk.unmap(&self.res_host);
         }
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        let mb = vk::MemoryBarrier {
+            src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+            dst_access_mask: vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+            ..Default::default()
+        };
+        unsafe {
+            self.vk.device.cmd_copy_buffer(
+                self.cmd,
+                self.res_host.buffer,
+                self.mhc_res.buffer,
+                &[vk::BufferCopy {
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: (dim * 4) as u64,
+                }],
+            );
+            self.vk.device.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[mb],
+                &[],
+                &[],
+            );
+        }
+        self.vk.end_cmd(self.cmd);
+        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.calls.set(self.calls.get() + 1);
+        Ok(())
+    }
+
+    /// Download the final device-local residual for the host-side head mixer.
+    pub fn read_residual(&self) -> Vec<f32> {
+        let dim = self.mhc_hc * self.gdn_hidden;
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        unsafe {
+            self.vk.device.cmd_copy_buffer(
+                self.cmd,
+                self.mhc_res.buffer,
+                self.res_host.buffer,
+                &[vk::BufferCopy {
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: (dim * 4) as u64,
+                }],
+            );
+        }
+        self.vk.end_cmd(self.cmd);
+        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.calls.set(self.calls.get() + 1);
+        self.read_host(&self.res_host, dim)
+    }
+
+    /// Fused FFN mHC read: optional leading `wo GEMV -> combine` or
+    /// `combine(block, mhc_inj)` -> mHC read (norm from cached GPU gamma,
+    /// residual from `mhc_res`) -> router GEMV, all in one submit. Returns
+    /// `(mixed[hidden], router_logits[n_experts])`; the new inject stays in
+    /// `mhc_inj` for the next combine.
+    pub fn mhc_ffn_pipe(
+        &self,
+        l: usize,
+        comb_block: Option<&[f32]>,
+        wo: Option<(MatRef, &[f32])>,
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let hidden = self.gdn_hidden;
+        let mats = self.mhc_mats(l, false);
+        let roff = *self
+            .router_off
+            .get(l)
+            .ok_or_else(|| format!("mhc_ffn_pipe: layer {l} out of range"))?;
+        if let Some((mat, attn)) = wo {
+            if attn.len() != mat.in_dim as usize || attn.len() > hidden * 2 {
+                return Err(format!(
+                    "mhc_ffn_pipe: wo attn len {} != in_dim {}",
+                    attn.len(),
+                    mat.in_dim
+                ));
+            }
+            unsafe {
+                let p = self.vk.map_raw(&self.wo_in) as *mut f32;
+                std::ptr::copy_nonoverlapping(attn.as_ptr(), p, attn.len());
+                self.vk.unmap(&self.wo_in);
+            }
+        } else if let Some(b) = comb_block {
+            self.upload_comb_blk(b)?;
+        }
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        if let Some((mat, _)) = wo {
+            let set = self.wo_set(mat.ty)?;
+            if let Some(code) = iq_extra_ty_code(mat.ty) {
+                dispatch_gemv_extra(&self.vk, &self.kernels, self.cmd, set, &mat, code, 0)?;
+            } else {
+                dispatch_gemv(
+                    &self.vk,
+                    &self.kernels,
+                    self.cmd,
+                    set,
+                    &mat,
+                    self.dense.tab_word,
+                )?;
+            }
+            barrier(&self.vk, self.cmd);
+            self.kernels.mhc_combine.dispatch(
+                &self.vk,
+                self.cmd,
+                self.mhc_combine_wo_set,
+                &push_u32s(&[hidden as u32, self.mhc_hc as u32]),
+                [hidden.div_ceil(256) as u32, self.mhc_hc as u32, 1],
+            );
+            barrier(&self.vk, self.cmd);
+        } else if comb_block.is_some() {
+            self.dispatch_combine(self.cmd);
+            barrier(&self.vk, self.cmd);
+        }
+        self.mhc_stage(self.cmd, mats, self.mhc_norm_sets[l][1], false)?;
+        barrier(&self.vk, self.cmd);
+        self.kernels.gemv_f32.dispatch(
+            &self.vk,
+            self.cmd,
+            self.mhc_router_set,
+            &push_u32s(&[roff, hidden as u32, self.router_n as u32]),
+            [self.router_n as u32, 1, 1],
+        );
+        self.vk.end_cmd(self.cmd);
+        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.calls.set(self.calls.get() + 3);
+        let mixed = self.read_host(&self.mhc_mix, hidden);
+        let logits = self.read_host(&self.router_out, self.router_n);
+        Ok((mixed, logits))
+    }
+
+    /// Finish a token in one submit: combine the last MoE block into the
+    /// device residual -> head mHC read (cached norm, down/lo/up/mixed on
+    /// device) -> lm_head GEMV into `o_buf`; returns `logits[vocab]`.
+    pub fn finish_head(&self, last_block: &[f32]) -> Result<Vec<f32>, String> {
+        let hidden = self.gdn_hidden;
+        let hc = self.mhc_hc;
+        let lo_rank = self.mhc_lo_rank;
+        let vocab = self.o_cap;
+        self.upload_comb_blk(last_block)?;
         let eps_bits = self.mhc_eps.to_bits();
         self.vk.reset_cmd(self.cmd);
         self.vk.begin_cmd(self.cmd);
+        self.dispatch_combine(self.cmd);
+        barrier(&self.vk, self.cmd);
         self.kernels.mhc_norm.dispatch(
             &self.vk,
             self.cmd,
-            self.mhc_norm_set,
+            self.mhc_head_norm_set,
             &push_u32s(&[hidden as u32, hc as u32, eps_bits]),
             [hc as u32, 1, 1],
         );
@@ -1660,9 +1936,9 @@ impl Qwen4Gpu {
             &self.vk,
             &self.kernels,
             self.cmd,
-            self.mhc_down_set,
-            &mats.0,
-            self.mhc_tab,
+            self.head_down_set,
+            &self.head_down,
+            self.dense.tab_word,
         )?;
         barrier(&self.vk, self.cmd);
         self.kernels.mhc_lo.dispatch(
@@ -1677,9 +1953,9 @@ impl Qwen4Gpu {
             &self.vk,
             &self.kernels,
             self.cmd,
-            self.mhc_up_set,
-            &mats.1,
-            self.mhc_tab,
+            self.head_up_set,
+            &self.head_up,
+            self.dense.tab_word,
         )?;
         barrier(&self.vk, self.cmd);
         self.kernels.mhc_mixed.dispatch(
@@ -1689,45 +1965,19 @@ impl Qwen4Gpu {
             &push_u32s(&[hidden as u32, hc as u32]),
             [hidden.div_ceil(256) as u32, 1, 1],
         );
-        if let Some(l) = router_layer {
-            let roff = *self
-                .router_off
-                .get(l)
-                .ok_or_else(|| format!("mhc_mix_pipe: router layer {l} out of range"))?;
-            barrier(&self.vk, self.cmd);
-            self.kernels.gemv_f32.dispatch(
-                &self.vk,
-                self.cmd,
-                self.mhc_router_set,
-                &push_u32s(&[roff, hidden as u32, self.router_n as u32]),
-                [self.router_n as u32, 1, 1],
-            );
-        }
+        barrier(&self.vk, self.cmd);
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            self.cmd,
+            self.head_x_set,
+            &self.head_mat,
+            self.head.tab_word,
+        )?;
         self.vk.end_cmd(self.cmd);
         self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
-        self.calls.set(self.calls.get() + 1);
-        let mut mixed = vec![0f32; hidden];
-        let mut inject = vec![0f32; hc];
-        unsafe {
-            let p = self.vk.map_raw(&self.mhc_mix) as *const f32;
-            std::ptr::copy_nonoverlapping(p, mixed.as_mut_ptr(), hidden);
-            self.vk.unmap(&self.mhc_mix);
-            let p = self.vk.map_raw(&self.mhc_inj) as *const f32;
-            std::ptr::copy_nonoverlapping(p, inject.as_mut_ptr(), hc);
-            self.vk.unmap(&self.mhc_inj);
-        }
-        let rlogits = if router_layer.is_some() {
-            let mut v = vec![0f32; self.router_n];
-            unsafe {
-                let p = self.vk.map_raw(&self.router_out) as *const f32;
-                std::ptr::copy_nonoverlapping(p, v.as_mut_ptr(), self.router_n);
-                self.vk.unmap(&self.router_out);
-            }
-            Some(v)
-        } else {
-            None
-        };
-        Ok((HcMix { mixed, inject }, rlogits))
+        self.calls.set(self.calls.get() + 4);
+        Ok(self.read_host(&self.o_buf, vocab))
     }
 
     fn read_host(&self, b: &Buffer, n: usize) -> Vec<f32> {
@@ -1825,30 +2075,78 @@ impl Qwen4Gpu {
         }
     }
 
+    fn wo_set(&self, ty: GgmlType) -> Result<vk::DescriptorSet, String> {
+        let (kid, is_extra) = if iq_extra_ty_code(ty).is_some() {
+            (7u8, true)
+        } else {
+            match ty {
+                GgmlType::Q4_K => (0, false),
+                GgmlType::Q5_K => (1, false),
+                GgmlType::Q6_K => (2, false),
+                GgmlType::Q8_0 => (3, false),
+                GgmlType::BF16 => (4, false),
+                GgmlType::IQ2_S
+                | GgmlType::IQ3_XXS
+                | GgmlType::IQ3_S
+                | GgmlType::IQ4_XS
+                | GgmlType::IQ4_NL => (5, false),
+                other => return Err(format!("wo_set: unsupported type {}", other.name())),
+            }
+        };
+        if let Some(&s) = self.wo_sets.borrow().get(&kid) {
+            return Ok(s);
+        }
+        let set = if is_extra {
+            mk_set(
+                &self.vk,
+                &self.kernels.gemv_iq_extra,
+                &[
+                    (&self.dense.buf, 0),
+                    (&self.wo_in, 0),
+                    (&self.wo_out, 0),
+                    (&self.extra_tab, 0),
+                ],
+            )
+        } else {
+            let k = match kid {
+                0 => {
+                    if gemv_r4_on() {
+                        &self.kernels.gemv_q4k_r4
+                    } else {
+                        &self.kernels.gemv_q4k
+                    }
+                }
+                1 => &self.kernels.gemv_q5k,
+                2 => &self.kernels.gemv_q6k,
+                3 => &self.kernels.gemv_q8k0,
+                4 => &self.kernels.gemv_bf16,
+                5 => &self.kernels.gemv_iq,
+                _ => return Err("wo_set: bad kernel id".into()),
+            };
+            mk_set(
+                &self.vk,
+                k,
+                &[(&self.dense.buf, 0), (&self.wo_in, 0), (&self.wo_out, 0)],
+            )
+        };
+        self.wo_sets.borrow_mut().insert(kid, set);
+        Ok(set)
+    }
+
     /// Append the mHC read (norm -> down -> SiLU/inject -> up -> gated stream
-    /// mean) to `cmd`, leaving `mixed` in `mhc_mix_dev` (for GDN/QSA) or in the
-    /// host-visible `mhc_mix` (for the ffn read + router).
+    /// mean) to `cmd`. Residual is read from the persistent `mhc_res`; `norm_set`
+    /// selects the cached per-layer gamma; output goes to `mhc_mix_dev` when
+    /// `dev_out` else to host-visible `mhc_mix`.
     fn mhc_stage(
         &self,
         cmd: vk::CommandBuffer,
         mats: (MatRef, MatRef),
-        w_norm: &[f32],
-        x: &[f32],
+        norm_set: vk::DescriptorSet,
         dev_out: bool,
     ) -> Result<(), String> {
         let hc = self.mhc_hc;
+        let hidden = self.gdn_hidden;
         let lo_rank = self.mhc_lo_rank;
-        if x.len() % hc != 0 {
-            return Err(format!("mhc_stage: x len {} not divisible by hc {hc}", x.len()));
-        }
-        let hidden = x.len() / hc;
-        let dim = hc * hidden;
-        if w_norm.len() != dim {
-            return Err(format!(
-                "mhc_stage: w_norm len {} != dim {dim}",
-                w_norm.len()
-            ));
-        }
         for (name, mat) in [("down", mats.0), ("up", mats.1)] {
             if mat.ty != GgmlType::Q8_0 {
                 return Err(format!(
@@ -1857,19 +2155,11 @@ impl Qwen4Gpu {
                 ));
             }
         }
-        unsafe {
-            let p = self.vk.map_raw(&self.mhc_res) as *mut f32;
-            std::ptr::copy_nonoverlapping(x.as_ptr(), p, dim);
-            self.vk.unmap(&self.mhc_res);
-            let p = self.vk.map_raw(&self.mhc_normw) as *mut f32;
-            std::ptr::copy_nonoverlapping(w_norm.as_ptr(), p, dim);
-            self.vk.unmap(&self.mhc_normw);
-        }
         let eps_bits = self.mhc_eps.to_bits();
         self.kernels.mhc_norm.dispatch(
             &self.vk,
             cmd,
-            self.mhc_norm_set,
+            norm_set,
             &push_u32s(&[hidden as u32, hc as u32, eps_bits]),
             [hc as u32, 1, 1],
         );
@@ -1914,17 +2204,17 @@ impl Qwen4Gpu {
         Ok(())
     }
 
-    /// Fused attention mHC read + GDN layer in ONE submit: the mixed vector
-    /// stays on device (`mhc_mix_dev`) and feeds the GDN qkv/beta GEMVs
-    /// directly; returns `(gdn_out[hidden], inject[hc])`.
+    /// Fused attention mHC read + GDN layer in ONE submit: optional leading
+    /// `combine(previous block, mhc_inj)` -> mHC read into `mhc_mix_dev` -> GDN
+    /// (qkv/beta dev sets -> conv -> delta -> gnorm -> ssm_out). Returns the
+    /// attention block (gdn_out); the new inject stays in `mhc_inj`.
     pub fn gdn_mix_pipe(
         &self,
         l: usize,
         mhc_mats: (MatRef, MatRef),
-        w_norm: &[f32],
-        x: &[f32],
+        comb_block: Option<&[f32]>,
         eps: f32,
-    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+    ) -> Result<Vec<f32>, String> {
         let gm = self.gdn_mats(l).ok_or("gdn_mix_pipe: GDN layer missing")?;
         let gs = self
             .gdn_sets
@@ -1932,9 +2222,16 @@ impl Qwen4Gpu {
             .and_then(|o| o.as_ref())
             .ok_or("gdn_mix_pipe: GDN sets missing")?;
         let off = self.gdn_aux_off[l];
+        if let Some(b) = comb_block {
+            self.upload_comb_blk(b)?;
+        }
         self.vk.reset_cmd(self.cmd);
         self.vk.begin_cmd(self.cmd);
-        self.mhc_stage(self.cmd, mhc_mats, w_norm, x, true)?;
+        if comb_block.is_some() {
+            self.dispatch_combine(self.cmd);
+            barrier(&self.vk, self.cmd);
+        }
+        self.mhc_stage(self.cmd, mhc_mats, self.mhc_norm_sets[l][0], true)?;
         barrier(&self.vk, self.cmd);
         let qkv_dev = self
             .gdn_qkv_dev
@@ -2014,27 +2311,30 @@ impl Qwen4Gpu {
         self.vk.end_cmd(self.cmd);
         self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
         self.calls.set(self.calls.get() + 4);
-        let out = self.read_host(&self.gdn_out, self.gdn_hidden);
-        let inj = self.read_host(&self.mhc_inj, self.mhc_hc);
-        Ok((out, inj))
+        Ok(self.read_host(&self.gdn_out, self.gdn_hidden))
     }
 
-    /// Fused attention mHC read + QSA input projections in ONE submit: the
-    /// five GEMVs (`idx_q, idx_k, wq, wk, wv`) read `mhc_mix_dev` and write
-    /// O slots 0..4; returns those five vectors plus `inject[hc]` for the
-    /// host-side QSA attention / `wo`.
+    /// Fused attention mHC read + QSA input projections in ONE submit:
+    /// optional leading combine -> mHC read into `mhc_mix_dev` -> five GEMVs
+    /// (`idx_q, idx_k, wq, wk, wv`) into O slots 0..4. Returns the five
+    /// vectors; the new inject stays in `mhc_inj`.
     pub fn qsa_mix_pipe(
         &self,
         l: usize,
         qsa_mats: [MatRef; 6],
         mhc_mats: (MatRef, MatRef),
-        w_norm: &[f32],
-        x: &[f32],
-    ) -> Result<(Vec<Vec<f32>>, Vec<f32>), String> {
-        let _ = l;
+        comb_block: Option<&[f32]>,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        if let Some(b) = comb_block {
+            self.upload_comb_blk(b)?;
+        }
         self.vk.reset_cmd(self.cmd);
         self.vk.begin_cmd(self.cmd);
-        self.mhc_stage(self.cmd, mhc_mats, w_norm, x, true)?;
+        if comb_block.is_some() {
+            self.dispatch_combine(self.cmd);
+            barrier(&self.vk, self.cmd);
+        }
+        self.mhc_stage(self.cmd, mhc_mats, self.mhc_norm_sets[l][0], true)?;
         barrier(&self.vk, self.cmd);
         for (i, mat) in qsa_mats.iter().take(5).enumerate() {
             self.dispatch_dev(mat, i)?;
@@ -2053,8 +2353,7 @@ impl Qwen4Gpu {
             }
             self.vk.unmap(&self.o_buf);
         }
-        let inj = self.read_host(&self.mhc_inj, self.mhc_hc);
-        Ok((outs, inj))
+        Ok(outs)
     }
 
     /// mHC read projections for layer `l`: `(down, up)`; `attn` selects the
