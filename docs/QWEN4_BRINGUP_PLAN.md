@@ -3,6 +3,20 @@
 Status: **no forward engine yet** — `inferdna2` can load/plan/tokenize the
 2-shard `S:\qwen4\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf`
 (35,560 MiB, 912 tensors, 40 main layers + blk.40 MTP) but cannot generate.
+**Round 91 progress (device residual + GPU combine/norm cache + fused wo/head):**
+`mhc_res` device-local (+staging); all HC/head norms cached on GPU;
+`mhc_combine` fused into next attn/ffn submit; QSA `wo` fused into combine+ffn
+(`wo_in` 4096 -> device `wo_out`); `finish_head` = combine + head mHC + lm_head
+one submit; `INF_QWEN4_PROF=1` per-token stage line. Profile (traced 52.1 ms):
+attn 26.7, moe 12.8, ffn 9.0, head 2.25, ple 1.1. Cold prompt 421-498 ms,
+decode 55.3-55.6 ms/step; bench run0 prompt 409.7; warm prompt 259.9-260.3 ms
+(52.0-52.1 ms/tok, 19.2 t/s), decode 46.1-46.2 ms/step (21.7 t/s), total ~0.629
+s; serve 0.917/0.648 s. Vs llama GPU: 4.3-5.4x cold prompt, 1.24-1.27x warm
+prompt, 2.5-3.0x decode, 3.4-3.7x cold total, ~2.0x warm total. Vs CPU-only:
+cold prompt 1.22-1.50x slower; cold decode 1.85-1.96x / total 1.15-1.30x
+faster; warm 1.27-1.32x / 2.23-2.35x / 1.75-1.80x faster. Remaining: QSA host
+attention/indexer, MTP/prefill batching, cold misses, PLE-in-submit, MoE
+reduction on GPU.
 **Round 90 progress (user 1/2/3): GPU-vs-GPU baselines + fused MoE/attn +
 lazy dequant.** llama b13413 GPU `-ngl 99 -t 16` and user-style `-ngl 42 -lm
 auto -ot "blk.11..40 exps=CPU"` are equivalent: cold req0 wall 3.19-3.25 s

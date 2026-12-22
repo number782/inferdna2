@@ -3494,3 +3494,26 @@ Round 90 (Qwen4 GPU-vs-GPU baseline + single-submit MoE/fused attn + lazy dequan
 - Qwen3.8-Flash-Next assessment: docs/QWEN3.8_FLASH_NEXT.md. Muse short smoke:
   prompt 1196.5 ms, gen 2877 ms (359.6 ms/step), text `Paris. The capital of
   Italy is Rome`.
+
+
+Round 91 (Qwen4 device residual + GPU combine/norm cache + fused QSA wo/head)
+- mhc_res device-local (+res_host staging; write/read_residual copies);
+  first attempt host-visible regressed to 313 ms warm prompt / 57.7 ms decode;
+  device-local fixed. PLE binds mhc_res directly; ple_pipe(&emb).
+- hc_norm_gpu packs all hc_attn/hc_ffn + output_hc_norm; mhc_norm_sets per
+  (layer,mix) + mhc_head_norm_set; mhc_stage no uploads.
+- mhc_combine fused into attn/ffn submits (comb_blk host-visible, mhc_inj);
+  standalone combine_block only at PLE layer. QSA wo fused: wo_in 4096 f32 ->
+  wo_out -> combine_wo -> ffn mHC -> router (first wo_in sized hidden -> error;
+  attn output is n_head*hd = 2*hidden). finish_head: combine -> head mHC ->
+  lm_head one submit; removed mhc_head_mix_gpu.
+- INF_QWEN4_PROF=1 per-token line: traced 52.1 ms = attn 26.7 + moe 12.8 +
+  ffn_mix 9.0 + head 2.25 + ple 1.1 + comb 0.
+- Final: cold x2 prompt 498.2/421.2 ms (99.6/84.2 ms/tok), decode 55.3/55.6
+  ms/step; bench run0 prompt 409.7 ms, gen 67.4 ms/tok (outlier; earlier
+  56-58); warm prompt 259.9-260.3 ms (52.0-52.1 ms/tok, 19.2 t/s), decode
+  46.1-46.2 ms/step (21.7 t/s), total ~0.629 s; serve 0.917 s cold / 0.648 s
+  warm. Logits 17.591293/16.203793/16.121712/15.904131/15.318510; ids 8/8.
+- Tests: workspace green (engine 43+7 ignored, gguf 7, model 1, serve 6,
+  tokenizer 2); GPU oracle 12.09 s; CPU oracle 45.48 s; serve correct; no
+  leftovers.

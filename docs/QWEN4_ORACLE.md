@@ -203,3 +203,24 @@ first; host dense 4,948 → 0 MiB; load ~9.1 s); cache 80 tested no gain → 64.
 - vs llama CPU-only: cold prompt 1.22-1.49x slower; cold decode 1.78-1.89x /
   cold total 1.13-1.28x faster; warm prompt 1.21-1.27x / warm decode
   2.14-2.26x / warm total 1.6-1.7x faster.
+
+## Round 91: device residual + GPU combine/norm cache + fused wo/head
+- `mhc_res` device-local (+`res_host` staging), HC+head norms in `hc_norm_gpu`,
+  `mhc_combine` fused into next attn/ffn submit, QSA `wo` fused into
+  combine+ffn (`wo_in` 4096 -> device `wo_out`), `finish_head` = combine +
+  head mHC + lm_head one submit. `INF_QWEN4_PROF=1` per-token trace (warm
+  traced 52.1 ms): attn 26.7, moe 12.8, ffn_mix 9.0, head 2.25, ple 1.1, comb 0.
+- Cold `run` x2: prompt 498.2/421.2 ms (99.6/84.2 ms/tok); decode 55.3/55.6
+  ms/step; total 0.94/0.87 s. bench run0 prompt 409.7 ms (81.9 ms/tok).
+- Warm bench run1-3: prompt 259.9-260.3 ms (52.0-52.1 ms/tok, 19.2 t/s);
+  decode 46.1-46.2 ms/step (21.7 t/s); total ~0.629 s.
+- serve: req0 0.917 s cold, req1 0.648 s warm.
+- Logits 17.591293 / 16.203793 / 16.121712 / 15.904131 / 15.318510; ids
+  `[11751,13,561,6511,314,9338,369,11751]` 8/8 match llama CPU-only.
+- vs llama GPU (`-ngl 99` or user `-ngl 42 -ot`; cold 3.19-3.25 s, 433-444
+  ms/tok prompt, 140.3 ms/step; warm 1.27 s, 64.4-65.8 ms/tok, 140.1-140.3):
+  cold prompt 4.3-5.4x, warm prompt 1.24-1.27x, decode 2.5-3.0x, cold total
+  3.4-3.7x, warm total ~2.0x faster.
+- vs llama CPU-only: cold prompt 1.22-1.50x slower; cold decode 1.85-1.96x /
+  total 1.15-1.30x faster; warm prompt 1.27-1.32x / decode 2.23-2.35x / total
+  1.75-1.80x faster.

@@ -951,3 +951,6 @@ only. Remaining:
 
 
 **Round 90 (Qwen4 GPU-vs-GPU + fused MoE/attn + lazy dequant; M6 2.94).** llama GPU `-ngl 99`/user `-ngl 42 -ot` cold wall 3.19-3.25 s (433-444/140.3 ms/tok), warm wall 1.27 s (64.4-65.8/140.1-140.3). Ours: MoE one submit, attn mHC+GDN/QSA one submit, lazy host dequant (load ~9.1 s). Cold prompt 419-512 ms, decode 57.3-57.8 ms/step, total 0.88-0.98 s; warm 270.6-273.7 ms / 47.9-48.5 / 0.66-0.70 s. Faster than llama GPU on all; vs CPU-only cold prompt 1.22-1.49x slower, cold decode 1.78-1.89x / total 1.13-1.28x faster, warm 1.21-1.27x / 2.14-2.26x / 1.6-1.7x faster. Qwen3.8 assessment doc; Muse CPU-only smoke.
+
+
+**Round 91 (Qwen4 device residual + GPU combine/norms + fused wo/head; M6 2.95).** Device-local residual, cached norms, fused mhc_combine, fused QSA wo and head. Warm prompt 260 ms / decode 46.1 ms (~0.63 s total); cold prompt 421-498 ms / decode 55.3-55.6 ms; serve 0.917/0.648 s. Profile attn 26.7 / moe 12.8 / ffn 9.0 / head 2.25 / ple 1.1 ms. Remaining: QSA host math, MTP/prefill batching, cold misses.

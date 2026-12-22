@@ -1672,3 +1672,23 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
   1.22-1.49× slower; cold decode 1.78-1.89× / total 1.13-1.28×; warm 1.21-1.27×
   / 2.14-2.26× / 1.6-1.7× faster. Qwen3.8-Flash-Next feasibility in
   `docs/QWEN3.8_FLASH_NEXT.md`.
+
+- **ADR-28 — Qwen4 device-resident residual, GPU combine/norm cache, fused QSA
+  wo + head (round 91).** `mhc_res` is device-local (`res_host` staging for the
+  per-token initial write and final read); PLE's gated-norm and conv-add bind
+  it directly, so PLE no longer copies residual through host. All HC norms and
+  `output_hc_norm` are packed in one `hc_norm_gpu` buffer at open; per-(layer,
+  attn/ffn) `mhc_norm` sets avoid per-read gamma uploads. `mhc_combine` runs on
+  GPU and is fused as the first step of the next attention/FFN submit
+  (`comb_blk` 8 KiB, `mhc_inj` 4 f32), standalone only at the PLE boundary.
+  QSA `wo` runs inside the combine+FFN submit (`wo_in` = n_head*hd = 4096 f32,
+  device `wo_out`), and `finish_head(last_block)` does combine -> head mHC
+  (cached norm, head down -> `mhc_lo` -> up -> `mhc_mixed`) -> lm_head in one
+  submit. Leaving `mhc_res` host-visible cost ~10-20% (GPU PCIe accesses) and
+  was rejected. Result: cold decode 55.3-55.6 ms/step, cold prompt 421-498 ms;
+  warm prompt 259.9-260.3 ms (52.0-52.1 ms/tok), warm decode 46.1-46.2 ms/step
+  (21.7 t/s), warm total ~0.629 s; serve 0.917 s cold / 0.648 s warm. Profile
+  (`INF_QWEN4_PROF=1`, traced 52.1 ms): attn 26.7, moe 12.8, ffn 9.0, head 2.25,
+  ple 1.1 ms. vs llama GPU: 4.3-5.4x cold prompt / 1.24-1.27x warm prompt /
+  2.5-3.0x decode; vs best llama CPU-only: cold prompt 1.22-1.50x slower, cold
+  decode 1.85-1.96x, warm 1.27-1.32x / 2.23-2.35x / 1.75-1.80x faster.
