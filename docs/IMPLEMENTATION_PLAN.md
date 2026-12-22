@@ -927,3 +927,6 @@ only. Remaining:
 **Round 81 (Muse faster than llama; qwen35moe grouped MoE; Qwen4 plan; Reddit; GitHub; M6 2.85).** Muse block-major q1b -> 3.42 s vs llama 4.09 s (1.19×), DFlash gen 2.03 s, prompt-lookup 2.35 s; qwen35moe grouped bug fixed/default on -> prompt 1.92-1.97 vs 2.07 s (1.05×), gen 4.0×; Qwen3 MoE 5.6×/5.2×; Qwen4 no forward yet (plan); Reddit survey; repo published (SHA-256).
 
 **Round 82 (Qwen4 prep; M6 2.86).** Config rope/kpool, head-mixer ref, extra-IQ dispatch helpers, llama oracle (`docs/QWEN4_ORACLE.md`); no forward engine yet; next `Qwen4Engine` loading/forward. Tests engine 43+5 ignored.
+
+
+**Round 83 (Qwen4 CPU forward + CLI; M6 2.87).** `Qwen4Cpu` full token graph + CLI `run` greedy; oracle 7/8 exact + step8 near-tie; 4.87 s/step; next Vulkan Qwen4Engine + Runner/Session. Tests engine 43+6 ignored.

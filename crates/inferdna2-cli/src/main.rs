@@ -4,9 +4,11 @@
 mod m0;
 
 use inferdna2_engine::{
-    expand_image_placeholders, KvFormat, MoeStats, MuseVision, SamplingParams, VisionEmbeddings,
+    expand_image_placeholders, KvFormat, MoeStats, MuseVision, Qwen4Cpu, SamplingParams,
+    VisionEmbeddings,
 };
 use inferdna2_gguf::{Gguf, GgufSet, GgmlType, Value};
+use inferdna2_model::ModelConfig;
 use inferdna2_serve::server::{ServerOpts, run_server};
 use inferdna2_serve::session::{ModelConfigOpts, Session, SpecMode, profile_to_json};
 use inferdna2_tokenizer::{ChatMessage, Tokenizer};
@@ -636,6 +638,29 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    // Qwen4 bring-up: the CPU reference forward is the only wired path so far.
+    {
+        let probe = GgufSet::open(model)?;
+        let probe_cfg = ModelConfig::from_gguf_set(&probe)?;
+        if probe_cfg.arch == "qwen4exp" {
+            return run_qwen4_cpu(
+                model,
+                &probe,
+                &probe_cfg,
+                prompt,
+                prompt_ids,
+                ids_file,
+                max_new,
+                raw,
+                token_ids,
+                dump_logits,
+                think,
+                &sampling,
+                &stops,
+                &stop_ids,
+            );
+        }
+    }
     let mut sess = Session::open(model, &mf.to_opts())?;
     let cfg = sess.cfg.clone();
     let mut image_ranges: Vec<(usize, Vec<f32>)> = Vec::new();
@@ -819,6 +844,137 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 }
 
 // ------------------------------------------------------------------ chat
+
+#[allow(clippy::too_many_arguments)]
+fn run_qwen4_cpu(
+    model: &str,
+    gset: &GgufSet,
+    cfg: &ModelConfig,
+    prompt: Option<String>,
+    prompt_ids: Option<Vec<u32>>,
+    ids_file: Option<String>,
+    max_new: usize,
+    raw: bool,
+    token_ids: bool,
+    dump_logits: bool,
+    think: bool,
+    sampling: &SamplingParams,
+    stops: &[String],
+    stop_ids: &[u32],
+) -> Result<(), String> {
+    if sampling.temperature > 0.0 {
+        return Err(
+            "qwen4exp CPU bring-up supports greedy only (pass --temp 0); Vulkan engine pending"
+                .into(),
+        );
+    }
+    let tok = Tokenizer::from_gguf(gset.primary())?;
+    let ids = if let Some(ids) = prompt_ids {
+        ids
+    } else if let Some(path) = ids_file {
+        let s = std::fs::read_to_string(&path)
+            .map_err(|e| format!("read --ids-file {path}: {e}"))?;
+        s.split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|x| !x.is_empty())
+            .map(|x| x.parse::<u32>().map_err(|e| format!("bad id in {path}: {e}")))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        let text = prompt.unwrap_or_else(|| "Hello".to_string());
+        let rendered = if raw {
+            text
+        } else {
+            tok.render_chat(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: text,
+                    images: 0,
+                }],
+                think,
+            )?
+        };
+        tok.encode(&rendered)
+    };
+    if ids.is_empty() {
+        return Err("prompt produced zero tokens".into());
+    }
+    let mut eng = Qwen4Cpu::open(model)?;
+    eprintln!(
+        "[inferdna2] qwen4exp CPU bring-up backend (f32 dense weights, on-demand expert dequant; slow reference path)"
+    );
+    let eos = tok.eos_id;
+    let t0 = Instant::now();
+    let mut logits = Vec::new();
+    for &t in &ids {
+        logits = eng.step(t)?;
+    }
+    let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "[inferdna2] prompt processed in {:.1} ms ({:.1} tok/s)",
+        prefill_ms,
+        ids.len() as f64 / (prefill_ms / 1000.0).max(1e-9)
+    );
+    if dump_logits {
+        let mut idx: Vec<usize> = (0..logits.len()).collect();
+        idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+        for &j in idx.iter().take(5) {
+            println!(
+                "logit {} {:.6} {:?}",
+                j,
+                logits[j],
+                tok.id_to_token(j as u32).unwrap_or("?")
+            );
+        }
+    }
+    let t1 = Instant::now();
+    let mut gen_ids: Vec<u32> = Vec::new();
+    for step in 0..max_new {
+        let best = logits
+            .iter()
+            .enumerate()
+            .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+                if v > bv { (i, v) } else { (bi, bv) }
+            })
+            .0 as u32;
+        if best == eos || stop_ids.contains(&best) {
+            break;
+        }
+        gen_ids.push(best);
+        if step + 1 < max_new {
+            logits = eng.step(best)?;
+        }
+    }
+    let decode_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let text = tok.decode(&gen_ids);
+    if !stops.is_empty() {
+        // Trim at the first stop string for parity with the standard run path.
+        let mut cut = text.len();
+        for s in stops {
+            if let Some(p) = text.find(s.as_str()) {
+                cut = cut.min(p);
+            }
+        }
+        print!("{}", &text[..cut]);
+    } else {
+        print!("{text}");
+    }
+    println!();
+    if token_ids {
+        println!("generated ids: {gen_ids:?}");
+    }
+    eprintln!(
+        "[inferdna2] generated {} tokens in {:.1} ms ({:.1} tok/s); decode_step avg {:.1} ms",
+        gen_ids.len(),
+        decode_ms,
+        gen_ids.len() as f64 / (decode_ms / 1000.0).max(1e-9),
+        if gen_ids.is_empty() {
+            0.0
+        } else {
+            decode_ms / gen_ids.len() as f64
+        }
+    );
+    let _ = cfg;
+    Ok(())
+}
 
 fn cmd_chat(args: &[String]) -> Result<(), String> {
     let Some(model) = args.first() else {

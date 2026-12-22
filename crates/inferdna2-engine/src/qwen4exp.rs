@@ -1066,7 +1066,7 @@ pub struct QsaAttnShape {
 /// K/V are computed here and addressed as cell `n_prev` of `n_cells = n_prev +
 /// 1`. Returns `(out[hidden], selected_cells, mask[n_cells])`; `mask` is 0 for
 /// live selected cells and `-inf` elsewhere.
-pub fn qsa_attention_step(
+pub(crate) fn qsa_attention_step_hist(
     x: &[f32],
     pos: usize,
     k_hist: &[f32],
@@ -1074,7 +1074,7 @@ pub fn qsa_attention_step(
     pool: &mut QsaKeyPool,
     w: &QsaAttnWeights,
     sh: &QsaAttnShape,
-) -> (Vec<f32>, Vec<u32>, Vec<f32>) {
+) -> (Vec<f32>, Vec<u32>, Vec<f32>, Vec<f32>, Vec<f32>) {
     let (hidden, nh, nkv, hd) = (sh.hidden, sh.n_head, sh.n_kv, sh.hd);
     let (ih, idim) = (sh.idx_h, sh.idx_dim);
     assert_eq!(x.len(), hidden);
@@ -1208,6 +1208,21 @@ pub fn qsa_attention_step(
         }
     }
     let out = matvec_rows(w.wo, hidden, nh * hd, &attn);
+    (out, sel, mask, k_n, vraw)
+}
+
+/// Wrapper matching the original step API (drops the new K/V rows needed by
+/// callers that maintain the history between steps).
+pub fn qsa_attention_step(
+    x: &[f32],
+    pos: usize,
+    k_hist: &[f32],
+    v_hist: &[f32],
+    pool: &mut QsaKeyPool,
+    w: &QsaAttnWeights,
+    sh: &QsaAttnShape,
+) -> (Vec<f32>, Vec<u32>, Vec<f32>) {
+    let (out, sel, mask, _k, _v) = qsa_attention_step_hist(x, pos, k_hist, v_hist, pool, w, sh);
     (out, sel, mask)
 }
 

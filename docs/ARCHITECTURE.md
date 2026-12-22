@@ -1504,3 +1504,25 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
   blk.40 ignored. Tests engine 43 + 5 ignored, model 1. Next:
   `Qwen4Engine` weight loading + first token.
 
+
+- **ADR-20 — Qwen4 first working forward: `Qwen4Cpu` reference + CLI run
+  (round 83).** `qwen4_cpu.rs` wires the validated CPU refs into a complete
+  token-by-token qwen4exp graph: dense tensors dequantized to f32 once
+  (4,948 MiB, 2.4 s), routed experts dequantized per selected expert from the
+  mmap (all 13 formats via `dequantize_row`), state per layer (`GdnState`,
+  QSA K/V history + `QsaKeyPool`, PLE conv history, token history for n-gram
+  rows). Layer order follows tandem: embed -> hc identical residual copies ->
+  layer 0..39: PLE at layer 1 -> mHC attn read -> GDN or QSA -> mHC combine ->
+  mHC ffn read -> routed top-8 MoE + shared expert -> combine; head mixer ->
+  Q6_K `output.weight`. `qsa_attention_step_hist` returns post-norm/RoPE K
+  and raw V for the history (old wrapper unchanged). CLI `cmd_run` branches
+  on `qwen4exp` before `Session::open` and generates greedily (temp>0
+  rejected; `--dump-logits`, stop ids, prompt ids supported). Oracle result:
+  steps 1-7 exact `[11751,13,561,6511,314,9338,369]`, step 8 near-tie
+  (`11751` -0.980 / `524` -1.109 vs llama `524` -0.749 / `11751` -1.549);
+  timing 28.0 s/5-token prompt + 4.87 s/step (CPU f32 scalar), vs llama
+  b13413 `-t 16` 391 ms/tok prompt / 141 ms/tok decode (f32-KV run gives
+  identical oracle ids). So Qwen4 now runs but is not yet fast; the Vulkan
+  `Qwen4Engine` (GPU GEMV/GDN/mHC/PLE, host QSA/router, grouped MoE) and
+  Runner/Session wiring are next. Ignored oracle test passes; tests engine
+  43 + 6 ignored, model 1, workspace green.

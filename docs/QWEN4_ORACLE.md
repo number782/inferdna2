@@ -45,3 +45,19 @@ Top-5 logprobs at each step are in `tools/ref/r82_llama_q4_result.json`
    dump TBD when `--logits`/ids output is added to Qwen4 engine.
 4. Short second prompt (e.g. `The capital of France is Paris.`) should
    continue coherently; capture more oracles once the engine runs.
+
+
+## Round 83 CPU forward result (`Qwen4Cpu`, f32 dense weights)
+- Prompt ids `[760,6511,314,9338,369]`; generated
+  `[11751,13,561,6511,314,9338,369,11751]` vs oracle
+  `[11751,13,561,6511,314,9338,369,524]` — **steps 1-7 exact**.
+- Step 8 is a top-2 near-tie: our logprobs `11751 -0.980`, `524 -1.109`;
+  llama `524 -0.749`, `11751 -1.549`.
+- Step 1 top-5: ours `11751 -1.085, 31586 -2.473, 1259 -2.555, 3750 -2.773,
+  7201`; llama `11751 -1.107, 31586 -2.356, 1259 -2.593, 3750 -2.863, 7172`.
+  Steps 1-7 top-5 agree to ~0.1-0.2 nats (f32 CPU vs llama quantized path).
+- `--dump-logits` first-token logits: `11751 17.591288, 31586 16.203773,
+  1259 16.121675, 3750 15.904111, 7201 15.318502`.
+- CPU timing: 5-token prompt 28.0 s, 8 gen 39.0 s (4.87 s/step), load 2.4 s.
+  llama b13413 `-t 16`: prompt 391 ms/tok, decode 141 ms/tok; `-t 8`:
+  prompt 1255 ms/tok, decode 141 ms/tok. f32 KV llama run: same ids/logprobs.

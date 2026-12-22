@@ -3328,3 +3328,20 @@ Round 82 (Qwen4 foundations: config, head mixer, extra-IQ dispatch, oracle)
   tools/ref/r82_llama_q4_result.json + docs/QWEN4_ORACLE.md.
 - Tests: workspace exit 0; engine 43 passed + 5 ignored, gguf 7, model 1,
   serve 6, tokenizer 2 (r82_workspace_tests.txt).
+
+
+Round 83 (Qwen4 CPU forward + CLI, oracle-checked)
+- New qwen4_cpu.rs: dense f32 4948 MiB (load 2.4s); on-demand selected-expert
+  dequant (all 13 formats); full graph (embed/PLE@1/mHC/GDN/QSA/MoE/head/Q6_K).
+- Oracle prompt [760,6511,314,9338,369] -> got [11751,13,561,6511,314,9338,
+  369,11751] vs llama [...,524]; steps 1-7 exact; step8 top2 near-tie
+  (ours 11751 -0.980, 524 -1.109; llama 524 -0.749, 11751 -1.549).
+- CLI: 5-token prompt 28.0 s + 8 gen 39.0 s (4.87 s/step), wall 70.3 s;
+  --dump-logits first top5 logits 11751 17.591, 31586 16.204, 1259 16.122,
+  3750 15.904, 7201 15.319.
+- llama ref: -t 8 prompt 6277 ms/5 (1255 ms/tok), decode 984 ms/8 (141 ms/tok);
+  -t 16 prompt 1956.5 ms/5 (391 ms/tok), decode 989.4 ms/8 (141 ms/tok);
+  f32 KV same ids/logprobs. Not faster than llama yet.
+- Tests: workspace exit 0; engine 43 + 6 ignored (ignored oracle test passes
+  in 75.3 s), gguf 7, model 1, serve 6, tokenizer 2 (r83_workspace_tests.txt);
+  CLI r83_cli_qwen4_oracle.txt.

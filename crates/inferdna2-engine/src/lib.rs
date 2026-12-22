@@ -24,6 +24,7 @@ mod muse_vision;
 mod qwen35;
 mod qwen35moe;
 mod qwen4exp;
+mod qwen4_cpu;
 mod runner;
 mod sampling;
 pub use moe::{MoeEngine, MoeOpts, MoeStats};
@@ -46,6 +47,7 @@ pub use qwen4exp::{
     qsa_select_cells, qwen4exp_plan, qwen4exp_ple_sample, GdnShape, GdnState, GdnWeights, HcMix,
     MoeShape, MoeWeights, PleShape, PleWeights, QsaAttnShape, QsaAttnWeights, QsaKeyPool,
 };
+pub use qwen4_cpu::Qwen4Cpu;
 pub use runner::{MoeProfile, Runner};
 pub use sampling::{Sampler, SamplingParams, build_dist, prob_of, residual_dist};
 

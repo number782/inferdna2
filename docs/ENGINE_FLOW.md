@@ -130,7 +130,7 @@ incl. IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S; QSA selection + sparse attention) plus wiring
 the existing primitives through the shared runtime and a recipe, rather than a
 third vertical engine.
 
-## 4b. Example: muse-glimmer (rounds 70-82, CPU backend)
+## 4b. Example: muse-glimmer (rounds 70-83, CPU backend)
 
 `inferdna2 flow S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf`:
 52 full layers, GQA 32/2x128, no GDN/MoE, vocab 202048; quant formats F32
@@ -251,6 +251,12 @@ Key recipe notes:
   (`[11751,13,561,6511,314,9338,369,524]`, load 49.3 s, prompt 1255 ms/tok,
   decode 140.6 ms/tok). Still no Qwen4 forward engine; tests engine 43 + 5
   ignored; M6 2.86 / `round82_handoff.md`.
+- Round 83 Qwen4 CPU forward: `qwen4_cpu.rs` (`Qwen4Cpu`) runs the complete
+  token graph (embed, PLE, mHC, GDN/QSA state, MoE, head mixer, Q6_K head);
+  CLI `run` dispatches qwen4exp to it (greedy). Oracle: 7/8 ids exact, 8th
+  top-2 near-tie (`11751` vs `524`); CPU 4.87 s/step vs llama 141 ms/tok
+  (`-t 16`); next Vulkan `Qwen4Engine` + Runner/Session. M6 2.87 /
+  `round83_handoff.md`; tests engine 43 + 6 ignored.
    - The flow's fast/missing split records the reusable capability pattern and
   the genuine gaps now closed for Muse (`flow`: gaps none). The vertical `muse_cpu.rs` is the
   current per-arch implementation before shared runtime extraction; a future
