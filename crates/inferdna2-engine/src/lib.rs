@@ -780,8 +780,14 @@ fn dispatch_gemv(
     if let Some(code) = iq_ty_code(m.ty) {
         // Small in_dim (<= 512, e.g. MoE down): the IQ kernel runs two rows
         // per wave (16 lanes each) so all 32 lanes are active.
+        // IQ3_XXS large in_dim: the kernel runs two rows per wave with all
+        // 32 lanes on both so the x slice is loaded once.
         let (gx, gy) = if m.in_dim <= 512 {
             (m.out_dim.div_ceil(2).max(1), 1)
+        } else if m.ty == GgmlType::IQ3_XXS {
+            let total = m.out_dim.div_ceil(2).max(1);
+            let gx = total.min(2048).max(1);
+            (gx, total.div_ceil(gx))
         } else {
             let gx = m.out_dim.min(2048).max(1);
             (gx, m.out_dim.div_ceil(gx))

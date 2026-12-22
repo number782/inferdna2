@@ -91,8 +91,10 @@ pub struct ModelConfigOpts {
     /// CPU-share worker threads for missed MoE experts during decode (0 = off).
     pub cpu_share: u32,
     /// Muse-Glimmer: decoder layers whose projections/FFN (and LM head) run on
-    /// Vulkan instead of the AVX2 CPU path. `None` = default (31 layers, with
-    /// automatic fallback); `Some(0)` = CPU-only.
+    /// Vulkan instead of the AVX2 CPU path. `None` = default (31 layers + GPU
+    /// head when VRAM allows, greedy fallback otherwise; chosen because it
+    /// matches CPU greedy ids on the short and 24-token checks); `Some(0)` =
+    /// CPU-only; `Some(40)` requests max layers (faster, near-ties may flip).
     pub ngl: Option<u32>,
 }
 

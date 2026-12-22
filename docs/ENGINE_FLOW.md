@@ -130,7 +130,7 @@ incl. IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S; QSA selection + sparse attention) plus wiring
 the existing primitives through the shared runtime and a recipe, rather than a
 third vertical engine.
 
-## 4b. Example: muse-glimmer (rounds 70-95, CPU backend + Vulkan layer offload)
+## 4b. Example: muse-glimmer (rounds 70-96, CPU backend + Vulkan layer offload)
 
 `inferdna2 flow S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf`:
 52 full layers, GQA 32/2x128, no GDN/MoE, vocab 202048; quant formats F32
@@ -335,6 +335,13 @@ Key recipe notes:
   535-547 ms/tok), auto fallback 27 layers + CPU head under desktop VRAM
   pressure; llama -ngl 31 still 200-216 ms/step; ids exact. Details:
   `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.99 / `round95_handoff.md`.
+- Round 96 Muse hybrid tuning: 2-row IQ3_XXS GEMV with LDS tables (~106 GB/s),
+  greedy VRAM fit (default 31 + GPU head; `--ngl 40` max layers), AVX2/FMA
+  attention (ctx ~220: CPU attn 57 -> 37 ms; hybrid 300 -> 238 ms), Q8_K-aligned
+  GPU activations; bench 234-237 vs 414-424 ms/tok when VRAM free (1.78x),
+  1.32x under desktop VRAM pressure; default 31 ids exact on short/p2/24-gen,
+  `--ngl 40` flips near-ties. Details: `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.100 /
+  `round96_handoff.md`.
    - The flow's fast/missing split records the reusable capability pattern and
   the genuine gaps now closed for Muse (`flow`: gaps none). The vertical `muse_cpu.rs` is the
   current per-arch implementation before shared runtime extraction; a future

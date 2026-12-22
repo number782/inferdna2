@@ -175,6 +175,64 @@ float iq_block_dot(uint tty, uint base, uint ib, uint blocksz) {
     }
     return acc;
 }
+
+// Two IQ3_XXS rows at once: the activation slice (8 vec4 = 32 floats) is
+// loaded once and reused for both rows, halving the x-side load/L1 work that
+// dominates large in_dim (6656) matrices. (Four rows were tried: register
+// pressure made it slower than two.) Large in_dim only (nblocks > 2).
+vec2 iq3xxs_pair(uint base0, uint base1, uint ib) {
+    uint b = ib >> 3u;
+    uint sub = ib & 7u;
+    uint boff0 = base0 + b * 98u;
+    uint boff1 = base1 + b * 98u;
+    uint xb = ib * 8u;
+    vec4 xs[8];
+    for (uint i = 0u; i < 8u; i++) xs[i] = xv[xb + i];
+    float d0 = wh(boff0);
+    uint qs0 = boff0 + 2u;
+    uint ss0 = boff0 + 66u;
+    uint aux0 = w8(ss0 + 4u * sub) | (w8(ss0 + 4u * sub + 1u) << 8u)
+              | (w8(ss0 + 4u * sub + 2u) << 16u) | (w8(ss0 + 4u * sub + 3u) << 24u);
+    float db0 = d0 * (0.5 + float(aux0 >> 28u)) * 0.5;
+    float d1 = wh(boff1);
+    uint qs1 = boff1 + 2u;
+    uint ss1 = boff1 + 66u;
+    uint aux1 = w8(ss1 + 4u * sub) | (w8(ss1 + 4u * sub + 1u) << 8u)
+              | (w8(ss1 + 4u * sub + 2u) << 16u) | (w8(ss1 + 4u * sub + 3u) << 24u);
+    float db1 = d1 * (0.5 + float(aux1 >> 28u)) * 0.5;
+    float a0 = 0.0;
+    float a1 = 0.0;
+    for (uint l = 0u; l < 4u; l++) {
+        uint sidx0 = (aux0 >> (7u * l)) & 127u;
+        uint signs0 = (sks[sidx0 >> 2u] >> ((sidx0 & 3u) * 8u)) & 0xFFu;
+        uint g10 = sgrid[w8(qs0 + 8u * sub + 2u * l)];
+        uint g20 = sgrid[w8(qs0 + 8u * sub + 2u * l + 1u)];
+        uint sidx1 = (aux1 >> (7u * l)) & 127u;
+        uint signs1 = (sks[sidx1 >> 2u] >> ((sidx1 & 3u) * 8u)) & 0xFFu;
+        uint g11 = sgrid[w8(qs1 + 8u * sub + 2u * l)];
+        uint g21 = sgrid[w8(qs1 + 8u * sub + 2u * l + 1u)];
+        vec4 x0 = xs[2u * l];
+        vec4 x1 = xs[2u * l + 1u];
+        a0 += (db0 * byte4(g10, 0u) * sgnf(signs0, 0u)) * x0.x;
+        a0 += (db0 * byte4(g10, 1u) * sgnf(signs0, 1u)) * x0.y;
+        a0 += (db0 * byte4(g10, 2u) * sgnf(signs0, 2u)) * x0.z;
+        a0 += (db0 * byte4(g10, 3u) * sgnf(signs0, 3u)) * x0.w;
+        a0 += (db0 * byte4(g20, 0u) * sgnf(signs0, 4u)) * x1.x;
+        a0 += (db0 * byte4(g20, 1u) * sgnf(signs0, 5u)) * x1.y;
+        a0 += (db0 * byte4(g20, 2u) * sgnf(signs0, 6u)) * x1.z;
+        a0 += (db0 * byte4(g20, 3u) * sgnf(signs0, 7u)) * x1.w;
+        a1 += (db1 * byte4(g11, 0u) * sgnf(signs1, 0u)) * x0.x;
+        a1 += (db1 * byte4(g11, 1u) * sgnf(signs1, 1u)) * x0.y;
+        a1 += (db1 * byte4(g11, 2u) * sgnf(signs1, 2u)) * x0.z;
+        a1 += (db1 * byte4(g11, 3u) * sgnf(signs1, 3u)) * x0.w;
+        a1 += (db1 * byte4(g21, 0u) * sgnf(signs1, 4u)) * x1.x;
+        a1 += (db1 * byte4(g21, 1u) * sgnf(signs1, 5u)) * x1.y;
+        a1 += (db1 * byte4(g21, 2u) * sgnf(signs1, 6u)) * x1.z;
+        a1 += (db1 * byte4(g21, 3u) * sgnf(signs1, 7u)) * x1.w;
+    }
+    return vec2(a0, a1);
+}
+
 void main() {
     uint lane = gl_SubgroupInvocationID;
     if (ty == 2u) {
@@ -187,6 +245,28 @@ void main() {
     uint blocksz = ty == 1u ? 82u : (ty == 2u ? 98u : (ty == 3u ? 110u : (ty == 4u ? 136u : 18u)));
     uint row_bytes = ty == 5u ? (in_dim >> 5u) * 18u : nblocks * blocksz;
     uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (ty == 2u && nblocks > 2u) {
+        uint row0 = wg * 2u;
+        if (row0 >= out_dim) return;
+        uint row1 = min(row0 + 1u, out_dim - 1u);
+        float a0 = 0.0;
+        float a1 = 0.0;
+        for (uint ib = lane; ib < nib; ib += 32u) {
+            vec2 d = iq3xxs_pair(
+                w_byte_off + row0 * row_bytes,
+                w_byte_off + row1 * row_bytes,
+                ib);
+            a0 += d.x;
+            a1 += d.y;
+        }
+        a0 = subgroupAdd(a0);
+        a1 = subgroupAdd(a1);
+        if (lane == 0u) {
+            o[row0] = a0;
+            if (row0 + 1u < out_dim) o[row0 + 1u] = a1;
+        }
+        return;
+    }
     if (nblocks <= 2u) {
         uint row0 = wg * 2u;
         if (row0 >= out_dim) return;

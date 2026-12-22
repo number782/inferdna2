@@ -966,3 +966,6 @@ only. Remaining:
 
 
 **Round 95 (Muse-Glimmer layer offload; M6 2.99).** `muse_gpu.rs` + `muse_cpu.rs`/`session.rs`/`main.rs`/`capabilities.rs` + `gemv_iq.comp` LDS tables: `--ngl` (default 31 auto) Vulkan projection/FFN/head offload for the first n Muse layers, host attention/KV/snapshots, CPU prefill/spec verify, auto fallback; decode 450-460 -> 247-259 ms/step (VRAM free) / 326-334 ms/tok bench under VRAM pressure, 278-281 ms/tok when free; llama -ngl 31 200-216 ms/step; ids exact; Qwen4 oracle re-verified; docs/MUSE_LAYER_OFFLOAD.md + round95_handoff.md.
+
+
+**Round 96 (Muse hybrid tuning; M6 2.100).** `gemv_iq.comp` 2-row IQ3_XXS (`iq3xxs_pair`) + dispatch grid; `muse_gpu.rs` greedy fit + `muse_gemv_bench`; `muse_cpu.rs` `attention_avx2` + `attention_avx2_matches_scalar`, `q8k_dequant`/`gpu_input`, rmsnorm AVX2 reverted; `session.rs` default 31, `main.rs` help, `capabilities.rs`; docs/MUSE_LAYER_OFFLOAD.md round-96 section; round96_handoff.md. Bench 234-237 vs 414-424 ms/tok when VRAM free (1.78x), 19 layers + CPU head 362-405 vs 489-519 under pressure; long ctx hybrid 250-270 vs CPU 438-455; default 31 ids exact on short/p2/24-gen; `--ngl 40` flips near-ties; Qwen4 re-verified on moved path.

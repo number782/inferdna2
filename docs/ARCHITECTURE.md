@@ -1774,3 +1774,35 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
   24-gen, p2 DFlash); llama b13171 Vulkan `-ngl 31` remains 200-216 ms/step.
   Deferred: GPU prompt pass, GPU attention/KV, GPU spec verify, faster IQ3_XXS
   layout. Details: `docs/MUSE_LAYER_OFFLOAD.md`, M6 §2.99.
+
+- **ADR-33 — Muse hybrid tuning: 2-row IQ3_XXS, greedy VRAM fit, AVX2
+  attention, Q8_K-aligned GPU activations (round 96).** Follow-up to ADR-32.
+  - `gemv_iq.comp` runs two IQ3_XXS output rows per wave for `in_dim > 512`
+    with one 32-value x load (`iq3xxs_pair`); 4-row was slower (register
+    pressure). With LDS tables this reaches ~101-106 GB/s on Muse FFN matrices
+    (was ~50-59 before round 95), and benefits Qwen4 IQ3_XXS paths (oracle
+    re-verified).
+  - `MuseGpu::open` fits greedily: allocate layers `0..ngl` until a layer
+    allocation fails, then add the Q5_K head only if it fits; one pass, no
+    repeated uploads. Session default is 31 layers + GPU head when VRAM allows
+    (matches CPU greedy ids on the short/p2/24-gen checks); `--ngl 40` chooses
+    the max layers that fit (37 + CPU head on an empty 8 GiB card; a bit faster
+    in short runs, equal in the bench average, but flips near-ties); `--ngl 0`
+    is CPU-only.
+  - Host attention is AVX2/FMA (`attention_avx2`, unit test vs scalar <2e-5):
+    at context ~220, CPU attention stage 57 -> 37 ms/token, CPU decode 490 ->
+    440 ms/step, hybrid 38-layer 300 -> 238 ms/step; long prompt prefill
+    ~14.2-16.6 -> ~13.3 s. rmsnorm AVX2 was tried and reverted (flipped the
+    24-gen token-20 near-tie, no speed gain).
+  - GPU activations are Q8_K-quantized-then-dequantized (`q8k_dequant`), the
+    same activation quantization the CPU IQ kernels use; `INF_MUSE_Q8K=0` is
+    the raw-f32 A/B. Hybrid is still f32 GEMV + host f32 attention vs CPU
+    integer Q8_K dots, so near-ties can flip depending on the split; `--ngl 0`
+    is the strict parity reference.
+  - Results (RX 6600M, ~7.3 GiB VRAM free): bench CPU 414-424 ms/tok vs default
+    234-237 (1.78x) and `--ngl 40` 230-239 (1.80x); under ~4 GiB free greedy
+    selected 19 layers + CPU head (362-405 vs 489-519 = 1.32x). Long context
+    (~220 tokens): CPU 438-455 vs default 250-270 / 38 layers 234-242 ms/step.
+    llama b13171 Vulkan `-ngl 31`: 200-216 ms/step in its quiet window (noisy
+    later), so our best 218-246 is within ~5-15%. Still open: GPU attention/KV,
+    GPU spec verify/prompt pass, faster CPU IQ decode.

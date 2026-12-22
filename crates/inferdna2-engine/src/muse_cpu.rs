@@ -376,6 +376,50 @@ fn quantize_q8k_into(x: &[f32], d: &mut [f32], qs: &mut [i8], bsums: &mut [i16])
     }
 }
 
+/// Dequantized Q8_K copy of `x` (block scale × int8 value). The Vulkan GEMV
+/// path uses f32 activations; feeding it the CPU path's Q8_K-quantized
+/// activation keeps hybrid and CPU logits on the same side of near-ties.
+/// `x.len()` must be a multiple of 256.
+fn q8k_dequant(x: &[f32], out: &mut [f32]) {
+    let nb = x.len() / QK_K;
+    for b in 0..nb {
+        let xb = &x[b * QK_K..(b + 1) * QK_K];
+        let mut amax = 0f32;
+        let mut max = 0f32;
+        for &v in xb {
+            let ax = v.abs();
+            if ax > amax {
+                amax = ax;
+                max = v;
+            }
+        }
+        if amax == 0.0 {
+            out[b * QK_K..(b + 1) * QK_K].fill(0.0);
+            continue;
+        }
+        let iscale = -127.0f32 / max;
+        let d = 1.0f32 / iscale;
+        let ob = &mut out[b * QK_K..(b + 1) * QK_K];
+        for j in 0..QK_K {
+            let q = (iscale * xb[j]).round().clamp(-127.0, 127.0);
+            ob[j] = q * d;
+        }
+    }
+}
+
+/// Activation handed to the Vulkan GEMVs. Default: Q8_K-quantized-then-
+/// dequantized (same activation quantization the CPU kernels use, which
+/// keeps hybrid logits close to the CPU path on near-ties). `INF_MUSE_Q8K=0`
+/// uses the raw f32 activations instead (diagnostic / A-B).
+fn gpu_input<'a>(src: &'a [f32], xq: &'a mut [f32], use_q8k: bool) -> &'a [f32] {
+    if use_q8k {
+        q8k_dequant(src, xq);
+        &xq[..src.len()]
+    } else {
+        src
+    }
+}
+
 /// Quantize `m` rows of `dim` f32 values in parallel (round 79); used by
 /// chunked prefill where the per-token scalar Q8_K quantization was a
 /// measurable serial phase (ffn_act 55x19968 x 52 layers).
@@ -2020,7 +2064,7 @@ fn gemm_q4k_batch(
 /// Causal GQA attention for one token at `pos`. `q` is [n_heads*hd]; caches are
 /// [n_kv][max_ctx][hd] for one layer; `out` is [n_heads*hd].
 #[allow(clippy::too_many_arguments)]
-fn attention(
+fn attention_scalar(
     q: &[f32],
     kc: &[f32],
     vc: &[f32],
@@ -2082,6 +2126,129 @@ fn attention(
     }
 }
 
+/// AVX2/FMA attention: 8-wide dot products (q·k) and 8-wide weighted V sums.
+/// Wire-level math is identical to `attention_scalar`; only the f32 reduction
+/// order differs, which is far below the Q8_K activation quantization noise.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn attention_avx2(
+    q: &[f32],
+    kc: &[f32],
+    vc: &[f32],
+    out: &mut [f32],
+    scores: &mut [f32],
+    pos: usize,
+    n_heads: usize,
+    n_kv: usize,
+    hd: usize,
+    max_ctx: usize,
+    swa: bool,
+    window: usize,
+) {
+    use std::arch::x86_64::*;
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    let group = n_heads / n_kv;
+    let start = if swa {
+        (pos + 1).saturating_sub(window)
+    } else {
+        0
+    };
+    let n = pos + 1 - start;
+    let hd8 = hd & !7usize;
+    let qp = q.as_ptr();
+    let kp = kc.as_ptr();
+    let vp = vc.as_ptr();
+    let op = out.as_mut_ptr();
+    let sp = scores.as_mut_ptr();
+    for h in 0..n_heads {
+        let kvh = h / group;
+        let kbase = kvh * max_ctx * hd;
+        let qh = qp.add(h * hd);
+        let mut mx = f32::NEG_INFINITY;
+        for ti in 0..n {
+            let t = start + ti;
+            let kt = kp.add(kbase + t * hd);
+            let mut acc = _mm256_setzero_ps();
+            let mut i = 0usize;
+            while i < hd8 {
+                let qv = _mm256_loadu_ps(qh.add(i));
+                let kv = _mm256_loadu_ps(kt.add(i));
+                acc = _mm256_fmadd_ps(qv, kv, acc);
+                i += 8;
+            }
+            let mut tmp = [0f32; 8];
+            _mm256_storeu_ps(tmp.as_mut_ptr(), acc);
+            let mut d = tmp[0] + tmp[1] + tmp[2] + tmp[3] + tmp[4] + tmp[5] + tmp[6] + tmp[7];
+            while i < hd {
+                d += *qh.add(i) * *kt.add(i);
+                i += 1;
+            }
+            let s = d * scale;
+            *sp.add(ti) = s;
+            if s > mx {
+                mx = s;
+            }
+        }
+        let mut den = 0f32;
+        for ti in 0..n {
+            let e = (*sp.add(ti) - mx).exp();
+            *sp.add(ti) = e;
+            den += e;
+        }
+        let inv = 1.0 / den;
+        let oh = op.add(h * hd);
+        let mut i = 0usize;
+        while i < hd8 {
+            let mut acc = _mm256_setzero_ps();
+            for ti in 0..n {
+                let w = *sp.add(ti) * inv;
+                let vt = vp.add(kbase + (start + ti) * hd + i);
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(w), _mm256_loadu_ps(vt), acc);
+            }
+            _mm256_storeu_ps(oh.add(i), acc);
+            i += 8;
+        }
+        while i < hd {
+            let mut a = 0f32;
+            for ti in 0..n {
+                a += *sp.add(ti) * inv * *vp.add(kbase + (start + ti) * hd + i);
+            }
+            *oh.add(i) = a;
+            i += 1;
+        }
+    }
+}
+
+fn attention(
+    q: &[f32],
+    kc: &[f32],
+    vc: &[f32],
+    out: &mut [f32],
+    scores: &mut [f32],
+    pos: usize,
+    n_heads: usize,
+    n_kv: usize,
+    hd: usize,
+    max_ctx: usize,
+    swa: bool,
+    window: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if hd % 8 == 0 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            unsafe {
+                attention_avx2(
+                    q, kc, vc, out, scores, pos, n_heads, n_kv, hd, max_ctx, swa, window,
+                );
+            }
+            return;
+        }
+    }
+    attention_scalar(
+        q, kc, vc, out, scores, pos, n_heads, n_kv, hd, max_ctx, swa, window,
+    );
+}
+
 // ------------------------------------------------------------------- engine
 
 pub struct MuseCpu {
@@ -2127,6 +2294,8 @@ pub struct MuseCpu {
     /// Optional Vulkan projection/FFN/head offload for layers `0..ngl`.
     gpu: Option<crate::muse_gpu::MuseGpu>,
     ngl: usize,
+    /// Scratch for Q8_K-dequantized GPU activations (see `q8k_dequant`).
+    xq: Vec<f32>,
 }
 
 /// 0-based layer indices whose residual **inputs** (before attn_norm) are the
@@ -2274,62 +2443,24 @@ impl MuseCpu {
             .map(|v| v != "0")
             .unwrap_or(true);
         let gpu = if ngl > 0 {
-            // Try the requested split, then the same split with the head on
-            // CPU (the Q5_K head is 924 MiB), then progressively fewer layers.
-            // A failed allocation drops its partial device buffers, so the
-            // retry starts from a clean VRAM budget.
-            let mut tries: Vec<(usize, bool)> = vec![(ngl, want_head)];
-            if want_head {
-                tries.push((ngl, false));
-            }
-            let mut n = ngl.saturating_sub(4);
-            while n >= 8 {
-                tries.push((n, want_head));
-                if want_head {
-                    tries.push((n, false));
-                }
-                n -= 4;
-            }
-            let mut gpu = None;
-            let mut last_err = String::new();
-            for (idx, (n, head)) in tries.into_iter().enumerate() {
-                // The Windows driver can take a moment to release VRAM from a
-                // just-exited process; retry the first (highest) split once
-                // before falling back to a smaller one.
-                let attempts = if idx == 0 { 2 } else { 1 };
-                for attempt in 0..attempts {
-                    match crate::muse_gpu::MuseGpu::open(&g, &p, &layers, &output, n, head) {
-                        Ok(g) => {
-                            gpu = Some(g);
-                            break;
-                        }
-                        Err(e) => {
-                            if std::env::var_os("INF_MUSE_GPU_DEBUG").is_some() {
-                                eprintln!("[muse] GPU offload attempt ngl={n} head={head} failed: {e}");
-                            }
-                            last_err = e;
-                            if attempt + 1 < attempts && last_err.contains("vkAllocateMemory") {
-                                std::thread::sleep(std::time::Duration::from_millis(350));
-                            }
-                        }
-                    }
-                }
-                if gpu.is_some() {
-                    break;
-                }
-            }
-            match gpu {
-                Some(gpu) => {
+            // `MuseGpu::open` fits greedily: it keeps allocating layers until
+            // VRAM is exhausted (or the requested `ngl` is reached) and then
+            // adds the head only if it still fits. A single pass therefore
+            // lands on the best split for the current VRAM budget without
+            // uploading a rejected prefix repeatedly.
+            match crate::muse_gpu::MuseGpu::open(&g, &p, &layers, &output, ngl, want_head) {
+                Ok(gpu) => {
                     eprintln!(
-                        "[muse] GPU offload: {}/{} layers + {} head (Vulkan; attention/norms/KV on host)",
+                        "[muse] GPU offload: {}/{} layers + {} head (Vulkan; attention/norms/KV on host{})",
                         gpu.ngl(),
                         n_layers,
-                        if gpu.has_head() { "GPU" } else { "CPU" }
+                        if gpu.has_head() { "GPU" } else { "CPU" },
+                        if gpu.ngl() < ngl { format!("; requested {ngl}, VRAM-limited") } else { String::new() }
                     );
                     Some(gpu)
                 }
-                None => {
-                    eprintln!("[muse] GPU offload unavailable ({last_err}); running CPU-only");
+                Err(e) => {
+                    eprintln!("[muse] GPU offload unavailable ({e}); running CPU-only");
                     None
                 }
             }
@@ -2371,6 +2502,7 @@ impl MuseCpu {
             taps: Vec::new(),
             gpu,
             ngl,
+            xq: vec![0.0; hidden.max(q_dim).max(ffn)],
         })
     }
 
@@ -2720,7 +2852,9 @@ impl MuseCpu {
         rmsnorm(&self.x, Some(&self.out_norm), self.p.eps, &mut self.normed);
         if self.gpu.as_ref().map(|g| g.has_head()).unwrap_or(false) {
             let gpu = self.gpu.as_ref().expect("gpu checked above");
-            match gpu.head(&self.normed, &mut self.last_logits) {
+            let use_q8k = std::env::var("INF_MUSE_Q8K").map(|v| v != "0").unwrap_or(true);
+            let inp = gpu_input(&self.normed, &mut self.xq, use_q8k);
+            match gpu.head(inp, &mut self.last_logits) {
                 Ok(()) => {
                     let scale = self.p.logit_scale;
                     let cap = self.p.logit_softcap;
@@ -2766,9 +2900,11 @@ impl MuseCpu {
         let layer = &self.layers[l];
         let t0 = Instant::now();
         rmsnorm(&self.x, Some(&layer.attn_norm), self.p.eps, &mut self.normed);
+        let use_q8k = std::env::var("INF_MUSE_Q8K").map(|v| v != "0").unwrap_or(true);
+        let inp = gpu_input(&self.normed, &mut self.xq, use_q8k);
         gpu.qkv(
             l,
-            &self.normed,
+            inp,
             &mut self.q,
             &mut self.k,
             &mut self.v,
@@ -2817,7 +2953,8 @@ impl MuseCpu {
         for i in 0..self.p.q_dim {
             self.attn[i] *= sigmoid(self.gate[i]);
         }
-        gpu.wo(l, &self.attn, &mut self.proj)?;
+        let inp = gpu_input(&self.attn, &mut self.xq, use_q8k);
+        gpu.wo(l, inp, &mut self.proj)?;
         rmsnorm(
             &self.proj,
             Some(&layer.post_attn_norm),
@@ -2831,7 +2968,8 @@ impl MuseCpu {
 
         let ts = Instant::now();
         rmsnorm(&self.x, Some(&layer.ffn_norm), self.p.eps, &mut self.normed);
-        gpu.ffn(l, &self.normed, &mut self.ffn_down)?;
+        let inp = gpu_input(&self.normed, &mut self.xq, use_q8k);
+        gpu.ffn(l, inp, &mut self.ffn_down)?;
         rmsnorm(
             &self.ffn_down,
             Some(&layer.post_ffn_norm),
@@ -4025,4 +4163,35 @@ mod tests {
         let _ = out[0];
     }
 
+    #[test]
+    fn attention_avx2_matches_scalar() {
+        let (nh, nkv, hd, max_ctx) = (8usize, 2usize, 128usize, 96usize);
+        let pos = 57usize;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut q = rand_f32(&mut seed, nh * hd);
+        let mut kc = rand_f32(&mut seed, nkv * max_ctx * hd);
+        let mut vc = rand_f32(&mut seed, nkv * max_ctx * hd);
+        for v in q.iter_mut().chain(kc.iter_mut()).chain(vc.iter_mut()) {
+            *v = (*v).clamp(-2.0, 2.0);
+        }
+        for swa in [false, true] {
+            for window in [8usize, 2048usize] {
+                let mut o1 = vec![0f32; nh * hd];
+                let mut o2 = vec![0f32; nh * hd];
+                let mut s1 = vec![0f32; max_ctx];
+                let mut s2 = vec![0f32; max_ctx];
+                attention_scalar(
+                    &q, &kc, &vc, &mut o1, &mut s1, pos, nh, nkv, hd, max_ctx, swa, window,
+                );
+                attention(
+                    &q, &kc, &vc, &mut o2, &mut s2, pos, nh, nkv, hd, max_ctx, swa, window,
+                );
+                let mut md = 0f32;
+                for (a, b) in o1.iter().zip(o2.iter()) {
+                    md = md.max((a - b).abs());
+                }
+                assert!(md < 2e-5, "swa={swa} window={window}: max diff {md}");
+            }
+        }
+    }
 }

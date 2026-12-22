@@ -1,11 +1,13 @@
-# Muse-Glimmer-1.5-30B layer offload (round 95)
+# Muse-Glimmer-1.5-30B layer offload (rounds 95-96)
 
-Status: **implemented** (`--ngl`, default 31 with automatic fallback). The
-Muse text decoder now runs the first `ngl` decoder layers' projections, FFN and
-(optionally) the 924 MiB Q5_K LM head on Vulkan; the remaining layers stay on
-the AVX2 CPU backend. Attention, qk-norm, RoPE, the f32 KV cache and snapshots
-stay on the host path, so prefix reuse, vision and DFlash2/prompt-lookup keep
-working.
+Status: **implemented (round 95), tuned (round 96)**. The Muse text decoder runs
+the first `ngl` decoder layers' projections, FFN and (when VRAM allows) the
+924 MiB Q5_K LM head on Vulkan; the remaining layers stay on the AVX2 CPU
+backend. Attention, qk-norm, RoPE, the f32 KV cache and snapshots stay on the
+host path, so prefix reuse, vision and DFlash2/prompt-lookup keep working.
+Round 96 adds a 2-row IQ3_XXS GEMV (LDS tables), greedy VRAM fitting, AVX2/FMA
+attention and Q8_K-aligned GPU activations; default `--ngl 31` matches CPU
+greedy ids on the short/p2/24-gen checks. See the round-96 section below.
 
 ## Why
 
@@ -24,10 +26,12 @@ CPU-only Muse was 450–460 ms/step (run) / 535–547 ms/step (bench).
 
 ## Design (`muse_gpu.rs`, `muse_cpu.rs`)
 
-- `MuseCpu::new_with_ngl(g, ctx, ngl)` opens a `MuseGpu` for layers `0..ngl`.
-  `--ngl N` selects it; `--ngl 0` is CPU-only. Default is 31 with automatic
-  fallback (see below). `INF_MUSE_NGL` also works; `INF_MUSE_GPU_HEAD=0` keeps
-  the head on CPU.
+- `MuseCpu::new_with_ngl(g, ctx, ngl)` opens a `MuseGpu` for a prefix of layers.
+  `--ngl N` selects the requested split; `--ngl 0` is CPU-only. The default is
+  **31 layers + GPU head when it fits** (chosen for id parity: it matches CPU
+  greedy ids on the short and 24-token checks); `--ngl 40` requests the maximum
+  layers that fit (~37 + CPU head on an empty 8 GiB card; faster, but f32-vs-Q8_K
+  near-ties can flip). `INF_MUSE_NGL` and `INF_MUSE_GPU_HEAD=0` also work.
 - **Weights**: all eight matrices of a layer (wq/wgate/wo IQ3_XXS, wk/wv Q4_K,
   ffn_gate/up/down IQ3_XXS) are packed into **one device allocation** per layer
   (256-byte aligned slices, IQ lookup tables appended once), 185.8 MB/layer.
@@ -51,20 +55,41 @@ CPU-only Muse was 450–460 ms/step (run) / 535–547 ms/step (bench).
   stay on the CPU path; the GPU only accelerates single-token decode. KV for
   all layers (including offloaded ones) remains in the host `kcache`/`vcache`,
   so snapshots and rollback are bit-for-bit the existing state format.
-- **IQ3_XXS kernel**: `shaders/gemv_iq.comp` now caches the IQ3_XXS ksigns
-  (128 B) and grid (1 KiB) tables in shared memory per workgroup. On
-  Muse-sized matrices this lifted IQ3_XXS GEMV from ~50–59 GB/s to ~107 GB/s
-  effective (FFN stage 31 layers ≈ 55 ms, ~1.4–1.8 ms/layer end-to-end).
-- **Fallback**: `MuseGpu::open` is tried at the requested split; if VRAM is
-  short it tries the same split with the head on CPU, then fewer layers
-  (`ngl-4`, `ngl-8`, … down to 8). The first attempt is retried once after
-  350 ms because Windows can take a moment to reclaim VRAM from a just-exited
-  process. If everything fails, Muse runs CPU-only with a message.
+- **IQ3_XXS kernel**: `shaders/gemv_iq.comp` caches the IQ3_XXS ksigns (128 B) and
+  grid (1 KiB) tables in shared memory per workgroup, and for `in_dim > 512`
+  computes **two output rows per wave** with the 32-value x slice loaded once
+  (`iq3xxs_pair`). 4-row was tried and was slower (register pressure).
+  Microbench (`muse_gemv_bench`, ignored test in `muse_gpu.rs`): FFN gate/up
+  19968x6656 0.72 -> **0.48 ms** (71 -> 106 GB/s), down 6656x19968 0.86 ->
+  **0.51 ms** (59 -> 101 GB/s), wq 4096x6656 0.31 -> **0.14 ms** (33 -> 74 GB/s);
+  the Q5_K head is unchanged at 8.3 ms / 111 GB/s.
+- **Greedy VRAM fit**: `MuseGpu::open` allocates layers `0..ngl` one by one until a
+  layer allocation fails (or `ngl` is reached), then adds the Q5_K head only if it
+  still fits. It never uploads a rejected prefix repeatedly; if nothing fits it
+  returns an error and Muse runs CPU-only. The selected split is printed on
+  stderr (`GPU offload: N/52 layers + GPU/CPU head (requested X, VRAM-limited)`);
+  `INF_MUSE_GPU_DEBUG=1` shows each failed allocation and `INF_MUSE_GPU_PROF=1`
+  shows load time.
 - **Adaptive reality**: available VRAM depends on desktop apps. With ~7.3 GiB
-  free, 31 layers + GPU head (6.68 GiB) fits, 32+head (6.86 GiB) fits, 33+head
-  fails at the head, and 36 layers + CPU head (6.69 GiB) fits but 38+ fails.
-  With Chrome/Steam holding ~2.3 GiB (only ~5.3 GiB allocatable), the default
-  auto split falls back to **27 layers + CPU head**.
+  free: default `--ngl 31` fits 31 layers + GPU head (6.68 GiB); `--ngl 40` fits
+  37 layers + CPU head (6.88 GiB); 38 layers (7.06 GiB) fails. With Chrome/Steam
+  holding ~2.3-3 GiB (only ~4-5.5 GiB allocatable), default `--ngl 31` fits
+  **18-28 layers + CPU head**; bench under ~4 GiB free selected 19 layers + CPU
+  head (still 1.32x CPU-only).
+- **AVX2/FMA attention** (`attention_avx2` in `muse_cpu.rs`): 8-wide q-k dot and
+  8-wide weighted-V sums, with unit test `attention_avx2_matches_scalar`
+  (diff < 2e-5). Used by CPU decode, prefill and GPU-layer host attention. At
+  context ~220: CPU attention stage 57 -> 37 ms/token, CPU decode 490 -> 440
+  ms/step, hybrid (38 layers) 300 -> 238 ms/step; long-prompt prefill ~14.2-16.6
+  -> ~13.3 s.
+- **Q8_K-aligned GPU activations** (`q8k_dequant`/`gpu_input`): the CPU kernels
+  quantize activations to Q8_K (per-256-block scale + int8) before IQ3_XXS/Q5_K
+  dots; the GPU now receives the same dequantized-block values for q/k/v/gate,
+  `wo`, FFN and GPU-head inputs. This keeps hybrid logits on the same side of
+  near-ties as CPU at the default split. `INF_MUSE_Q8K=0` sends raw f32 (A/B
+  diagnostic; flips the short prompt at 36 layers).
+- **rmsnorm AVX2 was tried and reverted**: it shifted the 24-token run at token
+  20 (near-tie) and gave no measurable speedup; scalar rmsnorm is kept.
 
 ## Usage
 
@@ -119,6 +144,46 @@ $env:INF_MUSE_PROF=1        # per-token qkv/attn/ffn/head stage ms
   prompt 397 ms / 52.9 ms per step, in the round-94 range); workspace tests
   green (engine 43 + 7 ignored, gguf 7, model 1, serve 6, tokenizer 2).
 
+## Round 96 measurements (RX 6600M, same window, VRAM ~7.3 GiB free)
+
+`bench` (2 prompts x 2 runs x 32 gen):
+
+| config | prompt run1 (6/14 tok) | gen ms/tok | gen t/s |
+|---|---|---|---|
+| CPU-only `--ngl 0` | 887 / 1209-1435 ms | 414-424 | 2.39 |
+| default (`--ngl 31` + GPU head) | 924 / 1245-1271 ms | **234-237** | 4.24 (1.78x CPU) |
+| `--ngl 40` (37 + CPU head) | 1012 / 1321-1346 ms | 230-239 | 4.28 (1.80x CPU) |
+
+Max layers + CPU head is **not** faster than 31 + GPU head in the bench average
+(parity and simplicity favour the default 31). Runs: default short 16-gen
+251.5 ms/step (253-276 across runs); 24-gen 259.8-275.4 vs CPU 536.4; p2 base
+16-gen 249.9 (CPU ~430-490); `--ngl 40` short 16-gen 232.3, 24-gen 231.1-235.9,
+p2 230.3. Long context (~220 tokens, `--ctx 2048`): CPU 438-455 ms/step;
+default 31 250-270 ms/step; 38 layers 234-242 ms/step; prompt unchanged
+~13.3-13.7 s. Under ~4 GiB free VRAM default greedily selected 19 layers + CPU
+head: bench 362-405 ms/tok (2.63 t/s) vs CPU 489-519 ms/tok (2.00 t/s) = 1.32x.
+llama b13171 Vulkan `-ngl 31 -c 2048` in its quiet window: 200-216 ms/step
+(4.6-5.0 t/s), prompt 197-202 ms/tok; later windows were system/VRAM-noisy
+(347-374 ms/step), so no clean same-window head-to-head. Our best hybrid
+(218-246 ms/step) is within ~5-15% of llama's best window.
+
+### Numeric parity (near-ties)
+
+Hybrid decode is f32 GPU GEMV + Q8_K-dequantized activations + host f32
+attention/norms; CPU-only is integer-dot Q8_K on every IQ matrix. They agree to
+~1e-6..1e-4, but near-ties can flip and the flip depends on the layer split:
+
+- Default `--ngl 31`: short 16-gen ids
+  `[13796,26,589,7963,323,26049,373,30827,26,589,7963,323,31154,373,19305,26]`
+  exact vs CPU; p2 16-gen exact; 24-gen exact; DFlash 14/14 + exact;
+  prompt-lookup 15/15; serve `Paris. The capital of Italy is Rome`.
+- `--ngl 40` (37 + CPU head): short token 6 flips France (11698) vs Italy
+  (26049); 24-gen token 18 flips. `--ngl 30/32/36` flip 24-gen token 18;
+  `--ngl 36` keeps short; `--ngl 27/34` flip short; `--ngl 31` matched both
+  checks (`tools/ref/r97_scan.py` prints the matrix).
+- Strict parity reference: `--ngl 0` (CPU-only). Documented parity targets
+  (short, p2, DFlash, prompt-lookup) hold at the default split.
+
 ## What is not done / next steps
 
 1. **GPU prompt pass**: prefill runs CPU (batched layer-major GEMMs, already
@@ -132,9 +197,11 @@ $env:INF_MUSE_PROF=1        # per-token qkv/attn/ffn/head stage ms
 3. **GPU spec verify / DFlash taps**: verify currently CPU-only, so DFlash on
    p2 is slower with offload than CPU-only; a batched GPU verify (same batched
    forward as (1)) would fix that and make MTP/prompt batching possible.
-4. **Faster IQ3_XXS kernel**: after LDS tables, ~107 GB/s; llama's layout does
-   2 rows per wave and 16 threads/256-block, which is ~1.5–2× faster per byte.
-   Also consider fusing q/k/v/gate in fewer launches and packing layer weight
-   buffers (done).
-5. **Auto-fit from actual free VRAM**: currently fallback walks down splits;
-   could query heap budget and pick the best (ngl, head) pair before opening.
+4. **Faster IQ3_XXS kernel**: 2-row + LDS gets ~101-106 GB/s; llama's
+   16-thread/256-block layout is still ~1.5x faster per byte. Also consider
+   fusing q/k/v/gate (or gate+up) into fewer launches.
+5. **Faster CPU layers**: 21 CPU layers at default 31 cost ~200 ms/token; our
+   AVX2 IQ3_XXS/Q8_K decode path is ~19 GB/s vs llama CPU ~25 GB/s. Row
+   blocking / thread-pool tuning of `iq3xxs_dot_q8k`/`gemm_iq3xxs` is the direct
+   lever to cut the CPU share without more VRAM (greedy fit already adapts to
+   free VRAM).

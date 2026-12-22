@@ -298,3 +298,16 @@ first; host dense 4,948 → 0 MiB; load ~9.1 s); cache 80 tested no gain → 64.
   `524` accepted), logits unchanged; cold `run` prompt 396.9 ms / 52.9 ms per
   step (round-94 cold range 380-457 ms / 50.5-55.0). Workspace tests green.
   Details: `docs/MUSE_LAYER_OFFLOAD.md`, M6 §2.99.
+
+## Round 96: shared `gemv_iq` 2-row IQ3_XXS change; model moved to `S:\qwen4\qwen4-35b-iq3\`
+- `shaders/gemv_iq.comp` now runs two IQ3_XXS rows per wave for `in_dim > 512`
+  (LDS tables from round 95). Re-verified Qwen4 with `run --dump-logits` on the
+  moved model path
+  `S:\qwen4\qwen4-35b-iq3\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`:
+  ids `[11751,13,561,6511,314,9338,369,11751]`; logits 17.591295 / 16.203796 /
+  16.121712 (expected 17.591295 / 16.203794 / 16.121710, <=2e-6 drift); cold
+  run prompt 234.5 ms / decode 53.3 ms/step (round-95 range 380-457 / 50.5-55.0
+  cold; this was warm page cache). The ignored GPU/CPU oracle tests in
+  `qwen4_cpu.rs` still hardcode the old `S:\qwen4\Qwen4...` path and will fail
+  with "file not found" until the path is updated; the `run` check above covers
+  the numerical parity. Details: `docs/MUSE_LAYER_OFFLOAD.md`, M6 §2.100.

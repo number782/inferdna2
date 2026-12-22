@@ -261,9 +261,19 @@ impl MuseGpu {
         );
 
         let mut out_layers = Vec::with_capacity(ngl);
+        let mut layer_err: Option<String> = None;
         for l in 0..ngl {
             let ly = &layers[l];
-            let (mats, wbuf) = load_layer(&vk, g, ly, &tbytes)?;
+            let (mats, wbuf) = match load_layer(&vk, g, ly, &tbytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    if std::env::var_os("INF_MUSE_GPU_DEBUG").is_some() {
+                        eprintln!("[muse] GPU offload: layer {l} allocation failed ({e}); using {l} layers");
+                    }
+                    layer_err = Some(e);
+                    break;
+                }
+            };
             let mk = |i: usize, xb: &Buffer, ob: &Buffer| {
                 set_for(&vk, &kernels, &mats[i], &wbuf, xb, ob)
             };
@@ -298,17 +308,30 @@ impl MuseGpu {
             });
         }
 
-        let head = if want_head {
-            let (m, b) = load_one(&vk, g, output).map_err(|e| format!("muse head: {e}"))?;
-            let set = mk_set(&vk, &kernels.gemv_q5k, &[(&b, 0), (&xin, 0), (&logits, 0)]);
-            Some(GpuHead {
-                mat: m,
-                set,
-                _buf: b,
-            })
-        } else {
-            None
-        };
+        let mut head = None;
+        if want_head {
+            match load_one(&vk, g, output) {
+                Ok((m, b)) => {
+                    let set =
+                        mk_set(&vk, &kernels.gemv_q5k, &[(&b, 0), (&xin, 0), (&logits, 0)]);
+                    head = Some(GpuHead {
+                        mat: m,
+                        set,
+                        _buf: b,
+                    });
+                }
+                Err(e) => {
+                    if std::env::var_os("INF_MUSE_GPU_DEBUG").is_some() {
+                        eprintln!(
+                            "[muse] GPU offload: head allocation failed ({e}); keeping head on CPU"
+                        );
+                    }
+                }
+            }
+        }
+        if out_layers.is_empty() && head.is_none() {
+            return Err(layer_err.unwrap_or_else(|| "no GPU layers or head fit".into()));
+        }
 
         let xin_p = unsafe { vk.map_raw(&xin) as *mut f32 };
         let q_p = unsafe { vk.map_raw(&q) as *mut f32 };
@@ -349,10 +372,11 @@ impl MuseGpu {
         };
         if std::env::var_os("INF_MUSE_GPU_PROF").is_some() {
             eprintln!(
-                "[muse] GPU offload loaded in {:.0} ms ({} layers, head={})",
+                "[muse] GPU offload loaded in {:.0} ms ({} layers, head={}, requested {})",
                 t0.elapsed().as_secs_f64() * 1000.0,
                 gpu.layers.len(),
-                gpu.has_head()
+                gpu.has_head(),
+                ngl
             );
         }
         Ok(gpu)
@@ -511,6 +535,91 @@ impl Drop for MuseGpu {
             ] {
                 self.vk.unmap(b);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::muse_gpu::GMat;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore]
+    fn muse_gemv_bench() {
+        let vk = Vulkan::new().expect("vk");
+        let kernels = FwdKernels::new(&vk).expect("kernels");
+        let pool = vk.create_command_pool(vk.compute.family);
+        let cmd = vk.allocate_command_buffers(pool, 1)[0];
+        let fence = vk.create_fence();
+        let tw = inferdna2_gguf::iq_tables::table_words();
+        let mut tbytes = vec![0u8; tw.len() * 4];
+        for (i, w) in tw.iter().enumerate() {
+            tbytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let cases: &[(&str, GgmlType, usize, usize)] = &[
+            ("IQ3_XXS ffn gate/up 19968x6656", GgmlType::IQ3_XXS, 19968, 6656),
+            ("IQ3_XXS ffn down 6656x19968", GgmlType::IQ3_XXS, 6656, 19968),
+            ("IQ3_XXS wq 4096x6656", GgmlType::IQ3_XXS, 4096, 6656),
+            ("Q4_K wk 256x6656", GgmlType::Q4_K, 256, 6656),
+            ("Q5_K head 202048x6656", GgmlType::Q5_K, 202048, 6656),
+        ];
+        for &(name, ty, out_dim, in_dim) in cases {
+            let (be, bb) = ty.block_layout().expect("layout");
+            let row_bytes = (in_dim as u64 / be) * bb;
+            let wbytes = row_bytes * out_dim as u64;
+            let is_iq = iq_ty_code(ty).is_some();
+            let (size, tab_word) = if is_iq {
+                let tab_off = (wbytes + 3) & !3u64;
+                (tab_off + tbytes.len() as u64, (tab_off / 4) as u32)
+            } else {
+                (wbytes, 0u32)
+            };
+            let mut wdata = vec![0u8; size as usize];
+            if is_iq {
+                let off = ((wbytes + 3) & !3u64) as usize;
+                wdata[off..off + tbytes.len()].copy_from_slice(&tbytes);
+            }
+            for i in (0..wdata.len()).step_by(97) {
+                wdata[i] = (i as u8).wrapping_mul(37).wrapping_add(11);
+            }
+            let w = alloc_bytes(&vk, size).expect("alloc w");
+            upload_bytes(&vk, &w, &wdata).expect("upload");
+            drop(wdata);
+            let x = alloc_f32(&vk, in_dim as u64, true).expect("x");
+            let o = alloc_f32(&vk, out_dim as u64, true).expect("o");
+            unsafe {
+                let p = vk.map_raw(&x) as *mut f32;
+                for i in 0..in_dim {
+                    *p.add(i) = ((i % 7) as f32 - 3.0) * 0.01;
+                }
+                vk.unmap(&x);
+            }
+            let gm = GMat {
+                m: MatRef { off: 0, ty, in_dim: in_dim as u32, out_dim: out_dim as u32 },
+                tab: tab_word,
+            };
+            let set = set_for(&vk, &kernels, &gm, &w, &x, &o);
+            let run = |iters: usize| -> f64 {
+                let mut total = 0f64;
+                for i in 0..iters {
+                    vk.reset_cmd(cmd);
+                    vk.begin_cmd(cmd);
+                    dispatch_gemv(&vk, &kernels, cmd, set, &gm.m, gm.tab).expect("dispatch");
+                    vk.end_cmd(cmd);
+                    let t = Instant::now();
+                    vk.submit_wait(vk.compute.handle, cmd, fence);
+                    if i >= 2 {
+                        total += t.elapsed().as_secs_f64();
+                    }
+                }
+                total
+            };
+            let n = if wbytes > 100_000_000 { 12 } else { 40 };
+            let t = run(n);
+            let per = t / (n - 2) as f64;
+            println!("{name}: {:.3} ms/gemv, {:.1} GB/s", per * 1000.0, wbytes as f64 / per / 1e9);
         }
     }
 }

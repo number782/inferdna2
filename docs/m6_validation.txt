@@ -3623,3 +3623,50 @@ Round 95 (Muse-Glimmer layer offload; M6 2.99)
   serve 6, tokenizer 2); Qwen4 GPU oracle passed; no leftover processes.
 - Docs: docs/MUSE_LAYER_OFFLOAD.md, M6 2.99, README/STRETCH/ARCHITECTURE ADR-32/
   ENGINE_FLOW/ORACLE/REQUIREMENTS/IMPLEMENTATION_PLAN/capabilities, round95_handoff.md.
+
+
+Round 96 (Muse hybrid tuning; M6 2.100)
+- gemv_iq.comp: 2-row-per-wave IQ3_XXS for in_dim>512 (iq3xxs_pair, LDS tables);
+  4-row tried and slower (0.77 vs 0.49 ms). Bench: gate/up 0.72->0.48 ms
+  (71->106 GB/s), down 0.86->0.51 ms (59->101), wq 0.31->0.14; Q5_K head 8.3 ms.
+  Dispatch grid for IQ3_XXS large in_dim = out_dim.div_ceil(2).
+- MuseGpu::open greedy VRAM fit: allocate layers until failure, then head only
+  if it fits; single pass. Session default 31 + GPU head when it fits; --ngl 40
+  max layers (37 + CPU head on empty 8 GiB card); --ngl 0 CPU-only. Under ~4 GiB
+  free default greedily picks 19 layers + CPU head.
+- muse_cpu.rs: AVX2/FMA attention (unit test <2e-5); q8k_dequant/gpu_input
+  (INF_MUSE_Q8K=0 raw f32); rmsnorm AVX2 tried and reverted (24-gen token-20
+  near-tie flipped, no gain).
+- Bench (VRAM ~7.3 GiB free, 2 prompts x 2 runs x 32 gen): CPU 414-424 ms/tok
+  (2.39 t/s); default 234-237 ms/tok (4.24 t/s, 1.78x); --ngl 40 230-239
+  (1.80x). Prompt run1 6/14 tok: CPU 887/1209-1435 ms; default 924/1245-1271;
+  --ngl 40 1012/1321-1346.
+- Under ~4 GiB free (Chrome/Steam): default 31 -> 19 layers + CPU head:
+  362-405 vs CPU 489-519 ms/tok (1.32x); --ngl 40 -> 18 layers 362-443.
+- Runs: default short 16-gen 251.5 (253-276 across runs); 24-gen 259.8-275.4
+  vs CPU 536.4; p2 base 16-gen 249.9; --ngl 40 short 16-gen 232.3, 24-gen
+  231.1-235.9, p2 230.3.
+- Long ctx ~220 tokens (ctx 2048): CPU 438-455 ms/step; default 31 250-270;
+  38 layers 234-242; CPU attention stage 57->37 ms with AVX2; prompt 13.3-13.7 s
+  (unchanged, CPU prefill).
+- Spec: prompt-lookup 15/15 (2544 ms); DFlash k14 p2 14/14 exact, 2504 ms
+  (156.5 ms/step; verify CPU). Serve default 31: "Paris. The capital of Italy
+  is Rome", 2919 ms cold.
+- Parity (default 31): short 16-gen ids exact [13796,26,589,7963,323,26049,373,
+  30827,26,589,7963,323,31154,373,19305,26]; p2 16 exact; 24-gen exact; DFlash
+  14/14; prompt-lookup 15/15. --ngl 40 (37) flips short token 6 (France 11698 vs
+  Italy 26049) and 24-gen token 18; --ngl 30/32/36 flip 24-gen token 18; --ngl
+  27/34 flip short; r97_scan.py matrix. Strict parity = --ngl 0.
+- Qwen4: model moved to S:\qwen4\qwen4-35b-iq3\; run --dump-logits verified
+  ids [11751,13,561,6511,314,9338,369,11751], logits 17.591295/16.203796/
+  16.121712 (<=2e-6 drift), cold prompt 234.5 ms / decode 53.3 ms. Ignored
+  qwen4 oracle tests hardcode the old path and fail with file-not-found.
+- Tests: cargo test --release --workspace green: engine 44 + 8 ignored (incl.
+  attention_avx2_matches_scalar; muse_gemv_bench ignored), gguf 7, model 1,
+  serve 6, tokenizer 2; no leftover processes.
+- llama b13171 Vulkan -ngl 31 -c 2048: quiet-window 200-216 ms/step
+  (4.6-5.0 t/s), prompt 197-202 ms/tok; later windows 347-374 ms/step / noisy
+  ngl sweep (321/570/514 for 20/25/31) -> no clean same-window head-to-head.
+- Docs: docs/MUSE_LAYER_OFFLOAD.md (rounds 95-96), M6 2.100, README/STRETCH/
+  ARCHITECTURE ADR-33/ENGINE_FLOW/ORACLE/REQUIREMENTS/IMPLEMENTATION_PLAN/
+  capabilities, round96_handoff.md, r97_scan.py.

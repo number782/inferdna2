@@ -104,8 +104,10 @@ fn print_help() {
     println!("      --cpu-share <n>              CPU-share missed MoE experts on n worker threads (0 = off; Q4_K/Q6_K layers)");
     println!("                                   e.g. --cpu-share 4: default max 1 miss/layer; INF_CPU_SHARE_MIN/MAX override");
     println!("      --ngl <n>                    Muse-Glimmer: offload the first n decoder layers' projections/FFN (and LM head)");
-    println!("                                   to Vulkan; default 31 with automatic fallback, 0 = CPU-only;");
-    println!("                                   INF_MUSE_GPU_HEAD=0 keeps the 924 MiB Q5_K head on CPU (fits more layers: e.g. 36)");
+    println!("                                   to Vulkan; default 31 + GPU head (greedy VRAM fit; matches CPU ids on the");
+    println!("                                   short/24-token checks), 0 = CPU-only; --ngl 40 uses the max layers that fit");
+    println!("                                   (~37 + CPU head, faster; f32-vs-Q8_K near-ties may flip); INF_MUSE_GPU_HEAD=0");
+    println!("                                   keeps the 924 MiB Q5_K head on CPU");
     println!("      --max-new <n>                generated tokens per request (run default 8; chat 512; bench 32)");
     println!();
     println!("sampling flags (run/chat/bench/serve where applicable):");
