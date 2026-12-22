@@ -3,6 +3,19 @@
 Status: **no forward engine yet** — `inferdna2` can load/plan/tokenize the
 2-shard `S:\qwen4\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf`
 (35,560 MiB, 912 tensors, 40 main layers + blk.40 MTP) but cannot generate.
+**Round 89 progress (GPU router + GPU PLE + pre-warm — objective met):**
+Router F32 `gemv_f32` appended to the ffn mHC submit; full PLE GPU pipeline
+one submit (f32 key/value; conv encoded as BF16 pairs — fixed a logit-shift
+bug; hist on device); load pre-warm `prefill([0])` + reset. Ids 8/8 match
+llama CPU-only; logits `17.591293/16.203794/16.121710/15.904132/15.318511`.
+Cold single query: prompt 94.6-95.1 ms/tok, decode 66.2-66.6 ms/step, total
+1.00-1.01 s; warm: 62.5-62.6 ms/tok, 55.4-55.5 ms/step (18.0 t/s), total
+0.755-0.757 s. Same-window llama CPU-only: prompt 66.3-68.5 ms/tok, decode
+102.9-108.3 ms/step, wall 1.10-1.13 s -> cold prompt 1.38-1.43x slower
+(cache misses), cold decode 1.55-1.64x / total 1.09-1.13x faster; warm
+prompt 1.06-1.10x / decode 1.86-1.95x / total 1.46-1.50x faster. Goal
+complete (cold-prompt caveat documented; optional ideas: 80-slot cache,
+merge miss copies, generic multi-token warmup, direct-from-arena GEMV).
 **Round 88 progress (GDN/mHC GPU pipelines + baseline correction):** GDN
 layer one submit with VRAM conv/delta state; mHC read one submit; PLE
 key/value parallel; expert cache 64 slots (2,887 MiB; 96 fails alloc). Ids

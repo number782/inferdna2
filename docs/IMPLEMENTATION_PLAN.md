@@ -945,3 +945,6 @@ only. Remaining:
 
 
 **Round 88 (Qwen4 GDN/mHC GPU + cache64; M6 2.92).** One-submit GDN/mHC pipelines, PLE parallel, cache 64; ids 8/8 match llama CPU-only; decode 98.8-100.1 vs llama 104-109 ms/step (faster), prompt 97-99 vs 66-70 (slower), total 1.28 vs 1.13 s; baseline corrected; overall target open.
+
+
+**Round 89 (Qwen4 GPU router + GPU PLE + pre-warm; M6 2.93).** Router in ffn mHC submit, PLE GPU pipeline (BF16 conv weights), load pre-warm; ids 8/8 match llama CPU-only; cold prompt 94.6-95.1 ms/tok, decode 66.2-66.6 ms/step, total 1.00-1.01 s; warm 62.5-62.6 / 55.4-55.5 / 0.755-0.757 s; vs llama CPU-only cold prompt 1.38-1.43x slower, cold decode 1.55-1.64x faster, cold total 1.09-1.13x faster, warm all 1.06-1.95x faster; goal achieved.

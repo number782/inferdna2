@@ -21,6 +21,7 @@ use inferdna2_kernels::FwdKernels;
 use inferdna2_vulkan::{Buffer, Kernel, Vulkan, push_u32s};
 
 use crate::qwen4exp::HcMix;
+use crate::qwen4exp::f32_to_bf16;
 
 use super::{
     MatRef, alloc_bytes, alloc_f32, barrier, dispatch_gemv, dispatch_gemv_extra,
@@ -155,6 +156,40 @@ struct GdnSets {
     out: vk::DescriptorSet,
 }
 
+/// GPU PLE pipeline state (layer 1): f32 key/value/conv weights, gammas,
+/// residual/emb inputs (host-visible), intermediates (device), conv history
+/// (device, persistent), and the descriptor sets for the 7 dispatches.
+struct PleGpu {
+    key: Buffer,
+    val: Buffer,
+    wconv: Buffer,
+    gkey: Buffer,
+    gq: Buffer,
+    gconv: Buffer,
+    emb: Buffer,
+    hid: Buffer,
+    key_out: Buffer,
+    val_out: Buffer,
+    kn: Buffer,
+    qn: Buffer,
+    gate: Buffer,
+    norm: Buffer,
+    hist: Buffer,
+    hidden: usize,
+    hc: usize,
+    emb_dim: usize,
+    kern: usize,
+    ngram: usize,
+    eps: f32,
+    set_key: vk::DescriptorSet,
+    set_val: vk::DescriptorSet,
+    set_norm_key: vk::DescriptorSet,
+    set_norm_q: vk::DescriptorSet,
+    set_gate: vk::DescriptorSet,
+    set_ng: vk::DescriptorSet,
+    set_conv: vk::DescriptorSet,
+}
+
 fn gemv_kernel<'a>(k: &'a FwdKernels, ty: GgmlType) -> Result<&'a Kernel, String> {
     match ty {
         GgmlType::Q4_K => Ok(if gemv_r4_on() {
@@ -185,6 +220,16 @@ fn fill_zero(vk: &Vulkan, cmd: vk::CommandBuffer, fence: vk::Fence, b: &Buffer) 
     vk.end_cmd(cmd);
     vk.submit_wait(vk.compute.handle, cmd, fence);
     Ok(())
+}
+
+fn upload_f32_device(vk: &Vulkan, data: &[f32]) -> Result<Buffer, String> {
+    let mut bytes = vec![0u8; data.len() * 4];
+    for (i, v) in data.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let b = alloc_bytes(vk, (data.len() * 4).max(4) as u64)?;
+    upload_bytes(vk, &b, &bytes)?;
+    Ok(b)
 }
 
 /// GPU offload context owned by `Qwen4Cpu` (`INF_QWEN4_GPU=1`).
@@ -230,6 +275,13 @@ pub struct Qwen4Gpu {
     mhc_mixed_set: vk::DescriptorSet,
     mhc_down_set: vk::DescriptorSet,
     mhc_up_set: vk::DescriptorSet,
+    // MoE router (F32 [n_experts, hidden] per layer) run inside the ffn mHC
+    // submit: reads mhc_mix (mixed) directly, writes router_out.
+    router_w: Buffer,
+    router_off: Vec<u32>,
+    router_out: Buffer,
+    mhc_router_set: vk::DescriptorSet,
+    router_n: usize,
     // GDN GPU pipeline: f32 aux (conv/dt/a/norm), projections from dense,
     // recurrent state on device, one submit per GDN layer.
     gdn_aux: Buffer,
@@ -257,6 +309,7 @@ pub struct Qwen4Gpu {
     gdn_conv_set: vk::DescriptorSet,
     gdn_delta_set: vk::DescriptorSet,
     gdn_gnorm_set: vk::DescriptorSet,
+    ple: Option<PleGpu>,
     mhc: Vec<[MatRef; 4]>,
     head_down: MatRef,
     head_up: MatRef,
@@ -564,6 +617,33 @@ impl Qwen4Gpu {
         );
         let mhc_tab = dense_wb.tab_word;
 
+        // Routers: F32 [n_experts, hidden] per layer, appended to one buffer
+        // (gemv_f32 word offsets). Run at the end of the ffn mHC read submit.
+        let mut rbytes: Vec<u8> = Vec::new();
+        let mut router_off = vec![0u32; n_layer];
+        for l in 0..n_layer {
+            let nm = format!("blk.{l}.ffn_gate_inp.weight");
+            let t = g.tensor(&nm).ok_or_else(|| format!("missing {nm}"))?;
+            if t.ty != GgmlType::F32 {
+                return Err(format!("{nm}: expected F32 router, got {}", t.ty.name()));
+            }
+            let b = g.tensor_bytes(&nm).ok_or_else(|| format!("cannot read {nm}"))?;
+            while rbytes.len() % 256 != 0 {
+                rbytes.push(0);
+            }
+            router_off[l] = (rbytes.len() / 4) as u32;
+            rbytes.extend_from_slice(b);
+        }
+        let router_w = alloc_bytes(&vk, rbytes.len().max(256) as u64)?;
+        upload_bytes(&vk, &router_w, &rbytes)?;
+        drop(rbytes);
+        let router_out = alloc_f32(&vk, n_experts as u64, true)?;
+        let mhc_router_set = mk_set(
+            &vk,
+            &kernels.gemv_f32,
+            &[(&router_w, 0), (&mhc_mix, 0), (&router_out, 0)],
+        );
+
         // ---- GDN GPU pipeline setup (per-layer f32 aux + device state).
         let gdn_hidden = hidden;
         let gdn_value_dim = ssm_rank * ssm_state;
@@ -828,6 +908,11 @@ impl Qwen4Gpu {
             mhc_mixed_set,
             mhc_down_set,
             mhc_up_set,
+            router_w,
+            router_off,
+            router_out,
+            mhc_router_set,
+            router_n: n_experts,
             gdn_aux,
             gdn_aux_off,
             gdn_x,
@@ -853,6 +938,7 @@ impl Qwen4Gpu {
             gdn_conv_set,
             gdn_delta_set,
             gdn_gnorm_set,
+            ple: None,
             mhc: mhc_mats,
             head_down,
             head_up,
@@ -1118,6 +1204,239 @@ impl Qwen4Gpu {
     pub fn reset_gdn(&self) -> Result<(), String> {
         fill_zero(&self.vk, self.cmd, self.fence, &self.gdn_conv_state)?;
         fill_zero(&self.vk, self.cmd, self.fence, &self.gdn_delta_state)?;
+        if let Some(p) = &self.ple {
+            fill_zero(&self.vk, self.cmd, self.fence, &p.hist)?;
+        }
+        Ok(())
+    }
+
+    /// Set up the single PLE layer's GPU pipeline from the host f32 weights
+    /// (key/value 83 MiB, conv 128 KiB, gammas 96 KiB) and scratch/state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_ple(
+        &mut self,
+        key: &[f32],
+        value: &[f32],
+        conv: &[f32],
+        norm_key: &[f32],
+        norm_query: &[f32],
+        norm_conv: &[f32],
+        emb_dim: usize,
+        hidden: usize,
+        hc: usize,
+        kern: usize,
+        ngram: usize,
+        eps: f32,
+    ) -> Result<(), String> {
+        let hc_dim = hc * hidden;
+        if key.len() != hc_dim * emb_dim
+            || value.len() != hidden * emb_dim
+            || conv.len() != hc_dim * kern
+            || norm_key.len() != hc_dim
+            || norm_query.len() != hc_dim
+            || norm_conv.len() != hc_dim
+        {
+            return Err("init_ple: weight length mismatch".into());
+        }
+        let hist_len = (kern - 1) * ngram;
+        let key_b = upload_f32_device(&self.vk, key)?;
+        let val_b = upload_f32_device(&self.vk, value)?;
+        // `ple_conv_add` reads the conv weights as raw BF16 pairs.
+        let mut conv_bytes = vec![0u8; conv.len() * 2];
+        for (i, v) in conv.iter().enumerate() {
+            conv_bytes[i * 2..i * 2 + 2].copy_from_slice(&f32_to_bf16(*v).to_le_bytes());
+        }
+        let wconv_b = alloc_bytes(&self.vk, conv_bytes.len().max(2) as u64)?;
+        upload_bytes(&self.vk, &wconv_b, &conv_bytes)?;
+        let gkey_b = upload_f32_device(&self.vk, norm_key)?;
+        let gq_b = upload_f32_device(&self.vk, norm_query)?;
+        let gconv_b = upload_f32_device(&self.vk, norm_conv)?;
+        let emb_b = alloc_f32(&self.vk, emb_dim as u64, true)?;
+        let hid_b = alloc_f32(&self.vk, hc_dim as u64, true)?;
+        let key_out = alloc_f32(&self.vk, hc_dim as u64, false)?;
+        let val_out = alloc_f32(&self.vk, hidden as u64, false)?;
+        let kn_b = alloc_f32(&self.vk, hc_dim as u64, false)?;
+        let qn_b = alloc_f32(&self.vk, hc_dim as u64, false)?;
+        let gate_b = alloc_f32(&self.vk, hc as u64, false)?;
+        let norm_b = alloc_f32(&self.vk, hc_dim as u64, false)?;
+        let hist_b = alloc_f32(&self.vk, (hc_dim * hist_len) as u64, false)?;
+        fill_zero(&self.vk, self.cmd, self.fence, &hist_b)?;
+        let set_key = mk_set(
+            &self.vk,
+            &self.kernels.gemv_f32,
+            &[(&key_b, 0), (&emb_b, 0), (&key_out, 0)],
+        );
+        let set_val = mk_set(
+            &self.vk,
+            &self.kernels.gemv_f32,
+            &[(&val_b, 0), (&emb_b, 0), (&val_out, 0)],
+        );
+        let set_norm_key = mk_set(
+            &self.vk,
+            &self.kernels.mhc_norm,
+            &[(&key_out, 0), (&gkey_b, 0), (&kn_b, 0)],
+        );
+        let set_norm_q = mk_set(
+            &self.vk,
+            &self.kernels.mhc_norm,
+            &[(&hid_b, 0), (&gq_b, 0), (&qn_b, 0)],
+        );
+        let set_gate = mk_set(
+            &self.vk,
+            &self.kernels.ple_gate,
+            &[(&kn_b, 0), (&qn_b, 0), (&gate_b, 0)],
+        );
+        let set_ng = mk_set(
+            &self.vk,
+            &self.kernels.ple_norm_gated,
+            &[(&val_out, 0), (&gate_b, 0), (&gconv_b, 0), (&norm_b, 0)],
+        );
+        let set_conv = mk_set(
+            &self.vk,
+            &self.kernels.ple_conv_add,
+            &[
+                (&norm_b, 0),
+                (&hist_b, 0),
+                (&wconv_b, 0),
+                (&val_out, 0),
+                (&gate_b, 0),
+                (&hid_b, 0),
+            ],
+        );
+        self.ple = Some(PleGpu {
+            key: key_b,
+            val: val_b,
+            wconv: wconv_b,
+            gkey: gkey_b,
+            gq: gq_b,
+            gconv: gconv_b,
+            emb: emb_b,
+            hid: hid_b,
+            key_out,
+            val_out,
+            kn: kn_b,
+            qn: qn_b,
+            gate: gate_b,
+            norm: norm_b,
+            hist: hist_b,
+            hidden,
+            hc,
+            emb_dim,
+            kern,
+            ngram,
+            eps,
+            set_key,
+            set_val,
+            set_norm_key,
+            set_norm_q,
+            set_gate,
+            set_ng,
+            set_conv,
+        });
+        Ok(())
+    }
+
+    pub fn ple_ready(&self) -> bool {
+        self.ple.is_some()
+    }
+
+    /// Full PLE layer on GPU in one submit: key/value GEMVs, grouped RMSNorm of
+    /// key/query, gate, gated norm, dilated conv + SiLU + residual add.
+    /// `x` (residual `[hc*hidden]`) is updated in place; conv history stays on
+    /// device across calls.
+    pub fn ple_pipe(&self, x: &mut [f32], emb: &[f32]) -> Result<(), String> {
+        let p = self.ple.as_ref().ok_or("PLE GPU pipeline not initialized")?;
+        let hc_dim = p.hc * p.hidden;
+        if x.len() != hc_dim || emb.len() != p.emb_dim {
+            return Err(format!(
+                "ple_pipe: x {} vs {hc_dim} / emb {} vs {}",
+                x.len(),
+                emb.len(),
+                p.emb_dim
+            ));
+        }
+        unsafe {
+            let q = self.vk.map_raw(&p.emb) as *mut f32;
+            std::ptr::copy_nonoverlapping(emb.as_ptr(), q, p.emb_dim);
+            self.vk.unmap(&p.emb);
+            let q = self.vk.map_raw(&p.hid) as *mut f32;
+            std::ptr::copy_nonoverlapping(x.as_ptr(), q, hc_dim);
+            self.vk.unmap(&p.hid);
+        }
+        let eps_bits = p.eps.to_bits();
+        let inv_sqrt = (1.0f32 / (p.hidden as f32).sqrt()).to_bits();
+        let hist_len = (p.kern - 1) * p.ngram;
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        self.kernels.gemv_f32.dispatch(
+            &self.vk,
+            self.cmd,
+            p.set_key,
+            &push_u32s(&[0, p.emb_dim as u32, hc_dim as u32]),
+            [hc_dim as u32, 1, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        self.kernels.gemv_f32.dispatch(
+            &self.vk,
+            self.cmd,
+            p.set_val,
+            &push_u32s(&[0, p.emb_dim as u32, p.hidden as u32]),
+            [p.hidden as u32, 1, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        self.kernels.mhc_norm.dispatch(
+            &self.vk,
+            self.cmd,
+            p.set_norm_key,
+            &push_u32s(&[p.hidden as u32, p.hc as u32, eps_bits]),
+            [p.hc as u32, 1, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        self.kernels.mhc_norm.dispatch(
+            &self.vk,
+            self.cmd,
+            p.set_norm_q,
+            &push_u32s(&[p.hidden as u32, p.hc as u32, eps_bits]),
+            [p.hc as u32, 1, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        self.kernels.ple_gate.dispatch(
+            &self.vk,
+            self.cmd,
+            p.set_gate,
+            &push_u32s(&[p.hidden as u32, p.hc as u32, inv_sqrt]),
+            [p.hc as u32, 1, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        self.kernels.ple_norm_gated.dispatch(
+            &self.vk,
+            self.cmd,
+            p.set_ng,
+            &push_u32s(&[p.hidden as u32, p.hc as u32, eps_bits]),
+            [p.hc as u32, 1, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        self.kernels.ple_conv_add.dispatch(
+            &self.vk,
+            self.cmd,
+            p.set_conv,
+            &push_u32s(&[
+                p.hidden as u32,
+                p.hc as u32,
+                p.kern as u32,
+                p.ngram as u32,
+                hist_len as u32,
+            ]),
+            [(hc_dim as u32).div_ceil(256), 1, 1],
+        );
+        self.vk.end_cmd(self.cmd);
+        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.calls.set(self.calls.get() + 1);
+        unsafe {
+            let q = self.vk.map_raw(&p.hid) as *const f32;
+            std::ptr::copy_nonoverlapping(q, x.as_mut_ptr(), hc_dim);
+            self.vk.unmap(&p.hid);
+        }
         Ok(())
     }
 
@@ -1247,7 +1566,8 @@ impl Qwen4Gpu {
         mats: (MatRef, MatRef),
         w_norm: &[f32],
         x: &[f32],
-    ) -> Result<HcMix, String> {
+        router_layer: Option<usize>,
+    ) -> Result<(HcMix, Option<Vec<f32>>), String> {
         let hc = self.mhc_hc;
         let lo_rank = self.mhc_lo_rank;
         if x.len() % hc != 0 {
@@ -1321,6 +1641,20 @@ impl Qwen4Gpu {
             &push_u32s(&[hidden as u32, hc as u32]),
             [hidden.div_ceil(256) as u32, 1, 1],
         );
+        if let Some(l) = router_layer {
+            let roff = *self
+                .router_off
+                .get(l)
+                .ok_or_else(|| format!("mhc_mix_pipe: router layer {l} out of range"))?;
+            barrier(&self.vk, self.cmd);
+            self.kernels.gemv_f32.dispatch(
+                &self.vk,
+                self.cmd,
+                self.mhc_router_set,
+                &push_u32s(&[roff, hidden as u32, self.router_n as u32]),
+                [self.router_n as u32, 1, 1],
+            );
+        }
         self.vk.end_cmd(self.cmd);
         self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
         self.calls.set(self.calls.get() + 1);
@@ -1334,7 +1668,18 @@ impl Qwen4Gpu {
             std::ptr::copy_nonoverlapping(p, inject.as_mut_ptr(), hc);
             self.vk.unmap(&self.mhc_inj);
         }
-        Ok(HcMix { mixed, inject })
+        let rlogits = if router_layer.is_some() {
+            let mut v = vec![0f32; self.router_n];
+            unsafe {
+                let p = self.vk.map_raw(&self.router_out) as *const f32;
+                std::ptr::copy_nonoverlapping(p, v.as_mut_ptr(), self.router_n);
+                self.vk.unmap(&self.router_out);
+            }
+            Some(v)
+        } else {
+            None
+        };
+        Ok((HcMix { mixed, inject }, rlogits))
     }
 
     /// mHC read projections for layer `l`: `(down, up)`; `attn` selects the

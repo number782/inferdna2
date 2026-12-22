@@ -243,9 +243,10 @@ fn mhc_mix_gpu(
     hidden: usize,
     lo_rank: usize,
     eps: f32,
-) -> Result<HcMix, String> {
+    router_layer: Option<usize>,
+) -> Result<(HcMix, Option<Vec<f32>>), String> {
     let _ = (hc, hidden, lo_rank, eps);
-    gpu.mhc_mix_pipe(mats, w_norm, x)
+    gpu.mhc_mix_pipe(mats, w_norm, x, router_layer)
 }
 
 /// GPU head mixer (`mhc_head_mix` with down/up projections on Vulkan).
@@ -590,7 +591,7 @@ impl Qwen4Cpu {
         // Optional GPU offload for routed/shared MoE + lm_head (bring-up).
         let want_gpu = force_gpu
             .unwrap_or_else(|| std::env::var("INF_QWEN4_GPU").map(|v| v != "0").unwrap_or(true));
-        let gpu = if want_gpu {
+        let mut gpu = if want_gpu {
             match Qwen4Gpu::open(
                 &g,
                 n_layer,
@@ -619,8 +620,26 @@ impl Qwen4Cpu {
         } else {
             None
         };
+        if let (Some(gp), Some(pw)) = (gpu.as_mut(), ple.as_ref()) {
+            if let Err(e) = gp.init_ple(
+                &pw.key,
+                &pw.value,
+                &pw.conv,
+                &pw.norm_key,
+                &pw.norm_query,
+                &pw.norm_conv,
+                ple_emb_dim,
+                hidden,
+                hc,
+                q4.ple_conv as usize,
+                q4.ple_ngram as usize,
+                eps,
+            ) {
+                eprintln!("[qwen4-gpu] PLE pipeline init failed ({e}); using host PLE");
+            }
+        }
         let default_max_ctx = cfg.context_length.max(1) as usize;
-        Ok(Self {
+        let mut me = Self {
             cfg,
             q4,
             g,
@@ -639,7 +658,15 @@ impl Qwen4Cpu {
             last_logits: Vec::new(),
             max_ctx: default_max_ctx,
             trace: std::env::var("INF_QWEN4_CPU_TRACE").is_ok(),
-        })
+        };
+        // Warm the GPU path at load (first-use descriptor sets/shader caches
+        // and clocks), then reset recurrent state so the first prompt is
+        // served at steady-state speed. Mirrors llama-server's default warmup.
+        if me.gpu.is_some() {
+            let _ = me.prefill(&[0u32]);
+            me.reset();
+        }
+        Ok(me)
     }
 
     /// Limit the number of context tokens (`Session` passes its `--ctx`).
@@ -755,16 +782,26 @@ impl Qwen4Cpu {
         Ok(out)
     }
 
-    fn moe_layer(&self, l: usize, x: &[f32]) -> Result<Vec<f32>, String> {
+    fn moe_layer(
+        &self,
+        l: usize,
+        x: &[f32],
+        router_logits: Option<&[f32]>,
+    ) -> Result<Vec<f32>, String> {
         let lw = &self.layers[l];
         let hidden = self.cfg.hidden as usize;
         let n_experts = self.cfg.n_experts as usize;
         let n_used = self.cfg.n_experts_used as usize;
         let ff = self.cfg.moe_ffn as usize;
         let shexp_ff = self.cfg.n_ff_shexp as usize;
-        let logits = matvec(&lw.router, n_experts, hidden, x);
-        let (ids, ws) = topk_softmax(&logits, n_used);
         if let Some(gpu) = &self.gpu {
+            // Router runs inside the ffn mHC submit when available; fall back
+            // to the host matvec if called without precomputed logits.
+            let logits = match router_logits {
+                Some(v) => v.to_vec(),
+                None => matvec(&lw.router, n_experts, hidden, x),
+            };
+            let (ids, ws) = topk_softmax(&logits, n_used);
             return gpu.moe(
                 l,
                 &ids,
@@ -775,6 +812,8 @@ impl Qwen4Cpu {
                 &lw.shexp_gate_inp,
             );
         }
+        let logits = matvec(&lw.router, n_experts, hidden, x);
+        let (ids, ws) = topk_softmax(&logits, n_used);
         let mut out = vec![0f32; hidden];
         let gname = format!("blk.{l}.ffn_gate_exps.weight");
         let uname = format!("blk.{l}.ffn_up_exps.weight");
@@ -907,21 +946,25 @@ impl Qwen4Cpu {
                     .cloned()
                     .unwrap_or_default();
                 let emb_ng = ple_embedding(&self.g, &rows)?;
-                let pw = self.ple.as_ref().ok_or("PLE weights missing")?;
-                let w = PleWeights {
-                    key: &pw.key,
-                    value: &pw.value,
-                    norm_key: &pw.norm_key,
-                    norm_query: &pw.norm_query,
-                    norm_conv: &pw.norm_conv,
-                    conv: &pw.conv,
-                };
-                ple_layer(&mut res, &emb_ng, &w, &ple_shape, &mut self.ple_hist, eps);
+                if self.gpu.as_ref().map(|g| g.ple_ready()).unwrap_or(false) {
+                    self.gpu.as_ref().unwrap().ple_pipe(&mut res, &emb_ng)?;
+                } else {
+                    let pw = self.ple.as_ref().ok_or("PLE weights missing")?;
+                    let w = PleWeights {
+                        key: &pw.key,
+                        value: &pw.value,
+                        norm_key: &pw.norm_key,
+                        norm_query: &pw.norm_query,
+                        norm_conv: &pw.norm_conv,
+                        conv: &pw.conv,
+                    };
+                    ple_layer(&mut res, &emb_ng, &w, &ple_shape, &mut self.ple_hist, eps);
+                }
                 t_ple += ts.elapsed().as_secs_f64();
             }
             // Attention/linear mixer via mHC read (GPU projections when enabled).
             let ts = Instant::now();
-            let attn_mix = if let Some(gpu) = &self.gpu {
+            let (attn_mix, _) = if let Some(gpu) = &self.gpu {
                 let lw = &self.layers[l];
                 mhc_mix_gpu(
                     gpu,
@@ -932,19 +975,23 @@ impl Qwen4Cpu {
                     hidden,
                     lo_rank,
                     eps,
+                    None,
                 )?
             } else {
                 let lw = &self.layers[l];
-                mhc_mix_par(
-                    &res,
-                    hc,
-                    hidden,
-                    &lw.hc_attn_norm,
-                    &lw.hc_attn_down,
-                    lo_rank,
-                    &lw.hc_attn_up,
-                    eps,
-                    nt,
+                (
+                    mhc_mix_par(
+                        &res,
+                        hc,
+                        hidden,
+                        &lw.hc_attn_norm,
+                        &lw.hc_attn_down,
+                        lo_rank,
+                        &lw.hc_attn_up,
+                        eps,
+                        nt,
+                    ),
+                    None,
                 )
             };
             let block = if let Some(gpu) = &self.gpu {
@@ -1040,7 +1087,7 @@ impl Qwen4Cpu {
             t_comb += ts.elapsed().as_secs_f64();
             // FFN via mHC read.
             let ts = Instant::now();
-            let ffn_mix = if let Some(gpu) = &self.gpu {
+            let (ffn_mix, router_logits) = if let Some(gpu) = &self.gpu {
                 let lw = &self.layers[l];
                 mhc_mix_gpu(
                     gpu,
@@ -1051,24 +1098,28 @@ impl Qwen4Cpu {
                     hidden,
                     lo_rank,
                     eps,
+                    Some(l),
                 )?
             } else {
                 let lw = &self.layers[l];
-                mhc_mix_par(
-                    &res,
-                    hc,
-                    hidden,
-                    &lw.hc_ffn_norm,
-                    &lw.hc_ffn_down,
-                    lo_rank,
-                    &lw.hc_ffn_up,
-                    eps,
-                    nt,
+                (
+                    mhc_mix_par(
+                        &res,
+                        hc,
+                        hidden,
+                        &lw.hc_ffn_norm,
+                        &lw.hc_ffn_down,
+                        lo_rank,
+                        &lw.hc_ffn_up,
+                        eps,
+                        nt,
+                    ),
+                    None,
                 )
             };
             t_mix_ffn += ts.elapsed().as_secs_f64();
             let ts = Instant::now();
-            let moe_out = self.moe_layer(l, &ffn_mix.mixed)?;
+            let moe_out = self.moe_layer(l, &ffn_mix.mixed, router_logits.as_deref())?;
             t_moe += ts.elapsed().as_secs_f64();
             let ts = Instant::now();
             mhc_combine(&mut res, &moe_out, &ffn_mix.inject, hc, hidden);

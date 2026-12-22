@@ -3425,3 +3425,37 @@ Round 88 (Qwen4 GDN/mHC GPU + PLE parallel + cache64)
   slower than best llama; goal open.
 - Tests: workspace green (engine 43 + 7 ignored, gguf 7, model 1, serve 6,
   tokenizer 2); CPU oracle 46.16 s; GPU oracle 14.44 s.
+
+
+Round 89 (Qwen4 GPU router + GPU PLE + load pre-warm; goal complete)
+- Router: F32 ffn_gate_inp per layer -> one f32 buffer; gemv_f32 appended to
+  ffn mhc_mix_pipe submit reading mhc_mix, writing router_out; host topk.
+  Removed ~15-20 ms/tok host router matvec.
+- PLE on GPU: key 67 MiB + value 17 MiB + conv 8192x4 BF16 pairs + gammas;
+  one submit: gemv_f32 key/val -> mhc_norm key/q -> ple_gate ->
+  ple_norm_gated -> ple_conv_add; hist 288 KiB device, zeroed open/reset.
+  Bug fixed: f32 conv bytes were read as BF16 pairs -> logits shifted
+  (17.644/16.792 vs 17.591/16.204; ids same; GPU-CPU maxdiff 0.278);
+  f32_to_bf16 encoding gives maxdiff 1e-6 and logits 17.591293/16.203794/
+  16.121710/15.904132/15.318511.
+- Pre-warm at load: prefill([0]) then reset(); ready 8.3-8.5 s GPU + 2.4 s
+  CPU dense.
+- Ids [11751,13,561,6511,314,9338,369,11751] 8/8 match llama CPU-only.
+- Same-window llama CPU-only: -t 8 prompt 68.49 ms/tok (14.6 t/s), decode
+  102.94 ms/step (9.71 t/s), wall 1.103 s; -t 16 prompt 66.33 (15.08 t/s),
+  decode 108.34 (9.23 t/s), wall 1.134 s; ids same 8/8.
+- Ours cold single query (run without --dump-logits x2; bench run0): prompt
+  472.9-475.7 ms = 94.6-95.1 ms/tok (10.5-10.6 t/s); decode 529.6-532.8 ms =
+  66.2-66.6 ms/step (15.0-15.1 t/s); total 1.00-1.01 s. Warm bench run1-3:
+  prompt 312.4-312.8 ms = 62.5-62.6 ms/tok (16.0 t/s); decode 55.4-55.5
+  ms/step (18.0 t/s); total 0.755-0.757 s. Serve req0 1.055 s, req1/2
+  0.768/0.763 s.
+- Verdict vs best llama: cold prompt 1.38-1.43x slower; cold decode
+  1.55-1.64x faster; cold total 1.09-1.13x faster; warm prompt 1.06-1.10x
+  faster; warm decode 1.86-1.95x faster; warm total 1.46-1.50x faster; vs
+  -ngl 99 4.8-7.4x prompt / 2.4-2.9x decode faster.
+- Measurement note: run --dump-logits does an untimed prefill first, so its
+  prompt is warm; cold numbers from run without it / bench run0.
+- Tests: workspace green (engine 43 + 7 ignored, gguf 7, model 1, serve 6,
+  tokenizer 2); GPU oracle 14.03 s; CPU oracle 45.62 s; serve multi-request
+  verified; no leftover processes.

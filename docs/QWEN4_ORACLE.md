@@ -138,3 +138,35 @@ Systematic check (same window, RX 6600M, 96 GB RAM):
   prompt is **1.4x slower**; prompt+gen is **~1.13x slower**. Vs llama
   `-ngl 99` ours is 4.6-4.7x faster prompt, 1.6x faster decode, ~2.7x faster
   prompt+gen.
+
+## Round 89: GPU router + GPU PLE + load pre-warm — goal complete
+- **Router on GPU** inside the ffn `mhc_mix_pipe` submit: F32
+  `ffn_gate_inp` per layer (256x2048) in one buffer; `gemv_f32` reads
+  `mhc_mix`, writes `router_out`; host topk. Removed ~15-20 ms/tok of host
+  matvec.
+- **PLE on GPU** in one submit: key/value `gemv_f32` (f32 weights, 67+17
+  MiB), `mhc_norm` key/query, `ple_gate`, `ple_norm_gated`, `ple_conv_add`.
+  `ple_conv_add` reads **BF16 pairs** for conv weights: first attempt passed
+  f32 bytes -> logits shifted (`17.644169/16.791513` vs `17.591293/16.203793`,
+  ids still same; GPU-vs-CPU maxdiff 0.278); `f32_to_bf16` re-encode fixed
+  it: maxdiff **1e-6**, logits restored `17.591293, 16.203794, 16.121710,
+  15.904132, 15.318511`. Hist 288 KiB on device, zeroed at open/reset.
+- **Load pre-warm**: GPU `open_impl` runs `prefill(&[0])` then `reset()`
+  (descriptor sets/shaders/clocks + token-0 experts; state cleared).
+- **Measurement caveat**: `run --dump-logits` does an untimed extra prefill
+  before the timed generate (`main.rs` L741-743), so its prompt is
+  warm-cache; cold single-query numbers are from `run` without
+  `--dump-logits` or `bench` run0.
+- Same-window llama CPU-only (`-ngl 0`): `-t 8` wall 1.103 s, prompt 68.49
+  ms/tok (14.6 t/s), decode 102.94 ms/step (9.71 t/s); `-t 16` wall 1.134 s,
+  prompt 66.33 ms/tok (15.08 t/s), decode 108.34 ms/step (9.23 t/s); ids
+  `[11751,13,561,6511,314,9338,369,11751]` (8/8, same as ours).
+- Ours: cold prompt **94.6-95.1 ms/tok** (472.9-475.7 ms), decode
+  **66.2-66.6 ms/step** (529.6-532.8 ms), total **1.00-1.01 s**; warm prompt
+  **62.5-62.6 ms/tok** (312.4-312.8 ms, 16.0 t/s), decode **55.4-55.5
+  ms/step** (18.0 t/s), total **0.755-0.757 s**; serve req0 wall 1.055 s,
+  req1/2 0.768/0.763 s.
+- Verdict: cold prompt 1.38-1.43x slower; cold decode 1.55-1.64x faster;
+  cold prompt+gen 1.09-1.13x faster; warm prompt 1.06-1.10x faster, decode
+  1.86-1.95x faster, total 1.46-1.50x faster; vs `-ngl 99` prompt 4.8-7.4x,
+  decode 2.4-2.9x faster. Goal complete; only cold first-query prompt slower.

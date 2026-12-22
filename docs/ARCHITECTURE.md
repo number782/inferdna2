@@ -1629,3 +1629,24 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
   slower, prompt+gen ~1.13x slower — overall target still open, remaining
   ideas PLE-on-GPU, merged MoE copy+gate/up submit, pre-warm, 80-slot cache,
   QSA/grouped MoE.
+
+- **ADR-26 — Qwen4 GPU router + GPU PLE + load pre-warm (round 89).** The
+  MoE router (F32 `ffn_gate_inp`, 256x2048/layer) is packed in one f32 GPU
+  buffer and dispatched as `gemv_f32` at the end of the ffn `mhc_mix_pipe`
+  submit (reads `mhc_mix`, writes `router_out`), removing ~15-20 ms/token of
+  host matvec. The PLE layer runs fully on GPU in one submit (f32 key/value
+  GEMVs, `mhc_norm` key/query, `ple_gate`, `ple_norm_gated`, `ple_conv_add`);
+  `ple_conv_add` reads the conv weights as **BF16 pairs**, so the f32
+  weights are re-encoded with `f32_to_bf16` (the f32-bytes bug shifted
+  logits by ~0.59 while keeping ids; maxdiff 0.278 -> 1e-6 after fix).
+  Conv history stays on device and is zeroed with the GDN state on reset.
+  `Qwen4Cpu::open_impl` pre-warms with `prefill(&[0])` + `reset()` when the
+  GPU path is active (descriptor sets/shaders/clocks; mirrors llama-server
+  warmup). Same-window llama CPU-only (`-ngl 0`, best valid baseline):
+  prompt 66.3-68.5 ms/tok, decode 102.9-108.3 ms/step, wall 1.10-1.13 s.
+  Qwen4 cold single query: prompt 94.6-95.1 ms/tok (1.38-1.43x slower,
+  expert-cache misses), decode 66.2-66.6 ms/step (1.55-1.64x faster), total
+  1.00-1.01 s (1.09-1.13x faster); warm: 62.5-62.6 ms/tok, 55.4-55.5
+  ms/step, 0.755-0.757 s (1.06-1.10x / 1.86-1.95x / 1.46-1.50x faster);
+  vs `-ngl 99` 4.8-7.4x/2.4-2.9x faster. Ids 8/8 match llama CPU-only.
+  Objective met; only the cold first prompt remains slower.
