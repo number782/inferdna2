@@ -458,7 +458,9 @@ attention, Q5_K output, IQ3_XXS/Q4_K body, IQ3_S embedding):
   AVX2/FMA host attention and Q8_K-aligned GPU activations. `bench` short ctx:
   CPU 417-458 ms/tok vs default **233-250** (~1.8x), `--ngl 40` 231-232.
   **Long ctx ~970 tokens (ctx 2048): hybrid 237 vs CPU 328 ms/step (1.38x)**,
-  ids match. Default 31 ids exact short/p2/24-gen/DFlash/prompt-lookup; serve
+  ids match; llama b13171 `-ngl 31 -c 2048` on the same prompt: 634 ms/step and
+  78.8 s prefill -> hybrid **2.7x faster decode, 1.36x faster prefill** at ~1k
+  ctx (short prompt: llama 200-216 vs our 233-250). Default 31 ids exact short/p2/24-gen/DFlash/prompt-lookup; serve
   Italy/Rome. Details: `docs/MUSE_LAYER_OFFLOAD.md`, M6 §2.101.
 
 - `inferdna2-model`: `muse-glimmer` arch, `ModelConfig.muse` (SWA window/pattern,

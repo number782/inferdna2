@@ -241,6 +241,14 @@ budget (KV memory had made layers-first fall back to CPU head).
   ~15-35 ms in total.
 - `INF_MUSE_GPU_ATTN=0` (host attention): short 16-gen ids unchanged; VRAM KV
   is still allocated (the shaders/sets are built regardless).
+- **llama b13171 Vulkan `-ngl 31 -c 2048 -t 8` at the same ~973-token prompt**
+  (`tools/ref/p2_x18.txt`): prompt eval 78.84 s (81.0 ms/tok, 12.34 tok/s),
+  decode **633.7 ms/token** (1.58 t/s), load 78.8 s, total 80.1 s. Our hybrid:
+  prompt 58.1 s (16.7 tok/s), decode **237.3 ms/step**, load ~5.5 s, total
+  ~64 s -> **2.7x faster decode and 1.36x faster prefill at ~1k ctx**. At the
+  short prompt llama is still faster (200-216 ms/step in its quiet window vs
+  our 233-250); our prefill is 924-1271 ms for 6/14 tok vs llama 1190-1500 ms
+  for 6 tok, and llama's model load is ~79 s vs our ~5.5 s.
 
 **Parity.** Below 64 tokens the host path gives the round-96 ids exactly:
 short 16-gen `[13796,26,589,7963,323,26049,373,30827,26,589,7963,323,31154,

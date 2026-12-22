@@ -3700,6 +3700,11 @@ Round 97 (Muse GPU attention + VRAM KV; M6 2.101)
   (prof pos 218-219 total 259-285, qkv 42-44, attn 17-19, ffn 189-211, head
   10.3); CPU 438-455 in earlier noisy window. INF_MUSE_GPU_ATTN=0 short ids
   unchanged.
+- llama b13171 Vulkan -ngl 31 -c 2048 -t 8 at the same ~973-token prompt
+  (p2 x18): prompt 78.84 s (81.0 ms/tok), decode 633.7 ms/token (1.58 t/s),
+  load 78.8 s, total 80.1 s. Hybrid: prompt 58.1 s, decode 237.3 ms/step,
+  load ~5.5 s -> 2.7x faster decode, 1.36x faster prefill at ~1k ctx; short
+  prompt llama 200-216 vs our 233-250 ms/step.
 - Parity: host path (<64 tok) reproduces round-96 ids exactly on short 16,
   24-gen, p2, DFlash, prompt-lookup, serve. GPU path matched CPU ids at 220 and
   970 tokens. All-GPU-attention without threshold flipped 24-gen token 18

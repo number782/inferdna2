@@ -69,6 +69,11 @@ cold; `INF_MUSE_GPU_ATTN=0` short ids unchanged.
 - ~970 tokens (p2 × 18, ctx 2048, same window): CPU-only **328.4 ms/step**
   (prompt 59.24 s, 16.4 tok/s), hybrid default **237.3 ms/step** (prompt
   58.09 s, 16.7 tok/s) = **1.38x**, ids `[200007,200022,140680]` match.
+- **llama b13171 Vulkan `-ngl 31 -c 2048 -t 8` on the same 973-token prompt**
+  (`tools/ref/p2_x18.txt`): prompt 78.84 s (81.0 ms/tok, 12.34 tok/s), decode
+  **633.7 ms/token** (1.58 t/s), load 78.8 s, total 80.1 s; our hybrid prompt
+  58.1 s, decode 237.3 ms/step, load ~5.5 s -> **2.7x faster decode, 1.36x
+  faster prefill at ~1k ctx** (short prompt: llama 200-216 vs our 233-250).
 - ~220 tokens: hybrid default 233.6 ms/step avg; prof pos 218-219: total
   259-285 ms, qkv 42-44 (CPU qkv + GPU qkv/attn/wo), attn 17-19 (CPU layers'
   host attention), ffn 189-211, head 10.3; CPU 438-455 in the earlier noisy

@@ -7239,7 +7239,12 @@ decode 53.3 ms. Artifacts + next levers: `tools/ref/round96_handoff.md`.
   31 + GPU head under tight VRAM); `--ngl 40` fills layers first (36 + CPU head
   at ctx 4096 with VRAM KV).
 
-**Results.** Short ctx bench: default 31 + GPU head 233-250 ms/tok (4.14 t/s)
+**Results.** Long-context head-to-head: llama b13171 Vulkan `-ngl 31 -c 2048 -t 8`
+at the same ~973-token prompt: prompt 78.84 s (81.0 ms/tok), decode **633.7
+ms/token** (1.58 t/s), load 78.8 s. Our hybrid: prompt 58.1 s (16.7 tok/s),
+decode **237.3 ms/step**, load ~5.5 s -> **2.7x faster decode and 1.36x faster
+prefill at ~1k ctx**; at the short prompt llama is still faster (200-216 vs
+233-250 ms/step). Short ctx bench: default 31 + GPU head 233-250 ms/tok (4.14 t/s)
 vs CPU 417-458 (2.28 t/s) = ~1.8x; `--ngl 40` (36 + CPU head) 231-232 ms/tok.
 Runs: short 16-gen 247-255 ms/step; 24-gen 254 (CPU 536 round-96 window); p2
 ~251; DFlash 14/14 exact 2403 ms; prompt-lookup 14/14 exact 3183 ms (199
