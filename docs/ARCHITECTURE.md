@@ -1543,3 +1543,24 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
   the Vulkan `Qwen4Engine` (resident quantized dense weights, host-imported
   expert arena/cache, GPU GEMV/GDN/mHC/MoE, host QSA for short context) is
   the required next step for the "faster than llama" objective.
+
+- **ADR-22 — Qwen4 GPU offload (round 85): routed/shared MoE + Q6_K head on
+  Vulkan, host keeps mHC/GDN/QSA/PLE.** `qwen4_gpu.rs` (`Qwen4Gpu`) is
+  opt-in (`INF_QWEN4_GPU=1`; `Qwen4Cpu::open_gpu` forces it) and owns a
+  Vulkan/FwdKernels context, mapped X/O buffers, resident Q6_K head
+  (397.9 MiB) + 40 shared experts (Q8_0, 127.5 MiB), all 120 expert tensors
+  in a VirtualAlloc'd imported host arena (11.28 GiB, ready 5.8 s), a 10.3
+  MiB VRAM scratch for the 8 selected experts/layer, and descriptor sets for
+  `gemv_iq`, `gemv_q4k`/`_r4`, `gemv_q5k`, `gemv_q6k`, `gemv_q8k0`,
+  `gemv_bf16`, `gemv_iq_extra`. Per token the selected experts are DMA'd
+  from the arena to scratch slots 0..7 (slot index k, not expert id — this
+  was the initial OOB bug), gate/up GEMV (dispatch_gemv / extra for
+  IQ2_XXS/IQ2_XS/IQ1_M), host SiLU, down GEMV, accumulate; shared expert
+  3 GEMVs + host gate; head one GEMV. CPU `Qwen4Cpu` keeps its MoE host
+  logic as the no-GPU fallback. Oracle ids unchanged
+  (`[11751,13,561,6511,314,9338,369,11751]`, 8th top-2 near-tie), logits
+  within 5e-6; prompt 5.66 s, 8 gen 7.48 s (0.93 s/step) vs CPU parallel
+  16.45/2.97 s; stage profile attn 0.72 s, ffn+head 0.15 s, MoE 0.15 s. So
+  host attn (mHC/GDN/QSA CPU math) now dominates; next move dense
+  projections to GPU, then batch/fuse GEMVs and expert MoE to reach llama
+  141 ms/tok. Tests engine 43 + 7 ignored (GPU oracle 24.1 s).

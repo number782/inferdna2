@@ -933,3 +933,6 @@ only. Remaining:
 
 
 **Round 84 (Qwen4 CPU parallel; M6 2.88).** `INF_QWEN4_THREADS` matvec/mHC/head/expert parallelism; bit-identical; prompt 16.45 s, gen 2.97 s/step; MoE 2.41 s dequant bound; next Vulkan engine. Tests engine 43+6 ignored.
+
+
+**Round 85 (Qwen4 GPU MoE+head; M6 2.89).** `Qwen4Gpu` arena/scratch/resident head+shared, gemv kernels; oracle unchanged; 0.93 s/step / 5.66 s prompt; attn 0.72 s dominates; dense GPU offload next. Tests engine 43+7 ignored.

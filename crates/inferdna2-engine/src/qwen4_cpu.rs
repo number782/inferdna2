@@ -14,6 +14,7 @@ use std::time::Instant;
 use inferdna2_gguf::{dequantize_row, GgufSet, TensorInfo};
 use inferdna2_model::{ModelConfig, Qwen4Config};
 
+use crate::qwen4_gpu::Qwen4Gpu;
 use crate::qwen4exp::{
     GdnShape, GdnState, GdnWeights, HcMix, PleShape, PleWeights, QsaAttnShape, QsaAttnWeights,
     QsaKeyPool, gdn_step, matvec_rows_par, mhc_combine, ple_embedding, ple_layer,
@@ -305,12 +306,26 @@ pub struct Qwen4Cpu {
     tokens: Vec<u32>,
     gdn: Vec<Option<GdnState>>,
     qsa: Vec<Option<QsaState>>,
+    gpu: Option<Qwen4Gpu>,
     pub trace: bool,
 }
 
 impl Qwen4Cpu {
     /// Open the 2-shard model and dequantize dense weights to f32.
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
+        Self::open_impl(path, None)
+    }
+
+    /// Open with the GPU MoE/head offload forced on (`INF_QWEN4_GPU=1` is the
+    /// CLI equivalent); fails instead of silently falling back to CPU.
+    pub fn open_gpu(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
+        Self::open_impl(path, Some(true))
+    }
+
+    fn open_impl(
+        path: impl AsRef<std::path::Path>,
+        force_gpu: Option<bool>,
+    ) -> Result<Self, String> {
         let t_open = Instant::now();
         let g = GgufSet::open(path)?;
         let cfg = ModelConfig::from_gguf_set(&g)?;
@@ -486,6 +501,30 @@ impl Qwen4Cpu {
             hidden
         );
         let _ = e;
+        // Optional GPU offload for routed/shared MoE + lm_head (bring-up).
+        let want_gpu = force_gpu
+            .unwrap_or_else(|| std::env::var("INF_QWEN4_GPU").map(|v| v != "0").unwrap_or(false));
+        let gpu = if want_gpu {
+            match Qwen4Gpu::open(
+                &g,
+                n_layer,
+                hidden,
+                cfg.moe_ffn as usize,
+                cfg.n_experts as usize,
+                cfg.vocab as usize,
+            ) {
+                Ok(gp) => Some(gp),
+                Err(err) => {
+                    if force_gpu.is_some() {
+                        return Err(format!("GPU offload init failed: {err}"));
+                    }
+                    eprintln!("[qwen4-gpu] init failed ({err}); keeping CPU path");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(Self {
             cfg,
             q4,
@@ -501,8 +540,14 @@ impl Qwen4Cpu {
             tokens: Vec::new(),
             gdn,
             qsa,
+            gpu,
             trace: std::env::var("INF_QWEN4_CPU_TRACE").is_ok(),
         })
+    }
+
+    /// Whether the GPU MoE/head offload is active for this engine.
+    pub fn gpu_enabled(&self) -> bool {
+        self.gpu.is_some()
     }
 
     /// Clear position/state for a new sequence.
@@ -573,6 +618,17 @@ impl Qwen4Cpu {
         let shexp_ff = self.cfg.n_ff_shexp as usize;
         let logits = matvec(&lw.router, n_experts, hidden, x);
         let (ids, ws) = topk_softmax(&logits, n_used);
+        if let Some(gpu) = &self.gpu {
+            return gpu.moe(
+                l,
+                &ids,
+                &ws,
+                x,
+                hidden,
+                ff,
+                &lw.shexp_gate_inp,
+            );
+        }
         let mut out = vec![0f32; hidden];
         let gname = format!("blk.{l}.ffn_gate_exps.weight");
         let uname = format!("blk.{l}.ffn_up_exps.weight");
@@ -696,6 +752,7 @@ impl Qwen4Cpu {
         };
 
         for l in 0..self.layers.len() {
+            let t_layer = Instant::now();
             // PLE acts on the wide residual before the layer's attention mix.
             if self.q4.ple_layers.contains(&(l as u32)) {
                 let ts = Instant::now();
@@ -805,6 +862,12 @@ impl Qwen4Cpu {
             let ts = Instant::now();
             mhc_combine(&mut res, &moe_out, &ffn_mix.inject, hc, hidden);
             t_comb += ts.elapsed().as_secs_f64();
+            if self.trace {
+                eprintln!(
+                    "[qwen4-cpu] layer {l} +{:.1}ms",
+                    t_layer.elapsed().as_secs_f64() * 1000.0
+                );
+            }
         }
         let ts = Instant::now();
         let hvec = mhc_head_mix_par(
@@ -820,13 +883,17 @@ impl Qwen4Cpu {
         );
         t_mix_ffn += ts.elapsed().as_secs_f64();
         let ts = Instant::now();
-        let logits = matvec_rows_par(
-            &self.out_w,
-            self.cfg.vocab as usize,
-            hidden,
-            &hvec,
-            nt,
-        );
+        let logits = if let Some(gpu) = &self.gpu {
+            gpu.head(&hvec)?
+        } else {
+            matvec_rows_par(
+                &self.out_w,
+                self.cfg.vocab as usize,
+                hidden,
+                &hvec,
+                nt,
+            )
+        };
         t_mix_ffn += ts.elapsed().as_secs_f64();
         if self.trace {
             eprintln!(
@@ -901,6 +968,37 @@ mod tests {
         assert!(
             got[7] == want[7] || got[7] == 11751,
             "Qwen4 step 8 left top-2 near-tie: got {} want {}",
+            got[7],
+            want[7]
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn qwen4_gpu_oracle_matches_llama() {
+        // GPU offload of routed/shared MoE + Q6_K head; host mHC/GDN/QSA/PLE.
+        let path = std::env::var("INF_QWEN4_MODEL").unwrap_or_else(|_| {
+            r"S:\qwen4\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf".into()
+        });
+        let mut e = Qwen4Cpu::open_gpu(&path).expect("open Qwen4 with GPU offload");
+        let prompt = [760u32, 6511, 314, 9338, 369];
+        let mut logits: Vec<f32> = Vec::new();
+        for &t in &prompt {
+            logits = e.step(t).expect("step prompt");
+        }
+        let mut got = Vec::new();
+        for _ in 0..8 {
+            let t = argmax(&logits);
+            got.push(t);
+            logits = e.step(t).expect("step gen");
+        }
+        let want = [11751u32, 13, 561, 6511, 314, 9338, 369, 524];
+        eprintln!("[qwen4-gpu] got ids {got:?}");
+        eprintln!("[qwen4-gpu] want ids {want:?}");
+        assert_eq!(&got[..7], &want[..7], "Qwen4 GPU ids 1..7 differ from llama oracle");
+        assert!(
+            got[7] == want[7] || got[7] == 11751,
+            "Qwen4 GPU step 8 left top-2 near-tie: got {} want {}",
             got[7],
             want[7]
         );

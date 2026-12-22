@@ -25,6 +25,7 @@ mod qwen35;
 mod qwen35moe;
 mod qwen4exp;
 mod qwen4_cpu;
+mod qwen4_gpu;
 mod runner;
 mod sampling;
 pub use moe::{MoeEngine, MoeOpts, MoeStats};

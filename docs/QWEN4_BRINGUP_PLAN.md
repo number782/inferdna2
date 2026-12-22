@@ -3,6 +3,13 @@
 Status: **no forward engine yet** — `inferdna2` can load/plan/tokenize the
 2-shard `S:\qwen4\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf`
 (35,560 MiB, 912 tensors, 40 main layers + blk.40 MTP) but cannot generate.
+**Round 85 progress (GPU MoE + head offload):** new `qwen4_gpu.rs`
+(`INF_QWEN4_GPU=1`): imported 11.28 GiB expert arena, 10.3 MiB VRAM scratch,
+resident Q6_K head + shared experts; routed/shared MoE + lm_head via
+`gemv_*`/`gemv_iq_extra`; host keeps mHC/GDN/QSA/PLE. Oracle ids/logits
+unchanged; prompt 5.66 s, gen 0.93 s/step. Profile: attn (host) 0.72 s,
+ffn+head 0.15 s, MoE 0.15 s. Next: dense GDN/QSA/mHC projections to GPU,
+then batch/fuse GEMVs + grouped MoE to beat llama `-t 16` (391/141 ms/tok).
 **Round 84 progress (CPU parallel):** `INF_QWEN4_THREADS` row-parallel
 matvecs, parallel mHC/head, 8-thread routed experts; bit-identical; CLI
 oracle prompt 16.45 s, gen 2.97 s/step (MoE 2.41 s dequant bound). Still

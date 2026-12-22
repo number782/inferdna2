@@ -898,9 +898,15 @@ fn run_qwen4_cpu(
         return Err("prompt produced zero tokens".into());
     }
     let mut eng = Qwen4Cpu::open(model)?;
-    eprintln!(
-        "[inferdna2] qwen4exp CPU bring-up backend (f32 dense weights, on-demand expert dequant; slow reference path)"
-    );
+    if eng.gpu_enabled() {
+        eprintln!(
+            "[inferdna2] qwen4exp backend: GPU MoE+head offload (host mHC/GDN/QSA/PLE)"
+        );
+    } else {
+        eprintln!(
+            "[inferdna2] qwen4exp CPU bring-up backend (f32 dense weights, on-demand expert dequant; slow reference path)"
+        );
+    }
     let eos = tok.eos_id;
     let t0 = Instant::now();
     let mut logits = Vec::new();

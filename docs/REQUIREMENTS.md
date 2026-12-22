@@ -750,3 +750,6 @@ esolve_and_stage used protect_n = slots_per_layer (all 37 hot experts protected)
 
 
 **Round 84 (Qwen4 CPU parallel; M6 2.88).** Row-parallel f32 matvecs (`INF_QWEN4_THREADS`), parallel mHC/head, 8-thread routed experts; bit-identical logits/ids. CLI oracle: prompt 16.45 s (was 28.0), gen 2.97 s/step (was 4.87), wall 43.5 s; stage profile attn 0.68, ffn+head 0.30, MoE 2.41 s (scalar dequant bound). Still ~8x/21x slower than llama `-t 16`; Vulkan Qwen4Engine next. Tests engine 43 + 6 ignored.
+
+
+**Round 85 (Qwen4 GPU MoE+head offload; M6 2.89).** New `qwen4_gpu.rs` (`INF_QWEN4_GPU=1`): imported 11.28 GiB expert arena, 10.3 MiB scratch, resident Q6_K head + shared experts; routed/shared MoE + lm_head via `gemv_*`/`gemv_iq_extra`; GPU oracle ids unchanged (7/8 exact + 8th near-tie), logits within 5e-6; prompt 5.66 s, gen 0.93 s/step (was 16.45/2.97 CPU); profile attn 0.72 s, ffn+head 0.15 s, MoE 0.15 s. Still ~2.9x/6.6x slower than llama; dense offload next. Tests engine 43 + 7 ignored (GPU oracle 24.1 s).

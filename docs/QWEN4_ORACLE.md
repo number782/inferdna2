@@ -62,3 +62,16 @@ Top-5 logprobs at each step are in `tools/ref/r82_llama_q4_result.json`
 - CPU timing (round 84, parallel `INF_QWEN4_THREADS`): prompt 16.45 s, 8 gen 23.76 s (2.97 s/step), wall 43.5 s; logits/ids bit-identical.
   llama b13413 `-t 16`: prompt 391 ms/tok, decode 141 ms/tok; `-t 8`:
   prompt 1255 ms/tok, decode 141 ms/tok. f32 KV llama run: same ids/logprobs.
+
+## Round 85 GPU offload result (routed/shared MoE + Q6_K head on Vulkan)
+- `INF_QWEN4_GPU=1` CLI: prompt ids `[760,6511,314,9338,369]` -> ids
+  `[11751,13,561,6511,314,9338,369,11751]` (steps 1-7 exact, step 8 top-2
+  near-tie, same as CPU). First-token logits `11751 17.591293`, `31586
+  16.203793`, `1259 16.121710`, `3750 15.904124`, `7201 15.318508` (CPU
+  `...288/.773/.675/.111/.502`; GPU GEMV accumulation order).
+- Timing: load 2.5 s CPU + 5.8 s GPU; prompt 5.66 s (5 tok, 1.13 s/tok);
+  gen 7.48 s (8 tok, **0.93 s/step**). CPU parallel was 16.45 s / 2.97 s/step;
+  llama b13413 `-t 16` is 391 ms/tok prompt, 141 ms/tok decode.
+- Stage profile: attn (mHC+GDN/QSA) 0.72-1.02 s, ffn_mix+head 0.14-0.18 s,
+  MoE 0.15-0.17 s, PLE 0.01 s -> host attn dominates next.
+- Ignored GPU oracle test `qwen4_gpu_oracle_matches_llama` passes in 24.1 s.
