@@ -705,23 +705,49 @@ pub fn gdn_step(
     assert_eq!(x.len(), hidden);
     assert_eq!(w.qkv_gate.len(), qkv_out * hidden);
     assert_eq!(w.beta_alpha.len(), 2 * sh.rank * hidden);
-    assert_eq!(w.conv.len(), conv_ch * sh.conv);
-    assert_eq!(w.dt.len(), sh.rank);
-    assert_eq!(w.a.len(), sh.rank);
-    assert_eq!(w.norm.len(), hv);
     assert_eq!(w.ssm_out.len(), hidden * value_dim);
+    let qkvz = matvec_rows(w.qkv_gate, qkv_out, hidden, x);
+    let ba = matvec_rows(w.beta_alpha, 2 * sh.rank, hidden, x);
+    let gn = gdn_pre(&qkvz, &ba, w.conv, w.dt, w.a, w.norm, sh, st, eps);
+    matvec_rows(w.ssm_out, hidden, value_dim, &gn)
+}
+
+/// Host-side GDN math after the `qkv_gate` and `beta_alpha` projections:
+/// returns `gn` (`[value_dim]`) ready for the `ssm_out` projection. Shared by
+/// the CPU reference and the GPU offload (which supplies GPU projections).
+pub(crate) fn gdn_pre(
+    qkvz: &[f32],
+    ba: &[f32],
+    conv: &[f32],
+    dt: &[f32],
+    a: &[f32],
+    norm: &[f32],
+    sh: &GdnShape,
+    st: &mut GdnState,
+    eps: f32,
+) -> Vec<f32> {
+    let hk = sh.state;
+    let hv = sh.state;
+    let key_dim = sh.groups * hk;
+    let value_dim = sh.rank * hv;
+    let conv_ch = 2 * key_dim + value_dim;
+    let qkv_out = conv_ch + value_dim;
+    assert_eq!(qkvz.len(), qkv_out);
+    assert_eq!(ba.len(), 2 * sh.rank);
+    assert_eq!(conv.len(), conv_ch * sh.conv);
+    assert_eq!(dt.len(), sh.rank);
+    assert_eq!(a.len(), sh.rank);
+    assert_eq!(norm.len(), hv);
     assert_eq!(st.conv_hist.len(), conv_ch * (sh.conv - 1));
     assert_eq!(st.delta.len(), sh.rank * hv * hk);
 
-    let qkvz = matvec_rows(w.qkv_gate, qkv_out, hidden, x);
     let qkv = &qkvz[..conv_ch];
     let z = &qkvz[conv_ch..];
-    let ba = matvec_rows(w.beta_alpha, 2 * sh.rank, hidden, x);
     let mut b = vec![0f32; sh.rank];
     let mut gate = vec![0f32; sh.rank];
     for h in 0..sh.rank {
         b[h] = 1.0 / (1.0 + (-ba[h]).exp());
-        let ab = ba[sh.rank + h] + w.dt[h];
+        let ab = ba[sh.rank + h] + dt[h];
         let sp = if ab > 20.0 {
             ab
         } else if ab < -20.0 {
@@ -729,7 +755,7 @@ pub fn gdn_step(
         } else {
             (1.0 + ab.exp()).ln()
         };
-        gate[h] = sp * w.a[h];
+        gate[h] = sp * a[h];
     }
     // Depthwise causal conv (kernel K, history K-1) + SiLU.
     let kk = sh.conv - 1;
@@ -742,7 +768,7 @@ pub fn gdn_step(
             } else {
                 st.conv_hist[c * kk + k]
             };
-            acc += w.conv[c * sh.conv + k] * xv;
+            acc += conv[c * sh.conv + k] * xv;
         }
         for k in 0..kk {
             st.conv_hist[c * kk + k] = if k + 1 == kk {
@@ -812,10 +838,10 @@ pub fn gdn_step(
         let r = 1.0 / (ss / hv as f32 + eps).sqrt();
         for d in 0..hv {
             let sg = 1.0 / (1.0 + (-z[s0 + d]).exp());
-            gn[s0 + d] = out[s0 + d] * r * w.norm[d] * sg;
+            gn[s0 + d] = out[s0 + d] * r * norm[d] * sg;
         }
     }
-    matvec_rows(w.ssm_out, hidden, value_dim, &gn)
+    gn
 }
 
 fn rope_partial(v: &mut [f32], pos: usize, n_rot: usize, theta: f32) {
@@ -1103,49 +1129,46 @@ pub struct QsaAttnShape {
     pub eps: f32,
 }
 
-/// CPU reference for one QSA attention layer step (`build_qsa_sel` +
-/// `build_attn_qsa`): indexer query (projection + RMSNorm + RoPE), raw indexer
-/// key appended to `pool` (block mean/RMSNorm/RoPE when a kpool block
-/// completes), top-k pool/tail cell selection + dense mask, then GQA
-/// attention (q/k RMSNorm + partial RoPE, sigmoid output gate per head) over
-/// the selected cells only and the `wo` projection.
-///
-/// `k_hist`/`v_hist` hold the previous cells' post-norm/RoPE K and raw V
-/// (`[n_prev][n_kv*hd]`, excluding the current token); the current token's
-/// K/V are computed here and addressed as cell `n_prev` of `n_cells = n_prev +
-/// 1`. Returns `(out[hidden], selected_cells, mask[n_cells])`; `mask` is 0 for
-/// live selected cells and `-inf` elsewhere.
-pub(crate) fn qsa_attention_step_hist(
-    x: &[f32],
+/// Host-side QSA math after the five projections (`idx_q`, `idx_k`, `wq`,
+/// `wk`, `wv`): indexer query norm/RoPE + key pooling, top-k cell selection,
+/// Q/K norm+RoPE, sigmoid gate and GQA attention over selected cells. Returns
+/// `(attn[nh*hd], sel, mask, k_n, vraw)`; the caller applies the `wo`
+/// projection. Shared by the CPU reference and the GPU offload.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qsa_attention_pre(
+    iq: &[f32],
+    raw_key: &[f32],
+    qg: &[f32],
+    kraw: &[f32],
+    vraw: &[f32],
     pos: usize,
     k_hist: &[f32],
     v_hist: &[f32],
     pool: &mut QsaKeyPool,
-    w: &QsaAttnWeights,
+    q_norm: &[f32],
+    k_norm: &[f32],
+    idx_q_norm: &[f32],
+    idx_k_norm: &[f32],
     sh: &QsaAttnShape,
 ) -> (Vec<f32>, Vec<u32>, Vec<f32>, Vec<f32>, Vec<f32>) {
-    let (hidden, nh, nkv, hd) = (sh.hidden, sh.n_head, sh.n_kv, sh.hd);
+    let (nh, nkv, hd) = (sh.n_head, sh.n_kv, sh.hd);
     let (ih, idim) = (sh.idx_h, sh.idx_dim);
-    assert_eq!(x.len(), hidden);
-    assert_eq!(w.wq.len(), nh * 2 * hd * hidden);
-    assert_eq!(w.wk.len(), nkv * hd * hidden);
-    assert_eq!(w.wv.len(), nkv * hd * hidden);
-    assert_eq!(w.wo.len(), hidden * nh * hd);
-    assert_eq!(w.q_norm.len(), hd);
-    assert_eq!(w.k_norm.len(), hd);
-    assert_eq!(w.idx_q.len(), ih * idim * hidden);
-    assert_eq!(w.idx_k.len(), idim * hidden);
-    assert_eq!(w.idx_q_norm.len(), idim);
-    assert_eq!(w.idx_k_norm.len(), idim);
+    assert_eq!(iq.len(), ih * idim);
+    assert_eq!(raw_key.len(), idim);
+    assert_eq!(qg.len(), nh * 2 * hd);
+    assert_eq!(kraw.len(), nkv * hd);
+    assert_eq!(vraw.len(), nkv * hd);
+    assert_eq!(q_norm.len(), hd);
+    assert_eq!(k_norm.len(), hd);
+    assert_eq!(idx_q_norm.len(), idim);
+    assert_eq!(idx_k_norm.len(), idim);
 
     // 1) Indexer query rows + raw key; append the key to the pool (may complete
     //    a block, including this token's cell).
-    let iq = matvec_rows(w.idx_q, ih * idim, hidden, x);
     let q_rows = qsa_query_rows(
-        &iq, w.idx_q_norm, ih, idim, sh.n_rot.min(idim), sh.theta, sh.eps, pos,
+        iq, idx_q_norm, ih, idim, sh.n_rot.min(idim), sh.theta, sh.eps, pos,
     );
-    let raw_key = matvec_rows(w.idx_k, idim, hidden, x);
-    pool.push_key(&raw_key);
+    pool.push_key(raw_key);
     let n_cells = pool.n_cells;
     let n_prev = n_cells - 1;
     assert_eq!(k_hist.len(), n_prev * nkv * hd);
@@ -1165,7 +1188,6 @@ pub(crate) fn qsa_attention_step_hist(
     );
 
     // 3) Current token's Q (per head: q then gate), K, V.
-    let qg = matvec_rows(w.wq, nh * 2 * hd, hidden, x);
     let mut q_n = vec![0f32; nh * hd];
     let mut gate = vec![0f32; nh * hd];
     for h in 0..nh {
@@ -1177,12 +1199,11 @@ pub(crate) fn qsa_attention_step_hist(
         let r = 1.0 / (ss / hd as f32 + sh.eps).sqrt();
         let dst = &mut q_n[h * hd..(h + 1) * hd];
         for d in 0..hd {
-            dst[d] = src[d] * r * w.q_norm[d];
+            dst[d] = src[d] * r * q_norm[d];
             gate[h * hd + d] = 1.0 / (1.0 + (-qg[h * 2 * hd + hd + d]).exp());
         }
         rope_partial(dst, pos, sh.n_rot.min(hd), sh.theta);
     }
-    let kraw = matvec_rows(w.wk, nkv * hd, hidden, x);
     let mut k_n = vec![0f32; nkv * hd];
     for kh in 0..nkv {
         let src = &kraw[kh * hd..(kh + 1) * hd];
@@ -1193,11 +1214,10 @@ pub(crate) fn qsa_attention_step_hist(
         let r = 1.0 / (ss / hd as f32 + sh.eps).sqrt();
         let dst = &mut k_n[kh * hd..(kh + 1) * hd];
         for d in 0..hd {
-            dst[d] = src[d] * r * w.k_norm[d];
+            dst[d] = src[d] * r * k_norm[d];
         }
         rope_partial(dst, pos, sh.n_rot.min(hd), sh.theta);
     }
-    let vraw = matvec_rows(w.wv, nkv * hd, hidden, x);
     let kv_n = nkv * hd;
 
     // 4) GQA attention over selected cells only (mask 0 live / -inf dead).
@@ -1256,6 +1276,56 @@ pub(crate) fn qsa_attention_step_hist(
             attn[h * hd + d] *= gate[h * hd + d];
         }
     }
+    (attn, sel, mask, k_n, vraw.to_vec())
+}
+
+/// CPU reference for one QSA attention layer step (`build_qsa_sel` +
+/// `build_attn_qsa`): five projections with `matvec_rows`, host attention via
+/// `qsa_attention_pre`, then the `wo` projection.
+pub(crate) fn qsa_attention_step_hist(
+    x: &[f32],
+    pos: usize,
+    k_hist: &[f32],
+    v_hist: &[f32],
+    pool: &mut QsaKeyPool,
+    w: &QsaAttnWeights,
+    sh: &QsaAttnShape,
+) -> (Vec<f32>, Vec<u32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    let (hidden, nh, nkv, hd) = (sh.hidden, sh.n_head, sh.n_kv, sh.hd);
+    let (ih, idim) = (sh.idx_h, sh.idx_dim);
+    assert_eq!(x.len(), hidden);
+    assert_eq!(w.wq.len(), nh * 2 * hd * hidden);
+    assert_eq!(w.wk.len(), nkv * hd * hidden);
+    assert_eq!(w.wv.len(), nkv * hd * hidden);
+    assert_eq!(w.wo.len(), hidden * nh * hd);
+    assert_eq!(w.q_norm.len(), hd);
+    assert_eq!(w.k_norm.len(), hd);
+    assert_eq!(w.idx_q.len(), ih * idim * hidden);
+    assert_eq!(w.idx_k.len(), idim * hidden);
+    assert_eq!(w.idx_q_norm.len(), idim);
+    assert_eq!(w.idx_k_norm.len(), idim);
+
+    let iq = matvec_rows(w.idx_q, ih * idim, hidden, x);
+    let raw_key = matvec_rows(w.idx_k, idim, hidden, x);
+    let qg = matvec_rows(w.wq, nh * 2 * hd, hidden, x);
+    let kraw = matvec_rows(w.wk, nkv * hd, hidden, x);
+    let vraw = matvec_rows(w.wv, nkv * hd, hidden, x);
+    let (attn, sel, mask, k_n, vraw) = qsa_attention_pre(
+        &iq,
+        &raw_key,
+        &qg,
+        &kraw,
+        &vraw,
+        pos,
+        k_hist,
+        v_hist,
+        pool,
+        w.q_norm,
+        w.k_norm,
+        w.idx_q_norm,
+        w.idx_k_norm,
+        sh,
+    );
     let out = matvec_rows(w.wo, hidden, nh * hd, &attn);
     (out, sel, mask, k_n, vraw)
 }

@@ -75,3 +75,23 @@ Top-5 logprobs at each step are in `tools/ref/r82_llama_q4_result.json`
 - Stage profile: attn (mHC+GDN/QSA) 0.72-1.02 s, ffn_mix+head 0.14-0.18 s,
   MoE 0.15-0.17 s, PLE 0.01 s -> host attn dominates next.
 - Ignored GPU oracle test `qwen4_gpu_oracle_matches_llama` passes in 24.1 s.
+
+## Round 86 result — Qwen4 faster than llama.cpp b13413
+Default CLI (GPU auto; `INF_QWEN4_GPU=0` disables), prompt ids
+`[760,6511,314,9338,369]`:
+- ids `[11751,13,561,6511,314,9338,369,11751]` (7/8 exact, 8th top-2
+  near-tie); top5 logits `17.591297`, `16.203793`, `16.121712`, `15.904122`,
+  `15.318514`.
+- Prompt 847.4 / 894.4 ms for 5 tokens = 169.5 / 178.9 ms/tok
+  (5.90/5.59 t/s); llama b13413 `-t 16` 1956.54 ms/5 = 391.31 ms/tok
+  (2.56 t/s) -> **2.19-2.31x faster** (`-t 8` 1255.4 ms/tok -> 7.0-7.4x).
+- Decode 984.3 / 996.8 ms for 8 tokens = 123.0 / 124.6 ms/step
+  (8.13/8.03 t/s); llama 141.35 ms/tok / 7.07 t/s -> **1.13-1.15x faster**.
+- Prompt+gen 1.83-1.89 s vs llama total 2.946 s/13 tokens -> **1.56-1.61x**
+  faster. Load: 2.4 s CPU dense + 7.9 s GPU (arena 11.28 GiB, cache 1,444
+  MiB, head 398 MiB, shared 128 MiB, dense 1,173 MiB) vs llama ~14 s warm /
+  ~49 s cold.
+- Caveat: llama's report shows `eval time 989 ms/8 tokens` next to
+  `141.35 ms/token, 7.07 t/s`; we use its reported per-token and t/s values.
+  Runs are single-shot on the RX 6600M, Windows, GW2 not running; variance
+  ~5%.

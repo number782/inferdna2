@@ -17,9 +17,10 @@ use inferdna2_model::{ModelConfig, Qwen4Config};
 use crate::qwen4_gpu::Qwen4Gpu;
 use crate::qwen4exp::{
     GdnShape, GdnState, GdnWeights, HcMix, PleShape, PleWeights, QsaAttnShape, QsaAttnWeights,
-    QsaKeyPool, gdn_step, matvec_rows_par, mhc_combine, ple_embedding, ple_layer,
-    ple_rows_for_tokens, qsa_attention_step_hist, qwen4_threads,
+    QsaKeyPool, gdn_pre, gdn_step, matvec_rows_par, mhc_combine, ple_embedding, ple_layer,
+    ple_rows_for_tokens, qsa_attention_pre, qsa_attention_step_hist, qwen4_threads,
 };
+use crate::MatRef;
 
 /// Dequantize a whole 1-D/2-D tensor to row-major f32 (`rows = n_elements /
 /// dims[0]`; each row's contiguous dimension is `dims[0]`).
@@ -232,6 +233,132 @@ fn topk_softmax(logits: &[f32], k: usize) -> (Vec<usize>, Vec<f32>) {
     (ids, ws)
 }
 
+/// GPU mHC read (`mhc_mix` with down/up projections on Vulkan).
+fn mhc_mix_gpu(
+    gpu: &Qwen4Gpu,
+    mats: (MatRef, MatRef),
+    w_norm: &[f32],
+    x: &[f32],
+    hc: usize,
+    hidden: usize,
+    lo_rank: usize,
+    eps: f32,
+) -> Result<HcMix, String> {
+    let dim = hc * hidden;
+    assert_eq!(x.len(), dim);
+    assert_eq!(w_norm.len(), dim);
+    let mut xn = vec![0f32; dim];
+    for s in 0..hc {
+        let off = s * hidden;
+        let mut ms = 0f32;
+        for i in 0..hidden {
+            let v = x[off + i];
+            ms += v * v;
+        }
+        let r = 1.0 / (ms / hidden as f32 + eps).sqrt();
+        for i in 0..hidden {
+            xn[off + i] = x[off + i] * r * w_norm[off + i];
+        }
+    }
+    let mut proj = gpu.gemv_dense(&mats.0, &xn)?;
+    let rows = lo_rank + hc;
+    if proj.len() != rows {
+        return Err(format!(
+            "mhc_mix_gpu: down projection returned {} rows, expected {rows}",
+            proj.len()
+        ));
+    }
+    for p in &mut proj {
+        *p /= hc as f32;
+    }
+    let mut lo = vec![0f32; lo_rank];
+    for r in 0..lo_rank {
+        let v = proj[r];
+        lo[r] = v / (1.0 + (-v).exp());
+    }
+    let inject = proj[lo_rank..rows].to_vec();
+    let gate = gpu.gemv_dense(&mats.1, &lo)?;
+    if gate.len() != dim {
+        return Err(format!(
+            "mhc_mix_gpu: up projection returned {} rows, expected {dim}",
+            gate.len()
+        ));
+    }
+    let mut mixed = vec![0f32; hidden];
+    for s in 0..hc {
+        let off = s * hidden;
+        for i in 0..hidden {
+            let r = off + i;
+            let sig = 1.0 / (1.0 + (-gate[r]).exp());
+            mixed[i] += xn[r] * sig;
+        }
+    }
+    for v in &mut mixed {
+        *v /= hc as f32;
+    }
+    Ok(HcMix { mixed, inject })
+}
+
+/// GPU head mixer (`mhc_head_mix` with down/up projections on Vulkan).
+fn mhc_head_mix_gpu(
+    gpu: &Qwen4Gpu,
+    mats: (MatRef, MatRef),
+    w_norm: &[f32],
+    x: &[f32],
+    hc: usize,
+    hidden: usize,
+    lo_rank: usize,
+    eps: f32,
+) -> Result<Vec<f32>, String> {
+    let dim = hc * hidden;
+    assert_eq!(x.len(), dim);
+    assert_eq!(w_norm.len(), dim);
+    let mut xn = vec![0f32; dim];
+    for s in 0..hc {
+        let off = s * hidden;
+        let mut ms = 0f32;
+        for i in 0..hidden {
+            let v = x[off + i];
+            ms += v * v;
+        }
+        let r = 1.0 / (ms / hidden as f32 + eps).sqrt();
+        for i in 0..hidden {
+            xn[off + i] = x[off + i] * r * w_norm[off + i];
+        }
+    }
+    let mut lo = gpu.gemv_dense(&mats.0, &xn)?;
+    if lo.len() != lo_rank {
+        return Err(format!(
+            "mhc_head_mix_gpu: down projection returned {} rows, expected {lo_rank}",
+            lo.len()
+        ));
+    }
+    for v in &mut lo {
+        *v /= hc as f32;
+        *v = *v / (1.0 + (-*v).exp());
+    }
+    let gate = gpu.gemv_dense(&mats.1, &lo)?;
+    if gate.len() != dim {
+        return Err(format!(
+            "mhc_head_mix_gpu: up projection returned {} rows, expected {dim}",
+            gate.len()
+        ));
+    }
+    let mut mixed = vec![0f32; hidden];
+    for s in 0..hc {
+        let off = s * hidden;
+        for i in 0..hidden {
+            let r = off + i;
+            let sig = 1.0 / (1.0 + (-gate[r]).exp());
+            mixed[i] += xn[r] * sig;
+        }
+    }
+    for v in &mut mixed {
+        *v /= hc as f32;
+    }
+    Ok(mixed)
+}
+
 struct GdnW {
     qkv_gate: Vec<f32>,
     beta_alpha: Vec<f32>,
@@ -311,9 +438,16 @@ pub struct Qwen4Cpu {
 }
 
 impl Qwen4Cpu {
-    /// Open the 2-shard model and dequantize dense weights to f32.
+    /// Open the 2-shard model and dequantize dense weights to f32. Uses the
+    /// GPU MoE/head offload by default when Vulkan is available; set
+    /// `INF_QWEN4_GPU=0` to force the pure CPU reference path.
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
         Self::open_impl(path, None)
+    }
+
+    /// Open on the pure CPU reference path (no GPU offload).
+    pub fn open_cpu(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
+        Self::open_impl(path, Some(false))
     }
 
     /// Open with the GPU MoE/head offload forced on (`INF_QWEN4_GPU=1` is the
@@ -503,7 +637,7 @@ impl Qwen4Cpu {
         let _ = e;
         // Optional GPU offload for routed/shared MoE + lm_head (bring-up).
         let want_gpu = force_gpu
-            .unwrap_or_else(|| std::env::var("INF_QWEN4_GPU").map(|v| v != "0").unwrap_or(false));
+            .unwrap_or_else(|| std::env::var("INF_QWEN4_GPU").map(|v| v != "0").unwrap_or(true));
         let gpu = if want_gpu {
             match Qwen4Gpu::open(
                 &g,
@@ -512,6 +646,7 @@ impl Qwen4Cpu {
                 cfg.moe_ffn as usize,
                 cfg.n_experts as usize,
                 cfg.vocab as usize,
+                &q4.recurrent_layers,
             ) {
                 Ok(gp) => Some(gp),
                 Err(err) => {
@@ -773,9 +908,21 @@ impl Qwen4Cpu {
                 ple_layer(&mut res, &emb_ng, &w, &ple_shape, &mut self.ple_hist, eps);
                 t_ple += ts.elapsed().as_secs_f64();
             }
-            // Attention/linear mixer via mHC read.
+            // Attention/linear mixer via mHC read (GPU projections when enabled).
             let ts = Instant::now();
-            let attn_mix = {
+            let attn_mix = if let Some(gpu) = &self.gpu {
+                let lw = &self.layers[l];
+                mhc_mix_gpu(
+                    gpu,
+                    gpu.mhc_mats(l, true),
+                    &lw.hc_attn_norm,
+                    &res,
+                    hc,
+                    hidden,
+                    lo_rank,
+                    eps,
+                )?
+            } else {
                 let lw = &self.layers[l];
                 mhc_mix_par(
                     &res,
@@ -789,50 +936,112 @@ impl Qwen4Cpu {
                     nt,
                 )
             };
-            let block = match &self.layers[l].mixer {
-                MixerW::Gdn(w) => {
-                    let st = self.gdn[l].as_mut().ok_or("GDN state missing")?;
-                    gdn_step(
-                        &attn_mix.mixed,
-                        &GdnWeights {
-                            qkv_gate: &w.qkv_gate,
-                            beta_alpha: &w.beta_alpha,
-                            conv: &w.conv,
-                            dt: &w.dt,
-                            a: &w.a,
-                            norm: &w.norm,
-                            ssm_out: &w.ssm_out,
-                        },
-                        &gdn_shape,
-                        st,
-                        eps,
-                    )
+            let block = if let Some(gpu) = &self.gpu {
+                match &self.layers[l].mixer {
+                    MixerW::Gdn(w) => {
+                        let mats = gpu.gdn_mats(l).ok_or("GPU GDN projections missing")?;
+                        let outs = gpu.dense_batch(
+                            &[(mats[0], 0, 0), (mats[1], 0, 1)],
+                            &[(0, &attn_mix.mixed)],
+                        )?;
+                        let qkvz = &outs[0];
+                        let ba = &outs[1];
+                        let st = self.gdn[l].as_mut().ok_or("GDN state missing")?;
+                        let gn = gdn_pre(
+                            qkvz,
+                            ba,
+                            &w.conv,
+                            &w.dt,
+                            &w.a,
+                            &w.norm,
+                            &gdn_shape,
+                            st,
+                            eps,
+                        );
+                        gpu.gemv_dense(&mats[2], &gn)?
+                    }
+                    MixerW::Qsa(w) => {
+                        let mats = gpu.qsa_mats(l).ok_or("GPU QSA projections missing")?;
+                        let outs = gpu.dense_batch(
+                            &[
+                                (mats[0], 0, 0),
+                                (mats[1], 0, 1),
+                                (mats[2], 0, 2),
+                                (mats[3], 0, 3),
+                                (mats[4], 0, 4),
+                            ],
+                            &[(0, &attn_mix.mixed)],
+                        )?;
+                        let (iq, raw_key, qg, kraw, vraw) =
+                            (&outs[0], &outs[1], &outs[2], &outs[3], &outs[4]);
+                        let st = self.qsa[l].as_mut().ok_or("QSA state missing")?;
+                        let (attn, _sel, _mask, knew, vnew) = qsa_attention_pre(
+                            iq,
+                            raw_key,
+                            qg,
+                            kraw,
+                            vraw,
+                            pos,
+                            &st.k_hist,
+                            &st.v_hist,
+                            &mut st.pool,
+                            &w.q_norm,
+                            &w.k_norm,
+                            &w.idx_q_norm,
+                            &w.idx_k_norm,
+                            &qsa_shape,
+                        );
+                        st.k_hist.extend_from_slice(&knew);
+                        st.v_hist.extend_from_slice(&vnew);
+                        gpu.gemv_dense(&mats[5], &attn)?
+                    }
                 }
-                MixerW::Qsa(w) => {
-                    let st = self.qsa[l].as_mut().ok_or("QSA state missing")?;
-                    let (out, _sel, _mask, knew, vraw) = qsa_attention_step_hist(
-                        &attn_mix.mixed,
-                        pos,
-                        &st.k_hist,
-                        &st.v_hist,
-                        &mut st.pool,
-                        &QsaAttnWeights {
-                            wq: &w.wq,
-                            wk: &w.wk,
-                            wv: &w.wv,
-                            wo: &w.wo,
-                            q_norm: &w.q_norm,
-                            k_norm: &w.k_norm,
-                            idx_q: &w.idx_q,
-                            idx_k: &w.idx_k,
-                            idx_q_norm: &w.idx_q_norm,
-                            idx_k_norm: &w.idx_k_norm,
-                        },
-                        &qsa_shape,
-                    );
-                    st.k_hist.extend_from_slice(&knew);
-                    st.v_hist.extend_from_slice(&vraw);
-                    out
+            } else {
+                match &self.layers[l].mixer {
+                    MixerW::Gdn(w) => {
+                        let st = self.gdn[l].as_mut().ok_or("GDN state missing")?;
+                        gdn_step(
+                            &attn_mix.mixed,
+                            &GdnWeights {
+                                qkv_gate: &w.qkv_gate,
+                                beta_alpha: &w.beta_alpha,
+                                conv: &w.conv,
+                                dt: &w.dt,
+                                a: &w.a,
+                                norm: &w.norm,
+                                ssm_out: &w.ssm_out,
+                            },
+                            &gdn_shape,
+                            st,
+                            eps,
+                        )
+                    }
+                    MixerW::Qsa(w) => {
+                        let st = self.qsa[l].as_mut().ok_or("QSA state missing")?;
+                        let (out, _sel, _mask, knew, vraw) = qsa_attention_step_hist(
+                            &attn_mix.mixed,
+                            pos,
+                            &st.k_hist,
+                            &st.v_hist,
+                            &mut st.pool,
+                            &QsaAttnWeights {
+                                wq: &w.wq,
+                                wk: &w.wk,
+                                wv: &w.wv,
+                                wo: &w.wo,
+                                q_norm: &w.q_norm,
+                                k_norm: &w.k_norm,
+                                idx_q: &w.idx_q,
+                                idx_k: &w.idx_k,
+                                idx_q_norm: &w.idx_q_norm,
+                                idx_k_norm: &w.idx_k_norm,
+                            },
+                            &qsa_shape,
+                        );
+                        st.k_hist.extend_from_slice(&knew);
+                        st.v_hist.extend_from_slice(&vraw);
+                        out
+                    }
                 }
             };
             t_attn += ts.elapsed().as_secs_f64();
@@ -841,7 +1050,19 @@ impl Qwen4Cpu {
             t_comb += ts.elapsed().as_secs_f64();
             // FFN via mHC read.
             let ts = Instant::now();
-            let ffn_mix = {
+            let ffn_mix = if let Some(gpu) = &self.gpu {
+                let lw = &self.layers[l];
+                mhc_mix_gpu(
+                    gpu,
+                    gpu.mhc_mats(l, false),
+                    &lw.hc_ffn_norm,
+                    &res,
+                    hc,
+                    hidden,
+                    lo_rank,
+                    eps,
+                )?
+            } else {
                 let lw = &self.layers[l];
                 mhc_mix_par(
                     &res,
@@ -870,17 +1091,30 @@ impl Qwen4Cpu {
             }
         }
         let ts = Instant::now();
-        let hvec = mhc_head_mix_par(
-            &res,
-            hc,
-            hidden,
-            &self.head_norm,
-            &self.head_down,
-            lo_rank,
-            &self.head_up,
-            eps,
-            nt,
-        );
+        let hvec = if let Some(gpu) = &self.gpu {
+            mhc_head_mix_gpu(
+                gpu,
+                gpu.head_mats(),
+                &self.head_norm,
+                &res,
+                hc,
+                hidden,
+                lo_rank,
+                eps,
+            )?
+        } else {
+            mhc_head_mix_par(
+                &res,
+                hc,
+                hidden,
+                &self.head_norm,
+                &self.head_down,
+                lo_rank,
+                &self.head_up,
+                eps,
+                nt,
+            )
+        };
         t_mix_ffn += ts.elapsed().as_secs_f64();
         let ts = Instant::now();
         let logits = if let Some(gpu) = &self.gpu {
@@ -933,7 +1167,7 @@ mod tests {
         let path = std::env::var("INF_QWEN4_MODEL").unwrap_or_else(|_| {
             r"S:\qwen4\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf".into()
         });
-        let mut e = Qwen4Cpu::open(&path).expect("open Qwen4");
+        let mut e = Qwen4Cpu::open_cpu(&path).expect("open Qwen4 CPU reference");
         let prompt = [760u32, 6511, 314, 9338, 369];
         let mut logits: Vec<f32> = Vec::new();
         for &t in &prompt {

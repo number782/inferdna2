@@ -936,3 +936,6 @@ only. Remaining:
 
 
 **Round 85 (Qwen4 GPU MoE+head; M6 2.89).** `Qwen4Gpu` arena/scratch/resident head+shared, gemv kernels; oracle unchanged; 0.93 s/step / 5.66 s prompt; attn 0.72 s dominates; dense GPU offload next. Tests engine 43+7 ignored.
+
+
+**Round 86 (Qwen4 faster than llama; M6 2.90).** Dense GPU 1,173 MiB + batch slots/descriptor cache + 32-slot expert cache (1,444 MiB); GPU default; prompt 169-179 ms/tok, decode 123-125 ms/step (llama -t16 391/141); ids unchanged; Runner/Session/serve next. Tests engine 43+7 ignored.

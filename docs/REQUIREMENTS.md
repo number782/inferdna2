@@ -753,3 +753,6 @@ esolve_and_stage used protect_n = slots_per_layer (all 37 hot experts protected)
 
 
 **Round 85 (Qwen4 GPU MoE+head offload; M6 2.89).** New `qwen4_gpu.rs` (`INF_QWEN4_GPU=1`): imported 11.28 GiB expert arena, 10.3 MiB scratch, resident Q6_K head + shared experts; routed/shared MoE + lm_head via `gemv_*`/`gemv_iq_extra`; GPU oracle ids unchanged (7/8 exact + 8th near-tie), logits within 5e-6; prompt 5.66 s, gen 0.93 s/step (was 16.45/2.97 CPU); profile attn 0.72 s, ffn+head 0.15 s, MoE 0.15 s. Still ~2.9x/6.6x slower than llama; dense offload next. Tests engine 43 + 7 ignored (GPU oracle 24.1 s).
+
+
+**Round 86 (Qwen4 faster than llama; M6 2.90).** Dense GPU (1,173 MiB), batched GEMVs (MoE 18 gate/up + 9 down per submit; GDN qkv+beta; QSA 5 projections), 32-slot VRAM expert cache (1,444 MiB), GPU default (`INF_QWEN4_GPU=0` CPU). Default CLI oracle ids unchanged; prompt 169-179 ms/tok vs llama `-t 16` 391.3 (2.2-2.3x), decode 123-125 ms/step vs 141.35 (1.13-1.15x), prompt+gen 1.83-1.89 s vs 2.95 s (1.56-1.61x); ready ~10.3 s. GPU oracle 14.2 s, CPU oracle 46.5 s, workspace green. Remaining: Runner/Session/serve/chat/bench wiring.

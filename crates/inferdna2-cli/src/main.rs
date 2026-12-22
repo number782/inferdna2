@@ -900,7 +900,7 @@ fn run_qwen4_cpu(
     let mut eng = Qwen4Cpu::open(model)?;
     if eng.gpu_enabled() {
         eprintln!(
-            "[inferdna2] qwen4exp backend: GPU MoE+head offload (host mHC/GDN/QSA/PLE)"
+            "[inferdna2] qwen4exp backend: GPU dense+MoE+head offload (host mHC/GDN/QSA/PLE state)"
         );
     } else {
         eprintln!(

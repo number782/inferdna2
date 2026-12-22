@@ -1564,3 +1564,23 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
   host attn (mHC/GDN/QSA CPU math) now dominates; next move dense
   projections to GPU, then batch/fuse GEMVs and expert MoE to reach llama
   141 ms/tok. Tests engine 43 + 7 ignored (GPU oracle 24.1 s).
+
+- **ADR-23 — Qwen4 reaches faster-than-llama: dense GPU, batched GEMVs, VRAM
+  expert cache (round 86).** `qwen4exp.rs` splits the host math from
+  projections (`gdn_pre`, `qsa_attention_pre`), shared by CPU refs and GPU.
+  `Qwen4Gpu` adds a 1,173 MiB resident dense buffer (mHC down/up x4/layer,
+  GDN qkv/beta/out, QSA idx_q/idx_k/wq/wk/wv/wo, head down/up), batch slots
+  (9 X slots x 8192 f32, 20 O slots x 12288 f32), lazily cached descriptor
+  sets per (W buffer, kernel, x_slot, o_slot), and `run_jobs`/`dense_batch`
+  (many independent GEMVs per submit). MoE runs 18 gate/up GEMVs in one
+  submit, host SiLU, 9 down GEMVs in one; a 32-slot/layer VRAM expert cache
+  (1,444 MiB, LRU) avoids re-copying repeated experts from the imported host
+  arena (prompt reuse ~44% at 16 slots). GPU offload is default
+  (`INF_QWEN4_GPU=0` CPU fallback; `open_cpu`/`open_gpu`). Result on the
+  oracle prompt: prompt 169-179 ms/tok vs llama b13413 `-t 16` 391.3 ms/tok
+  (2.2-2.3x faster), decode 123-125 ms/step vs 141.35 ms/tok (1.13-1.15x
+  faster), prompt+gen 1.83-1.89 s vs 2.95 s (1.56-1.61x faster), ready
+  ~10.3 s vs ~14 s warm / ~49 s cold; ids unchanged (7/8 exact, 8th top-2
+  near-tie), logits within 1e-5. Remaining: Runner/Session/serve/chat/bench
+  wiring; optional QSA GPU/MTP. Tests engine 43 + 7 ignored (GPU oracle
+  14.2 s, CPU oracle 46.5 s).

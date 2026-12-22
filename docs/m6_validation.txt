@@ -3375,3 +3375,18 @@ Round 85 (Qwen4 GPU offload MoE + head)
 - Tests: workspace exit 0; engine 43 + 7 ignored (GPU oracle 24.1 s pass),
   gguf 7, model 1, serve 6, tokenizer 2 (r85_workspace_tests.txt); CLI
   r85_gpu_run.{out,err}.
+
+
+Round 86 (Qwen4 faster than llama b13413)
+- Dense GPU buffer 1,173 MiB; batch X/O slots; 32-slot/layer VRAM expert
+  cache 1,444 MiB; GPU default (INF_QWEN4_GPU=0 CPU fallback).
+- Default CLI oracle prompt [760,6511,314,9338,369] -> ids [11751,13,561,
+  6511,314,9338,369,11751] (7/8 exact, 8th top-2 near-tie); top5 logits
+  17.591297, 16.203793, 16.121712, 15.904122, 15.318514.
+- Runs (default): prompt 847.4/894.4 ms (5 tok, 169.5/178.9 ms/tok);
+  gen 984.3/996.8 ms (8 tok, 123.0/124.6 ms/step); ready 7.9 s GPU (+2.4 s
+  CPU dense). llama -t16: prompt 391.3 ms/tok, decode 141.35 ms/tok
+  (total 2946 ms/13). Speedups: prompt 2.19-2.31x, decode 1.13-1.15x,
+  prompt+gen 1.56-1.61x.
+- Tests: CPU oracle 46.5 s pass; GPU oracle 14.2 s pass; workspace engine
+  43 + 7 ignored, gguf 7, model 1, serve 6, tokenizer 2.
