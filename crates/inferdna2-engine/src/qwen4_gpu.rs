@@ -638,6 +638,21 @@ impl Qwen4Gpu {
             .collect();
         let head_down = mkm(hdi);
         let head_up = mkm(hui);
+        if std::env::var_os("INF_QWEN4_EXP_TYPES").is_some() {
+            for l in 0..n_layer {
+                if let Some(q) = qsa_mats[l] {
+                    eprintln!(
+                        "[qwen4-qsa] l={l} idx_q={} idx_k={} wq={} wk={} wv={} wo={}",
+                        q[0].ty.name(),
+                        q[1].ty.name(),
+                        q[2].ty.name(),
+                        q[3].ty.name(),
+                        q[4].ty.name(),
+                        q[5].ty.name()
+                    );
+                }
+            }
+        }
 
         // ---- mHC GPU read pipeline scratch + descriptor sets
         let mhc_dim = hc * hidden;

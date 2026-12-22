@@ -249,3 +249,28 @@ first; host dense 4,948 → 0 MiB; load ~9.1 s); cache 80 tested no gain → 64.
 - vs llama CPU-only: cold prompt 1.12-1.40x slower; cold decode 2.0-2.1x
   (outlier 1.66x) / total 1.25-1.43x faster; warm prompt 1.40-1.46x / decode
   2.45-2.60x / total 1.90-1.97x faster.
+
+## Round 93: GEMV small-in_dim lane utilization; f16 mHC reverted
+- Q8_0 `nblocks<=8` (mHC up, in 256): 4 rows/wave x 8 lanes, shared reduction;
+  grid out_dim.div_ceil(4). IQ / extra-IQ `nblocks<=2` (MoE down, in 512): 2
+  rows/wave x 16 lanes, half-wave shared reduction; grid out_dim.div_ceil(2).
+  Gain ~1 ms (warm 41.7 -> 40.8 ms; gdn_ffn 25.8 -> 25.2; moe 12.0 -> 11.8).
+  Kernels remain dequant-limited: BF16 head GEMV ~200 GB/s vs quant ~30-40.
+- f16 mHC experiment (f16 copies of 80 mHC down/up, +680 MB VRAM, gemv_f16):
+  warm 246 ms/43.5 ms, load 10.5 s, logits drifted (top-1 17.573, 5th token
+  changed) -> reverted completely.
+- Profile (traced ~46.1 ms vs 40.8 untraced): gdn_ffn 25.2, qsa_proj 2.83 +
+  qsa_host 0.7, ffn_mix 2.0, moe 11.8, head 2.24, ple 1.0.
+- Cold `run` x3: prompt 457.3 / 398.7 / 380.5 ms (91.5 / 79.7 / 76.1 ms/tok);
+  decode 51.4 / 50.5 / 55.0 ms/step; prompt+gen 0.87 / 0.80 / 0.82 s. bench
+  run0 prompt 391.5 ms (78.3 ms/tok), gen 50.1.
+- Warm bench run1-4: prompt 227.9-229.8 ms (45.6-46.0 ms/tok, 21.8-21.9 t/s);
+  decode 40.6-41.0 ms/step (24.4-24.6 t/s); total ~0.558-0.566 s.
+- serve: req0 0.847 s cold, req1 0.561 s warm.
+- Logits 17.591295 / 16.203794 / 16.121710 / 15.904131 / 15.318512; ids
+  `[11751,13,561,6511,314,9338,369,11751]` 8/8 match llama CPU-only.
+- vs llama GPU: cold prompt 4.7-5.8x, warm prompt 1.40-1.43x, decode 3.42-3.45x,
+  cold total 3.7-4.1x, warm total 2.24-2.28x faster.
+- vs llama CPU-only: cold prompt 1.11-1.38x slower; cold decode 1.87-2.14x /
+  total 1.27-1.41x faster; warm prompt 1.44-1.50x / decode 2.51-2.67x / total
+  1.95-2.03x faster.

@@ -1714,3 +1714,24 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
   1.37-1.40x warm prompt / 3.34-3.36x decode; vs best CPU-only: cold prompt
   1.12-1.40x slower, cold decode 2.0-2.1x / total 1.25-1.43x, warm 1.40-1.46x /
   2.45-2.60x / 1.90-1.97x faster.
+
+- **ADR-30 — GEMV small-in_dim lane utilization (round 93).** Two generic GEMV
+  kernels left most lanes idle on Qwen4's small-in_dim projections: Q8_0
+  (one wave per row, lane = 32-value block) used only 8/32 lanes for the mHC
+  up projection (in_dim=256), and the IQ / extra-IQ kernels (lane = 8-value
+  group within a 256-block) used only 16/32 lanes for MoE down (in_dim=512).
+  New small paths: Q8_0 `nblocks<=8` -> 4 rows/wave x 8 lanes (one block per
+  lane, shared-memory reduction), grid `out_dim.div_ceil(4)`; IQ `nblocks<=2`
+  -> 2 rows/wave x 16 lanes (half-wave shared reduction), grid
+  `out_dim.div_ceil(2)`; per-block bodies factored into helpers. Gain ~1 ms
+  (warm 41.7 -> 40.8 ms, prompt 235 -> 228 ms): these kernels are also
+  conversion/compute-bound, and BF16 head GEMV (~200 GB/s) vs quant GEMV
+  (~30-40 GB/s) shows dequant is the remaining limit. An f16 mHC experiment
+  (f16 copies of 80 mHC down/up matrices + `gemv_f16`, +680 MB VRAM) regressed
+  to 246 ms prompt / 43.5 ms decode and drifted logits; reverted. Result:
+  warm prompt 227.9-229.8 ms (45.6-46.0 ms/tok), decode 40.6-41.0 ms/step
+  (24.4-24.6 t/s), total ~0.558-0.566 s; cold prompt 380-457 ms, decode
+  50.5-55.0 ms/step; serve 0.847/0.561 s. vs llama GPU: 4.7-5.8x cold prompt,
+  1.40-1.43x warm prompt, 3.42-3.45x decode; vs best CPU-only: cold prompt
+  1.11-1.38x slower, cold decode 1.87-2.14x / total 1.27-1.41x, warm
+  1.44-1.50x / 2.51-2.67x / 1.95-2.03x faster.

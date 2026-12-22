@@ -3,6 +3,20 @@
 Status: **no forward engine yet** — `inferdna2` can load/plan/tokenize the
 2-shard `S:\qwen4\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf`
 (35,560 MiB, 912 tensors, 40 main layers + blk.40 MTP) but cannot generate.
+**Round 93 progress (GEMV small-in_dim lane utilization):** Q8_0 mHC up
+(in_dim=256) 4 rows/wave (was 8/32 lanes); IQ/IQ-extra MoE down (in_dim=512)
+2 rows/wave (was 16/32 lanes). Gain ~1 ms: warm prompt 227.9-229.8 ms
+(45.6-46.0 ms/tok, 21.8-21.9 t/s), decode 40.6-41.0 ms/step (24.4-24.6 t/s),
+total ~0.558-0.566 s; cold prompt 380-457 ms (76-92 ms/tok), decode 50.5-55.0
+ms/step, total 0.80-0.87 s; serve 0.847/0.561 s. Profile gdn_ffn 25.2 / qsa
+3.5 / ffn 2.0 / moe 11.8 / head 2.24 / ple 1.0 ms. f16 mHC experiment
+regressed (246 ms/43.5 ms, logits drifted) -> reverted. Quant GEMV remains
+dequant-limited (BF16 head ~200 GB/s vs quant ~30-40 GB/s). Vs llama GPU:
+4.7-5.8x cold prompt, 1.40-1.43x warm prompt, 3.42-3.45x decode, 3.7-4.1x cold
+total, 2.24-2.28x warm total. Vs CPU-only: cold prompt 1.11-1.38x slower; cold
+decode 1.87-2.14x / total 1.27-1.41x faster; warm 1.44-1.50x / 2.51-2.67x /
+1.95-2.03x faster. Remaining: MTP/prefill batching, deeper quant-kernel work,
+cold misses.
 **Round 92 progress (all-device blocks/MoE + fused GDN attn/FFN):** blocks and
 MoE output on device; combine sets read them; ffn mixed device for router/MoE;
 `silu_mul_multi` + `moe_reduce_mix` (shared gates on GPU); expert gate|up one

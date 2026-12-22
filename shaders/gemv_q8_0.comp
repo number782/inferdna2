@@ -1,8 +1,12 @@
 #version 460
-// Quantized GEMV (Q8_0): out[row] = dot(W row, x). One wave32 per row.
-// Q8_0 block = d(f16) + 32 int8 = 34 B. Each lane owns 32-value blocks
-// (b = lane, lane+32, ...); x read as 8 vec4. Byte-safe loads (blocks are
-// 2-byte aligned only).
+// Quantized GEMV (Q8_0): out[row] = dot(W row, x).
+// Q8_0 block = d(f16) + 32 int8 = 34 B.
+// Large in_dim (nblocks > 8): one wave32 per row; lane owns blocks
+//   b = lane, lane+32, ...
+// Small in_dim (nblocks <= 8, used by the mHC up projection in_dim=256):
+//   4 rows per wave; 8 lanes per row (sub = lane & 7 owns block sub); each
+//   lane reads x once per block and all 32 lanes are active. Reduction is a
+//   shared-memory sum over the 8 lanes of each row.
 layout(local_size_x = 32) in;
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -14,6 +18,7 @@ layout(push_constant) uniform PC {
     uint in_dim;
     uint out_dim;
 };
+shared float sdata[32];
 uint w8(uint b) { return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu; }
 uint w16(uint b) { return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu; }
 float wh(uint b) { return unpackHalf2x16(w16(b)).x; }
@@ -21,26 +26,54 @@ float qs8(uint b) {
     uint v = w8(b);
     return float(int(v) - (v >= 128u ? 256 : 0));
 }
+float block_dot(uint boff, uint b) {
+    float d = wh(boff + 0u);
+    uint qb = boff + 2u;
+    uint xv0 = b * 8u;
+    float acc = 0.0;
+    for (uint g = 0; g < 8u; g++) {
+        vec4 x = xv[xv0 + g];
+        acc += (d * qs8(qb + 4u * g + 0u)) * x.x;
+        acc += (d * qs8(qb + 4u * g + 1u)) * x.y;
+        acc += (d * qs8(qb + 4u * g + 2u)) * x.z;
+        acc += (d * qs8(qb + 4u * g + 3u)) * x.w;
+    }
+    return acc;
+}
 void main() {
-    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
-    if (row >= out_dim) return;
     uint lane = gl_SubgroupInvocationID;
     uint nblocks = in_dim >> 5u;
     uint row_bytes = nblocks * 34u;
+    uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (nblocks <= 8u) {
+        uint row0 = wg * 4u;
+        if (row0 >= out_dim) return;
+        uint r = lane >> 3u;
+        uint sub = lane & 7u;
+        uint row = row0 + r;
+        uint rr = row < out_dim ? row : (out_dim - 1u);
+        uint base = w_byte_off + rr * row_bytes;
+        float acc = 0.0;
+        for (uint b = sub; b < nblocks; b += 8u) {
+            acc += block_dot(base + b * 34u, b);
+        }
+        sdata[lane] = acc;
+        barrier();
+        if (sub == 0u && row < out_dim) {
+            float s = 0.0;
+            for (uint i = 0u; i < 8u; i++) {
+                s += sdata[r * 8u + i];
+            }
+            o[row] = s;
+        }
+        return;
+    }
+    uint row = wg;
+    if (row >= out_dim) return;
     uint base = w_byte_off + row * row_bytes;
     float acc = 0.0;
     for (uint b = lane; b < nblocks; b += 32u) {
-        uint boff = base + b * 34u;
-        float d = wh(boff + 0u);
-        uint qb = boff + 2u;
-        uint xv0 = b * 8u;
-        for (uint g = 0; g < 8u; g++) {
-            vec4 x = xv[xv0 + g];
-            acc += (d * qs8(qb + 4u * g + 0u)) * x.x;
-            acc += (d * qs8(qb + 4u * g + 1u)) * x.y;
-            acc += (d * qs8(qb + 4u * g + 2u)) * x.z;
-            acc += (d * qs8(qb + 4u * g + 3u)) * x.w;
-        }
+        acc += block_dot(base + b * 34u, b);
     }
     acc = subgroupAdd(acc);
     if (lane == 0u) o[row] = acc;

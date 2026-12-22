@@ -749,8 +749,14 @@ pub fn dispatch_gemv_extra(
     code: u32,
     _tab_word: u32,
 ) -> Result<(), String> {
-    let gx = m.out_dim.min(2048).max(1);
-    let gy = m.out_dim.div_ceil(gx);
+    // Small in_dim (<= 512, e.g. MoE down): the extra-IQ kernel runs two rows
+    // per wave (16 lanes each) so all 32 lanes are active.
+    let (gx, gy) = if m.in_dim <= 512 {
+        (m.out_dim.div_ceil(2).max(1), 1)
+    } else {
+        let gx = m.out_dim.min(2048).max(1);
+        (gx, m.out_dim.div_ceil(gx))
+    };
     kernels.gemv_iq_extra.dispatch(
         vk,
         cmd,
@@ -771,8 +777,14 @@ fn dispatch_gemv(
 ) -> Result<(), String> {
     let r4 = gemv_r4_on();
     if let Some(code) = iq_ty_code(m.ty) {
-        let gx = m.out_dim.min(2048).max(1);
-        let gy = m.out_dim.div_ceil(gx);
+        // Small in_dim (<= 512, e.g. MoE down): the IQ kernel runs two rows
+        // per wave (16 lanes each) so all 32 lanes are active.
+        let (gx, gy) = if m.in_dim <= 512 {
+            (m.out_dim.div_ceil(2).max(1), 1)
+        } else {
+            let gx = m.out_dim.min(2048).max(1);
+            (gx, m.out_dim.div_ceil(gx))
+        };
         kernels.gemv_iq.dispatch(
             vk,
             cmd,
@@ -796,7 +808,18 @@ fn dispatch_gemv(
             ));
         }
     };
-    if m.ty == GgmlType::Q4_K && r4 {
+    if m.ty == GgmlType::Q8_0 && m.in_dim <= 256 {
+        // Small Q8_0 (mHC up, in_dim=256): kernel runs 4 rows per wave with 8
+        // lanes each; every lane owns one 32-value block.
+        let gx = m.out_dim.div_ceil(4).max(1);
+        k.dispatch(
+            vk,
+            cmd,
+            set,
+            &push_u32s(&[m.off, m.in_dim, m.out_dim]),
+            [gx, 1, 1],
+        );
+    } else if m.ty == GgmlType::Q4_K && r4 {
         let gx = m.out_dim.div_ceil(4).max(1);
         k.dispatch(
             vk,

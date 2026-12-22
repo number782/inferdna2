@@ -3546,3 +3546,25 @@ Round 92 (Qwen4 all-device blocks + GPU MoE reduce + combined gate/up + fused GD
 - Tests: workspace green (engine 43+7 ignored, gguf 7, model 1, serve 6,
   tokenizer 2); GPU oracle 11.97 s; CPU oracle 45.38 s; serve correct; no
   leftovers. (* one cold gen outlier 61.9 ms/step.)
+
+
+Round 93 (Qwen4 GEMV small-in_dim lane utilization; f16 mHC reverted)
+- gemv_q8_0: nblocks<=8 (in_dim<=256, mHC up) 4 rows/wave x 8 lanes, one block
+  per lane, shared reduction; grid out_dim.div_ceil(4). gemv_iq/extra: nblocks
+  <=2 (in_dim<=512, MoE down) 2 rows/wave x 16 lanes, half-wave shared
+  reduction; grid out_dim.div_ceil(2). Helpers iq_block_dot/extra_block_dot.
+- Gain ~1 ms: warm prompt 235->228 ms, decode 41.7->40.8 ms; gdn_ffn 25.8->
+  25.2, moe 12.0->11.8 (still conversion/compute-bound; BF16 head ~200 GB/s vs
+  quant ~30-40 GB/s).
+- f16 mHC experiment: f16 copies of 80 mHC down/up (+680 MB) + gemv_f16 ->
+  warm 246 ms/43.5 ms, load 10.5 s, logits drifted (17.573/5th token changed)
+  -> reverted completely.
+- Final: cold x3 prompt 457.3/398.7/380.5 ms (91.5/79.7/76.1 ms/tok), decode
+  51.4/50.5/55.0 ms/step, prompt+gen 0.87/0.80/0.82 s; bench run0 prompt
+  391.5 ms, gen 50.1; warm prompt 227.9-229.8 ms (45.6-46.0 ms/tok, 21.8-21.9
+  t/s), decode 40.6-41.0 ms/step (24.4-24.6 t/s), total ~0.558-0.566 s; serve
+  0.847/0.561 s. Logits 17.591295/16.203794/16.121710/15.904131/15.318512;
+  ids 8/8.
+- Tests: workspace green (engine 43+7 ignored, gguf 7, model 1, serve 6,
+  tokenizer 2); GPU oracle 11.91 s; CPU oracle 46.32 s; serve correct; no
+  leftovers.

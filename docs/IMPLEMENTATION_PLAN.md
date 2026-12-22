@@ -957,3 +957,6 @@ only. Remaining:
 
 
 **Round 92 (Qwen4 all-device blocks + GPU MoE reduce + fused GDN attn/FFN; M6 2.96).** All-device blocks/MoE, GPU reduce+shared gate, combined gate/up, fused GDN attn+FFN. Warm prompt 235 ms / decode 41.7 ms (~0.577 s total); cold prompt 384-464 ms / decode ~51 ms; serve 0.849/0.576 s. Profile gdn_ffn 25.8 / qsa 3.7 / ffn 2.1 / moe 12.0 / head 2.2 / ple 1.0 ms. Remaining: kernel efficiency, MTP/prefill batching, cold misses.
+
+
+**Round 93 (Qwen4 GEMV small-in_dim lane utilization; f16 mHC reverted; M6 2.97).** Warm prompt 228 ms / decode 40.8 ms (~0.562 s total); cold prompt 380-457 ms / decode 50.5-55.0 ms; serve 0.847/0.561 s. Profile gdn_ffn 25.2 / qsa 3.5 / ffn 2.0 / moe 11.8 / head 2.24 / ple 1.0 ms. Quant GEMV remains dequant-limited; f16 mHC upcast rejected. Remaining: MTP/prefill, kernel work, cold misses.
