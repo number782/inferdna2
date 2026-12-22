@@ -311,3 +311,11 @@ first; host dense 4,948 → 0 MiB; load ~9.1 s); cache 80 tested no gain → 64.
   `qwen4_cpu.rs` still hardcode the old `S:\qwen4\Qwen4...` path and will fail
   with "file not found" until the path is updated; the `run` check above covers
   the numerical parity. Details: `docs/MUSE_LAYER_OFFLOAD.md`, M6 §2.100.
+
+## Round 97: new Muse attention shaders only; Qwen4 re-verified
+- Round 97 adds `muse_qkprep.comp`/`muse_attn.comp` and does not change the
+  shared `gemv_iq`/Q4_K/Q5_K shaders. Re-ran Qwen4 on the round-97 binary and
+  moved model path `S:\qwen4\qwen4-35b-iq3\...gguf`: ids
+  `[11751,13,561,6511,314,9338,369,11751]`, logits 17.591295 / 16.203796 /
+  16.121712, cold prompt 250.6 ms / decode 54.4 ms/step. The ignored oracle
+  tests still hardcode the old model path.

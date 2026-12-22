@@ -1806,3 +1806,36 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
     llama b13171 Vulkan `-ngl 31`: 200-216 ms/step in its quiet window (noisy
     later), so our best 218-246 is within ~5-15%. Still open: GPU attention/KV,
     GPU spec verify/prompt pass, faster CPU IQ decode.
+
+- **ADR-34 — Muse GPU attention + VRAM KV for offloaded layers, with a
+  host-attention parity threshold (round 97).** Follow-up to ADR-32/33.
+  - `muse_qkprep.comp` (one workgroup per q/kv head, wave32): per-head RMSNorm
+    with the layer q/k-norm weights and eps, NORM-RoPE on SWA layers, K/V write
+    into the layer VRAM cache (`[cache_len][n_kv][hd]`; SWA ring slot
+    `pos % cache_len`, full layers slot `pos`), and host staging copies of the
+    post-norm/rope K and raw V.
+  - `muse_attn.comp` (one workgroup per query head, wave32): GQA head mapping,
+    online softmax (no score buffer, any ctx), causal/SWA range, sigmoid output
+    gate. `FwdKernels` gains `muse_qkprep` (10 bindings, push 32) and
+    `muse_attn` (5 bindings, push 28).
+  - `MuseGpu::qkv_attn_wo` is one submit per offloaded layer: q/k/v/gate GEMVs
+    (device outputs) -> qkprep -> attn -> `wo` (device attention -> host proj).
+    Host reads proj + kout/vout only; the host KV cache is still written every
+    token and stays canonical for snapshots/rollback/CPU layers. `upload_kv`
+    stages the host prefix in ring order when the VRAM cache is stale (first
+    GPU-attention token, threshold crossing, verify rollback, snapshot restore);
+    normal decode does no KV upload.
+  - Dual path: host attention below `gpu_attn_min` (default 64; env
+    `INF_MUSE_GPU_ATTN_MIN`, `INF_MUSE_GPU_ATTN=0` disables) keeps round-96
+    numerics and ids on short checks; GPU attention at/above it. `gpu_kv_pos`
+    tracks the VRAM cache; host-mode steps mark it stale so crossing the
+    threshold uploads once.
+  - Greedy fit: requested `ngl <= 32` reserves the GPU head first (default 31 +
+    GPU head survives a tight budget despite VRAM KV); `--ngl 40` fills layers
+    first (36 + CPU head at ctx 4096 with VRAM KV; 4 MB/SWA layer, 8 MB/full).
+  - Results: long ctx ~970 tokens (p2 x18, ctx 2048) CPU 328.4 ms/step (prompt
+    59.2 s) vs hybrid 237.3 ms/step (prompt 58.1 s) = 1.38x, ids match; ~220
+    tokens hybrid 234-260 ms/step; short-ctx bench 233-250 ms/tok vs 417-458 CPU
+    (~1.8x); DFlash 14/14 (2403 ms, verify CPU); prompt-lookup 14/14 (3183 ms).
+    Ring wrap at ctx > 2048 is reviewed but not yet exercised live; GPU
+    prompt/spec verify and faster CPU IQ decode remain open.

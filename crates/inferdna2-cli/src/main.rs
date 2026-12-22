@@ -106,8 +106,9 @@ fn print_help() {
     println!("      --ngl <n>                    Muse-Glimmer: offload the first n decoder layers' projections/FFN (and LM head)");
     println!("                                   to Vulkan; default 31 + GPU head (greedy VRAM fit; matches CPU ids on the");
     println!("                                   short/24-token checks), 0 = CPU-only; --ngl 40 uses the max layers that fit");
-    println!("                                   (~37 + CPU head, faster; f32-vs-Q8_K near-ties may flip); INF_MUSE_GPU_HEAD=0");
-    println!("                                   keeps the 924 MiB Q5_K head on CPU");
+    println!("                                   (~36 + CPU head at ctx 4096 with VRAM KV; f32-vs-Q8_K near-ties may flip);");
+    println!("                                   attention+KV run on the GPU for ctx >= 64 (host attention below that for");
+    println!("                                   parity); INF_MUSE_GPU_HEAD=0 keeps the 924 MiB Q5_K head on CPU");
     println!("      --max-new <n>                generated tokens per request (run default 8; chat 512; bench 32)");
     println!();
     println!("sampling flags (run/chat/bench/serve where applicable):");
@@ -154,7 +155,9 @@ fn print_help() {
     println!("      for max blocks (greedy; snapshots/prefix reuse disabled while drafting).");
     println!("      Muse CPU backend: INF_MUSE_THREADS (default all logical CPUs, max 16; observed 16 best),");
     println!("      INF_MUSE_BATCH (batched prompt prefill chunk, default 16; 0/1 = token-by-token),");
-    println!("      INF_MUSE_PROF=1 (per-token stage timings); INF_MUSE_ECOQOS=1 leaves Windows power throttling on");
+    println!("      INF_MUSE_PROF=1 (per-token stage timings); INF_MUSE_Q8K=0 = raw f32 GPU activations;");
+    println!("      INF_MUSE_GPU_ATTN=0 = host attention only, INF_MUSE_GPU_ATTN_MIN=n (default 64) = GPU attention");
+    println!("      threshold; INF_MUSE_ECOQOS=1 leaves Windows power throttling on");
     println!("      (default off: Windows 11 EcoQoS otherwise parks a windowless process on ~2 cores after ~3 s).");
     println!("      Muse vision: INF_VISION_THREADS (default INF_MUSE_THREADS/avail, max 16),");
     println!("      INF_VISION_PROGRESS=1 (per-layer/total timings), INF_VISION_ONLY=1 (encode+dump, no text run),");

@@ -1,13 +1,13 @@
-# Muse-Glimmer-1.5-30B layer offload (rounds 95-96)
+# Muse-Glimmer-1.5-30B layer offload (rounds 95-97)
 
-Status: **implemented (round 95), tuned (round 96)**. The Muse text decoder runs
-the first `ngl` decoder layers' projections, FFN and (when VRAM allows) the
-924 MiB Q5_K LM head on Vulkan; the remaining layers stay on the AVX2 CPU
-backend. Attention, qk-norm, RoPE, the f32 KV cache and snapshots stay on the
-host path, so prefix reuse, vision and DFlash2/prompt-lookup keep working.
-Round 96 adds a 2-row IQ3_XXS GEMV (LDS tables), greedy VRAM fitting, AVX2/FMA
-attention and Q8_K-aligned GPU activations; default `--ngl 31` matches CPU
-greedy ids on the short/p2/24-gen checks. See the round-96 section below.
+Status: **implemented (round 95), tuned (round 96), GPU attention/KV (round 97)**.
+The Muse text decoder runs the first `ngl` decoder layers' projections, FFN and
+(when VRAM allows) the 924 MiB Q5_K LM head on Vulkan; round 97 also runs
+qk-norm/RoPE, causal GQA/SWA attention and the KV cache for those layers in
+VRAM when the context reaches `INF_MUSE_GPU_ATTN_MIN` (default 64). Below that
+threshold (short prompts) the host attention path keeps the round-96 numerics
+for id parity. Host norms, snapshots/prefix reuse and CPU prefill/verify remain
+host-side. Details in the round-96 and round-97 sections below.
 
 ## Why
 
@@ -184,24 +184,96 @@ attention/norms; CPU-only is integer-dot Q8_K on every IQ matrix. They agree to
 - Strict parity reference: `--ngl 0` (CPU-only). Documented parity targets
   (short, p2, DFlash, prompt-lookup) hold at the default split.
 
+## Round 97: GPU attention + VRAM KV for offloaded layers
+
+**Shaders / kernels.** `muse_qkprep.comp` (10 bindings, push 32) runs one
+workgroup per q/kv head: per-head RMSNorm with the layer's q/k-norm weights and
+`eps`, NORM-RoPE on SWA layers, and for kv heads writes K/V into the layer's
+VRAM cache (`[cache_len][n_kv][hd]`, SWA ring slot `pos % cache_len`, full
+layers slot `pos`) plus post-norm/rope K and raw V to host staging (`kout`/
+`vout`). `muse_attn.comp` (5 bindings, push 28) runs one workgroup per query
+head with GQA head mapping and online softmax (no score buffer; works for any
+ctx), causal/SWA range `start..=pos`, and applies the sigmoid output gate.
+`FwdKernels` gains `muse_qkprep` and `muse_attn`.
+
+**MuseGpu.** Per layer: K/V VRAM caches (`cache_len = min(swa_window, max_ctx)`
+for SWA, `max_ctx` for full layers; 4 MB / 8 MB at ctx 4096) and uploaded
+q/k-norm weights. `qkv_attn_wo` is one submit: q/k/v/gate GEMVs (device
+outputs) -> `muse_qkprep` -> `muse_attn` -> `wo` (reads device attention,
+writes host proj). Host receives only proj + kout/vout (2 KB/layer); the host
+KV cache is still written every token so snapshots, rollback and CPU layers
+stay canonical. `upload_kv(l, kc, vc, pos)` stages the host prefix in ring order
+and uploads it when the VRAM cache is stale (first GPU-attention token after
+prefill, crossing the threshold, after verify rollback, after snapshot restore);
+normal decode does no KV upload. `qkv_host`/`wo_host` are the old host-buffer
+path used below the threshold.
+
+**Dual-path threshold.** `gpu_attn_min` (default 64; `INF_MUSE_GPU_ATTN_MIN=n`,
+`INF_MUSE_GPU_ATTN=0` = host attention always): positions `< min` use host
+attention (round-96 numerics), positions `>= min` use the GPU path. `gpu_kv_pos`
+tracks the VRAM cache; host-mode steps mark it stale (`usize::MAX`) so crossing
+the threshold or restoring a snapshot triggers one upload. This is what keeps
+the short 16-gen, 24-gen and p2/DFlash greedy ids exact while giving the long
+context the GPU attention path.
+
+**Head-first greedy fit.** Requested splits `<= 32` layers reserve the GPU head
+first, then fill layers (`31 + GPU head` when ~6.8 GiB is free); `--ngl 40`
+fills layers first and adds the head only if room remains (`36 + CPU head` at
+ctx 4096 with the VRAM KV). The default 31 + GPU head is restored under a tight
+budget (KV memory had made layers-first fall back to CPU head).
+
+**Measurements (RX 6600M, ctx 2048 unless noted).**
+- bench (short ctx; host attention path): default 31 + GPU head **233-250
+  ms/tok** (4.14 t/s) vs CPU 417-458 ms/tok (2.28 t/s) = **~1.8x**; `--ngl 40`
+  (36 + CPU head) 231-232 ms/tok (4.32 t/s). Prompt ~1245-1402 ms for 6/14 tok
+  (unchanged).
+- short 16-gen 247-255 ms/step; 24-gen 254 ms/step (CPU 536 in the round-96
+  window); p2 16-gen ~251 ms; DFlash k14 p2 **14/14 exact**, 2403 ms (verify
+  CPU); prompt-lookup **14/14 exact**, 3183 ms (199 ms/step); serve short
+  prompt "Paris. The capital of Italy is Rome", 2754 ms cold.
+- **Long context (~970 tokens, prompt p2 x18)**: CPU-only 328.4 ms/step
+  (prompt 59.2 s) vs hybrid default **237.3 ms/step** (prompt 58.1 s) =
+  **1.38x**, ids `[200007,200022,140680]` match. At ~220 tokens hybrid default
+  234-260 ms/step (prof pos 218-219: qkv 42-44, attn 17-19, ffn 189-211,
+  head 10.3; GPU attention is inside qkv) vs CPU 438-455 in the earlier noisy
+  window; the gap grows with ctx because the 21 CPU layers still run host
+  attention (at 1k tokens that is ~37 ms/step) while the 31 GPU layers pay
+  ~15-35 ms in total.
+- `INF_MUSE_GPU_ATTN=0` (host attention): short 16-gen ids unchanged; VRAM KV
+  is still allocated (the shaders/sets are built regardless).
+
+**Parity.** Below 64 tokens the host path gives the round-96 ids exactly:
+short 16-gen `[13796,26,589,7963,323,26049,373,30827,26,589,7963,323,31154,
+373,19305,26]`, 24-gen `[...20614,24,341,33386,10950,72179,17276,2639]`, p2
+16-gen, DFlash 14/14, prompt-lookup 14/14, serve Italy/Rome. At/above the
+threshold the GPU attention path (online softmax + f32) matched CPU ids on the
+220-token and 970-token checks; as before, near-ties can flip depending on
+split/length (e.g. 24-gen token 18 flipped when ALL positions used GPU
+attention; the threshold avoids that for short checks). `--ngl 0` remains the
+strict parity reference.
+
+**Open in this area.** Ring wrap (ctx > 2048) was reviewed but not exercised by
+a live >2048-token run; GPU prompt/spec verify (batched GEMM) is still open, so
+DFlash verify stays slower than CPU-only on short p2 (2.4 s vs 2.0 s).
+
 ## What is not done / next steps
 
-1. **GPU prompt pass**: prefill runs CPU (batched layer-major GEMMs, already
-   competitive: 14 tokens in ~1.4 s); a GPU prefill would need batched GEMM for
-   IQ3_XXS/Q4_K/Q5_K and GPU attention/KV, and would mainly help long prompts.
-2. **GPU attention / KV in VRAM**: currently host attention + host KV for all
-   layers; moving it to Vulkan would remove ~0.3–0.6 ms/layer host work and
-   the q/k/v/attn transfers, and would let snapshots sync instead of keeping
-   the host cache canonical. It also would let the KV read bandwidth help long
-   contexts.
-3. **GPU spec verify / DFlash taps**: verify currently CPU-only, so DFlash on
-   p2 is slower with offload than CPU-only; a batched GPU verify (same batched
-   forward as (1)) would fix that and make MTP/prompt batching possible.
-4. **Faster IQ3_XXS kernel**: 2-row + LDS gets ~101-106 GB/s; llama's
-   16-thread/256-block layout is still ~1.5x faster per byte. Also consider
-   fusing q/k/v/gate (or gate+up) into fewer launches.
-5. **Faster CPU layers**: 21 CPU layers at default 31 cost ~200 ms/token; our
-   AVX2 IQ3_XXS/Q8_K decode path is ~19 GB/s vs llama CPU ~25 GB/s. Row
-   blocking / thread-pool tuning of `iq3xxs_dot_q8k`/`gemm_iq3xxs` is the direct
-   lever to cut the CPU share without more VRAM (greedy fit already adapts to
-   free VRAM).
+1. **GPU prompt pass / spec verify**: prefill and DFlash verify run on CPU
+   (batched layer-major GEMMs); a batched GPU forward (IQ3_XXS/Q4_K/Q5_K GEMMs
+   + GPU attention/KV, taps) would make DFlash faster than CPU-only and is the
+   stepping stone to GPU prompt batching/MTP.
+2. **GPU attention at all lengths**: below 64 tokens the host path is kept for
+   parity; a two-pass/exact-order GPU softmax might match host numerics closely
+   enough to drop the threshold, and would remove the host KV read for short
+   contexts too.
+3. **Faster CPU layers**: 21 CPU layers at default 31 cost ~190-210 ms/token;
+   our AVX2 IQ3_XXS/Q8_K decode is ~19 GB/s vs llama CPU ~25 GB/s. Row
+   blocking / thread-pool tuning of `iq3xxs_dot_q8k`/`gemm_iq3xxs` is the
+   direct lever without more VRAM.
+4. **KV sync cost after speculative verify at long context**: `upload_kv`
+   re-uploads the SWA ring (up to 2048 slots/layer) when the host `pos` moves
+   after verify/snapshot; a device-side copy/rollback or keeping verify on GPU
+   would remove that.
+5. **Faster IQ3_XXS kernel** (2-row + LDS gets ~101-106 GB/s; llama's
+   16-thread/256-block layout is ~1.5x faster per byte); fuse q/k/v/gate or
+   gate+up launches.

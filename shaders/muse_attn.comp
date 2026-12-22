@@ -1,0 +1,74 @@
+#version 460
+// Muse-Glimmer causal GQA/SWA attention over the VRAM KV cache, one workgroup
+// per query head. Online softmax (no score array), NORM-RoPE is already applied
+// by muse_qkprep; the sigmoid output gate is applied here. KV layout is
+// [cache_len][n_kv][hd]; SWA layers use ring slots `t % cache_len`.
+layout(local_size_x = 32) in;
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer GATE { float gate[]; };
+layout(set = 0, binding = 2) readonly buffer KC { float kc[]; };
+layout(set = 0, binding = 3) readonly buffer VC { float vc[]; };
+layout(set = 0, binding = 4) writeonly buffer O { float attn[]; };
+layout(push_constant) uniform PC {
+    uint pos;
+    uint n_heads;
+    uint n_kv;
+    uint hd;
+    uint cache_len;
+    uint ring;
+    uint swa;
+} pc;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint hd = pc.hd;
+    uint off = lane * 4u;
+    uint group = pc.n_heads / pc.n_kv;
+    uint kvh = h / group;
+    uint start = 0u;
+    if (pc.swa != 0u) {
+        uint want = pc.pos + 1u;
+        uint have = min(want, pc.cache_len);
+        start = want - have;
+    }
+    float scale = inversesqrt(float(hd));
+    uint qbase = h * hd + off;
+    float q0 = q[qbase], q1 = q[qbase + 1u], q2 = q[qbase + 2u], q3 = q[qbase + 3u];
+    float m = -1.0e30;
+    float l = 0.0;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    for (uint t = start; t <= pc.pos; t++) {
+        uint slot = pc.ring != 0u ? (t % pc.cache_len) : t;
+        uint cbase = (slot * pc.n_kv + kvh) * hd + off;
+        float k0 = kc[cbase], k1 = kc[cbase + 1u], k2 = kc[cbase + 2u], k3 = kc[cbase + 3u];
+        float s = q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3;
+        s = subgroupAdd(s) * scale;
+        float v0 = vc[cbase], v1 = vc[cbase + 1u], v2 = vc[cbase + 2u], v3 = vc[cbase + 3u];
+        if (s > m) {
+            float alpha = exp(m - s);
+            l = l * alpha + 1.0;
+            a0 = a0 * alpha + v0;
+            a1 = a1 * alpha + v1;
+            a2 = a2 * alpha + v2;
+            a3 = a3 * alpha + v3;
+            m = s;
+        } else {
+            float p = exp(s - m);
+            l += p;
+            a0 += p * v0;
+            a1 += p * v1;
+            a2 += p * v2;
+            a3 += p * v3;
+        }
+    }
+    float inv = 1.0 / l;
+    float g0 = gate[qbase], g1 = gate[qbase + 1u], g2 = gate[qbase + 2u], g3 = gate[qbase + 3u];
+    attn[qbase] = a0 * inv / (1.0 + exp(-g0));
+    attn[qbase + 1u] = a1 * inv / (1.0 + exp(-g1));
+    attn[qbase + 2u] = a2 * inv / (1.0 + exp(-g2));
+    attn[qbase + 3u] = a3 * inv / (1.0 + exp(-g3));
+}

@@ -43,6 +43,9 @@ struct GpuHead {
 }
 
 struct GpuLayer {
+    swa: bool,
+    /// KV slots: `min(swa_window, max_ctx)` for SWA (ring) or `max_ctx`.
+    cache_len: usize,
     wq: GMat,
     wk: GMat,
     wv: GMat,
@@ -59,6 +62,15 @@ struct GpuLayer {
     set_fg: vk::DescriptorSet,
     set_fu: vk::DescriptorSet,
     set_fd: vk::DescriptorSet,
+    set_kvprep: vk::DescriptorSet,
+    set_attn: vk::DescriptorSet,
+    // Host-attention path (short contexts): projections read/write host
+    // buffers, `wo` reads the host attention result via `xin`.
+    set_qh: vk::DescriptorSet,
+    set_kh: vk::DescriptorSet,
+    set_vh: vk::DescriptorSet,
+    set_gh: vk::DescriptorSet,
+    set_woh: vk::DescriptorSet,
     _bufs: Vec<Buffer>,
 }
 
@@ -70,16 +82,29 @@ pub(crate) struct MuseGpu {
     layers: Vec<GpuLayer>,
     head: Option<GpuHead>,
     ffn: usize,
+    n_heads: usize,
+    n_kv: usize,
+    hd: usize,
+    eps_bits: u32,
+    max_ctx: usize,
     // Host-visible scratch (mapped on demand).
     xin: Buffer,
+    proj: Buffer,
+    ffn_out: Buffer,
+    logits: Buffer,
+    kout: Buffer,
+    vout: Buffer,
+    rope: Buffer,
+    qh: Buffer,
+    kh: Buffer,
+    vh: Buffer,
+    gh: Buffer,
+    // Device-local projection outputs + FFN intermediates.
     q: Buffer,
     k: Buffer,
     v: Buffer,
     gate: Buffer,
-    proj: Buffer,
-    ffn_out: Buffer,
-    logits: Buffer,
-    // Device-local FFN intermediates for the fused SiLU block.
+    attn: Buffer,
     ffn_g: Buffer,
     ffn_u: Buffer,
     ffn_act: Buffer,
@@ -87,13 +112,16 @@ pub(crate) struct MuseGpu {
     // Persistent host mappings for the small I/O buffers (map once, not per
     // layer; `vkMapMemory`/`vkUnmapMemory` per stage was measurable overhead).
     xin_p: *mut f32,
-    q_p: *mut f32,
-    k_p: *mut f32,
-    v_p: *mut f32,
-    gate_p: *mut f32,
     proj_p: *mut f32,
     ffn_out_p: *mut f32,
     logits_p: *mut f32,
+    kout_p: *mut f32,
+    vout_p: *mut f32,
+    rope_p: *mut f32,
+    qh_p: *mut f32,
+    kh_p: *mut f32,
+    vh_p: *mut f32,
+    gh_p: *mut f32,
 }
 
 // The mapped pointers are only dereferenced by the session thread that owns
@@ -224,11 +252,17 @@ impl MuseGpu {
         output: &MatLoc,
         ngl: usize,
         want_head: bool,
+        max_ctx: usize,
+        window: usize,
     ) -> Result<Self, String> {
         let ngl = ngl.min(layers.len());
         if ngl == 0 {
             return Err("ngl=0".into());
         }
+        if p.hd != 128 {
+            return Err(format!("GPU offload requires head_dim 128 (got {})", p.hd));
+        }
+        let max_ctx = max_ctx.max(1);
         let t0 = Instant::now();
         let vk = Vulkan::new()?;
         let kernels = FwdKernels::new(&vk)?;
@@ -244,13 +278,21 @@ impl MuseGpu {
 
         let max_dim = p.hidden.max(p.q_dim).max(p.ffn);
         let xin = alloc_f32(&vk, max_dim as u64, true)?;
-        let q = alloc_f32(&vk, p.q_dim as u64, true)?;
-        let k = alloc_f32(&vk, p.kv_dim as u64, true)?;
-        let v = alloc_f32(&vk, p.kv_dim as u64, true)?;
-        let gate = alloc_f32(&vk, p.q_dim as u64, true)?;
         let proj = alloc_f32(&vk, p.hidden as u64, true)?;
         let ffn_out = alloc_f32(&vk, p.hidden as u64, true)?;
         let logits = alloc_f32(&vk, p.vocab as u64, true)?;
+        let kout = alloc_f32(&vk, p.kv_dim as u64, true)?;
+        let vout = alloc_f32(&vk, p.kv_dim as u64, true)?;
+        let rope = alloc_f32(&vk, p.hd as u64, true)?;
+        let qh = alloc_f32(&vk, p.q_dim as u64, true)?;
+        let kh = alloc_f32(&vk, p.kv_dim as u64, true)?;
+        let vh = alloc_f32(&vk, p.kv_dim as u64, true)?;
+        let gh = alloc_f32(&vk, p.q_dim as u64, true)?;
+        let q = alloc_f32(&vk, p.q_dim as u64, false)?;
+        let k = alloc_f32(&vk, p.kv_dim as u64, false)?;
+        let v = alloc_f32(&vk, p.kv_dim as u64, false)?;
+        let gate = alloc_f32(&vk, p.q_dim as u64, false)?;
+        let attn = alloc_f32(&vk, p.q_dim as u64, false)?;
         let ffn_g = alloc_f32(&vk, p.ffn as u64, false)?;
         let ffn_u = alloc_f32(&vk, p.ffn as u64, false)?;
         let ffn_act = alloc_f32(&vk, p.ffn as u64, false)?;
@@ -262,6 +304,32 @@ impl MuseGpu {
 
         let mut out_layers = Vec::with_capacity(ngl);
         let mut layer_err: Option<String> = None;
+        let try_head = || -> Option<GpuHead> {
+            match load_one(&vk, g, output) {
+                Ok((m, b)) => {
+                    let set = mk_set(&vk, &kernels.gemv_q5k, &[(&b, 0), (&xin, 0), (&logits, 0)]);
+                    Some(GpuHead {
+                        mat: m,
+                        set,
+                        _buf: b,
+                    })
+                }
+                Err(e) => {
+                    if std::env::var_os("INF_MUSE_GPU_DEBUG").is_some() {
+                        eprintln!(
+                            "[muse] GPU offload: head allocation failed ({e}); keeping head on CPU"
+                        );
+                    }
+                    None
+                }
+            }
+        };
+        // Default/reserved splits (<= 32 layers) reserve the GPU head first so
+        // that a tight VRAM budget keeps 31 + head (fast) instead of landing on
+        // 31 + CPU head; max-layer requests (--ngl 40) fill layers first and
+        // add the head only if room remains.
+        let head_first = want_head && ngl <= 32;
+        let mut head = if head_first { try_head() } else { None };
         for l in 0..ngl {
             let ly = &layers[l];
             let (mats, wbuf) = match load_layer(&vk, g, ly, &tbytes) {
@@ -277,17 +345,70 @@ impl MuseGpu {
             let mk = |i: usize, xb: &Buffer, ob: &Buffer| {
                 set_for(&vk, &kernels, &mats[i], &wbuf, xb, ob)
             };
+            let swa = ly.swa;
+            let cache_len = if swa { window.min(max_ctx).max(1) } else { max_ctx };
+            let kv_elems = (cache_len * p.n_kv * p.hd) as u64;
+            let kcache = match alloc_f32(&vk, kv_elems, false) {
+                Ok(b) => b,
+                Err(e) => {
+                    if std::env::var_os("INF_MUSE_GPU_DEBUG").is_some() {
+                        eprintln!("[muse] GPU offload: layer {l} KV allocation failed ({e}); using {l} layers");
+                    }
+                    layer_err = Some(e);
+                    break;
+                }
+            };
+            let vcache = match alloc_f32(&vk, kv_elems, false) {
+                Ok(b) => b,
+                Err(e) => {
+                    if std::env::var_os("INF_MUSE_GPU_DEBUG").is_some() {
+                        eprintln!("[muse] GPU offload: layer {l} KV allocation failed ({e}); using {l} layers");
+                    }
+                    layer_err = Some(e);
+                    break;
+                }
+            };
+            let qw = alloc_f32(&vk, p.hd as u64, false)?;
+            let kw = alloc_f32(&vk, p.hd as u64, false)?;
+            let qwb = unsafe {
+                std::slice::from_raw_parts(ly.q_norm.as_ptr() as *const u8, ly.q_norm.len() * 4)
+            };
+            let kwb = unsafe {
+                std::slice::from_raw_parts(ly.k_norm.as_ptr() as *const u8, ly.k_norm.len() * 4)
+            };
+            upload_bytes(&vk, &qw, qwb)?;
+            upload_bytes(&vk, &kw, kwb)?;
             // Layout: 0 wq, 1 wk, 2 wv, 3 wgate, 4 wo, 5 ffn_gate,
             // 6 ffn_up, 7 ffn_down.
             let set_q = mk(0, &xin, &q);
             let set_k = mk(1, &xin, &k);
             let set_v = mk(2, &xin, &v);
             let set_gate = mk(3, &xin, &gate);
-            let set_wo = mk(4, &xin, &proj);
+            let set_wo = mk(4, &attn, &proj);
             let set_fg = mk(5, &xin, &ffn_g);
             let set_fu = mk(6, &xin, &ffn_u);
             let set_fd = mk(7, &ffn_act, &ffn_out);
+            let set_kvprep = mk_set(
+                &vk,
+                &kernels.muse_qkprep,
+                &[
+                    (&q, 0), (&k, 0), (&v, 0), (&qw, 0), (&kw, 0), (&kcache, 0), (&vcache, 0),
+                    (&rope, 0), (&kout, 0), (&vout, 0),
+                ],
+            );
+            let set_attn = mk_set(
+                &vk,
+                &kernels.muse_attn,
+                &[(&q, 0), (&gate, 0), (&kcache, 0), (&vcache, 0), (&attn, 0)],
+            );
+            let set_qh = mk(0, &xin, &qh);
+            let set_kh = mk(1, &xin, &kh);
+            let set_vh = mk(2, &xin, &vh);
+            let set_gh = mk(3, &xin, &gh);
+            let set_woh = mk(4, &xin, &proj);
             out_layers.push(GpuLayer {
+                swa,
+                cache_len,
                 wq: mats[0],
                 wk: mats[1],
                 wv: mats[2],
@@ -304,43 +425,35 @@ impl MuseGpu {
                 set_fg,
                 set_fu,
                 set_fd,
-                _bufs: vec![wbuf],
+                set_kvprep,
+                set_attn,
+                set_qh,
+                set_kh,
+                set_vh,
+                set_gh,
+                set_woh,
+                _bufs: vec![wbuf, kcache, vcache, qw, kw],
             });
         }
 
-        let mut head = None;
-        if want_head {
-            match load_one(&vk, g, output) {
-                Ok((m, b)) => {
-                    let set =
-                        mk_set(&vk, &kernels.gemv_q5k, &[(&b, 0), (&xin, 0), (&logits, 0)]);
-                    head = Some(GpuHead {
-                        mat: m,
-                        set,
-                        _buf: b,
-                    });
-                }
-                Err(e) => {
-                    if std::env::var_os("INF_MUSE_GPU_DEBUG").is_some() {
-                        eprintln!(
-                            "[muse] GPU offload: head allocation failed ({e}); keeping head on CPU"
-                        );
-                    }
-                }
-            }
+        if want_head && head.is_none() && !head_first && layer_err.is_none() {
+            head = try_head();
         }
         if out_layers.is_empty() && head.is_none() {
             return Err(layer_err.unwrap_or_else(|| "no GPU layers or head fit".into()));
         }
 
         let xin_p = unsafe { vk.map_raw(&xin) as *mut f32 };
-        let q_p = unsafe { vk.map_raw(&q) as *mut f32 };
-        let k_p = unsafe { vk.map_raw(&k) as *mut f32 };
-        let v_p = unsafe { vk.map_raw(&v) as *mut f32 };
-        let gate_p = unsafe { vk.map_raw(&gate) as *mut f32 };
         let proj_p = unsafe { vk.map_raw(&proj) as *mut f32 };
         let ffn_out_p = unsafe { vk.map_raw(&ffn_out) as *mut f32 };
         let logits_p = unsafe { vk.map_raw(&logits) as *mut f32 };
+        let kout_p = unsafe { vk.map_raw(&kout) as *mut f32 };
+        let vout_p = unsafe { vk.map_raw(&vout) as *mut f32 };
+        let rope_p = unsafe { vk.map_raw(&rope) as *mut f32 };
+        let qh_p = unsafe { vk.map_raw(&qh) as *mut f32 };
+        let kh_p = unsafe { vk.map_raw(&kh) as *mut f32 };
+        let vh_p = unsafe { vk.map_raw(&vh) as *mut f32 };
+        let gh_p = unsafe { vk.map_raw(&gh) as *mut f32 };
         let gpu = Self {
             vk,
             kernels,
@@ -349,26 +462,42 @@ impl MuseGpu {
             layers: out_layers,
             head,
             ffn: p.ffn,
+            n_heads: p.n_heads,
+            n_kv: p.n_kv,
+            hd: p.hd,
+            eps_bits: p.eps.to_bits(),
+            max_ctx,
             xin,
+            proj,
+            ffn_out,
+            logits,
+            kout,
+            vout,
+            rope,
+            qh,
+            kh,
+            vh,
+            gh,
             q,
             k,
             v,
             gate,
-            proj,
-            ffn_out,
-            logits,
+            attn,
             ffn_g,
             ffn_u,
             ffn_act,
             set_silu,
             xin_p,
-            q_p,
-            k_p,
-            v_p,
-            gate_p,
             proj_p,
             ffn_out_p,
             logits_p,
+            kout_p,
+            vout_p,
+            rope_p,
+            qh_p,
+            kh_p,
+            vh_p,
+            gh_p,
         };
         if std::env::var_os("INF_MUSE_GPU_PROF").is_some() {
             eprintln!(
@@ -407,8 +536,90 @@ impl MuseGpu {
         self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
     }
 
-    /// q/k/v/gate projections of layer `l` from the host attention-normed input.
-    pub(crate) fn qkv(
+    /// One submit for layer `l`: q/k/v/gate projections -> QK-norm/RoPE/KV
+    /// write -> GPU causal GQA/SWA attention (+ sigmoid gate) -> `wo`.
+    /// The host receives only `proj` and the post-norm/rope K + raw V rows
+    /// (`kout`/`vout`) needed to keep the host KV cache canonical.
+    pub(crate) fn qkv_attn_wo(
+        &self,
+        l: usize,
+        x: &[f32],
+        pos: usize,
+        rope_cs: &[f32],
+        proj: &mut [f32],
+        kout: &mut [f32],
+        vout: &mut [f32],
+    ) -> Result<(), String> {
+        let ly = &self.layers[l];
+        self.write_x(x);
+        unsafe {
+            let n = rope_cs.len().min(self.hd);
+            std::ptr::copy_nonoverlapping(rope_cs.as_ptr(), self.rope_p, n);
+        }
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        for (set, mat) in [
+            (&ly.set_q, &ly.wq),
+            (&ly.set_gate, &ly.wgate),
+            (&ly.set_k, &ly.wk),
+            (&ly.set_v, &ly.wv),
+        ] {
+            dispatch_gemv(&self.vk, &self.kernels, self.cmd, *set, &mat.m, mat.tab)?;
+        }
+        barrier(&self.vk, self.cmd);
+        let ring = if ly.swa { 1u32 } else { 0u32 };
+        let swa = ring;
+        self.kernels.muse_qkprep.dispatch(
+            &self.vk,
+            self.cmd,
+            ly.set_kvprep,
+            &push_u32s(&[
+                pos as u32,
+                self.n_heads as u32,
+                self.n_kv as u32,
+                self.hd as u32,
+                ly.cache_len as u32,
+                ring,
+                swa,
+                self.eps_bits,
+            ]),
+            [(self.n_heads + self.n_kv) as u32, 1, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        self.kernels.muse_attn.dispatch(
+            &self.vk,
+            self.cmd,
+            ly.set_attn,
+            &push_u32s(&[
+                pos as u32,
+                self.n_heads as u32,
+                self.n_kv as u32,
+                self.hd as u32,
+                ly.cache_len as u32,
+                ring,
+                swa,
+            ]),
+            [self.n_heads as u32, 1, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            self.cmd,
+            ly.set_wo,
+            &ly.wo.m,
+            ly.wo.tab,
+        )?;
+        self.submit();
+        self.read_buf(self.proj_p, proj);
+        self.read_buf(self.kout_p, kout);
+        self.read_buf(self.vout_p, vout);
+        Ok(())
+    }
+
+    /// Host-attention path (short contexts, parity): q/k/v/gate projections
+    /// into host-visible buffers; qk-norm/RoPE/attention/`wo` stay on the host.
+    pub(crate) fn qkv_host(
         &self,
         l: usize,
         x: &[f32],
@@ -422,23 +633,23 @@ impl MuseGpu {
         self.vk.reset_cmd(self.cmd);
         self.vk.begin_cmd(self.cmd);
         for (set, mat) in [
-            (&ly.set_q, &ly.wq),
-            (&ly.set_gate, &ly.wgate),
-            (&ly.set_k, &ly.wk),
-            (&ly.set_v, &ly.wv),
+            (&ly.set_qh, &ly.wq),
+            (&ly.set_gh, &ly.wgate),
+            (&ly.set_kh, &ly.wk),
+            (&ly.set_vh, &ly.wv),
         ] {
             dispatch_gemv(&self.vk, &self.kernels, self.cmd, *set, &mat.m, mat.tab)?;
         }
         self.submit();
-        self.read_buf(self.q_p, q);
-        self.read_buf(self.gate_p, gate);
-        self.read_buf(self.k_p, k);
-        self.read_buf(self.v_p, v);
+        self.read_buf(self.qh_p, q);
+        self.read_buf(self.gh_p, gate);
+        self.read_buf(self.kh_p, k);
+        self.read_buf(self.vh_p, v);
         Ok(())
     }
 
-    /// `wo` projection from the host gated-attention output.
-    pub(crate) fn wo(&self, l: usize, attn: &[f32], proj: &mut [f32]) -> Result<(), String> {
+    /// `wo` projection from a host gated-attention result (short-context path).
+    pub(crate) fn wo_host(&self, l: usize, attn: &[f32], proj: &mut [f32]) -> Result<(), String> {
         let ly = &self.layers[l];
         self.write_x(attn);
         self.vk.reset_cmd(self.cmd);
@@ -447,12 +658,59 @@ impl MuseGpu {
             &self.vk,
             &self.kernels,
             self.cmd,
-            ly.set_wo,
+            ly.set_woh,
             &ly.wo.m,
             ly.wo.tab,
         )?;
         self.submit();
         self.read_buf(self.proj_p, proj);
+        Ok(())
+    }
+
+    /// Upload the host KV prefix `[0, pos)` for offloaded layer `l` into its
+    /// VRAM cache (ring order for SWA layers). Called only when the host `pos`
+    /// no longer matches the GPU cache (after prefill/verify/restore).
+    pub(crate) fn upload_kv(
+        &self,
+        l: usize,
+        kc: &[f32],
+        vc: &[f32],
+        pos: usize,
+    ) -> Result<(), String> {
+        let ly = &self.layers[l];
+        let hd = self.hd;
+        let nkv = self.n_kv;
+        let max_ctx = self.max_ctx;
+        let cl = ly.cache_len;
+        let (start, count, stage_slots) = if ly.swa {
+            if pos < cl {
+                (0usize, pos, pos)
+            } else {
+                (pos + 1 - cl, cl - 1, cl)
+            }
+        } else {
+            let n = pos.min(cl);
+            (0usize, n, n)
+        };
+        if count == 0 {
+            return Ok(());
+        }
+        let mut hk = vec![0f32; stage_slots * nkv * hd];
+        let mut hv = vec![0f32; stage_slots * nkv * hd];
+        for ti in 0..count {
+            let t = start + ti;
+            let slot = if ly.swa { t % cl } else { t };
+            for kvh in 0..nkv {
+                let src = (kvh * max_ctx + t) * hd;
+                let dst = (slot * nkv + kvh) * hd;
+                hk[dst..dst + hd].copy_from_slice(&kc[src..src + hd]);
+                hv[dst..dst + hd].copy_from_slice(&vc[src..src + hd]);
+            }
+        }
+        let kb = unsafe { std::slice::from_raw_parts(hk.as_ptr() as *const u8, hk.len() * 4) };
+        let vb = unsafe { std::slice::from_raw_parts(hv.as_ptr() as *const u8, hv.len() * 4) };
+        upload_bytes(&self.vk, &ly._bufs[1], kb)?;
+        upload_bytes(&self.vk, &ly._bufs[2], vb)?;
         Ok(())
     }
 
@@ -525,13 +783,16 @@ impl Drop for MuseGpu {
         unsafe {
             for b in [
                 &self.xin,
-                &self.q,
-                &self.k,
-                &self.v,
-                &self.gate,
                 &self.proj,
                 &self.ffn_out,
                 &self.logits,
+                &self.kout,
+                &self.vout,
+                &self.rope,
+                &self.qh,
+                &self.kh,
+                &self.vh,
+                &self.gh,
             ] {
                 self.vk.unmap(b);
             }

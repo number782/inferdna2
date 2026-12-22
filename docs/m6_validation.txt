@@ -3670,3 +3670,47 @@ Round 96 (Muse hybrid tuning; M6 2.100)
 - Docs: docs/MUSE_LAYER_OFFLOAD.md (rounds 95-96), M6 2.100, README/STRETCH/
   ARCHITECTURE ADR-33/ENGINE_FLOW/ORACLE/REQUIREMENTS/IMPLEMENTATION_PLAN/
   capabilities, round96_handoff.md, r97_scan.py.
+
+
+Round 97 (Muse GPU attention + VRAM KV; M6 2.101)
+- Shaders: muse_qkprep.comp (10 bindings, push 32; per q/kv head RMSNorm + RoPE
+  on SWA + K/V cache write + host kout/vout) and muse_attn.comp (5 bindings,
+  push 28; per q head GQA + online softmax + causal/SWA + sigmoid gate).
+  FwdKernels: muse_qkprep, muse_attn. No change to shared gemv shaders.
+- MuseGpu: per-layer VRAM KV [cache_len][n_kv][hd] (SWA ring cache_len=min(2048,
+  max_ctx), full=max_ctx; 4/8 MB per layer at ctx 4096) + q/k-norm weights;
+  qkv_attn_wo = one submit (qkv GEMV -> qkprep -> attn -> wo; device q/k/v/gate/
+  attn; host proj + kout/vout); host KV written every token; upload_kv stages
+  host prefix in ring order when gpu_kv_pos != pos; qkv_host/wo_host short path.
+- Dual path: gpu_attn_min default 64; INF_MUSE_GPU_ATTN_MIN=n, INF_MUSE_GPU_ATTN=0
+  host only. Host steps set gpu_kv_pos=usize::MAX so threshold crossing/restore
+  uploads once.
+- Head-first greedy fit for requested ngl <= 32: default 31 + GPU head at ctx
+  4096 (~6.8 GiB with KV); --ngl 40 = 36 + CPU head. Default ids exact.
+- Short ctx bench: CPU 417-458 ms/tok (2.28 t/s); default 31+GPU head 233-250
+  ms/tok (4.14 t/s, ~1.8x); --ngl 40 (36+CPU head) 231-232 ms/tok (4.32 t/s);
+  prompt 1245-1402 ms for 6/14 tok, overall prefill 9.0 tok/s.
+- Runs: short 16-gen 247-255 ms/step, ids exact; 24-gen 254 ms/step, ids exact
+  (CPU 536 in round-96 window); p2 16-gen ~251 ms, exact; DFlash k14 p2 14/14
+  exact 2403 ms (verify CPU); prompt-lookup 14/14 exact 3183 ms (199 ms/step);
+  serve short prompt "Paris. The capital of Italy is Rome", 2754 ms cold.
+- Long ctx (~970 tokens, p2 x18, ctx 2048): CPU-only 328.4 ms/step (prompt 59.2 s)
+  vs hybrid default 237.3 ms/step (prompt 58.1 s) = 1.38x; ids
+  [200007,200022,140680] match. ~220 tokens: hybrid default 233.6 ms/step avg
+  (prof pos 218-219 total 259-285, qkv 42-44, attn 17-19, ffn 189-211, head
+  10.3); CPU 438-455 in earlier noisy window. INF_MUSE_GPU_ATTN=0 short ids
+  unchanged.
+- Parity: host path (<64 tok) reproduces round-96 ids exactly on short 16,
+  24-gen, p2, DFlash, prompt-lookup, serve. GPU path matched CPU ids at 220 and
+  970 tokens. All-GPU-attention without threshold flipped 24-gen token 18
+  (near-tie) -> threshold kept. --ngl 0 strict reference.
+- Qwen4: re-verified on moved path S:\qwen4\qwen4-35b-iq3\: ids [11751,13,561,
+  6511,314,9338,369,11751], logits 17.591295/16.203796/16.121712, prompt 250.6
+  ms / decode 54.4 ms. Ignored oracle tests still hardcode old path.
+- Tests: cargo test --release --workspace green: engine 44 + 8 ignored, gguf 7,
+  model 1, serve 6, tokenizer 2; no leftover processes.
+- Open: ring wrap >2048 tokens reviewed not live-tested; GPU prompt/spec verify
+  still CPU (DFlash 2403 vs 2032 ms CPU-only); faster CPU IQ decode.
+- Docs: docs/MUSE_LAYER_OFFLOAD.md (rounds 95-97), M6 2.101, README/STRETCH/
+  ARCHITECTURE ADR-34/ENGINE_FLOW/ORACLE/REQUIREMENTS/IMPLEMENTATION_PLAN/
+  capabilities, round97_handoff.md.

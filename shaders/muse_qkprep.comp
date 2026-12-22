@@ -1,0 +1,96 @@
+#version 460
+// Muse-Glimmer Q/K/V preparation for GPU attention (one workgroup per head):
+//  - q heads (0..n_heads): RMSNorm (q_norm, eps) and NORM-style RoPE on SWA
+//    layers, written back in place;
+//  - kv heads (n_heads..n_heads+n_kv): RMSNorm k (k_norm), NORM RoPE on SWA,
+//    write K/V into the layer's VRAM KV cache (layout [cache_len][n_kv][hd],
+//    ring slot `pos % cache_len` for SWA layers) and copy the post-norm/rope K
+//    and raw V into the host staging buffers (KOUT/VOUT) so the host KV cache
+//    stays canonical for snapshots/rollback.
+// Each lane owns 4 consecutive dims (hd = 128, 32 lanes).
+layout(local_size_x = 32) in;
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(set = 0, binding = 0) buffer Q { float q[]; };
+layout(set = 0, binding = 1) buffer K { float k[]; };
+layout(set = 0, binding = 2) readonly buffer V { float v[]; };
+layout(set = 0, binding = 3) readonly buffer QW { float qw[]; };
+layout(set = 0, binding = 4) readonly buffer KW { float kw[]; };
+layout(set = 0, binding = 5) writeonly buffer KC { float kc[]; };
+layout(set = 0, binding = 6) writeonly buffer VC { float vc[]; };
+layout(set = 0, binding = 7) readonly buffer RP { float rp[]; };
+layout(set = 0, binding = 8) writeonly buffer KO { float ko[]; };
+layout(set = 0, binding = 9) writeonly buffer VO { float vo[]; };
+layout(push_constant) uniform PC {
+    uint pos;
+    uint n_heads;
+    uint n_kv;
+    uint hd;
+    uint cache_len;
+    uint ring;      // 1 = SWA ring buffer, 0 = full-context cache
+    uint swa;       // 1 = apply NORM RoPE
+    uint eps_bits;  // f32 bits
+} pc;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    uint hd = pc.hd;
+    uint hf = hd / 2u;
+    uint off = lane * 4u;
+    float eps = uintBitsToFloat(pc.eps_bits);
+    if (wg < pc.n_heads) {
+        uint base = wg * hd + off;
+        float v0 = q[base], v1 = q[base + 1u], v2 = q[base + 2u], v3 = q[base + 3u];
+        float ss = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+        ss = subgroupAdd(ss);
+        float sc = inversesqrt(ss / float(hd) + eps);
+        v0 *= sc * qw[off];
+        v1 *= sc * qw[off + 1u];
+        v2 *= sc * qw[off + 2u];
+        v3 *= sc * qw[off + 3u];
+        if (pc.swa != 0u) {
+            // lane owns pairs p0 = 2*lane and p1 = 2*lane+1
+            uint p0 = 2u * lane;
+            uint p1 = p0 + 1u;
+            float c0 = rp[p0], s0 = rp[hf + p0];
+            float c1 = rp[p1], s1 = rp[hf + p1];
+            float a0 = v0 * c0 - v1 * s0;
+            float a1 = v0 * s0 + v1 * c0;
+            float a2 = v2 * c1 - v3 * s1;
+            float a3 = v2 * s1 + v3 * c1;
+            v0 = a0; v1 = a1; v2 = a2; v3 = a3;
+        }
+        q[base] = v0; q[base + 1u] = v1; q[base + 2u] = v2; q[base + 3u] = v3;
+    } else {
+        uint kvh = wg - pc.n_heads;
+        uint base = kvh * hd + off;
+        float v0 = k[base], v1 = k[base + 1u], v2 = k[base + 2u], v3 = k[base + 3u];
+        float ss = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+        ss = subgroupAdd(ss);
+        float sc = inversesqrt(ss / float(hd) + eps);
+        v0 *= sc * kw[off];
+        v1 *= sc * kw[off + 1u];
+        v2 *= sc * kw[off + 2u];
+        v3 *= sc * kw[off + 3u];
+        if (pc.swa != 0u) {
+            uint p0 = 2u * lane;
+            uint p1 = p0 + 1u;
+            float c0 = rp[p0], s0 = rp[hf + p0];
+            float c1 = rp[p1], s1 = rp[hf + p1];
+            float a0 = v0 * c0 - v1 * s0;
+            float a1 = v0 * s0 + v1 * c0;
+            float a2 = v2 * c1 - v3 * s1;
+            float a3 = v2 * s1 + v3 * c1;
+            v0 = a0; v1 = a1; v2 = a2; v3 = a3;
+        }
+        uint slot = pc.ring != 0u ? (pc.pos % pc.cache_len) : pc.pos;
+        uint cbase = (slot * pc.n_kv + kvh) * hd + off;
+        kc[cbase] = v0; kc[cbase + 1u] = v1; kc[cbase + 2u] = v2; kc[cbase + 3u] = v3;
+        float r0 = v[base], r1 = v[base + 1u], r2 = v[base + 2u], r3 = v[base + 3u];
+        vc[cbase] = r0; vc[cbase + 1u] = r1; vc[cbase + 2u] = r2; vc[cbase + 3u] = r3;
+        ko[base] = v0; ko[base + 1u] = v1; ko[base + 2u] = v2; ko[base + 3u] = v3;
+        vo[base] = r0; vo[base + 1u] = r1; vo[base + 2u] = r2; vo[base + 3u] = r3;
+    }
+}

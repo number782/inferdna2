@@ -2296,6 +2296,21 @@ pub struct MuseCpu {
     ngl: usize,
     /// Scratch for Q8_K-dequantized GPU activations (see `q8k_dequant`).
     xq: Vec<f32>,
+    /// Host-visible copies of the post-norm/rope K and raw V for the current
+    /// GPU layer (kept into the host KV cache for snapshots/rollback).
+    kout: Vec<f32>,
+    vout: Vec<f32>,
+    /// RoPE cos/sin table for the current position (GPU attention path).
+    rope_cs: Vec<f32>,
+    rope_pos: u32,
+    /// Number of positions currently present in the VRAM KV caches of all
+    /// offloaded layers; a mismatch with `pos` triggers `sync_gpu_kv`.
+    gpu_kv_pos: usize,
+    /// Context threshold for the VRAM attention/KV path: below it the host
+    /// attention path (round-96 numerics) is used for id parity; at/above it
+    /// the GPU attention shaders run. `usize::MAX` disables GPU attention
+    /// (`INF_MUSE_GPU_ATTN=0`); `INF_MUSE_GPU_ATTN_MIN` overrides (default 64).
+    gpu_attn_min: usize,
 }
 
 /// 0-based layer indices whose residual **inputs** (before attn_norm) are the
@@ -2315,6 +2330,17 @@ impl MuseCpu {
     /// the LM head when enabled) offloaded to Vulkan; `ngl = 0` is CPU-only.
     /// Attention, norms, KV state and snapshots stay on the host path.
     pub fn new_with_ngl(g: Gguf, max_ctx: u32, ngl: usize) -> Result<Self, String> {
+        let gpu_attn_min = if std::env::var("INF_MUSE_GPU_ATTN")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+        {
+            std::env::var("INF_MUSE_GPU_ATTN_MIN")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(64)
+        } else {
+            usize::MAX
+        };
         if std::env::var_os("INF_MUSE_ECOQOS").is_none() {
             disable_power_throttling();
         }
@@ -2448,13 +2474,23 @@ impl MuseCpu {
             // adds the head only if it still fits. A single pass therefore
             // lands on the best split for the current VRAM budget without
             // uploading a rejected prefix repeatedly.
-            match crate::muse_gpu::MuseGpu::open(&g, &p, &layers, &output, ngl, want_head) {
+            match crate::muse_gpu::MuseGpu::open(
+                &g,
+                &p,
+                &layers,
+                &output,
+                ngl,
+                want_head,
+                max_ctx as usize,
+                p.swa_window as usize,
+            ) {
                 Ok(gpu) => {
                     eprintln!(
-                        "[muse] GPU offload: {}/{} layers + {} head (Vulkan; attention/norms/KV on host{})",
+                        "[muse] GPU offload: {}/{} layers + {} head (Vulkan; GPU projections/FFN/head; GPU attention/KV {}; host norms/snapshots{})",
                         gpu.ngl(),
                         n_layers,
                         if gpu.has_head() { "GPU" } else { "CPU" },
+                        if gpu_attn_min == usize::MAX { "off".to_string() } else { format!("for ctx >= {gpu_attn_min}") },
                         if gpu.ngl() < ngl { format!("; requested {ngl}, VRAM-limited") } else { String::new() }
                     );
                     Some(gpu)
@@ -2503,6 +2539,12 @@ impl MuseCpu {
             gpu,
             ngl,
             xq: vec![0.0; hidden.max(q_dim).max(ffn)],
+            kout: vec![0.0; kv_dim],
+            vout: vec![0.0; kv_dim],
+            rope_cs: vec![0.0; hd],
+            rope_pos: u32::MAX,
+            gpu_kv_pos: 0,
+            gpu_attn_min,
         })
     }
 
@@ -2637,6 +2679,8 @@ impl MuseCpu {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.gpu_kv_pos = 0;
+        self.rope_pos = u32::MAX;
     }
 
     pub fn set_pos(&mut self, pos: u32) {
@@ -2832,6 +2876,10 @@ impl MuseCpu {
             }
         }
         self.pos = pos as u32;
+        // Host KV was replaced by the snapshot; force a VRAM resync on the
+        // next decode (even if the position happens to match).
+        self.gpu_kv_pos = usize::MAX;
+        self.rope_pos = u32::MAX;
         Ok(())
     }
 
@@ -2900,71 +2948,114 @@ impl MuseCpu {
         let layer = &self.layers[l];
         let t0 = Instant::now();
         rmsnorm(&self.x, Some(&layer.attn_norm), self.p.eps, &mut self.normed);
-        let use_q8k = std::env::var("INF_MUSE_Q8K").map(|v| v != "0").unwrap_or(true);
-        let inp = gpu_input(&self.normed, &mut self.xq, use_q8k);
-        gpu.qkv(
-            l,
-            inp,
-            &mut self.q,
-            &mut self.k,
-            &mut self.v,
-            &mut self.gate,
-        )?;
-        let t_qkv = t0.elapsed().as_secs_f64() * 1000.0;
-
-        qk_norm(&mut self.q, &layer.q_norm, self.p.n_heads, self.p.hd, self.p.eps);
-        qk_norm(&mut self.k, &layer.k_norm, self.p.n_kv, self.p.hd, self.p.eps);
-        if layer.swa {
-            rope(&mut self.q, self.pos, self.p.n_heads, self.p.hd, &self.p.inv_freq);
-            rope(&mut self.k, self.pos, self.p.n_kv, self.p.hd, &self.p.inv_freq);
-        }
-        {
-            let max_ctx = self.max_ctx as usize;
-            let hd = self.p.hd;
-            let row_base = l * self.p.n_kv * max_ctx * hd;
-            for kvh in 0..self.p.n_kv {
-                let src = &self.k[kvh * hd..(kvh + 1) * hd];
-                let dst = row_base + (kvh * max_ctx + pos) * hd;
-                self.kcache[dst..dst + hd].copy_from_slice(src);
-                let srcv = &self.v[kvh * hd..(kvh + 1) * hd];
-                self.vcache[dst..dst + hd].copy_from_slice(srcv);
+        if layer.swa && self.rope_pos != self.pos {
+            let half = self.p.hd / 2;
+            let pf = self.pos as f32;
+            for i in 0..half {
+                let a = pf * self.p.inv_freq[i];
+                self.rope_cs[i] = a.cos();
+                self.rope_cs[half + i] = a.sin();
             }
+            self.rope_pos = self.pos;
         }
-        {
-            let max_ctx = self.max_ctx as usize;
-            let hd = self.p.hd;
-            let l_off = l * self.p.n_kv * max_ctx * hd;
-            let l_len = self.p.n_kv * max_ctx * hd;
-            attention(
-                &self.q,
-                &self.kcache[l_off..l_off + l_len],
-                &self.vcache[l_off..l_off + l_len],
-                &mut self.attn,
-                &mut self.scores,
-                pos,
-                self.p.n_heads,
-                self.p.n_kv,
-                hd,
-                max_ctx,
-                layer.swa,
-                self.p.swa_window as usize,
+        let use_q8k = std::env::var("INF_MUSE_Q8K").map(|v| v != "0").unwrap_or(true);
+        let (t_qkv, t_attn);
+        if pos < self.gpu_attn_min {
+            // Short-context host attention: identical numerics to round 96
+            // (parity on short 16-gen, 24-gen, p2/DFlash).
+            let inp = gpu_input(&self.normed, &mut self.xq, use_q8k);
+            gpu.qkv_host(l, inp, &mut self.q, &mut self.k, &mut self.v, &mut self.gate)?;
+            t_qkv = t0.elapsed().as_secs_f64() * 1000.0;
+            qk_norm(&mut self.q, &layer.q_norm, self.p.n_heads, self.p.hd, self.p.eps);
+            qk_norm(&mut self.k, &layer.k_norm, self.p.n_kv, self.p.hd, self.p.eps);
+            if layer.swa {
+                rope(&mut self.q, self.pos, self.p.n_heads, self.p.hd, &self.p.inv_freq);
+                rope(&mut self.k, self.pos, self.p.n_kv, self.p.hd, &self.p.inv_freq);
+            }
+            {
+                let max_ctx = self.max_ctx as usize;
+                let hd = self.p.hd;
+                let row_base = l * self.p.n_kv * max_ctx * hd;
+                for kvh in 0..self.p.n_kv {
+                    let src = &self.k[kvh * hd..(kvh + 1) * hd];
+                    let dst = row_base + (kvh * max_ctx + pos) * hd;
+                    self.kcache[dst..dst + hd].copy_from_slice(src);
+                    let srcv = &self.v[kvh * hd..(kvh + 1) * hd];
+                    self.vcache[dst..dst + hd].copy_from_slice(srcv);
+                }
+            }
+            {
+                let max_ctx = self.max_ctx as usize;
+                let hd = self.p.hd;
+                let l_off = l * self.p.n_kv * max_ctx * hd;
+                let l_len = self.p.n_kv * max_ctx * hd;
+                attention(
+                    &self.q,
+                    &self.kcache[l_off..l_off + l_len],
+                    &self.vcache[l_off..l_off + l_len],
+                    &mut self.attn,
+                    &mut self.scores,
+                    pos,
+                    self.p.n_heads,
+                    self.p.n_kv,
+                    hd,
+                    max_ctx,
+                    layer.swa,
+                    self.p.swa_window as usize,
+                );
+            }
+            for i in 0..self.p.q_dim {
+                self.attn[i] *= sigmoid(self.gate[i]);
+            }
+            let inp = gpu_input(&self.attn, &mut self.xq, use_q8k);
+            gpu.wo_host(l, inp, &mut self.proj)?;
+            rmsnorm(
+                &self.proj,
+                Some(&layer.post_attn_norm),
+                self.p.post_eps,
+                &mut self.normed,
             );
+            for i in 0..self.p.hidden {
+                self.x[i] += self.normed[i];
+            }
+            t_attn = t0.elapsed().as_secs_f64() * 1000.0 - t_qkv;
+        } else {
+            // Long-context path: QK-norm/RoPE/KV write + causal attention +
+            // sigmoid gate + `wo` run on the GPU in one submit.
+            let inp = gpu_input(&self.normed, &mut self.xq, use_q8k);
+            gpu.qkv_attn_wo(
+                l,
+                inp,
+                pos,
+                &self.rope_cs,
+                &mut self.proj,
+                &mut self.kout,
+                &mut self.vout,
+            )?;
+            t_qkv = t0.elapsed().as_secs_f64() * 1000.0;
+            {
+                let max_ctx = self.max_ctx as usize;
+                let hd = self.p.hd;
+                let row_base = l * self.p.n_kv * max_ctx * hd;
+                for kvh in 0..self.p.n_kv {
+                    let src = &self.kout[kvh * hd..(kvh + 1) * hd];
+                    let dst = row_base + (kvh * max_ctx + pos) * hd;
+                    self.kcache[dst..dst + hd].copy_from_slice(src);
+                    let srcv = &self.vout[kvh * hd..(kvh + 1) * hd];
+                    self.vcache[dst..dst + hd].copy_from_slice(srcv);
+                }
+            }
+            rmsnorm(
+                &self.proj,
+                Some(&layer.post_attn_norm),
+                self.p.post_eps,
+                &mut self.normed,
+            );
+            for i in 0..self.p.hidden {
+                self.x[i] += self.normed[i];
+            }
+            t_attn = t0.elapsed().as_secs_f64() * 1000.0 - t_qkv;
         }
-        for i in 0..self.p.q_dim {
-            self.attn[i] *= sigmoid(self.gate[i]);
-        }
-        let inp = gpu_input(&self.attn, &mut self.xq, use_q8k);
-        gpu.wo(l, inp, &mut self.proj)?;
-        rmsnorm(
-            &self.proj,
-            Some(&layer.post_attn_norm),
-            self.p.post_eps,
-            &mut self.normed,
-        );
-        for i in 0..self.p.hidden {
-            self.x[i] += self.normed[i];
-        }
-        let t_attn = t0.elapsed().as_secs_f64() * 1000.0 - t_qkv;
 
         let ts = Instant::now();
         rmsnorm(&self.x, Some(&layer.ffn_norm), self.p.eps, &mut self.normed);
@@ -2981,6 +3072,26 @@ impl MuseCpu {
         }
         let t_ffn = ts.elapsed().as_secs_f64() * 1000.0;
         Ok((t_qkv, t_attn, t_ffn))
+    }
+
+    /// Upload the host KV prefix `[0, pos)` into the VRAM caches of all
+    /// offloaded layers. Called when `gpu_kv_pos != pos` (after CPU prefill,
+    /// speculative verify or snapshot restore; normal decode keeps the VRAM
+    /// cache current, so there is no per-token upload).
+    fn sync_gpu_kv(&mut self, pos: usize) -> Result<(), String> {
+        let max_ctx = self.max_ctx as usize;
+        let l_len = self.p.n_kv * max_ctx * self.p.hd;
+        let ngl = self.ngl;
+        {
+            let gpu = self.gpu.as_ref().ok_or("muse: GPU offload not loaded")?;
+            for l in 0..ngl {
+                let kc = &self.kcache[l * l_len..(l + 1) * l_len];
+                let vc = &self.vcache[l * l_len..(l + 1) * l_len];
+                gpu.upload_kv(l, kc, vc, pos)?;
+            }
+        }
+        self.gpu_kv_pos = pos;
+        Ok(())
     }
 
     /// Batched prompt chunk: `1..=128` tokens through all 52 layers, one pass
@@ -3490,6 +3601,14 @@ impl MuseCpu {
         self.x.copy_from_slice(&self.normed);
 
         let pos = self.pos as usize;
+        // GPU KV caches were filled by CPU prefill/verify or a snapshot; bring
+        // them up to `pos` before decoding with the VRAM attention path. The
+        // host attention path is used below `gpu_attn_min` (short-context
+        // parity), so the VRAM cache is only valid once we cross the threshold.
+        let gpu_attn_on = self.ngl > 0 && self.gpu.is_some() && pos >= self.gpu_attn_min;
+        if gpu_attn_on && self.gpu_kv_pos != pos {
+            self.sync_gpu_kv(pos)?;
+        }
         let tap_tok0 = self.taps.len() / (TARGET_TAP_LAYERS.len() * self.p.hidden);
         if self.tap_capture {
             self.taps
@@ -3623,6 +3742,9 @@ impl MuseCpu {
                 t_ffn * 1000.0,
                 t_head * 1000.0
             );
+        }
+        if self.ngl > 0 && self.gpu.is_some() {
+            self.gpu_kv_pos = if gpu_attn_on { pos + 1 } else { usize::MAX };
         }
         self.pos += 1;
         Ok(())

@@ -969,3 +969,6 @@ only. Remaining:
 
 
 **Round 96 (Muse hybrid tuning; M6 2.100).** `gemv_iq.comp` 2-row IQ3_XXS (`iq3xxs_pair`) + dispatch grid; `muse_gpu.rs` greedy fit + `muse_gemv_bench`; `muse_cpu.rs` `attention_avx2` + `attention_avx2_matches_scalar`, `q8k_dequant`/`gpu_input`, rmsnorm AVX2 reverted; `session.rs` default 31, `main.rs` help, `capabilities.rs`; docs/MUSE_LAYER_OFFLOAD.md round-96 section; round96_handoff.md. Bench 234-237 vs 414-424 ms/tok when VRAM free (1.78x), 19 layers + CPU head 362-405 vs 489-519 under pressure; long ctx hybrid 250-270 vs CPU 438-455; default 31 ids exact on short/p2/24-gen; `--ngl 40` flips near-ties; Qwen4 re-verified on moved path.
+
+
+**Round 97 (Muse GPU attention + VRAM KV; M6 2.101).** `shaders/muse_qkprep.comp`, `shaders/muse_attn.comp`; `inferdna2-kernels` `FwdKernels.muse_qkprep`/`muse_attn`; `muse_gpu.rs` per-layer KV caches + q/k-norm upload, `qkv_attn_wo`, `upload_kv`, `qkv_host`/`wo_host`, head-first greedy fit; `muse_cpu.rs` `gpu_attn_min`, `gpu_kv_pos`, `sync_gpu_kv`, dual-path `forward_layer_gpu`, `kout`/`vout`/`rope_cs`; `main.rs` help, `capabilities.rs`; docs/MUSE_LAYER_OFFLOAD.md round-97 section; round97_handoff.md. Long ctx ~970 tokens hybrid 237.3 vs CPU 328.4 ms/step (1.38x), ids match; bench 233-250 vs 417-458 ms/tok; DFlash 14/14; prompt-lookup 14/14; Qwen4 re-verified.

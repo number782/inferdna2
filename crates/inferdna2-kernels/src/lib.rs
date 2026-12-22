@@ -187,6 +187,12 @@ pub struct FwdKernels {
     pub moe_gate_up_q3k: Kernel,
     /// fused MoE down+router scale for Q3_K experts (one token): W(stage uint[]), H, P; local 32; push 72
     pub moe_down_q3k: Kernel,
+    /// Muse-Glimmer Q/K/V prep for GPU attention: Q,K,V,QW,KW,KC,VC,RP,KO,VO;
+    /// wave32; push 32
+    pub muse_qkprep: Kernel,
+    /// Muse-Glimmer causal GQA/SWA attention over VRAM KV: Q,GATE,KC,VC,O;
+    /// wave32; push 28
+    pub muse_attn: Kernel,
 }
 
 impl FwdKernels {
@@ -292,6 +298,8 @@ impl FwdKernels {
             q4_gnorm: vk.create_kernel(shaders::Q4_GNORM, None, 4, 20)?,
             moe_gate_up_q3k: vk.create_kernel(shaders::MOE_GATE_UP_SILU_Q3K, None, 3, 72)?,
             moe_down_q3k: vk.create_kernel(shaders::MOE_DOWN_ACCUM_Q3K, None, 3, 72)?,
+            muse_qkprep: vk.create_kernel(shaders::MUSE_QKPREP, Some(32), 10, 32)?,
+            muse_attn: vk.create_kernel(shaders::MUSE_ATTN, Some(32), 5, 28)?,
         })
     }
 }
