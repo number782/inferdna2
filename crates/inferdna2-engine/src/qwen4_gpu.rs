@@ -26,6 +26,7 @@ use super::{
     MatRef, alloc_bytes, alloc_f32, barrier, dispatch_gemv, dispatch_gemv_extra,
     dispatch_gemv_extra_batch, dispatch_gemv_iq_batch, extra_iq_table_bytes, gemv_r4_on,
     iq_extra_ty_code, iq_ty_code, mk_set, upload_bytes, upload_bytes_at,
+    snap_fence_barrier, snap_read_regions, snap_write_regions,
 };
 
 #[link(name = "kernel32")]
@@ -75,6 +76,10 @@ const QSA_GQA_MIN_CELLS: usize = 512;
 /// of the 7.21 GiB device-local budget free on the 8 GB card.
 const QSA_BASE_FREE_MIB: u64 = 160;
 const QSA_FREE_MARGIN_MIB: u64 = 64;
+/// Qwen4 full-state snapshot format (round 111; prompt-prefix reuse).
+const Q4_SNAP_MAGIC: u32 = u32::from_le_bytes(*b"Q4SN");
+const Q4_SNAP_VERSION: u32 = 1;
+const Q4_SNAP_HEADER_WORDS: usize = 16;
 
 fn qsa_kv_f16() -> bool {
     std::env::var("INF_QWEN4_QSA_KV")
@@ -371,6 +376,8 @@ pub struct Qwen4Gpu {
     qsa_on: std::cell::Cell<bool>,
     qsa_ctx: std::cell::Cell<usize>,
     qsa_attempted: std::cell::Cell<usize>,
+    /// Reusable host-visible staging buffer for full-state snapshots/restores.
+    snap_buf: Option<Buffer>,
     wo_qsa_sets: std::cell::RefCell<std::collections::HashMap<u8, vk::DescriptorSet>>,
     x_buf: Buffer,
     o_buf: Buffer,
@@ -1628,6 +1635,7 @@ impl Qwen4Gpu {
             qsa_on: std::cell::Cell::new(false),
             qsa_ctx: std::cell::Cell::new(0),
             qsa_attempted: std::cell::Cell::new(0),
+            snap_buf: None,
             wo_qsa_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
             x_buf,
             o_buf,
@@ -3727,6 +3735,417 @@ impl Qwen4Gpu {
 
     pub fn gpu_qsa_on(&self) -> bool {
         self.qsa_on.get()
+    }
+
+    // ---- round 111: full-state snapshots for prompt-prefix reuse ----
+
+    /// Qwen4 snapshots need the GPU MoE path (device GDN/PLE state) and the GPU
+    /// QSA attention state (the QSA history/pool buffers are snapshotted).
+    pub fn supports_snapshot(&self) -> bool {
+        self.gpu_moe_on() && self.qsa_on.get() && self.qsa_state.borrow().is_some()
+    }
+
+    fn ensure_snap(&mut self, need: u64) -> Result<(), String> {
+        if let Some(b) = &self.snap_buf {
+            if b.size >= need {
+                return Ok(());
+            }
+        }
+        let cap = align_up(need.max(4096), 4096);
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        let b = match self.vk.create_buffer(
+            cap,
+            usage,
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
+        ) {
+            Ok(b) => b,
+            Err(_) => self.vk.create_buffer(
+                cap,
+                usage,
+                vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?,
+        };
+        self.snap_buf = Some(b);
+        Ok(())
+    }
+
+    /// Serialize the full Qwen4 sequence state at `tokens.len()`:
+    /// GDN conv/delta state (all recurrent layers), PLE conv history, QSA K/V
+    /// history cells `0..pos`, completed pooled blocks + raw ring (4 cells), and
+    /// the token sequence. Scratch/MoE-cache state is not part of the math.
+    pub fn snapshot_state(&mut self, tokens: &[u32]) -> Result<Vec<u8>, String> {
+        if !self.supports_snapshot() {
+            return Err("Qwen4 snapshots require GPU MoE + GPU QSA attention".into());
+        }
+        let pos = tokens.len();
+        let (ctx, kvw, fmt, maxpools) = {
+            let st = self.qsa_state.borrow();
+            let q = st.as_ref().unwrap();
+            let kvw = if q.fmt == 1 {
+                QSA_NKV * (QSA_HD / 2)
+            } else {
+                QSA_KVW
+            };
+            (q.ctx, kvw, q.fmt, q.maxpools)
+        };
+        if pos > ctx {
+            return Err(format!("Qwen4 snapshot pos {pos} > ctx {ctx}"));
+        }
+        let qsa_layers: Vec<usize> = self.qsa_slots.iter().filter_map(|s| *s).collect();
+        if qsa_layers.len() != self.qsa_n {
+            return Err("Qwen4 snapshot: QSA layer map mismatch".into());
+        }
+        let gdn_layers: Vec<usize> = (0..self.gdn_sets.len())
+            .filter(|&l| self.gdn_sets[l].is_some())
+            .collect();
+        let conv_b = self.gdn_conv_stride as u64 * 4;
+        let delta_b = self.gdn_delta_stride as u64 * 4;
+        let ple_bytes = self.ple.as_ref().map(|p| p.hist.size).unwrap_or(0);
+        let n_blocks = pos / QSA_KPOOL;
+        let kv_used = pos as u64 * kvw as u64 * 4;
+        let pool_used = n_blocks as u64 * QSA_IDX_DIM as u64 * 4;
+        let raw_b = (QSA_KPOOL * QSA_IDX_DIM * 4) as u64;
+        let need = conv_b
+            .max(delta_b)
+            .max(ple_bytes)
+            .max(kv_used)
+            .max(pool_used)
+            .max(raw_b)
+            .max(4096)
+            // Batch several GDN layers per submit (delta layer = 2 MiB).
+            .max(16 * 1024 * 1024);
+        self.ensure_snap(need)?;
+
+        let mut hdr = [0u32; Q4_SNAP_HEADER_WORDS];
+        hdr[0] = Q4_SNAP_MAGIC;
+        hdr[1] = Q4_SNAP_VERSION;
+        hdr[2] = pos as u32;
+        hdr[3] = tokens.len() as u32;
+        hdr[4] = self.qsa_slots.len() as u32;
+        hdr[5] = self.qsa_n as u32;
+        hdr[6] = ctx as u32;
+        hdr[7] = kvw as u32;
+        hdr[8] = fmt as u32;
+        hdr[9] = maxpools as u32;
+        hdr[10] = gdn_layers.len() as u32;
+        hdr[11] = conv_b as u32;
+        hdr[12] = delta_b as u32;
+        hdr[13] = ple_bytes as u32;
+        let mut out = Vec::new();
+        for w in hdr {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for &t in tokens {
+            out.extend_from_slice(&t.to_le_bytes());
+        }
+        let st = self.qsa_state.borrow();
+        let q = st.as_ref().unwrap();
+        let snap = self.snap_buf.as_ref().unwrap();
+        let conv_regions: Vec<(u64, u64)> = gdn_layers
+            .iter()
+            .map(|&l| (l as u64 * conv_b, conv_b))
+            .collect();
+        if !conv_regions.is_empty() {
+            snap_read_regions(
+                &self.vk,
+                self.cmd,
+                self.fence,
+                snap,
+                &self.gdn_conv_state,
+                &conv_regions,
+                &mut out,
+            )?;
+        }
+        let delta_regions: Vec<(u64, u64)> = gdn_layers
+            .iter()
+            .map(|&l| (l as u64 * delta_b, delta_b))
+            .collect();
+        if !delta_regions.is_empty() {
+            snap_read_regions(
+                &self.vk,
+                self.cmd,
+                self.fence,
+                snap,
+                &self.gdn_delta_state,
+                &delta_regions,
+                &mut out,
+            )?;
+        }
+        if ple_bytes > 0 {
+            let p = self.ple.as_ref().unwrap();
+            snap_read_regions(
+                &self.vk,
+                self.cmd,
+                self.fence,
+                snap,
+                &p.hist,
+                &[(0, ple_bytes)],
+                &mut out,
+            )?;
+        }
+        if kv_used > 0 {
+            let cell_bytes = ctx as u64 * kvw as u64 * 4;
+            let kregions: Vec<(u64, u64)> = qsa_layers
+                .iter()
+                .map(|&slot| (slot as u64 * cell_bytes, kv_used))
+                .collect();
+            snap_read_regions(
+                &self.vk,
+                self.cmd,
+                self.fence,
+                snap,
+                &q.khist,
+                &kregions,
+                &mut out,
+            )?;
+            snap_read_regions(
+                &self.vk,
+                self.cmd,
+                self.fence,
+                snap,
+                &q.vhist,
+                &kregions,
+                &mut out,
+            )?;
+        }
+        let mut pool_regions: Vec<(u64, u64)> = Vec::new();
+        if pool_used > 0 {
+            let pooled_stride = maxpools as u64 * QSA_IDX_DIM as u64 * 4;
+            for &slot in &qsa_layers {
+                pool_regions.push((slot as u64 * pooled_stride, pool_used));
+            }
+        }
+        let raw_base = self.qsa_n as u64 * maxpools as u64 * QSA_IDX_DIM as u64 * 4;
+        let raw_stride = (QSA_KPOOL * QSA_IDX_DIM * 4) as u64;
+        for &slot in &qsa_layers {
+            pool_regions.push((raw_base + slot as u64 * raw_stride, raw_b));
+        }
+        if !pool_regions.is_empty() {
+            snap_read_regions(
+                &self.vk,
+                self.cmd,
+                self.fence,
+                snap,
+                &q.pool,
+                &pool_regions,
+                &mut out,
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// Restore a snapshot produced by `snapshot_state`; returns the token
+    /// sequence so the host can restore `Qwen4Cpu::tokens`. All device state is
+    /// written back via the staging buffer and fenced before returning.
+    pub fn restore_state(&mut self, data: &[u8]) -> Result<Vec<u32>, String> {
+        if !self.gpu_moe_on() || !self.qsa_on.get() || self.qsa_state.borrow().is_none() {
+            return Err("Qwen4 snapshots require GPU MoE + GPU QSA attention".into());
+        }
+        if data.len() < Q4_SNAP_HEADER_WORDS * 4 {
+            return Err("Qwen4 snapshot too short".into());
+        }
+        let rd = |i: usize| -> u32 {
+            u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap())
+        };
+        if rd(0) != Q4_SNAP_MAGIC {
+            return Err("Qwen4 snapshot magic mismatch".into());
+        }
+        if rd(1) != Q4_SNAP_VERSION {
+            return Err(format!("Qwen4 snapshot version {} unsupported", rd(1)));
+        }
+        let pos = rd(2) as usize;
+        let n_tokens = rd(3) as usize;
+        let n_layer = rd(4) as usize;
+        let qsa_n = rd(5) as usize;
+        let ctx = rd(6) as usize;
+        let kvw = rd(7) as usize;
+        let fmt = rd(8);
+        let maxpools = rd(9) as usize;
+        let n_gdn = rd(10) as usize;
+        let conv_b = rd(11) as u64;
+        let delta_b = rd(12) as u64;
+        let ple_bytes = rd(13) as u64;
+        let (cur_ctx, cur_kvw, cur_fmt, cur_maxpools) = {
+            let st = self.qsa_state.borrow();
+            let q = st.as_ref().unwrap();
+            let kvw = if q.fmt == 1 {
+                QSA_NKV * (QSA_HD / 2)
+            } else {
+                QSA_KVW
+            };
+            (q.ctx, kvw, q.fmt as u32, q.maxpools)
+        };
+        if n_layer != self.qsa_slots.len()
+            || qsa_n != self.qsa_n
+            || ctx != cur_ctx
+            || kvw != cur_kvw
+            || fmt != cur_fmt
+            || maxpools != cur_maxpools
+        {
+            return Err("Qwen4 snapshot layout mismatch with this engine".into());
+        }
+        if n_tokens != pos {
+            return Err("Qwen4 snapshot token/pos mismatch".into());
+        }
+        let qsa_layers: Vec<usize> = self.qsa_slots.iter().filter_map(|s| *s).collect();
+        let gdn_layers: Vec<usize> = (0..self.gdn_sets.len())
+            .filter(|&l| self.gdn_sets[l].is_some())
+            .collect();
+        let cur_conv_b = self.gdn_conv_stride as u64 * 4;
+        let cur_delta_b = self.gdn_delta_stride as u64 * 4;
+        let cur_ple = self.ple.as_ref().map(|p| p.hist.size).unwrap_or(0);
+        if qsa_layers.len() != self.qsa_n
+            || n_gdn != gdn_layers.len()
+            || conv_b != cur_conv_b
+            || delta_b != cur_delta_b
+            || ple_bytes != cur_ple
+        {
+            return Err("Qwen4 snapshot layout mismatch with this engine".into());
+        }
+        if pos > cur_ctx {
+            return Err(format!("Qwen4 snapshot pos {pos} > ctx {cur_ctx}"));
+        }
+        let n_blocks = pos / QSA_KPOOL;
+        let kv_used = pos as u64 * kvw as u64 * 4;
+        let pool_used = n_blocks as u64 * QSA_IDX_DIM as u64 * 4;
+        let raw_b = (QSA_KPOOL * QSA_IDX_DIM * 4) as u64;
+        let header_bytes = Q4_SNAP_HEADER_WORDS * 4 + n_tokens * 4;
+        let expected = header_bytes as u64
+            + n_gdn as u64 * (conv_b + delta_b)
+            + ple_bytes
+            + if kv_used > 0 { 2 * qsa_n as u64 * kv_used } else { 0 }
+            + qsa_n as u64 * pool_used
+            + qsa_n as u64 * raw_b;
+        if data.len() as u64 != expected {
+            return Err(format!(
+                "Qwen4 snapshot size {} != expected {expected}",
+                data.len()
+            ));
+        }
+        let mut tokens = Vec::with_capacity(n_tokens);
+        for i in 0..n_tokens {
+            let o = Q4_SNAP_HEADER_WORDS * 4 + i * 4;
+            tokens.push(u32::from_le_bytes(data[o..o + 4].try_into().unwrap()));
+        }
+        let mut off = header_bytes;
+        let need = conv_b
+            .max(delta_b)
+            .max(ple_bytes)
+            .max(kv_used)
+            .max(pool_used)
+            .max(raw_b)
+            .max(4096)
+            .max(16 * 1024 * 1024);
+        self.ensure_snap(need)?;
+        let st = self.qsa_state.borrow();
+        let q = st.as_ref().unwrap();
+        let snap = self.snap_buf.as_ref().unwrap();
+        let conv_regions: Vec<(u64, u64)> = gdn_layers
+            .iter()
+            .map(|&l| (l as u64 * conv_b, conv_b))
+            .collect();
+        if !conv_regions.is_empty() {
+            snap_write_regions(
+                &self.vk,
+                self.cmd,
+                self.fence,
+                snap,
+                &self.gdn_conv_state,
+                &conv_regions,
+                data,
+                &mut off,
+            )?;
+        }
+        let delta_regions: Vec<(u64, u64)> = gdn_layers
+            .iter()
+            .map(|&l| (l as u64 * delta_b, delta_b))
+            .collect();
+        if !delta_regions.is_empty() {
+            snap_write_regions(
+                &self.vk,
+                self.cmd,
+                self.fence,
+                snap,
+                &self.gdn_delta_state,
+                &delta_regions,
+                data,
+                &mut off,
+            )?;
+        }
+        if ple_bytes > 0 {
+            let p = self.ple.as_ref().unwrap();
+            snap_write_regions(
+                &self.vk,
+                self.cmd,
+                self.fence,
+                snap,
+                &p.hist,
+                &[(0, ple_bytes)],
+                data,
+                &mut off,
+            )?;
+        }
+        if kv_used > 0 {
+            let cell_bytes = ctx as u64 * kvw as u64 * 4;
+            let kregions: Vec<(u64, u64)> = qsa_layers
+                .iter()
+                .map(|&slot| (slot as u64 * cell_bytes, kv_used))
+                .collect();
+            snap_write_regions(
+                &self.vk,
+                self.cmd,
+                self.fence,
+                snap,
+                &q.khist,
+                &kregions,
+                data,
+                &mut off,
+            )?;
+            snap_write_regions(
+                &self.vk,
+                self.cmd,
+                self.fence,
+                snap,
+                &q.vhist,
+                &kregions,
+                data,
+                &mut off,
+            )?;
+        }
+        let mut pool_regions: Vec<(u64, u64)> = Vec::new();
+        if pool_used > 0 {
+            let pooled_stride = maxpools as u64 * QSA_IDX_DIM as u64 * 4;
+            for &slot in &qsa_layers {
+                pool_regions.push((slot as u64 * pooled_stride, pool_used));
+            }
+        }
+        let raw_base = self.qsa_n as u64 * maxpools as u64 * QSA_IDX_DIM as u64 * 4;
+        let raw_stride = (QSA_KPOOL * QSA_IDX_DIM * 4) as u64;
+        for &slot in &qsa_layers {
+            pool_regions.push((raw_base + slot as u64 * raw_stride, raw_b));
+        }
+        if !pool_regions.is_empty() {
+            snap_write_regions(
+                &self.vk,
+                self.cmd,
+                self.fence,
+                snap,
+                &q.pool,
+                &pool_regions,
+                data,
+                &mut off,
+            )?;
+        }
+        if off != data.len() {
+            return Err("Qwen4 snapshot consume mismatch".into());
+        }
+        snap_fence_barrier(&self.vk, self.cmd, self.fence);
+        Ok(tokens)
     }
 
     /// `wo` GEMV set reading the attention output from device `qsa_attn`.

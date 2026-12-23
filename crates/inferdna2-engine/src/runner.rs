@@ -126,6 +126,7 @@ impl Runner<'_> {
             Runner::Qwen35(e) => e.prefill_with_snapshots(ids, snap_after),
             Runner::Qwen35Moe(e) => e.prefill_with_snapshots(ids, snap_after),
             Runner::MuseCpu(e) => e.prefill_with_snapshots(ids, snap_after),
+            Runner::Qwen4(e) => e.prefill_with_snapshots(ids, snap_after),
             _ => {
                 self.prefill(ids)?;
                 Ok(Vec::new())
@@ -334,6 +335,7 @@ impl Runner<'_> {
             Runner::Qwen35(e) => e.supports_state_snapshot(),
             Runner::Qwen35Moe(e) => e.supports_state_snapshot(),
             Runner::MuseCpu(_) => true,
+            Runner::Qwen4(e) => e.supports_state_snapshot(),
             _ => false,
         }
     }
@@ -343,7 +345,8 @@ impl Runner<'_> {
             Runner::Qwen35(e) => e.snapshot_state(),
             Runner::Qwen35Moe(e) => e.snapshot_state(),
             Runner::MuseCpu(e) => e.snapshot_state(),
-            _ => Err("state snapshots are supported for qwen35/qwen35moe and muse-glimmer only".into()),
+            Runner::Qwen4(e) => e.snapshot_state(),
+            _ => Err("state snapshots are supported for qwen35/qwen35moe, muse-glimmer and qwen4exp (GPU) only".into()),
         }
     }
 
@@ -352,7 +355,8 @@ impl Runner<'_> {
             Runner::Qwen35(e) => e.restore_state(data),
             Runner::Qwen35Moe(e) => e.restore_state(data),
             Runner::MuseCpu(e) => e.restore_state(data),
-            _ => Err("state snapshots are supported for qwen35/qwen35moe and muse-glimmer only".into()),
+            Runner::Qwen4(e) => e.restore_state(data),
+            _ => Err("state snapshots are supported for qwen35/qwen35moe, muse-glimmer and qwen4exp (GPU) only".into()),
         }
     }
 

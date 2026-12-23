@@ -892,11 +892,6 @@ impl Session {
         } else {
             lcp
         };
-        // Qwen4 keeps GDN/QSA recurrent state and has no snapshot/rollback
-        // support yet: always replay the full prompt from position 0.
-        if matches!(self.runner, Runner::Qwen4(_)) {
-            reuse = 0;
-        }
         let hybrid = (matches!(self.cfg.arch.as_str(), "qwen35" | "qwen35moe")
             || self.runner.supports_state_snapshot())
             && self.muse_draft.is_none();

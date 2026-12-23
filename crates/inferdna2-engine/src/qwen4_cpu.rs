@@ -759,6 +759,69 @@ impl Qwen4Cpu {
         self.step(token).map(|_| ())
     }
 
+    // ---- round 111: full-state snapshots for prompt-prefix reuse ----
+
+    /// Snapshots are available when the GPU MoE path owns the GDN/PLE state and
+    /// the GPU QSA attention state owns the K/V history + pool. Host-fallback
+    /// modes (`INF_QWEN4_HOST_MOE`, `INF_QWEN4_HOST_QSA`, `INF_QWEN4_GPU_TRACE`)
+    /// keep the old full-replay behavior.
+    pub fn supports_state_snapshot(&self) -> bool {
+        self.gpu
+            .as_ref()
+            .map(|g| g.supports_snapshot())
+            .unwrap_or(false)
+    }
+
+    /// Capture the full sequence state at `self.tokens.len()` (GDN conv/delta,
+    /// PLE conv history, QSA K/V history + pool, token sequence).
+    pub fn snapshot_state(&mut self) -> Result<Vec<u8>, String> {
+        let tokens = self.tokens.clone();
+        let gpu = self
+            .gpu
+            .as_mut()
+            .ok_or("Qwen4 snapshot: GPU offload not initialized")?;
+        gpu.snapshot_state(&tokens)
+    }
+
+    /// Restore a snapshot produced by `snapshot_state`; resets the host token
+    /// sequence and logits to the snapshot position.
+    pub fn restore_state(&mut self, data: &[u8]) -> Result<(), String> {
+        let gpu = self
+            .gpu
+            .as_mut()
+            .ok_or("Qwen4 snapshot: GPU offload not initialized")?;
+        let tokens = gpu.restore_state(data)?;
+        self.tokens = tokens;
+        self.last_logits.clear();
+        Ok(())
+    }
+
+    /// Prefill `ids` while saving full-state snapshots after the selected
+    /// suffix token counts (absolute positions are returned).
+    pub fn prefill_with_snapshots(
+        &mut self,
+        ids: &[u32],
+        snap_after: &[usize],
+    ) -> Result<Vec<(u32, Vec<u8>)>, String> {
+        if !self.supports_state_snapshot() {
+            self.prefill(ids)?;
+            return Ok(Vec::new());
+        }
+        let base = self.tokens.len();
+        let mut out = Vec::new();
+        let mut si = 0usize;
+        for (i, &t) in ids.iter().enumerate() {
+            self.step(t)?;
+            let done = i + 1;
+            while si < snap_after.len() && snap_after[si] == done {
+                let data = self.snapshot_state()?;
+                out.push(((base + done) as u32, data));
+                si += 1;
+            }
+        }
+        Ok(out)
+    }
+
     /// Logits produced by the most recent `step`/`prefill`/`decode_token`.
     pub fn logits(&self) -> Vec<f32> {
         self.last_logits.clone()
