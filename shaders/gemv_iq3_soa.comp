@@ -1,0 +1,121 @@
+#version 460
+// IQ3_XXS GEMV for the Muse GPU layers, using an in-place SoA repack of each
+// row (same 98 B per 256-value block; zero size increase):
+//   row = [d: 2*nb bytes][qs: 64*nb][gas: 32*nb]
+// For even nb (Muse: in_dim 6656 = 26 blocks, 19968 = 78 blocks) the dword
+// offsets of qs, gas and each 8-byte index group are 4-aligned, so a 32-weight
+// group reads its 8 q3 index bytes with two u32 loads and its aux word with
+// one u32 load instead of 12 byte-word loads.
+//
+// 256-thread workgroup = 8 wave32 subgroups; each subgroup handles two output
+// rows sharing one x slice (8 vec4); the IQ3_XXS LDS tables are loaded once
+// per workgroup (16 rows) instead of once per 2 rows. Per-row f32 math and
+// accumulation order are identical to gemv_iq's iq3xxs_pair, so results are
+// bit-identical to the generic IQ3_XXS path.
+layout(local_size_x = 256) in;
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint in_dim;
+    uint out_dim;
+    uint tab;
+};
+shared uint sks[32];
+shared uint sgrid[256];
+uint w16(uint b) { return (w[b >> 2u] >> ((b & 2u) * 8u)) & 0xFFFFu; }
+float wh(uint b) { return unpackHalf2x16(w16(b)).x; }
+float sgnf(uint mask, uint j) {
+    return ((mask >> j) & 1u) != 0u ? -1.0 : 1.0;
+}
+float byte4(uint v, uint j) {
+    return float((v >> (8u * j)) & 0xFFu);
+}
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint sg = gl_SubgroupID;
+    uint waves = gl_NumSubgroups;
+    uint li = gl_LocalInvocationIndex;
+    for (uint i = li; i < 256u; i += 256u) sgrid[i] = w[tab + 32u + i];
+    for (uint i = li; i < 32u; i += 256u) sks[i] = w[tab + i];
+    barrier();
+    uint nblocks = in_dim >> 8u;
+    uint nib = nblocks * 8u;
+    uint row_bytes = nblocks * 98u;
+    uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint wave = wg * waves + sg;
+    uint row0 = wave * 2u;
+    if (row0 >= out_dim) return;
+    uint row1 = min(row0 + 1u, out_dim - 1u);
+    uint b0 = w_byte_off + row0 * row_bytes;
+    uint b1 = w_byte_off + row1 * row_bytes;
+    float a0 = 0.0;
+    float a1 = 0.0;
+    for (uint ib = lane; ib < nib; ib += 32u) {
+        uint blk = ib >> 3u;
+        uint sub = ib & 7u;
+        uint xb = ib * 8u;
+        vec4 xs[8];
+        for (uint i = 0u; i < 8u; i++) xs[i] = xv[xb + i];
+        float d0 = wh(b0 + 2u * blk);
+        float d1 = wh(b1 + 2u * blk);
+        uint qo0 = (b0 + 2u * nblocks + 64u * blk + 8u * sub) >> 2u;
+        uint qo1 = (b1 + 2u * nblocks + 64u * blk + 8u * sub) >> 2u;
+        uint q0a = w[qo0];
+        uint q0b = w[qo0 + 1u];
+        uint q1a = w[qo1];
+        uint q1b = w[qo1 + 1u];
+        uint ao0 = (b0 + 66u * nblocks + 32u * blk + 4u * sub) >> 2u;
+        uint ao1 = (b1 + 66u * nblocks + 32u * blk + 4u * sub) >> 2u;
+        uint aux0 = w[ao0];
+        uint aux1 = w[ao1];
+        float db0 = d0 * (0.5 + float(aux0 >> 28u)) * 0.5;
+        float db1 = d1 * (0.5 + float(aux1 >> 28u)) * 0.5;
+        // Accumulate this 32-weight group into a local pair first, then add
+        // to the row totals: matches gemv_iq's per-group iq3xxs_pair sum
+        // grouping exactly (left-to-right association) -> bit-identical.
+        float p0 = 0.0;
+        float p1 = 0.0;
+        for (uint l = 0u; l < 4u; l++) {
+            uint ix0 = l < 2u ? (q0a >> (16u * l)) : (q0b >> (16u * (l - 2u)));
+            uint ix1 = l < 2u ? (q1a >> (16u * l)) : (q1b >> (16u * (l - 2u)));
+            uint g10 = sgrid[ix0 & 0xFFu];
+            uint g20 = sgrid[(ix0 >> 8u) & 0xFFu];
+            uint g11 = sgrid[ix1 & 0xFFu];
+            uint g21 = sgrid[(ix1 >> 8u) & 0xFFu];
+            uint sidx0 = (aux0 >> (7u * l)) & 127u;
+            uint signs0 = (sks[sidx0 >> 2u] >> ((sidx0 & 3u) * 8u)) & 0xFFu;
+            uint sidx1 = (aux1 >> (7u * l)) & 127u;
+            uint signs1 = (sks[sidx1 >> 2u] >> ((sidx1 & 3u) * 8u)) & 0xFFu;
+            vec4 x0 = xs[2u * l];
+            vec4 x1 = xs[2u * l + 1u];
+            p0 += (db0 * byte4(g10, 0u) * sgnf(signs0, 0u)) * x0.x;
+            p0 += (db0 * byte4(g10, 1u) * sgnf(signs0, 1u)) * x0.y;
+            p0 += (db0 * byte4(g10, 2u) * sgnf(signs0, 2u)) * x0.z;
+            p0 += (db0 * byte4(g10, 3u) * sgnf(signs0, 3u)) * x0.w;
+            p0 += (db0 * byte4(g20, 0u) * sgnf(signs0, 4u)) * x1.x;
+            p0 += (db0 * byte4(g20, 1u) * sgnf(signs0, 5u)) * x1.y;
+            p0 += (db0 * byte4(g20, 2u) * sgnf(signs0, 6u)) * x1.z;
+            p0 += (db0 * byte4(g20, 3u) * sgnf(signs0, 7u)) * x1.w;
+            p1 += (db1 * byte4(g11, 0u) * sgnf(signs1, 0u)) * x0.x;
+            p1 += (db1 * byte4(g11, 1u) * sgnf(signs1, 1u)) * x0.y;
+            p1 += (db1 * byte4(g11, 2u) * sgnf(signs1, 2u)) * x0.z;
+            p1 += (db1 * byte4(g11, 3u) * sgnf(signs1, 3u)) * x0.w;
+            p1 += (db1 * byte4(g21, 0u) * sgnf(signs1, 4u)) * x1.x;
+            p1 += (db1 * byte4(g21, 1u) * sgnf(signs1, 5u)) * x1.y;
+            p1 += (db1 * byte4(g21, 2u) * sgnf(signs1, 6u)) * x1.z;
+            p1 += (db1 * byte4(g21, 3u) * sgnf(signs1, 7u)) * x1.w;
+        }
+        a0 += p0;
+        a1 += p1;
+    }
+    a0 = subgroupAdd(a0);
+    a1 = subgroupAdd(a1);
+    if (lane == 0u) {
+        o[row0] = a0;
+        if (row1 > row0) o[row1] = a1;
+    }
+}

@@ -130,7 +130,7 @@ incl. IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S; QSA selection + sparse attention) plus wiring
 the existing primitives through the shared runtime and a recipe, rather than a
 third vertical engine.
 
-## 4b. Example: muse-glimmer (rounds 70-99, CPU backend + Vulkan layer offload + GPU attention/KV + ring/delta KV sync)
+## 4b. Example: muse-glimmer (rounds 70-100, CPU backend + Vulkan layer offload + GPU attention/KV + ring/delta KV sync + SoA IQ3_XXS)
 
 `inferdna2 flow S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf`:
 52 full layers, GQA 32/2x128, no GDN/MoE, vocab 202048; quant formats F32
@@ -382,6 +382,19 @@ Key recipe notes:
   XT auto-selected, dynamic VRAM fit, no 6600M constants; XT's ~2x GPU read
   ceiling should convert automatically (CPU layers then bottleneck). Details
   `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.103 / `round99_handoff.md`.
+- Round 100 Muse research-derived IQ3_XXS SoA + 256-thread WG (`llm.asm`):
+  `repack_iq3xxs_soa` repacks IQ3_XXS rows in place to `[d][qs][gas]` (same
+  98 B/block, even nb 26/78/16); `gemv_iq3_soa` 256-thread WG (8 waves,
+  2 rows/wave sharing x, tables once/WG, 2 u32 q3 + 1 u32 aux loads per 32
+  weights, local p0/p1 -> bit-identical, ignored test). Generic `gemv_iq` also
+  256-WG (grid updated; Qwen4 exact). Bench N=200: gate/up 0.467 -> 0.407 ms
+  (109.0 -> 124.9 GB/s), down 0.509 -> 0.404 ms (100.0 -> 126.0 GB/s), wq
+  0.161 -> 0.146; m0 copy 125.77 GB/s -> IQ3_XXS read at ceiling. Default
+  31+GPU head: short16 225.7 ms/step (CPU 410.6 -> 1.82x; ids exact), 24-gen
+  222.8, p2 231.2; 220 tokens prompt 12.04 s, steps 224.8/231.4/236.6; lookup
+  14/14 2957 ms; DFlash 14/14 2050 ms; short ffn 155-180 (was 170-193). Qwen4
+  re-verified exact (57.1 ms/step vs 60.0). Tests: engine 45 + 10 ignored.
+  Details `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.104 / `round100_handoff.md`.
    - The flow's fast/missing split records the reusable capability pattern and
   the genuine gaps now closed for Muse (`flow`: gaps none). The vertical `muse_cpu.rs` is the
   current per-arch implementation before shared runtime extraction; a future

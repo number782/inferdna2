@@ -1916,3 +1916,32 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
     added (no Vulkan/Windows/IQ3_XXS; MTP predictor cache-only prefill,
     chained verify, in-kernel state snapshots, draft-head subset, DSpark
     scheduler, ABBA/CI methodology are the transferable ideas).
+
+- **ADR-37 — Research-derived IQ3_XXS SoA repack + 256-thread WG kernels
+  (round 100).** Follow-up to ADR-36 and `r99_research_llm_asm.md`.
+  - Round 98's IQ3_XXS kernel read 105-112 GB/s on this 6600M; `m0` shows the
+    device-local copy ceiling is 125.77 GB/s, so the gap was kernel load/shift
+    pressure. Applied the llm.asm layout:
+    - `repack_iq3xxs_soa` at Muse layer load: row -> `[d: 2*nb][qs: 64*nb]
+      [gas: 32*nb]` in place (same 98 B per 256-block; even nb 26/78/16 keeps
+      qs/gas/aux 4-aligned). Q4_K wk/wv untouched; odd nb errors.
+    - `gemv_iq3_soa.comp`: 256-thread WG = 8 wave32 subgroups, 2 rows/wave
+      sharing the 8-vec4 x slice (16 rows/WG), LDS tables once/WG, 8 q3 index
+      bytes = 2 u32 loads + aux 1 u32 load (was 12 byte-word loads), local
+      `p0/p1` per 32-weight group then row add -> bit-identical.
+    - Generic `gemv_iq.comp` also 256-thread WG (8 waves; 16 rows/WG pair,
+      8 rows/WG single) with tables once/WG; `dispatch_gemv` grids updated.
+    - New ignored test `muse_iq3_soa_matches_generic` (0 diff in_dim
+      6656/19968/4096/1024); `muse_gemv_bench` `INF_MUSE_GPU_BENCH_SOA=1`.
+  - Bench N=200 same window: gate/up 0.467 -> 0.407 ms (109.0 -> 124.9 GB/s),
+    down 0.509 -> 0.404 ms (100.0 -> 126.0 GB/s), wq 0.161 -> 0.146 ms
+    (64.7 -> 71.6). IQ3_XXS read now at the 125.77 GB/s copy ceiling.
+  - End-to-end default: short16 225.7 ms/step (was 238.5-241.4; CPU 410.6 ->
+    1.82x; ids exact), 24-gen 222.8, p2 231.2, 220 tokens 224.8/231.4/236.6
+    (prompt 12.04 s), lookup 14/14 2957 ms, DFlash 14/14 2050 ms; short ffn
+    stage 155-180 (was 170-193). Qwen4 re-verified after generic IQ 256-WG:
+    ids/logits exact, 57.1 ms/step (was 60.0). Tests: engine 45 + 10 ignored.
+  - Remaining research items: Q5_K head 4-row/factored (8.45 ms @109.5), Q4_K
+    256-WG/factored (109.9), split-head `muse_attn`, fused gate+up+SwiGLU, GPU
+    batched prefill/verify, CPU spin pool, Qwen4 DLD/FR-Spec/MTP. On the RX 6600
+    XT rerun `INF_MUSE_GPU_BENCH_SOA=1`, test 4 rows/wave + fused gate+up.

@@ -149,6 +149,39 @@ fn tensor_slice<'a>(g: &'a Gguf, loc: &MatLoc) -> Result<&'a [u8], String> {
     Ok(&base[loc.off..end])
 }
 
+/// In-place zero-size SoA repack of an IQ3_XXS matrix: per row
+/// `[d: 2*nb][qs: 64*nb][gas: 32*nb]` (same 98 B per 256-value block) so
+/// `gemv_iq3_soa.comp` reads q3 index bytes and aux words dword-aligned.
+/// Even `nb` keeps every qs/gas group 4-aligned (Muse: 26 / 78 blocks).
+fn repack_iq3xxs_soa(src: &[u8], dst: &mut [u8], rows: usize, in_dim: usize) -> Result<(), String> {
+    let nb = in_dim / 256;
+    if in_dim % 256 != 0 || nb == 0 || nb % 2 != 0 {
+        return Err(format!(
+            "muse: IQ3_XXS in_dim {in_dim} needs an even number of 256-blocks for the SoA repack"
+        ));
+    }
+    let row_bytes = nb * 98;
+    if src.len() != rows * row_bytes || dst.len() != src.len() {
+        return Err(format!(
+            "muse: IQ3_XXS repack size mismatch (rows={rows} nb={nb} src={} dst={})",
+            src.len(),
+            dst.len()
+        ));
+    }
+    for r in 0..rows {
+        let s = &src[r * row_bytes..(r + 1) * row_bytes];
+        let o = &mut dst[r * row_bytes..(r + 1) * row_bytes];
+        for b in 0..nb {
+            o[2 * b..2 * b + 2].copy_from_slice(&s[b * 98..b * 98 + 2]);
+            o[2 * nb + 64 * b..2 * nb + 64 * b + 64]
+                .copy_from_slice(&s[b * 98 + 2..b * 98 + 66]);
+            o[66 * nb + 32 * b..66 * nb + 32 * b + 32]
+                .copy_from_slice(&s[b * 98 + 66..b * 98 + 98]);
+        }
+    }
+    Ok(())
+}
+
 /// Pack all eight projection/FFN matrices of one decoder layer into a single
 /// device allocation (256-byte aligned slices) with the IQ lookup tables
 /// appended once. One allocation per layer keeps VRAM from fragmenting (the
@@ -189,7 +222,16 @@ fn load_layer(
     for (i, loc) in locs.iter().enumerate() {
         let data = tensor_slice(g, loc)?;
         let wbytes = data.len();
-        host[offs[i]..offs[i] + wbytes].copy_from_slice(data);
+        if loc.ty == GgmlType::IQ3_XXS {
+            repack_iq3xxs_soa(
+                data,
+                &mut host[offs[i]..offs[i] + wbytes],
+                loc.out_dim,
+                loc.in_dim,
+            )?;
+        } else {
+            host[offs[i]..offs[i] + wbytes].copy_from_slice(data);
+        }
         let is_iq = iq_ty_code(loc.ty).is_some();
         mats.push(GMat {
             m: MatRef {
@@ -223,6 +265,34 @@ fn load_one(vk: &Vulkan, g: &Gguf, loc: &MatLoc) -> Result<(GMat, Buffer), Strin
         },
         buf,
     ))
+}
+
+/// Muse layer GEMVs: IQ3_XXS weights were SoA-repacked at load and use the
+/// aligned `gemv_iq3_soa` kernel; everything else goes through the generic
+/// dispatch (Q4_K wk/wv, Q5_K head, ...).
+fn dispatch_muse_gemv(
+    vk: &Vulkan,
+    kernels: &FwdKernels,
+    cmd: vk::CommandBuffer,
+    set: vk::DescriptorSet,
+    m: &MatRef,
+    tab: u32,
+) -> Result<(), String> {
+    if m.ty == GgmlType::IQ3_XXS {
+        let total = m.out_dim.div_ceil(16).max(1);
+        let gx = total.min(2048).max(1);
+        let gy = total.div_ceil(gx);
+        kernels.gemv_iq3_soa.dispatch(
+            vk,
+            cmd,
+            set,
+            &push_u32s(&[m.off, m.in_dim, m.out_dim, tab]),
+            [gx, gy, 1],
+        );
+        Ok(())
+    } else {
+        dispatch_gemv(vk, kernels, cmd, set, m, tab)
+    }
 }
 
 fn set_for(
@@ -564,7 +634,7 @@ impl MuseGpu {
             (&ly.set_k, &ly.wk),
             (&ly.set_v, &ly.wv),
         ] {
-            dispatch_gemv(&self.vk, &self.kernels, self.cmd, *set, &mat.m, mat.tab)?;
+            dispatch_muse_gemv(&self.vk, &self.kernels, self.cmd, *set, &mat.m, mat.tab)?;
         }
         barrier(&self.vk, self.cmd);
         let ring = if ly.swa { 1u32 } else { 0u32 };
@@ -602,7 +672,7 @@ impl MuseGpu {
             [self.n_heads as u32, 1, 1],
         );
         barrier(&self.vk, self.cmd);
-        dispatch_gemv(
+        dispatch_muse_gemv(
             &self.vk,
             &self.kernels,
             self.cmd,
@@ -638,7 +708,7 @@ impl MuseGpu {
             (&ly.set_kh, &ly.wk),
             (&ly.set_vh, &ly.wv),
         ] {
-            dispatch_gemv(&self.vk, &self.kernels, self.cmd, *set, &mat.m, mat.tab)?;
+            dispatch_muse_gemv(&self.vk, &self.kernels, self.cmd, *set, &mat.m, mat.tab)?;
         }
         self.submit();
         self.read_buf(self.qh_p, q);
@@ -654,7 +724,7 @@ impl MuseGpu {
         self.write_x(attn);
         self.vk.reset_cmd(self.cmd);
         self.vk.begin_cmd(self.cmd);
-        dispatch_gemv(
+        dispatch_muse_gemv(
             &self.vk,
             &self.kernels,
             self.cmd,
@@ -826,7 +896,7 @@ impl MuseGpu {
         self.write_x(x);
         self.vk.reset_cmd(self.cmd);
         self.vk.begin_cmd(self.cmd);
-        dispatch_gemv(
+        dispatch_muse_gemv(
             &self.vk,
             &self.kernels,
             self.cmd,
@@ -834,7 +904,7 @@ impl MuseGpu {
             &ly.ffn_gate.m,
             ly.ffn_gate.tab,
         )?;
-        dispatch_gemv(
+        dispatch_muse_gemv(
             &self.vk,
             &self.kernels,
             self.cmd,
@@ -851,7 +921,7 @@ impl MuseGpu {
             [(self.ffn as u32 + 63) / 64, 1, 1],
         );
         barrier(&self.vk, self.cmd);
-        dispatch_gemv(
+        dispatch_muse_gemv(
             &self.vk,
             &self.kernels,
             self.cmd,
@@ -870,7 +940,7 @@ impl MuseGpu {
         self.write_x(x);
         self.vk.reset_cmd(self.cmd);
         self.vk.begin_cmd(self.cmd);
-        dispatch_gemv(
+        dispatch_muse_gemv(
             &self.vk,
             &self.kernels,
             self.cmd,
@@ -953,6 +1023,19 @@ mod bench {
             for i in (0..wdata.len()).step_by(97) {
                 wdata[i] = (i as u8).wrapping_mul(37).wrapping_add(11);
             }
+            // INF_MUSE_GPU_BENCH_SOA=1: repack IQ3_XXS rows into the Muse SoA
+            // layout and time gemv_iq3_soa instead of the generic raw-layout
+            // kernel (use on the post-swap GPU to see the new bandwidth).
+            let soa = ty == GgmlType::IQ3_XXS
+                && std::env::var("INF_MUSE_GPU_BENCH_SOA")
+                    .map(|v| v != "0")
+                    .unwrap_or(false);
+            if soa {
+                let mut rep = vec![0u8; wbytes as usize];
+                repack_iq3xxs_soa(&wdata[..wbytes as usize], &mut rep, out_dim, in_dim)
+                    .expect("repack");
+                wdata[..wbytes as usize].copy_from_slice(&rep);
+            }
             let w = alloc_bytes(&vk, size).expect("alloc w");
             upload_bytes(&vk, &w, &wdata).expect("upload");
             drop(wdata);
@@ -969,13 +1052,31 @@ mod bench {
                 m: MatRef { off: 0, ty, in_dim: in_dim as u32, out_dim: out_dim as u32 },
                 tab: tab_word,
             };
-            let set = set_for(&vk, &kernels, &gm, &w, &x, &o);
+            let set = if soa {
+                mk_set(&vk, &kernels.gemv_iq3_soa, &[(&w, 0), (&x, 0), (&o, 0)])
+            } else {
+                set_for(&vk, &kernels, &gm, &w, &x, &o)
+            };
             let run = |iters: usize| -> f64 {
                 let mut total = 0f64;
                 for i in 0..iters {
                     vk.reset_cmd(cmd);
                     vk.begin_cmd(cmd);
-                    dispatch_gemv(&vk, &kernels, cmd, set, &gm.m, gm.tab).expect("dispatch");
+                    if soa {
+                        let total = (out_dim as u32).div_ceil(16).max(1);
+                        let gx = total.min(2048).max(1);
+                        let gy = total.div_ceil(gx);
+                        kernels.gemv_iq3_soa.dispatch(
+                            &vk,
+                            cmd,
+                            set,
+                            &push_u32s(&[0, in_dim as u32, out_dim as u32, tab_word]),
+                            [gx, gy, 1],
+                        );
+                    } else {
+                        dispatch_gemv(&vk, &kernels, cmd, set, &gm.m, gm.tab)
+                            .expect("dispatch");
+                    }
                     vk.end_cmd(cmd);
                     let t = Instant::now();
                     vk.submit_wait(vk.compute.handle, cmd, fence);
@@ -992,6 +1093,114 @@ mod bench {
             let t = run(n);
             let per = t / (n - 2) as f64;
             println!("{name}: {:.3} ms/gemv, {:.1} GB/s", per * 1000.0, wbytes as f64 / per / 1e9);
+        }
+    }
+
+    /// SoA-repacked IQ3_XXS (`gemv_iq3_soa`) must be bit-identical to the
+    /// generic raw-layout IQ3_XXS path for every Muse shape (in_dim 4096/6656/
+    /// 19968, all even block counts) and arbitrary finite weights.
+    #[test]
+    #[ignore]
+    fn muse_iq3_soa_matches_generic() {
+        let vk = Vulkan::new().expect("vk");
+        let kernels = FwdKernels::new(&vk).expect("kernels");
+        let pool = vk.create_command_pool(vk.compute.family);
+        let cmd = vk.allocate_command_buffers(pool, 1)[0];
+        let fence = vk.create_fence();
+        let tw = inferdna2_gguf::iq_tables::table_words();
+        let mut tbytes = vec![0u8; tw.len() * 4];
+        for (i, w) in tw.iter().enumerate() {
+            tbytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        for &(rows, in_dim) in &[(128usize, 6656usize), (128, 19968), (64, 4096), (128, 1024)] {
+            let nb = in_dim / 256;
+            let rb = nb * 98;
+            let wbytes = rows * rb;
+            let mut raw = vec![0u8; wbytes];
+            for (i, b) in raw.iter_mut().enumerate() {
+                *b = (i.wrapping_mul(37).wrapping_add(11) & 0xFF) as u8;
+            }
+            for r in 0..rows {
+                for blk in 0..nb {
+                    let p = r * rb + blk * 98;
+                    raw[p] = 0;
+                    raw[p + 1] = 0x3c; // f16 1.0 -> finite finite dot products
+                }
+            }
+            let mut soa = vec![0u8; wbytes];
+            repack_iq3xxs_soa(&raw, &mut soa, rows, in_dim).expect("repack");
+            let x = alloc_f32(&vk, in_dim as u64, true).expect("x");
+            unsafe {
+                let p = vk.map_raw(&x) as *mut f32;
+                for i in 0..in_dim {
+                    *p.add(i) = ((i * 7 + 3) % 17) as f32 * 0.1 - 0.8;
+                }
+                vk.unmap(&x);
+            }
+            let make = |data: &[u8]| -> Buffer {
+                let mut wd = vec![0u8; wbytes + tbytes.len()];
+                wd[..wbytes].copy_from_slice(data);
+                wd[wbytes..].copy_from_slice(&tbytes);
+                let w = alloc_bytes(&vk, wd.len() as u64).expect("w");
+                upload_bytes(&vk, &w, &wd).expect("upload");
+                w
+            };
+            let wg = make(&raw);
+            let ws = make(&soa);
+            let og = alloc_f32(&vk, rows as u64, true).expect("o");
+            let os = alloc_f32(&vk, rows as u64, true).expect("o2");
+            let gm = GMat {
+                m: MatRef { off: 0, ty: GgmlType::IQ3_XXS, in_dim: in_dim as u32, out_dim: rows as u32 },
+                tab: (wbytes / 4) as u32,
+            };
+            let run = |w: &Buffer, o: &Buffer, soa: bool| -> Vec<f32> {
+                vk.reset_cmd(cmd);
+                vk.begin_cmd(cmd);
+                if soa {
+                    let total = (rows as u32).div_ceil(16).max(1);
+                    let gx = total.min(2048).max(1);
+                    let gy = total.div_ceil(gx);
+                    let set = mk_set(&vk, &kernels.gemv_iq3_soa, &[(w, 0), (&x, 0), (o, 0)]);
+                    kernels.gemv_iq3_soa.dispatch(
+                        &vk,
+                        cmd,
+                        set,
+                        &push_u32s(&[0, in_dim as u32, rows as u32, gm.tab]),
+                        [gx, gy, 1],
+                    );
+                } else {
+                    let set = set_for(&vk, &kernels, &gm, w, &x, o);
+                    dispatch_gemv(&vk, &kernels, cmd, set, &gm.m, gm.tab).expect("dispatch");
+                }
+                vk.end_cmd(cmd);
+                vk.submit_wait(vk.compute.handle, cmd, fence);
+                let mut v = vec![0f32; rows];
+                unsafe {
+                    let p = vk.map_raw(o) as *const f32;
+                    std::ptr::copy_nonoverlapping(p, v.as_mut_ptr(), rows);
+                    vk.unmap(o);
+                }
+                v
+            };
+            let a = run(&wg, &og, false);
+            let b = run(&ws, &os, true);
+            let mut md = 0f32;
+            let mut exact = true;
+            for i in 0..rows {
+                let d = (a[i] - b[i]).abs();
+                if d != 0.0 {
+                    exact = false;
+                }
+                md = md.max(d);
+            }
+            let mism: Vec<usize> = (0..rows).filter(|&i| a[i] != b[i]).collect();
+            let first: Vec<(usize, f32, f32)> = mism.iter().take(4).map(|&i| (i, a[i], b[i])).collect();
+            println!(
+                "soa-check rows={rows} in={in_dim}: exact={exact} max_diff={md:e} mism_rows={} first={:?}",
+                mism.len(),
+                first
+            );
+            assert!(exact, "SoA kernel differs from generic at rows={rows} in={in_dim}: max_diff={md:e}");
         }
     }
 }

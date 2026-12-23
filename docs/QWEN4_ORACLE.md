@@ -336,3 +336,12 @@ first; host dense 4,948 → 0 MiB; load ~9.1 s); cache 80 tested no gain → 64.
   `[11751,13,561,6511,314,9338,369,11751]`, logits 17.591295/16.203796/
   16.121712) and is unaffected. Ignored oracle tests still hardcode the old
   model path.
+
+## Round 100: generic IQ kernel 256-thread WG; Qwen4 re-verified
+- Round 100's Muse SoA repack is `muse_gpu.rs`-only, but the generic
+  `gemv_iq.comp` (shared by Qwen4 experts/dense IQ matrices and qwen35moe) was
+  moved to 256-thread WGs with grid rules updated in `dispatch_gemv`.
+- Qwen4-35B-A3B re-verified on the new binary: ids
+  `[11751,13,561,6511,314,9338,369,11751]`, logits 17.591295 / 16.203796 /
+  16.121712 **exact**; prompt 227.7 ms, decode 399.8 ms for 8 gen = 57.1
+  ms/step (prior 60.0).

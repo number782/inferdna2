@@ -7,7 +7,11 @@
 // Small in_dim (nblocks <= 2, e.g. MoE down in_dim=512): 2 rows per wave;
 //   16 lanes per row (half = lane>>4, ib = lane&15, step 16) so all 32 lanes
 //   are active; reduction is a shared-memory sum over each 16-lane half.
-layout(local_size_x = 32) in;
+// 256-thread workgroup = 8 wave32 subgroups: each subgroup owns its rows
+//   (16 rows/WG for the 2-row paths, 8 rows/WG for single-row paths) and the
+//   IQ3_XXS LDS tables are loaded once per WG instead of once per 2 rows,
+//   amortizing the table copy + barrier 8x (llm.asm 256-thread WG pattern).
+layout(local_size_x = 256) in;
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
@@ -20,7 +24,7 @@ layout(push_constant) uniform PC {
     uint ty;   // 1 = IQ2_S, 2 = IQ3_XXS, 3 = IQ3_S, 4 = IQ4_XS, 5 = IQ4_NL
     uint tab;
 };
-shared float sdata[32];
+shared float sdata[256];
 // IQ3_XXS lookup tables cached in LDS (ksigns 128 B + grid 1 KiB); the
 // global-memory version was lookup-latency bound at ~50-60 GB/s.
 shared uint sks[32];
@@ -235,9 +239,12 @@ vec2 iq3xxs_pair(uint base0, uint base1, uint ib) {
 
 void main() {
     uint lane = gl_SubgroupInvocationID;
+    uint sg = gl_SubgroupID;
+    uint waves = gl_NumSubgroups;
+    uint li = gl_LocalInvocationIndex;
     if (ty == 2u) {
-        for (uint i = lane; i < 256u; i += 32u) sgrid[i] = w[tab + 32u + i];
-        for (uint i = lane; i < 32u; i += 32u) sks[i] = w[tab + i];
+        for (uint i = li; i < 256u; i += 256u) sgrid[i] = w[tab + 32u + i];
+        for (uint i = li; i < 32u; i += 256u) sks[i] = w[tab + i];
         barrier();
     }
     uint nblocks = in_dim >> 8u;
@@ -245,8 +252,9 @@ void main() {
     uint blocksz = ty == 1u ? 82u : (ty == 2u ? 98u : (ty == 3u ? 110u : (ty == 4u ? 136u : 18u)));
     uint row_bytes = ty == 5u ? (in_dim >> 5u) * 18u : nblocks * blocksz;
     uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint wave = wg * waves + sg;
     if (ty == 2u && nblocks > 2u) {
-        uint row0 = wg * 2u;
+        uint row0 = wave * 2u;
         if (row0 >= out_dim) return;
         uint row1 = min(row0 + 1u, out_dim - 1u);
         float a0 = 0.0;
@@ -268,7 +276,7 @@ void main() {
         return;
     }
     if (nblocks <= 2u) {
-        uint row0 = wg * 2u;
+        uint row0 = wave * 2u;
         if (row0 >= out_dim) return;
         uint row = row0 + (lane >> 4u);
         uint rr = row < out_dim ? row : (out_dim - 1u);
@@ -277,18 +285,18 @@ void main() {
         for (uint ib = lane & 15u; ib < nib; ib += 16u) {
             acc += iq_block_dot(ty, base, ib, blocksz);
         }
-        sdata[lane] = acc;
+        sdata[sg * 32u + lane] = acc;
         barrier();
         if ((lane & 15u) == 0u && row < out_dim) {
             float s = 0.0;
             for (uint i = 0u; i < 16u; i++) {
-                s += sdata[(lane >> 4u) * 16u + i];
+                s += sdata[sg * 32u + (lane >> 4u) * 16u + i];
             }
             o[row] = s;
         }
         return;
     }
-    uint row = wg;
+    uint row = wave;
     if (row >= out_dim) return;
     uint base = w_byte_off + row * row_bytes;
     float acc = 0.0;

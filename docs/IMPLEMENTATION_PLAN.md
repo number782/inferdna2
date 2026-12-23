@@ -978,3 +978,6 @@ only. Remaining:
 
 
 **Round 99 (Muse SWA ring wrap + incremental KV sync; M6 2.103).** `muse_gpu.rs` `upload_kv_all(from, pos)` (SWA effective start, wrap-run split, full prefix, no-op), `muse_cpu.rs` `sync_gpu_kv` delta from `gpu_kv_pos` when valid; docs/MUSE_LAYER_OFFLOAD.md round-99 section; research/round99_handoff.md. Ring 2160-token test: hybrid prompt 136.4 s, steps 333/278/283 vs CPU 155.1 s, 464/458/462 (1.62x), ids match; ring lookup delta sync works (first step 328 ms full, later 272-290 ms).
+
+
+**Round 100 (research-derived IQ3_XXS SoA + 256-thread WG; M6 2.104).** `shaders/gemv_iq3_soa.comp` (new), `shaders/gemv_iq.comp` 256-WG, `muse_gpu.rs` `repack_iq3xxs_soa`/`dispatch_muse_gemv`/SoA load path + `INF_MUSE_GPU_BENCH_SOA` + `muse_iq3_soa_matches_generic`, `lib.rs` `dispatch_gemv` grids + `gemv_iq3_soa` kernel, docs/round100_handoff. Bench generic -> SoA: gate/up 109.0 -> 124.9 GB/s, down 100.0 -> 126.0 GB/s (=copy ceiling 125.77); short16 225.7 ms/step (1.82x CPU, ids exact), 24-gen 222.8, p2 231.2; Qwen4 exact 57.1 ms/step.

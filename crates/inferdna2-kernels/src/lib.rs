@@ -23,6 +23,9 @@ pub struct FwdKernels {
     pub gemv_q5k: Kernel,
     /// IQ2_S / IQ3_XXS / IQ3_S GEMV; push adds ty + table word offset.
     pub gemv_iq: Kernel,
+    /// IQ3_XXS on the Muse GPU layers' SoA-repacked rows (same 98 B/block,
+    /// dword-aligned qs/gas; 256-thread WG).
+    pub gemv_iq3_soa: Kernel,
     /// 4 output rows per wave32 (shared x vec4 loads, 4x fewer waves);
     /// bitwise identical per row to gemv_q4k.
     pub gemv_q4k_r4: Kernel,
@@ -209,7 +212,8 @@ impl FwdKernels {
             gemv_q6k: vk.create_kernel(shaders::GEMV_Q6_K, Some(32), 3, 12)?,
             gemv_q8k0: vk.create_kernel(shaders::GEMV_Q8_0, Some(32), 3, 12)?,
             gemv_q5k: vk.create_kernel(shaders::GEMV_Q5K, Some(32), 3, 12)?,
-            gemv_iq: vk.create_kernel(shaders::GEMV_IQ, Some(32), 3, 20)?,
+        gemv_iq: vk.create_kernel(shaders::GEMV_IQ, Some(32), 3, 20)?,
+        gemv_iq3_soa: vk.create_kernel(shaders::GEMV_IQ3_SOA, Some(32), 3, 16)?,
             gemv_q4k_r4: vk.create_kernel(shaders::GEMV_Q4_K_R4, Some(32), 3, 12)?,
             deq_q4k: vk.create_kernel(shaders::DEQUANT_ROW_Q4K, None, 2, 12)?,
             deq_q6k: vk.create_kernel(shaders::DEQUANT_ROW_Q6K, None, 2, 12)?,
