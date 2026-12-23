@@ -138,10 +138,13 @@ Behaviour and limits:
   positions, bytes, ms). Host fallbacks for Qwen4 disable snapshots.
   Qwen4 chat prompts use the real GGUF template (round 114: 28 tokens for
   `"The capital of France is"`, system line `Reasoning effort is set to off.`;
-  `--think` sets effort high). Serve test: req1 1548 ms (`cached_tokens=0`),
-  identical req2 297 ms (`cached_tokens=28`, prompt 0 ms); prefill/end snapshot
-  save ≈ 44/41 ms, restore ≈ 16 ms. Round-111 multi-turn numbers (13/40,
-  64/90) were measured with the built-in ChatML fallback prompt.
+  `--think` sets effort high). Serve tests: req1 1548 ms (`cached_tokens=0`),
+  identical req2 297 ms (`cached_tokens=28`, prompt 0 ms); multi-turn turn 2
+  (53-token prompt) restores pos=35 → `cached_tokens=35/53`, 971 ms vs fresh
+  2430 ms, same `"The capital of Germany is **Berlin**."`; prefill/end snapshot
+  save ≈ 38–44 ms, restore ≈ 16 ms. Round-111 multi-turn numbers (13/40,
+  64/90) were measured with the built-in ChatML fallback prompt; long-prefix
+  64/90 was not re-run with the real template.
 - **Speculation:** greedy (`temperature 0`) requests only; Muse DFlash2
   disables prefix reuse; prompt-lookup reuses; `--spec mtp` qwen35 only.
 - **Vision:** Muse only; `image_url` accepts `data:image/...;base64,`,
@@ -152,10 +155,11 @@ Behaviour and limits:
 Typical timings on the dev box (loaded desktop): Qwen3-0.6B 17-token chat +
 8 gen ≈ 0.10 s (repeat ≈ 0.096 s, 16/17 cached); Qwen3-30B IQ3 8-gen ≈ 0.4 s
 after prompt; Qwen4 28-token chat + 8 gen ≈ 1.55 s cold / 0.30 s warm (repeat
-identical prompt, `cached_tokens=28`); round-111 fallback-prompt equivalents:
-17-token 1.0 s cold / 0.64 s warm, 90-token turn-2 with 64 cached ≈ 1.06 s vs
-3.40 s fresh. First Muse request after a cold boot can be dominated by
-mmap/disk reads (~9.6 s prompt).
+identical prompt, `cached_tokens=28`); multi-turn turn-2 (53 tokens) 971 ms
+with `cached_tokens=35/53` vs 2430 ms fresh. Round-111 fallback-prompt
+equivalents: 17-token 1.0 s cold / 0.64 s warm, 90-token turn-2 with 64 cached
+≈ 1.06 s vs 3.40 s fresh. First Muse request after a cold boot can be
+dominated by mmap/disk reads (~9.6 s prompt).
 
 ## Environment variables
 

@@ -98,10 +98,12 @@ unimplemented-architecture assessments.
   amplification) while greedy ids agree on the tested prompt; use
   `INF_QWEN4_QSA_KV=f16` or host fallback for long-context near-tie checks.
 - **Qwen4 prefix reuse:** restored state + suffix gives content identical to a
-  fresh full replay in serve tests (identical prompt, 13/40 turn, 64/90
-  long-prefix turn with the round-111 ChatML-fallback prompt; round 114 with
-  the real 28-token template: identical prompt cached 28/28, 1548 → 297 ms,
-  same `"The capital of France is **Paris**."`).
+  fresh full replay in serve tests. Round 111 (ChatML-fallback prompt):
+  identical prompt 17/17 cached (315 vs 1199 ms), turn-2 13/40 (~1.26 s vs
+  fresh 2057 ms), long-prefix 64/90 (1060 vs 3400 ms). Round 114 (real 28-token
+  template): identical prompt cached 28/28 (1548 → 297 ms); turn-2
+  `cached_tokens=35/53` (971 ms vs fresh 2430 ms), both
+  `"The capital of Germany is **Berlin**."`.
 - **Muse:** greedy parity on validation prompts; tiled numeric drift
   documented; DFlash2/prompt-lookup accepted prefixes exact.
 - **femto-mini:** prompt1 8/8 and "Hello" 16/16 greedy ids exact vs a locally
@@ -158,7 +160,7 @@ unimplemented-architecture assessments.
 - **111:** Qwen4 `Q4SN` full-state snapshots + Session prefix reuse (identical
   prompt 17/17 cached, 315 vs 1199 ms; turn2 13/40, 1264 vs 2057 ms;
   long-prefix 64/90, 1060 vs 3400 ms; content identical to fresh replay).
-- **114:** `flow` registry updated for Qwen4/Qwen35-MoE/femto (Qwen4: engine/QSA/GDN/MoE/snapshots fast; gaps grouped+batched prefill, MTP; Qwen35-MoE grouped fast; femto features + CPU-ref generics + phase-2 gaps); Qwen4 real GGUF chat template now renders via a generic `.get` rewrite (`tok --chat` 28 tokens; `--think` sets effort high), validated end-to-end: `run` chat output `"The capital of France is **Paris**."`, serve 1548 → 297 ms with `cached_tokens=28`, snapshots 44 ms save / 16 ms restore; tokenizer regression tests for `reasoning_effort` injection and map-get rewrite. Tests: engine 60 + 13 ignored, gguf 10, model 3, serve 6, tokenizer 4.
+- **114:** `flow` registry updated for Qwen4/Qwen35-MoE/femto (Qwen4: engine/QSA/GDN/MoE/snapshots fast; gaps grouped+batched prefill, MTP; Qwen35-MoE grouped fast; femto features + CPU-ref generics + phase-2 gaps); Qwen4 real GGUF chat template now renders via a generic `.get` rewrite (`tok --chat` 28 tokens; `--think` sets effort high), validated end-to-end: `run` chat output `"The capital of France is **Paris**."`; serve identical prompt 1548 → 297 ms (`cached_tokens=28`), turn-2 `cached_tokens=35/53` (971 ms vs fresh 2430 ms, same `"Berlin"` answer), snapshots 44/41 ms save, 16 ms restore; tokenizer regression tests for `reasoning_effort` injection and map-get rewrite (round 114 also fixed `flow qwen35` GDN Q8_0 card and added multi-turn real-template validation). Tests: engine 60 + 13 ignored, gguf 10, model 3, serve 6, tokenizer 4.
 - **112:** femto-mini-1.0_26B (`inkling2_loop`) phase 1 CPU reference:
   PTQ1_0, Inkling2/Prism config, tokenizer, Hadamard folding, full f32
   forward; validated vs locally patched llama.cpp oracle (prompt1 8/8, Hello

@@ -89,9 +89,16 @@ Validation:
 - Raw path unchanged (verified after changes): prompt1 raw ids
   `[11751,13,561,6511,314,9338,369,11751]`, top logit `11751 17.572979`,
   same as round 109.
-- **Not re-run:** round-111 multi-turn turn-2 (`cached_tokens=13/40`) and
-  long-prefix (`64/90`) reuse with the real 28-token prompt; those used the
-  ChatML fallback prompt. Positions shift; snapshot/LCP logic unchanged.
+- Multi-turn with the real template: turn 1 `"The capital of France is"`
+  (28-token prompt, 8 gen `The capital of France is **Paris**.`) → turn 2
+  adding `"The capital of Germany is"` (53-token prompt): restore pos=35
+  (turn-1 `end save`), `cached_tokens=35/53`, **971 ms** vs fresh full turn-2
+  **2430 ms**; both `"The capital of Germany is **Berlin**."`; restore 15.5 ms,
+  saves 37.5/36.2 ms. (Round-111 fallback-prompt turn-2 was 13/40, 1264 vs
+  2057 ms.)
+- **Not re-run:** round-111 long-prefix `64/90` reuse with the real 28-token
+  prompt; it used the ChatML fallback prompt. Long-prefix positions shift by
+  the same prefix budget; snapshot/LCP logic is unchanged.
 
 ## 3. Tokenizer context helper + tests
 
@@ -135,8 +142,8 @@ all other crates 0. `cargo build --release` OK. `check_links.py --all` →
 
 ## Remaining follow-ups
 
-- Re-run Qwen4 multi-turn 13/40 + long-prefix 64/90 reuse with the real
-  template; update numbers if they differ.
+- Re-run Qwen4 long-prefix 64/90 reuse with the real template (turn-2 is
+  done: 35/53, 971 vs 2430 ms); update docs if it differs.
 - Fix the two ignored Qwen4 oracle tests' hardcoded `S:\qwen4\Qwen4-...` path.
 - Optional: validate Qwen4's tool-call template branches (now render, but
   server has no tools API); generic map-get handles simple defaults only.

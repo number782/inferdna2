@@ -288,7 +288,10 @@ startup log no longer says "no prompt-prefix reuse yet".
   `run --prompt` → `[760,6511,314,9338,369,2972,57590,159034]`
   (`"The capital of France is **Paris**."`); serve identical prompt 1548 ->
   297 ms with `cached_tokens=28/28`, snapshot save 43.9/40.5 ms, restore
-  16.4 ms.
+  16.4 ms; multi-turn turn-2 (53-token prompt) restore pos=35,
+  `cached_tokens=35/53`, 971 ms vs fresh 2430 ms, both `"The capital of
+  Germany is **Berlin**."`. Round-111 long-prefix 64/90 was not re-run with
+  the real template.
 - **Tokenizer context helper + tests:** `chat_template_context` injects
   `reasoning_effort => 0.9` only for `pre == "inkling2"`; +2 tests (Muse-style
   strict enum sees `xhigh`, Inkling sees `0.9`; map-get rewrite cases).
