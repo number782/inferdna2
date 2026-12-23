@@ -65,6 +65,11 @@ const QSA_MAX_CTX: usize = 32768;
 /// round-108 packed-half2 layout instead (128 words per row, 256 per cell).
 const QSA_HDW: usize = 72;
 const QSA_KVW: usize = QSA_NKV * QSA_HDW;
+/// Dense/sparse cell count from which the GQA-shared attention kernel
+/// is used when `INF_QWEN4_QSA_GQA=auto` (round 110). Default is off: the
+/// 16-workgroup per-head kernel is faster on RX 6600M at every tested cell
+/// count (the GQA-shared kernel is latency-bound with only 2 workgroups).
+const QSA_GQA_MIN_CELLS: usize = 512;
 /// Free-VRAM baseline assumed when auto-sizing the expert cache alongside a
 /// GPU QSA history (MiB): with 90 slots the 4 GiB u32 cap leaves ~160-200 MiB
 /// of the 7.21 GiB device-local budget free on the 8 GB card.
@@ -76,6 +81,14 @@ fn qsa_kv_f16() -> bool {
         .map(|v| v.eq_ignore_ascii_case("f16"))
         .unwrap_or(false)
         || std::env::var_os("INF_QWEN4_QSA_F16").is_some()
+}
+
+fn qsa_use_gqa(n_cells: usize) -> bool {
+    match std::env::var("INF_QWEN4_QSA_GQA").ok().as_deref() {
+        Some("1") => true,
+        Some("auto") => n_cells >= QSA_GQA_MIN_CELLS,
+        _ => false,
+    }
 }
 
 /// QSA geometry passed from the model config (validated against the shader
@@ -105,6 +118,7 @@ struct QsaGpu {
     prep_set: vk::DescriptorSet,
     select_set: vk::DescriptorSet,
     attend_set: vk::DescriptorSet,
+    gqa_set: vk::DescriptorSet,
 }
 /// Batch slots: X slots hold input vectors (`X_SLOT` f32 each; slot 0 shared
 /// by gate/up batches, slots 0..8 the selected experts' h for down, slot 8
@@ -3679,6 +3693,17 @@ impl Qwen4Gpu {
                 (&self.qsa_attn, 0),
             ],
         );
+        let gqa_set = mk_set(
+            &self.vk,
+            &self.kernels.qsa_attend_gqa,
+            &[
+                (&self.qsa_tmp, 0),
+                (&khist, 0),
+                (&vhist, 0),
+                (&self.qsa_sel, 0),
+                (&self.qsa_attn, 0),
+            ],
+        );
         *self.qsa_state.borrow_mut() = Some(QsaGpu {
             ctx,
             maxpools,
@@ -3689,6 +3714,7 @@ impl Qwen4Gpu {
             prep_set,
             select_set,
             attend_set,
+            gqa_set,
         });
         self.qsa_ctx.set(ctx);
         self.qsa_on.set(true);
@@ -3826,13 +3852,18 @@ impl Qwen4Gpu {
             [1, 1, 1],
         );
         barrier(&self.vk, cmd);
-        attend_kernel.dispatch(
-            &self.vk,
-            cmd,
-            q.attend_set,
-            &push_u32s(&[slot as u32, ctx as u32, n_cells as u32, n_sel as u32]),
-            [QSA_NH as u32, 1, 1],
-        );
+        let push = push_u32s(&[slot as u32, ctx as u32, n_cells as u32, n_sel as u32]);
+        if q.fmt == 0 && qsa_use_gqa(n_cells) {
+            self.kernels.qsa_attend_gqa.dispatch(
+                &self.vk,
+                cmd,
+                q.gqa_set,
+                &push,
+                [QSA_NKV as u32, 1, 1],
+            );
+        } else {
+            attend_kernel.dispatch(&self.vk, cmd, q.attend_set, &push, [QSA_NH as u32, 1, 1]);
+        }
         Ok(())
     }
 
@@ -4852,6 +4883,11 @@ mod qsa_gpu_bench {
             &kernels.qsa_attend,
             &[(&tmp, 0), (&khist, 0), (&vhist, 0), (&sel, 0), (&attn, 0)],
         );
+        let gqa_set = mk_set(
+            &vk,
+            &kernels.qsa_attend_gqa,
+            &[(&tmp, 0), (&khist, 0), (&vhist, 0), (&sel, 0), (&attn, 0)],
+        );
         let scale_bits = (1.0f32 / (ID as f32).sqrt()).to_bits();
         let theta_bits = theta.to_bits();
         let eps_bits = eps.to_bits();
@@ -4876,7 +4912,7 @@ mod qsa_gpu_bench {
         };
         const IQ_LEN: usize = IH * ID;
 
-        let run_gpu = |pos: usize, pool_slot: usize, p: &Vulkan, st: &mut u64| -> Vec<f32> {
+        let run_gpu = |pos: usize, gqa: bool, p: &Vulkan, st: &mut u64| -> Vec<f32> {
             let _ = st;
             let n_cells = pos + 1;
             let n_pool = n_cells / KPOOL;
@@ -4900,13 +4936,12 @@ mod qsa_gpu_bench {
                 [1, 1, 1],
             );
             barrier(p, cmd);
-            kernels.qsa_attend.dispatch(
-                p,
-                cmd,
-                attend_set,
-                &push_u32s(&[0, CTX as u32, n_cells as u32, n_sel as u32]),
-                [NH as u32, 1, 1],
-            );
+            let push = push_u32s(&[0, CTX as u32, n_cells as u32, n_sel as u32]);
+            if gqa {
+                kernels.qsa_attend_gqa.dispatch(p, cmd, gqa_set, &push, [NKV as u32, 1, 1]);
+            } else {
+                kernels.qsa_attend.dispatch(p, cmd, attend_set, &push, [NH as u32, 1, 1]);
+            }
             p.end_cmd(cmd);
             p.submit_wait(p.compute.handle, cmd, fence);
             let mut v = vec![0f32; NH * HD];
@@ -4923,6 +4958,7 @@ mod qsa_gpu_bench {
         let mut cpu_v: Vec<f32> = Vec::new();
         let mut cpu_pool = QsaKeyPool::new(ID, KPOOL, NROT, theta, eps, idx_k_norm.clone());
         let mut worst = 0f32;
+        let mut worst_gqa = 0f32;
         for pos in 0..8usize {
             let (iq, rawkey, qg, kraw, vraw) = proj(&mut st, &o, &vk);
             let (c_attn, _sel, _mask, knew, vnew) = qsa_attention_pre(
@@ -4931,15 +4967,20 @@ mod qsa_gpu_bench {
             );
             cpu_k.extend_from_slice(&knew);
             cpu_v.extend_from_slice(&vnew);
-            let g = run_gpu(pos, 0, &vk, &mut st);
+            let g = run_gpu(pos, false, &vk, &mut st);
+            let gg = run_gpu(pos, true, &vk, &mut st);
             let mut d = 0f32;
+            let mut dg = 0f32;
             for i in 0..NH * HD {
                 d = d.max((g[i] - c_attn[i]).abs());
+                dg = dg.max((gg[i] - c_attn[i]).abs());
             }
             worst = worst.max(d);
-            println!("dense pos={pos} maxdiff={d:e}");
+            worst_gqa = worst_gqa.max(dg);
+            println!("dense pos={pos} maxdiff={d:e} gqa={dg:e}");
         }
-        println!("dense worst={worst:e}");
+        println!("dense worst={worst:e} gqa_worst={worst_gqa:e}");
+        assert!(worst < 5e-3 && worst_gqa < 5e-3);
 
         // ---- sparse: 2100-cell synthetic history ----
         let mut st2 = 0xdead_beef_1234_5678u64;
@@ -4996,10 +5037,13 @@ mod qsa_gpu_bench {
             &iq, &rawkey, &qg, &kraw, &vraw, 2100, &hist_k, &hist_v, &mut pool2,
             &q_norm, &k_norm, &idx_q_norm, &idx_k_norm, &sh,
         );
-        let g = run_gpu(2100, 0, &vk, &mut st);
+        let g = run_gpu(2100, false, &vk, &mut st);
+        let gg = run_gpu(2100, true, &vk, &mut st);
         let mut d = 0f32;
+        let mut dg = 0f32;
         for i in 0..NH * HD {
             d = d.max((g[i] - c_attn[i]).abs());
+            dg = dg.max((gg[i] - c_attn[i]).abs());
         }
         let gsel: Vec<u32> = unsafe {
             let p = vk.map_raw(&sel) as *const u32;
@@ -5008,7 +5052,10 @@ mod qsa_gpu_bench {
             v
         };
         let sel_eq = gsel.len() == c_sel.len() && gsel.iter().zip(c_sel.iter()).all(|(a, b)| a == b);
-        println!("sparse pos=2100 maxdiff={d:e} n_sel_cpu={} sel_eq={sel_eq}", c_sel.len());
+        println!(
+            "sparse pos=2100 maxdiff={d:e} gqa={dg:e} n_sel_cpu={} sel_eq={sel_eq}",
+            c_sel.len()
+        );
         if !sel_eq {
             let mut first = None;
             for i in 0..gsel.len() {
@@ -5031,6 +5078,48 @@ mod qsa_gpu_bench {
             println!("sel sets equal={}", gs == cs);
         }
         assert!(d < 2e-3, "QSA attention diff too large: {d}");
+        assert!(dg < 2e-3, "QSA GQA attention diff too large: {dg}");
+
+        // ---- cross-check the two attention kernels on a long dense list ----
+        for nd in [100usize, 300, 600] {
+            unsafe {
+                let p = vk.map_raw(&sel) as *mut u32;
+                for i in 0..nd {
+                    *p.add(i) = i as u32;
+                }
+                vk.unmap(&sel);
+            }
+            let run_att = |gqa: bool| -> Vec<f32> {
+                let push = push_u32s(&[0, CTX as u32, nd as u32, nd as u32]);
+                vk.reset_cmd(cmd);
+                vk.begin_cmd(cmd);
+                if gqa {
+                    kernels
+                        .qsa_attend_gqa
+                        .dispatch(&vk, cmd, gqa_set, &push, [NKV as u32, 1, 1]);
+                } else {
+                    kernels
+                        .qsa_attend
+                        .dispatch(&vk, cmd, attend_set, &push, [NH as u32, 1, 1]);
+                }
+                vk.end_cmd(cmd);
+                vk.submit_wait(vk.compute.handle, cmd, fence);
+                let mut v = vec![0f32; NH * HD];
+                unsafe {
+                    let q = vk.map_raw(&attn) as *const f32;
+                    std::ptr::copy_nonoverlapping(q, v.as_mut_ptr(), NH * HD);
+                    vk.unmap(&attn);
+                }
+                v
+            };
+            let a = run_att(false);
+            let b = run_att(true);
+            let mut dd = 0f32;
+            for i in 0..NH * HD {
+                dd = dd.max((a[i] - b[i]).abs());
+            }
+            println!("dense kernels n={nd}: maxdiff={dd:e}");
+        }
 
         // ---- timing: dense token with 50 cells (repeated) ----
         // Reuse current state; write 50 cells of history.
@@ -5056,7 +5145,7 @@ mod qsa_gpu_bench {
             for i in 0..vw.len() { *p.add(i) = vw[i]; }
             vk.unmap(&vhist);
         }
-        let run_dense = |pos: usize| {
+        let run_dense = |pos: usize, gqa: bool| {
             let n_cells = pos + 1;
             let n_pool = n_cells / KPOOL;
             vk.reset_cmd(cmd);
@@ -5065,18 +5154,32 @@ mod qsa_gpu_bench {
             barrier(&vk, cmd);
             kernels.qsa_select.dispatch(&vk, cmd, select_set, &push_u32s(&[n_cells as u32, n_pool as u32, n_cells as u32, 0, scale_bits]), [1, 1, 1]);
             barrier(&vk, cmd);
-            kernels.qsa_attend.dispatch(&vk, cmd, attend_set, &push_u32s(&[0, CTX as u32, n_cells as u32, n_cells as u32]), [NH as u32, 1, 1]);
+            let push = push_u32s(&[0, CTX as u32, n_cells as u32, n_cells as u32]);
+            if gqa {
+                kernels.qsa_attend_gqa.dispatch(&vk, cmd, gqa_set, &push, [NKV as u32, 1, 1]);
+            } else {
+                kernels.qsa_attend.dispatch(&vk, cmd, attend_set, &push, [NH as u32, 1, 1]);
+            }
             vk.end_cmd(cmd);
             vk.submit_wait(vk.compute.handle, cmd, fence);
         };
         for pos in [50usize, 200, 1000, 2040] {
             let reps = if pos > 500 { 4 } else { 8 };
-            let t = std::time::Instant::now();
-            for _ in 0..reps {
-                run_dense(pos);
+            let mut vals = Vec::new();
+            for gqa in [false, true] {
+                let t = std::time::Instant::now();
+                for _ in 0..reps {
+                    run_dense(pos, gqa);
+                }
+                let per = t.elapsed().as_secs_f64() / reps as f64;
+                vals.push(per * 1e6);
             }
-            let per = t.elapsed().as_secs_f64() / reps as f64;
-            println!("attend pos={pos} n_sel={} : {:.1} us/token", pos + 1, per * 1e6);
+            println!(
+                "attend pos={pos} n_sel={} : 16wg={:.1} us/token gqa={:.1} us/token",
+                pos + 1,
+                vals[0],
+                vals[1]
+            );
         }
     }
 }

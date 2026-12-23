@@ -1,0 +1,88 @@
+#version 460
+// QSA long-context GQA-shared attention over selected cells (round 110), q8_0
+// K/V history. One workgroup per KV head (grid x = 2); each workgroup has 8
+// wave32 subgroups, one per query head in the GQA group (h = kh*8 + sg). K/V
+// rows are decoded cooperatively into shared memory once per cell and shared
+// by all 8 query heads (8x less K/V traffic and loads than the 16-workgroup
+// per-head kernel). Online softmax (same formulation as attn_decode.comp), so
+// no score table is needed.
+// Bindings: Tmp(q_n at 512, gate at 4608), KHist(u32 words), VHist(u32 words),
+//           Sel, Attn. Push 16 B: slot, ctx, n_cells, n_sel.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer TP { float tmp[]; };
+layout(set = 0, binding = 1) readonly buffer KH { uint khist[]; };
+layout(set = 0, binding = 2) readonly buffer VH { uint vhist[]; };
+layout(set = 0, binding = 3) readonly buffer SL { uint sel[]; };
+layout(set = 0, binding = 4) writeonly buffer AT { float attn[]; };
+layout(push_constant) uniform PC {
+    uint slot;
+    uint ctx;
+    uint n_cells;
+    uint n_sel;
+};
+const uint HD = 256u;
+const uint HDW = 72u;  // q8 words per KV head row
+const uint KVW = 144u; // q8 words per cell (both KV heads)
+const uint QN = 512u;
+const uint GATE = 4608u;
+const float SCALE = 0.0625;
+shared float s_k[HD];
+shared float s_v[HD];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint kh = gl_WorkGroupID.x;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint h = kh * 8u + sg;
+    // Lane l owns 8 contiguous dims: block = dim0/32, sub = dim0%32 (0,8,16,24).
+    uint dim0 = lane * 8u;
+    float qr[8];
+    for (uint kk = 0u; kk < 8u; kk++) {
+        qr[kk] = tmp[QN + h * HD + dim0 + kk];
+    }
+    // Cooperative decode mapping: thread tid decodes dim tid of both K and V.
+    uint dblk = tid >> 5u;
+    uint dsub = tid & 31u;
+    uint dw = dblk * 9u + 1u + (dsub >> 2u);
+    uint dsh = (dsub & 3u) * 8u;
+    float m = -1e30;
+    float l = 0.0;
+    float acc[8];
+    for (uint kk = 0u; kk < 8u; kk++) acc[kk] = 0.0;
+    for (uint i = 0u; i < n_sel; i++) {
+        uint c = sel[i];
+        if (c < n_cells) {
+            uint cell = slot * ctx * KVW + c * KVW + kh * HDW;
+            // Decode K/V row (256 values each) into shared memory.
+            float ks = uintBitsToFloat(khist[cell + dblk * 9u]);
+            int kq = int((khist[cell + dw] >> dsh) & 0xFFu);
+            kq = (kq ^ 128) - 128;
+            s_k[tid] = float(kq) * ks;
+            float vs = uintBitsToFloat(vhist[cell + dblk * 9u]);
+            int vq = int((vhist[cell + dw] >> dsh) & 0xFFu);
+            vq = (vq ^ 128) - 128;
+            s_v[tid] = float(vq) * vs;
+            barrier();
+            // q.K dot over this lane's 8 dims, then subgroup reduction.
+            float dot = 0.0;
+            for (uint kk = 0u; kk < 8u; kk++) dot += qr[kk] * s_k[dim0 + kk];
+            float score = subgroupAdd(dot) * SCALE;
+            float m_new = max(m, score);
+            float alpha = exp(m - m_new);
+            float p = exp(score - m_new);
+            l = l * alpha + p;
+            for (uint kk = 0u; kk < 8u; kk++) {
+                acc[kk] = acc[kk] * alpha + p * s_v[dim0 + kk];
+            }
+            m = m_new;
+            barrier();
+        }
+    }
+    float inv = 1.0 / l;
+    for (uint kk = 0u; kk < 8u; kk++) {
+        uint d = dim0 + kk;
+        attn[h * HD + d] = acc[kk] * inv * tmp[GATE + h * HD + d];
+    }
+}
