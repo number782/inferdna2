@@ -2111,3 +2111,37 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
     miss counts (320 cold, then 20-65/token steady on 90 slots).
   - Tests: engine 45 + 12 ignored (new `qwen4_select_copy_bench`), gguf 7,
     model 1, serve 6, tokenizer 2.
+
+- **ADR-44 — QSA attention on GPU and one host wait per token (round 107).**
+  - `qsa_prep.comp` (7 bindings, 32 B push): raw-key 4-cell ring + block
+    mean/RMSNorm/RoPE pooling, indexer query rows, K norm+RoPE into K history
+    at `pos`, raw V into V history, q_n + sigmoid gate; host-precomputed
+    `theta^(-2j/64)` frequencies in a device buffer (matches CPU `powf`);
+    GPU cos/sin.
+  - `qsa_select.comp` (3 bindings, 20 B push): dense shortcut `sel=0..n-1`
+    for n_cells <= top_k+kpool-1 = 2051 (all cells attended); sparse indexer
+    scores in shared memory + parallel rank (score desc, index asc), top 512
+    pools in rank order, tail cells + sentinel.
+  - `qsa_attend.comp` (5 bindings, 16 B push, grid 16): one WG per query
+    head; GQA 8, hd 256, scale 0.0625, sigmoid gate -> `qsa_attn`.
+  - `Qwen4Gpu`: `QsaGpuCfg`, `qsa_norms` (768 f32/layer), `qsa_rope_inv`,
+    fixed scratch, `prepare_qsa(ctx)` (ctx-sized K/V history + pool state),
+    `wo_qsa_set`, `record_qsa_attn`, `qsa_layer_gpu` (whole QSA layer in one
+    deferred ring submit); `write_residual_deferred`, `ple_pipe_deferred`
+    (single PLE layer) -> only `finish_head` waits per token.
+  - `open_with_ctx`/`qsa_ctx_hint`: cache auto-shrinks for QSA state
+    (ctx 16384 -> 76 slots + 660 MiB; 4096 -> 88 + 165; 2048 -> 90 + 83;
+    32768 -> 59 + 1320). `INF_QWEN4_HOST_QSA=1`/ctx>32768/alloc failure ->
+    round-106 host QSA + `qsa_ffn_moe_gpu`.
+  - Validation: ignored `qsa_gpu_bench` dense 8 tokens 6e-8, sparse 2100-cell
+    history 2.8e-7 vs CPU, sel sets equal (one near-tie pool rank swap).
+    Greedy ids exact 8/24/48-gen (`gpu==host` 48), 30-token prompt 16-gen
+    identical; logits 17.591297/16.203794/16.121712 vs r106 17.591293/
+    16.203793/16.121712 (+4e-6/+1e-6/0); bit-exact host path unchanged.
+  - Perf: 48-gen GPU QSA cache 76 **32.3/32.4** vs r106 default (host QSA
+    cache 90) 34.0/34.2 ms (host cache 76 33.6); prompt 284 vs 288 ms ->
+    ~1.7-1.9 ms/token. Remaining: GQA-shared long-context attention (8x less
+    K/V traffic at the top-k limit ~650 MB/token), MoE cachemiss copy (~6-8 ms;
+    >90 slots needs u64 offsets), bit-exact only via host path.
+  - Tests: engine 45 + 13 ignored (new `qsa_gpu_bench`), gguf 7, model 1,
+    serve 6, tokenizer 2.

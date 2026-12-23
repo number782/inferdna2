@@ -4084,3 +4084,46 @@ Round 106 (GPU-decided MoE + deferred GDN/QSA-ffn; M6 2.110)
 - Tests: cargo test --release --workspace green: engine 45 passed + 12
   ignored (new ignored `qwen4_select_copy_bench`), gguf 7, model 1, serve 6,
   tokenizer 2.
+
+
+Round 107 (QSA attention on GPU + one wait per token; M6 2.111)
+- New kernels (all local 256, None subgroup): `qsa_prep` (7 bindings, 32 B
+  push): raw-key 4-cell ring; on block completion mean -> RMSNorm -> partial
+  NeoX RoPE at block start -> pooled; indexer q rows (RMSNorm+RoPE); K
+  norm+RoPE into K history cell pos; raw V into V history cell pos; q_n +
+  sigmoid gate from qg; host-precomputed theta^(-2j/64) freq buffer; GPU
+  cos/sin. `qsa_select` (3 bindings, 20 B push): dense sel=0..n_cells-1 when
+  n_cells <= top_k+kpool-1 = 2051; sparse indexer scores in shared memory
+  (8192 floats) + parallel rank (score desc, index asc), top 512 pools in
+  rank order, tail cells + sentinel n_cells. `qsa_attend` (5 bindings, 16 B
+  push, grid 16): one WG per query head; GQA kh=h/8, hd 256, scale 0.0625,
+  sigmoid gate -> qsa_attn.
+- qwen4_gpu.rs: QsaGpuCfg, qsa_slots, qsa_norms (768 f32/layer: q_norm,
+  k_norm, idx_q_norm, idx_k_norm), qsa_rope_inv, qsa_tmp (qrows/qn/gate),
+  qsa_sel, qsa_attn, prepare_qsa(ctx) (ctx-sized khist/vhist/pool + sets),
+  wo_qsa_set, record_qsa_attn, qsa_layer_gpu (combine -> attn mHC -> 5
+  projections -> prep/select/attend -> wo -> combine_wo -> ffn mHC -> router
+  -> MoE; one deferred ring submit); write_residual_deferred;
+  ple_pipe_deferred (single PLE layer). qwen4_cpu: open_with_ctx (Session
+  passes --ctx), gpu_qsa branch; residual + PLE deferred; only finish_head
+  waits. Cache auto-reserve when qsa_ctx_hint given: ctx 16384 -> 76 slots,
+  4096 -> 88, 2048 -> 90, 32768 -> 59.
+- Correctness: `qsa_gpu_bench` (ignored): dense 8 tokens maxdiff 6e-8 vs CPU
+  qsa_attention_pre; sparse 2100-cell history 2.8e-7; sel sets equal (one
+  near-tie pool pair swapped rank by indexer FMA; first 12 equal). End-to-end:
+  greedy ids exact 8-gen `[11751,13,561,6511,314,9338,369,11751]`, 24-gen
+  identical, 48-gen identical to host (`gpu==host`), 30-token prompt 16-gen
+  identical. Logits 17.591297/16.203794/16.121712 vs r106 17.591293/
+  16.203793/16.121712 (+4e-6/+1e-6/0); 30-token prompt 23.300217/18.476009/
+  15.661877 vs 23.300215/18.476009/15.661871. INF_QWEN4_HOST_MOE=1 ->
+  17.591295/16.203796/16.121712 bit-exact. Trace old path 280 moe lines/7
+  tokens; --ctx 512 48-gen ids equal; INF_QWEN4_CACHE_SLOTS=90 -> QSA alloc
+  fails -> host fallback, ids exact; @ctx 32768 -> 59 slots, QSA fits
+  (1320 MiB).
+- Perf (48-gen, same window): GPU QSA cache76 32.3/32.4 ms vs host QSA
+  cache90 (r106 default) 34.0/34.2 ms; host QSA cache76 33.6 ms; prompt
+  284.0/284.1 vs 287.8/288.1 ms. QSA state 40 KB/token f32 -> 660 MiB at
+  ctx 16384.
+- Tests: cargo test --release --workspace green: engine 45 passed + 13
+  ignored (new ignored `qsa_gpu_bench`) + qwen4_select_copy_bench, gguf 7,
+  model 1, serve 6, tokenizer 2.

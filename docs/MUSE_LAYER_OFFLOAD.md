@@ -1,7 +1,7 @@
-# Muse-Glimmer-1.5-30B layer offload (rounds 95-106)
+# Muse-Glimmer-1.5-30B layer offload (rounds 95-107)
 
 Status: **implemented (round 95), tuned (round 96), GPU attention/KV (round 97),
-host path & metric tuning (round 98), ring wrap + delta KV sync (round 99), research IQ3_XXS SoA + 256-thread-WG kernels (round 100), Q4_K 256-thread WG (round 101), Qwen4 MoE batched expert GEMV (round 102), GPU submit polling + opt-in DLD (round 103), fused GDN delta+gnorm + fused gate/up+SwiGLU (round 104), 8-row routed-down batch + deferred MoE submit (round 105), GPU-decided MoE (top-8 + LRU cache + device cache fill) + deferred GDN/QSA-ffn (round 106)**.
+host path & metric tuning (round 98), ring wrap + delta KV sync (round 99), research IQ3_XXS SoA + 256-thread-WG kernels (round 100), Q4_K 256-thread WG (round 101), Qwen4 MoE batched expert GEMV (round 102), GPU submit polling + opt-in DLD (round 103), fused GDN delta+gnorm + fused gate/up+SwiGLU (round 104), 8-row routed-down batch + deferred MoE submit (round 105), GPU-decided MoE (top-8 + LRU cache + device cache fill) + deferred GDN/QSA-ffn (round 106), QSA attention on GPU + one wait per token (round 107)**.
 The Muse text decoder runs the first `ngl` decoder layers' projections, FFN and
 (when VRAM allows) the 924 MiB Q5_K LM head on Vulkan; round 97 also runs
 qk-norm/RoPE, causal GQA/SWA attention and the KV cache for those layers in
@@ -26,8 +26,11 @@ next pipe waits for it in queue order (48-gen ~36-37 ms, exact). Round 106
 moves the router top-8, softmax, expert-cache LRU decision and cache fill to
 the GPU (no router-logit host read), driving the MoE kernels from per-layer
 metadata, and defers the GDN and QSA-ffn submits on an async command-buffer
-ring (48-gen ~34 ms; greedy ids exact, logits drift 2-3e-6 from GPU exp).
-Details in the round-96..106 sections below.
+ring (48-gen ~34 ms; greedy ids exact, logits drift 2-3e-6 from GPU exp). Round 107 moves the QSA
+sparse attention itself to the GPU (prep/RoPE/pool, indexer top-k, GQA,
+`wo`) and defers the residual copy and PLE too, so a token waits only at
+the head (48-gen ~32.3 ms; greedy ids exact, logits drift ~4e-6). Details in
+the round-96..107 sections below.
 
 ## Why
 
@@ -876,6 +879,88 @@ head) waits for them in queue order.
   GB/s); old DMA ~6.5 GB/s. Cache-fill bytes are the same as round 105; the
   win is the removed host reads/top-k/cache work and ~38 fewer syncs.
 
+## Round 107: QSA attention on GPU and one host wait per token
+
+**Why.** After round 106 the QSA projection pipe still synced every QSA layer
+(10 per token) because the CPU computed the sparse QSA attention from the
+five projection vectors, and the residual copy + PLE pipe were still sync
+submits. The QSA math is small and regular (4-head indexer, 4-cell pool,
+top-512 pools, 16-head GQA over 2 KV heads, head_dim 256) and fits on the
+GPU; moving it removes the last projection syncs and the host attention.
+
+**What.**
+- `shaders/qsa_prep.comp` (local 256, 7 bindings, 32 B push): per token:
+  raw indexer key -> 4-cell ring; on block completion mean -> RMSNorm ->
+  partial NeoX RoPE at block start -> pooled key; indexer query rows
+  (RMSNorm + RoPE); K per-head RMSNorm + RoPE into the layer's K history
+  cell `pos`; raw V into V history cell `pos`; query normalized `q_n` and
+  sigmoid `gate` from `wq`. Host-precomputed `theta^(-2j/64)` frequencies
+  are passed in a device buffer (matches CPU `powf`); `cos/sin` are GPU.
+  `qg` first/second halves are q/gate as in the CPU reference; `n_rot=64`.
+- `shaders/qsa_select.comp` (local 256, 3 bindings, 20 B push): **dense
+  shortcut** when `n_cells <= 2051 = top_k + kpool - 1` (all pools selected +
+  tail => every cell attended): fills `sel = 0..n_cells-1` directly (no
+  indexer scores needed). Sparse (`n_cells > 2051`): indexer scores
+  `(1/sqrt(128)) sum_h ReLU(qrows_h . pooled_p)` in shared memory, parallel
+  rank by (score desc, index asc), top 512 pools (top_k/kpool) in rank order,
+  then the incomplete tail cells padded with sentinel `n_cells` to kpool-1=3.
+- `shaders/qsa_attend.comp` (local 256, 5 bindings, 16 B push; grid x=16):
+  one WG per query head; GQA `kh = h/8`; `scale = 1/sqrt(256) = 0.0625`;
+  scores = q_n . K_hist[cell]; softmax; `attn[h] = gate * sum p*V_hist[cell]`
+  into device `qsa_attn`.
+- `Qwen4Gpu`: `QsaGpuCfg` + `qsa_slots`; per-layer norm vectors (`q_norm`,
+  `k_norm`, `idx_q_norm`, `idx_k_norm` = 768 f32/layer) and RoPE inverse
+  frequencies; fixed scratch (`qsa_tmp` qrows/qn/gate, `qsa_sel`, `qsa_attn`);
+  `prepare_qsa(ctx)` allocates the ctx-sized K/V history and pool state and
+  builds the three sets; `wo_qsa_set` runs the `wo` GEMV reading `qsa_attn`
+  directly; `record_qsa_attn` + `qsa_layer_gpu` record the whole QSA layer in
+  one deferred ring submit (combine -> attn mHC -> five projections ->
+  prep/select/attend -> wo -> combine -> ffn mHC -> router ->
+  `record_moe_gpu`).
+- `write_residual_deferred` (copy on the ring) and `ple_pipe_deferred`
+  (single PLE layer: Qwen4 layer 1) are deferred too; with GDN/QSA/ffn on the
+  ring a token now has **one host wait: `finish_head`** (was ~13 after r106,
+  ~51 before).
+- Cache reserve: the 4 GiB u32 cache cap normally fills 90 slots, leaving
+  only ~160-200 MiB free on the 8 GB card. `open_with_ctx` (Session passes
+  `--ctx`) and `Qwen4Gpu::open` auto-reduce the cache slots so the QSA state
+  fits: ctx 16384 -> **76 slots** + 660 MiB QSA state; ctx 4096 -> 88 + 165;
+  ctx 2048 -> 90 + 83; ctx 32768 -> 59 + 1320. `INF_QWEN4_CACHE_SLOTS`
+  overrides the auto size (and may make QSA fall back to host if it no longer
+  fits). `--ctx > 32768` or `INF_QWEN4_HOST_QSA=1` (or alloc failure) uses
+  the round-106 host QSA attention + `qsa_ffn_moe_gpu` path.
+
+**Correctness.**
+- `qsa_gpu_bench` (ignored test): dense 8 tokens vs CPU `qsa_attention_pre`
+  max diff **6e-8**; sparse 2100-cell history max diff **2.8e-7**; selected
+  cell *sets* equal (one near-tie pool pair swapped rank by indexer FMA
+  rounding; sel first 12 identical).
+- End-to-end greedy ids exact: 8-gen `[11751,13,561,6511,314,9338,369,11751]`;
+  24-gen ids identical; 48-gen ids identical to host-QSA
+  (`gpu==host` over 48 tokens); a 30-token prompt 16-gen ids identical.
+- Logits drift: 17.591297 / 16.203794 / 16.121712 vs round-106
+  17.591293 / 16.203793 / 16.121712 (+4e-6/+1e-6/0); 30-token prompt first
+  logits 23.300217 vs 23.300215, 15.661877 vs 15.661871. Sources: GPU
+  `exp`/`cos`/`sin` and FMA contraction in indexer GQA dots (the round-105
+  host path with `INF_QWEN4_HOST_MOE=1` is still bit-exact:
+  17.591295/16.203796/16.121712).
+- Fallbacks verified: `INF_QWEN4_HOST_QSA=1` (host attention + GPU MoE),
+  `--ctx 512` (48-gen ids equal), explicit `INF_QWEN4_CACHE_SLOTS=90`
+  (alloc fails -> host QSA, ids exact), trace path old (280 moe lines / 7
+  tokens), `INF_QWEN4_HOST_MOE=1` exact.
+
+**Measured** (loaded desktop; same-window A/B, 48-gen).
+- GPU QSA (cache 76): **32.3/32.4 ms**/step, prompt 284.0/284.1 ms.
+  Host QSA cache 76: 33.6 ms, prompt 287-288 ms.
+  Host QSA cache 90 (= round-106 default): 34.0/34.2 ms, prompt
+  287.8/288.1 ms. -> **~1.7-1.9 ms/token** vs r106 (~1.2-1.3 ms QSA gain
+  plus the cache reserve), prompt ~4 ms faster.
+- Attention shape: dense (n_cells <= 2051) is all cells; sparse top-k =
+  2048 cells + 3 tail. Short-context per-layer K/V traffic is tiny; at the
+  top-k limit the 16-head GQA kernel re-reads K/V 8x (2 KV heads) ->
+  ~650 MB/token at pos ~2048, so a GQA-shared (2 WG, 8 heads per KV head)
+  variant is the natural next optimisation for long contexts.
+
 ## What is not done / next steps
 
 1. **GPU prompt / spec verify / MTP**: prefill and DFlash verify run on CPU
@@ -906,7 +991,7 @@ head) waits for them in queue order.
    could recover most of that. Pair fusion gives no kernel gain (measured);
    CPU attention now parallel at long ctx. `INF_MUSE_THREADS` default 16: at
    short ctx 16 > 12 > 8 (e.g. CPU-only 389 vs 447/575 ms in the quiet scan).
-6. **Qwen4 / other engines**: **round 106: GPU-decided MoE + deferred GDN/QSA-ffn.** Router top-8, softmax, expert-cache LRU and cache fill now run on the GPU (`moe_select` 256-thread parallel top-8 + host-LRU-equivalent cache state, `moe_cache_copy` arena->cache uvec4 at 7.0-7.25 GB/s = PCIe ceiling, `gemv_iq_gateup_dev`/`gemv_iq_down8_dev`/`gemv_iq_extra_batch_dev`/`moe_reduce_mix_dev` reading meta; `tools/ref/gen_dev_moe.py`). GDN layers are one deferred ring submit (attn+GDN+ffn+router+select+copy+MoE); QSA ffn+MoE is deferred after the host QSA attention. Syncs/token ~51 -> ~13. 48-gen: **33.7/34.3 vs 35.5/35.9 ms** host round-105 (also 33.9-34.2 vs 35.2-36.7; ~1.8-2.5 ms/token); prompt neutral (289-292 ms, copy-bound). Greedy ids exact (8/24/48-gen); 24-gen ids identical; logits drift 2-3e-6 (17.591293/16.203793/16.121712 vs 17.591295/16.203796/16.121712) because GPU `exp` != CPU `expf` in the 8-way softmax (ws <= 1.49e-8; CPU model ids/cache exact over 20 near-tie steps); `INF_QWEN4_HOST_MOE=1`/`INF_QWEN4_GPU_TRACE=1` keep the bit-exact r105 path. Misses: 320 cold on token 1, then 20-65/token steady on a 90-slot cache (~6-8 ms copy; same bytes as DMA). New ignored `qwen4_select_copy_bench`; `INF_QWEN4_MOE_STATS=1` miss stats. Remaining lever: move QSA sparse attention to GPU (last 10 syncs + ~0.7 ms qsa_host); cache slots >90 need u64 cache offsets. Round 105: down8 + shared-Q8 fix + deferred MoE (~2.3 ms); mHC fusion negative. Round 104: GDN/gate-up fusions; LFU/decay-write negatives; NODMA DMA ~6 ms/token; GDN near DRAM floor. Research reports
+6. **Qwen4 / other engines**: **round 107: QSA attention on GPU + one wait per token.** `qsa_prep` (RoPE/norm/pool/history), `qsa_select` (dense fill for n_cells <= 2051; sparse indexer top-512 pools + tail), `qsa_attend` (16-head GQA, 2 KV heads, hd 256, scale 0.0625, sigmoid gate) write `qsa_attn`; `wo` GEMV reads it directly; `qsa_layer_gpu` records the whole QSA layer as one deferred ring submit; `write_residual_deferred` + `ple_pipe_deferred` mean **one host wait per token (head)**. QSA K/V history f32: 40 KB/token -> 660 MiB at ctx 16384; `open_with_ctx` auto-shrinks cache 90 -> 76 slots to fit (ctx 32768 -> 59 slots/1320 MiB; ctx 2048 -> 90/83 MiB); `INF_QWEN4_HOST_QSA=1` or ctx>32768 -> r106 host QSA path. 48-gen **32.3/32.4 vs 34.0/34.2 ms** r106 default; prompt 284 vs 288 ms (~1.7-1.9 ms/token). Greedy ids exact (8/24/48-gen; 30-token prompt identical; gpu==host 48 ids); logits drift 4e-6/1e-6/0 (17.591297/16.203794/16.121712 vs 17.591293/16.203793/16.121712); ignored `qsa_gpu_bench` dense diff 6e-8 / sparse 2100-cell 2.8e-7. Remaining: GQA-shared long-context attention (8x less K/V traffic), MoE cache-miss copy (~6-8 ms, >90 slots need u64 offsets), bit-exact only via host path. Round 106: GPU-decided MoE + deferred GDN/QSA-ffn (~1.8-2.5 ms; ids exact, logits 2-3e-6). Round 105: down8 + shared-Q8 fix + deferred MoE. Round 104: GDN/gate-up fusions; LFU/decay-write negatives; GDN near DRAM floor. Research reports
    `r99_research_aidevgen.md` (aidevgen-engine is a llama.cpp fork: Vulkan is
    stock, no RDNA2 benchmarks, no stock GSQ-RCO IQ3_XXS release; DLD top-5/6
    expert reduction, FR-Spec 65k draft vocab and BF16 ngram table are the

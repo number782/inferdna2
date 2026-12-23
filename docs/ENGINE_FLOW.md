@@ -130,7 +130,7 @@ incl. IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S; QSA selection + sparse attention) plus wiring
 the existing primitives through the shared runtime and a recipe, rather than a
 third vertical engine.
 
-## 4b. Example: muse-glimmer (rounds 70-106, CPU backend + Vulkan layer offload + GPU attention/KV + ring/delta KV sync + SoA IQ3_XXS + Q4_K 256-WG + Qwen4 MoE batch GEMV + GPU submit polling + GDN/gate-up fusions + down8 + deferred MoE)
+## 4b. Example: muse-glimmer (rounds 70-107, CPU backend + Vulkan layer offload + GPU attention/KV + ring/delta KV sync + SoA IQ3_XXS + Q4_K 256-WG + Qwen4 MoE batch GEMV + GPU submit polling + GDN/gate-up fusions + down8 + deferred MoE)
 
 `inferdna2 flow S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf`:
 52 full layers, GQA 32/2x128, no GDN/MoE, vocab 202048; quant formats F32
@@ -449,6 +449,16 @@ Key recipe notes:
   2-3e-6 (GPU exp vs CPU expf; ws <= 1.49e-8); `INF_QWEN4_HOST_MOE=1` keeps
   bit-exact r105. `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.110 /
   `round106_handoff.md`.
+- Round 107 Qwen4 QSA attention on GPU + one wait per token: `qsa_prep`
+  (RoPE/norm/pool/history), `qsa_select` (dense <=2051 cells; sparse top-512
+  pools), `qsa_attend` (16-head GQA -> `qsa_attn`), `wo` reads `qsa_attn`;
+  `qsa_layer_gpu` whole QSA layer deferred; `write_residual_deferred` +
+  `ple_pipe_deferred` -> only `finish_head` waits. QSA f32 K/V 40 KB/token
+  (660 MiB at ctx 16384; cache auto 90 -> 76 slots; ctx 32768 -> 59 slots);
+  `INF_QWEN4_HOST_QSA=1`/ctx>32768 -> r106 host attention. 48-gen 32.3/32.4
+  vs 34.0/34.2 ms r106 default; greedy ids exact (8/24/48-gen; gpu==host 48);
+  logits +4e-6/+1e-6/0; `qsa_gpu_bench` dense 6e-8 / sparse 2100-cell 2.8e-7.
+  `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.111 / `round107_handoff.md`.
    - The flow's fast/missing split records the reusable capability pattern and
   the genuine gaps now closed for Muse (`flow`: gaps none). The vertical `muse_cpu.rs` is the
   current per-arch implementation before shared runtime extraction; a future

@@ -1,0 +1,211 @@
+#version 460
+// QSA attention prep for one token (round 107), Qwen4 shapes:
+//   idx query rows: RMSNorm(idx_q, indexer.q_norm) + partial NeoX RoPE at pos
+//   indexer key pool: raw key stored in a 4-cell ring; when a block of 4
+//     completes, mean -> RMSNorm(indexer.k_norm) -> RoPE at block start; pooled
+//   Q/K: per-head RMSNorm + partial RoPE at pos (K stored into the layer's
+//     history cell pos)
+//   V: raw projection stored into the layer's history cell pos
+//   query gate: sigmoid(second half of qg)
+// Inputs: O slots 0..4 = idx_q(512), idx_k(128), qg(8192), kraw(512), vraw(512).
+// Bindings: O, KHist, VHist, Pool(raw ring + pooled), Tmp(qrows, qn, gate),
+//           Norms(q_norm 256, k_norm 256, idx_q_norm 128, idx_k_norm 128), RopeInv(32).
+// Push 32 B: layer, slot, pos, ctx, norms_off, theta_bits, eps_bits, qsa_n.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer O { float o[]; };
+layout(set = 0, binding = 1) buffer KH { float khist[]; };
+layout(set = 0, binding = 2) buffer VH { float vhist[]; };
+layout(set = 0, binding = 3) buffer PL { float pool[]; };
+layout(set = 0, binding = 4) buffer TP { float tmp[]; };
+layout(set = 0, binding = 5) readonly buffer NM { float norms[]; };
+layout(set = 0, binding = 6) readonly buffer RI { float ropeinv[]; };
+layout(push_constant) uniform PC {
+    uint layer;
+    uint slot;
+    uint pos;
+    uint ctx;
+    uint norms_off;
+    uint theta_bits;
+    uint eps_bits;
+    uint qsa_n;
+};
+const uint OSLOT = 12288u;
+const uint NH = 16u;
+const uint NKV = 2u;
+const uint HD = 256u;
+const uint IH = 4u;
+const uint ID = 128u;
+const uint KV = 512u;
+const uint KPOOL = 4u;
+const uint NROT = 64u;
+const uint HALF = 32u;
+const uint QROWS = 0u;
+const uint QN = 512u;
+const uint GATE = 4608u;
+shared float s_pk[128];
+shared float s_ropeiq[IH * 64u];
+shared float s_ropek[NKV * 64u];
+shared float s_ropeq[NH * 64u];
+shared float s_r[32];
+shared float s_red[256];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float eps = uintBitsToFloat(eps_bits);
+    float posf = float(pos);
+    uint maxpools = ctx / KPOOL;
+    uint pooled_base = slot * maxpools * ID;
+    uint raw_base = qsa_n * maxpools * ID + slot * KPOOL * ID;
+    uint kvbase = slot * ctx * KV + pos * KV;
+
+    // 1) V row + raw indexer key ring slot.
+    if (tid < 256u) {
+        vhist[kvbase + tid] = o[4u * OSLOT + tid];
+        vhist[kvbase + 256u + tid] = o[4u * OSLOT + 256u + tid];
+        if (tid < ID) {
+            pool[raw_base + (pos % KPOOL) * ID + tid] = o[1u * OSLOT + tid];
+        }
+    }
+    barrier();
+
+    // 2) Complete an indexer pool block if this cell ends one.
+    if ((pos + 1u) % KPOOL == 0u) {
+        uint block_start = pos + 1u - KPOOL;
+        uint nb = (pos + 1u) / KPOOL - 1u;
+        if (tid < ID) {
+            float sum = 0.0;
+            for (uint c = block_start; c <= pos; c++) {
+                sum += pool[raw_base + (c % KPOOL) * ID + tid];
+            }
+            s_pk[tid] = sum / float(KPOOL);
+        }
+        barrier();
+        if (tid < ID) {
+            float v = s_pk[tid];
+            s_red[tid] = v * v;
+        } else {
+            s_red[tid] = 0.0;
+        }
+        barrier();
+        for (uint st = 128u; st > 0u; st >>= 1u) {
+            if (tid < st) s_red[tid] += s_red[tid + st];
+            barrier();
+        }
+        float r = 1.0 / sqrt(s_red[0] / float(ID) + eps);
+        if (tid < ID) {
+            s_pk[tid] = s_pk[tid] * r * norms[norms_off + 640u + tid];
+            pool[pooled_base + nb * ID + tid] = s_pk[tid];
+        }
+        barrier();
+        if (tid < HALF) {
+            float a = s_pk[tid];
+            float b = s_pk[tid + HALF];
+            float ang = float(block_start) * ropeinv[tid];
+            float c = cos(ang);
+            float s = sin(ang);
+            pool[pooled_base + nb * ID + tid] = a * c - b * s;
+            pool[pooled_base + nb * ID + tid + HALF] = b * c + a * s;
+        }
+        barrier();
+    }
+
+    // 3) Per-head inverse RMS scales (iq: 0..4, k: 4..6, q: 8..24).
+    if (tid < IH) {
+        uint h = tid;
+        float ss = 0.0;
+        for (uint d = 0u; d < ID; d++) {
+            float v = o[0u * OSLOT + h * ID + d];
+            ss += v * v;
+        }
+        s_r[h] = 1.0 / sqrt(ss / float(ID) + eps);
+    } else if (tid < IH + NKV) {
+        uint h = tid - IH;
+        float ss = 0.0;
+        for (uint d = 0u; d < HD; d++) {
+            float v = o[3u * OSLOT + h * HD + d];
+            ss += v * v;
+        }
+        s_r[4u + h] = 1.0 / sqrt(ss / float(HD) + eps);
+    } else if (tid >= 8u && tid < 8u + NH) {
+        uint h = tid - 8u;
+        float ss = 0.0;
+        for (uint d = 0u; d < HD; d++) {
+            float v = o[2u * OSLOT + h * 2u * HD + d];
+            ss += v * v;
+        }
+        s_r[8u + h] = 1.0 / sqrt(ss / float(HD) + eps);
+    }
+    barrier();
+
+    // 4) Normalised values; the first 64 dims go to shared for the RoPE pass.
+    for (uint e = tid; e < IH * ID; e += 256u) {
+        uint h = e / ID;
+        uint d = e % ID;
+        float val = o[0u * OSLOT + e] * s_r[h] * norms[norms_off + 512u + d];
+        if (d < NROT) {
+            s_ropeiq[h * 64u + d] = val;
+        } else {
+            tmp[QROWS + e] = val;
+        }
+    }
+    for (uint e = tid; e < KV; e += 256u) {
+        uint h = e / HD;
+        uint d = e % HD;
+        float val = o[3u * OSLOT + e] * s_r[4u + h] * norms[norms_off + 256u + d];
+        if (d < NROT) {
+            s_ropek[h * 64u + d] = val;
+        } else {
+            khist[kvbase + e] = val;
+        }
+    }
+    for (uint e = tid; e < NH * HD; e += 256u) {
+        uint h = e / HD;
+        uint d = e % HD;
+        float qraw = o[2u * OSLOT + h * 2u * HD + d];
+        float val = qraw * s_r[8u + h] * norms[norms_off + d];
+        if (d < NROT) {
+            s_ropeq[h * 64u + d] = val;
+        } else {
+            tmp[QN + e] = val;
+        }
+        float g = o[2u * OSLOT + h * 2u * HD + HD + d];
+        tmp[GATE + e] = 1.0 / (1.0 + exp(-g));
+    }
+    barrier();
+
+    // 5) Partial NeoX RoPE on the first 64 dims (half-pairs j, j+32).
+    if (tid < IH * HALF) {
+        uint h = tid / HALF;
+        uint j = tid % HALF;
+        float a = s_ropeiq[h * 64u + j];
+        float b = s_ropeiq[h * 64u + j + HALF];
+        float ang = posf * ropeinv[j];
+        float c = cos(ang);
+        float s = sin(ang);
+        tmp[QROWS + h * ID + j] = a * c - b * s;
+        tmp[QROWS + h * ID + j + HALF] = b * c + a * s;
+    } else if (tid < IH * HALF + NKV * HALF) {
+        uint t = tid - IH * HALF;
+        uint h = t / HALF;
+        uint j = t % HALF;
+        float a = s_ropek[h * 64u + j];
+        float b = s_ropek[h * 64u + j + HALF];
+        float ang = posf * ropeinv[j];
+        float c = cos(ang);
+        float s = sin(ang);
+        khist[kvbase + h * HD + j] = a * c - b * s;
+        khist[kvbase + h * HD + j + HALF] = b * c + a * s;
+    } else {
+        uint t0 = tid - (IH + NKV) * HALF;
+        for (uint p = t0; p < NH * HALF; p += 64u) {
+            uint h = p / HALF;
+            uint j = p % HALF;
+            float a = s_ropeq[h * 64u + j];
+            float b = s_ropeq[h * 64u + j + HALF];
+            float ang = posf * ropeinv[j];
+            float c = cos(ang);
+            float s = sin(ang);
+            tmp[QN + h * HD + j] = a * c - b * s;
+            tmp[QN + h * HD + j + HALF] = b * c + a * s;
+        }
+    }
+}

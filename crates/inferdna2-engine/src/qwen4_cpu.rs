@@ -14,7 +14,7 @@ use std::time::Instant;
 use inferdna2_gguf::{dequantize_row, GgufSet, TensorInfo};
 use inferdna2_model::{ModelConfig, Qwen4Config};
 
-use crate::qwen4_gpu::Qwen4Gpu;
+use crate::qwen4_gpu::{QsaGpuCfg, Qwen4Gpu};
 use crate::qwen4exp::{
     GdnShape, GdnState, GdnWeights, HcMix, PleShape, PleWeights, QsaAttnShape, QsaAttnWeights,
     QsaKeyPool, gdn_step, matvec_rows_par, mhc_combine, ple_embedding, ple_layer,
@@ -347,23 +347,33 @@ impl Qwen4Cpu {
     /// GPU MoE/head offload by default when Vulkan is available; set
     /// `INF_QWEN4_GPU=0` to force the pure CPU reference path.
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
-        Self::open_impl(path, None)
+        Self::open_impl(path, None, None)
+    }
+
+    /// Open with the context length known up front (Session passes `--ctx`):
+    /// lets the expert-cache auto-size leave VRAM for the GPU QSA history.
+    pub fn open_with_ctx(
+        path: impl AsRef<std::path::Path>,
+        ctx: usize,
+    ) -> Result<Self, String> {
+        Self::open_impl(path, None, Some(ctx))
     }
 
     /// Open on the pure CPU reference path (no GPU offload).
     pub fn open_cpu(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
-        Self::open_impl(path, Some(false))
+        Self::open_impl(path, Some(false), None)
     }
 
     /// Open with the GPU MoE/head offload forced on (`INF_QWEN4_GPU=1` is the
     /// CLI equivalent); fails instead of silently falling back to CPU.
     pub fn open_gpu(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
-        Self::open_impl(path, Some(true))
+        Self::open_impl(path, Some(true), None)
     }
 
     fn open_impl(
         path: impl AsRef<std::path::Path>,
         force_gpu: Option<bool>,
+        ctx_hint: Option<usize>,
     ) -> Result<Self, String> {
         let t_open = Instant::now();
         let g = GgufSet::open(path)?;
@@ -402,6 +412,19 @@ impl Qwen4Cpu {
                 q4.ssm_rank as usize,
                 q4.ssm_state as usize,
                 q4.ssm_conv as usize,
+                QsaGpuCfg {
+                    nh: cfg.n_heads as usize,
+                    nkv: cfg.n_kv_heads as usize,
+                    hd: cfg.head_dim as usize,
+                    nrot: n_rot,
+                    idx_h: q4.indexer_heads as usize,
+                    idx_dim: q4.indexer_key_len as usize,
+                    kpool: q4.kpool as usize,
+                    topk: q4.indexer_top_k as usize,
+                    theta,
+                    eps,
+                },
+                ctx_hint,
             ) {
                 Ok(gp) => Some(gp),
                 Err(err) => {
@@ -713,6 +736,9 @@ impl Qwen4Cpu {
     /// Limit the number of context tokens (`Session` passes its `--ctx`).
     pub fn set_max_ctx(&mut self, n: usize) {
         self.max_ctx = n.clamp(1, self.cfg.context_length.max(1) as usize);
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.prepare_qsa(self.max_ctx);
+        }
     }
 
     /// Context limit in tokens.
@@ -973,8 +999,20 @@ impl Qwen4Cpu {
             kern: self.q4.ple_conv as usize,
             ngram: self.q4.ple_ngram as usize,
         };
+        let ff = self.cfg.moe_ffn as usize;
+        let gpu_moe = self.gpu.as_ref().map(|g| g.gpu_moe_on()).unwrap_or(false);
+        if gpu_moe {
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.prepare_qsa(self.max_ctx);
+            }
+        }
+        let gpu_qsa = gpu_moe && self.gpu.as_ref().map(|g| g.gpu_qsa_on()).unwrap_or(false);
         if let Some(gpu) = &self.gpu {
-            gpu.write_residual(&res)?;
+            if gpu_moe {
+                gpu.write_residual_deferred(&res)?;
+            } else {
+                gpu.write_residual(&res)?;
+            }
         }
         // GPU path keeps the residual on `mhc_res` and the previous layer's
         // MoE output in `moe_out_dev`; `pending_moe` says an uncombined MoE
@@ -982,8 +1020,6 @@ impl Qwen4Cpu {
         // or the head submit).
         let mut pending_moe = false;
         let mut gpu_router_logits: Option<Vec<f32>> = None;
-        let ff = self.cfg.moe_ffn as usize;
-        let gpu_moe = self.gpu.as_ref().map(|g| g.gpu_moe_on()).unwrap_or(false);
 
         for l in 0..self.layers.len() {
             let t_layer = Instant::now();
@@ -997,7 +1033,11 @@ impl Qwen4Cpu {
                 let emb_ng = ple_embedding(&self.g, &rows)?;
                 if self.gpu.as_ref().map(|g| g.ple_ready()).unwrap_or(false) {
                     let gpu = self.gpu.as_ref().unwrap();
-                    gpu.ple_pipe(&emb_ng, pending_moe)?;
+                    if gpu_moe && self.q4.ple_layers.len() == 1 {
+                        gpu.ple_pipe_deferred(&emb_ng, pending_moe)?;
+                    } else {
+                        gpu.ple_pipe(&emb_ng, pending_moe)?;
+                    }
                     pending_moe = false;
                 } else {
                     let pw = self.ple.as_ref().ok_or("PLE weights missing")?;
@@ -1056,35 +1096,44 @@ impl Qwen4Cpu {
                     }
                     MixerW::Qsa(w) => {
                         let mats = gpu.qsa_mats(l).ok_or("GPU QSA projections missing")?;
-                        let tsq = Instant::now();
-                        let outs = gpu.qsa_mix_pipe(l, mats, mhc_mats, comb)?;
-                        t_qsa_proj += tsq.elapsed().as_secs_f64();
-                        let tsh = Instant::now();
-                        let (iq, raw_key, qg, kraw, vraw) =
-                            (&outs[0], &outs[1], &outs[2], &outs[3], &outs[4]);
-                        let st = self.qsa[l].as_mut().ok_or("QSA state missing")?;
-                        let (attn, _sel, _mask, knew, vnew) = qsa_attention_pre(
-                            iq,
-                            raw_key,
-                            qg,
-                            kraw,
-                            vraw,
-                            pos,
-                            &st.k_hist,
-                            &st.v_hist,
-                            &mut st.pool,
-                            &w.q_norm,
-                            &w.k_norm,
-                            &w.idx_q_norm,
-                            &w.idx_k_norm,
-                            &qsa_shape,
-                        );
-                        st.k_hist.extend_from_slice(&knew);
-                        st.v_hist.extend_from_slice(&vnew);
-                        t_qsa_host += tsh.elapsed().as_secs_f64();
-                        // wo is fused into the combine+ffn submit.
-                        let _ = mats;
-                        (attn, Vec::new())
+                        if gpu_qsa {
+                            // Whole QSA layer (projections + GPU attention +
+                            // wo + ffn mHC + router + MoE) deferred on device.
+                            let tsq = Instant::now();
+                            gpu.qsa_layer_gpu(l, mats, mhc_mats, comb, pos, ff)?;
+                            t_qsa_proj += tsq.elapsed().as_secs_f64();
+                            (Vec::new(), Vec::new())
+                        } else {
+                            let tsq = Instant::now();
+                            let outs = gpu.qsa_mix_pipe(l, mats, mhc_mats, comb)?;
+                            t_qsa_proj += tsq.elapsed().as_secs_f64();
+                            let tsh = Instant::now();
+                            let (iq, raw_key, qg, kraw, vraw) =
+                                (&outs[0], &outs[1], &outs[2], &outs[3], &outs[4]);
+                            let st = self.qsa[l].as_mut().ok_or("QSA state missing")?;
+                            let (attn, _sel, _mask, knew, vnew) = qsa_attention_pre(
+                                iq,
+                                raw_key,
+                                qg,
+                                kraw,
+                                vraw,
+                                pos,
+                                &st.k_hist,
+                                &st.v_hist,
+                                &mut st.pool,
+                                &w.q_norm,
+                                &w.k_norm,
+                                &w.idx_q_norm,
+                                &w.idx_k_norm,
+                                &qsa_shape,
+                            );
+                            st.k_hist.extend_from_slice(&knew);
+                            st.v_hist.extend_from_slice(&vnew);
+                            t_qsa_host += tsh.elapsed().as_secs_f64();
+                            // wo is fused into the combine+ffn submit.
+                            let _ = mats;
+                            (attn, Vec::new())
+                        }
                     }
                 }
             } else {
@@ -1160,10 +1209,13 @@ impl Qwen4Cpu {
                 if gpu_moe {
                     // GPU-decided MoE: the whole ffn+mHC+router+MoE block is
                     // recorded/deferred on device; GDN layers already did it
-                    // inside gdn_layer_gpu.
-                    if let MixerW::Qsa(_) = &self.layers[l].mixer {
-                        let mats = gpu.qsa_mats(l).ok_or("GPU QSA projections missing")?;
-                        gpu.qsa_ffn_moe_gpu(l, mats[5], &block, ff)?;
+                    // inside gdn_layer_gpu, QSA layers inside qsa_layer_gpu
+                    // when GPU QSA attention is active.
+                    if !gpu_qsa {
+                        if let MixerW::Qsa(_) = &self.layers[l].mixer {
+                            let mats = gpu.qsa_mats(l).ok_or("GPU QSA projections missing")?;
+                            gpu.qsa_ffn_moe_gpu(l, mats[5], &block, ff)?;
+                        }
                     }
                     (
                         HcMix {

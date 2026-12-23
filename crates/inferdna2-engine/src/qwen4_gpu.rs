@@ -46,6 +46,51 @@ const PAGE_READWRITE: u32 = 0x04;
 const ALIGN: u64 = 256;
 /// Words per layer in `moe_meta` (round 106 GPU-decided MoE).
 const GPU_MOE_META_WORDS: usize = 64;
+/// QSA GPU attention geometry (round 107): the shaders are specialised to the
+/// Qwen4-35B-A3B shapes and `prepare_qsa` falls back to the host path if the
+/// model differs. `QSA_MAX_CTX` is the largest context the GPU history
+/// supports (shared-memory score table = ctx/kpool pools).
+const QSA_NH: usize = 16;
+const QSA_NKV: usize = 2;
+const QSA_HD: usize = 256;
+const QSA_IDX_H: usize = 4;
+const QSA_IDX_DIM: usize = 128;
+const QSA_KPOOL: usize = 4;
+const QSA_TOPK: usize = 2048;
+const QSA_NROT: usize = 64;
+const QSA_MAX_CTX: usize = 32768;
+/// Free-VRAM baseline assumed when auto-sizing the expert cache alongside a
+/// GPU QSA history (MiB): with 90 slots the 4 GiB u32 cap leaves ~160-200 MiB
+/// of the 7.21 GiB device-local budget free on the 8 GB card.
+const QSA_BASE_FREE_MIB: u64 = 160;
+const QSA_FREE_MARGIN_MIB: u64 = 64;
+
+/// QSA geometry passed from the model config (validated against the shader
+/// constants in `prepare_qsa`).
+#[derive(Clone, Copy)]
+pub struct QsaGpuCfg {
+    pub nh: usize,
+    pub nkv: usize,
+    pub hd: usize,
+    pub nrot: usize,
+    pub idx_h: usize,
+    pub idx_dim: usize,
+    pub kpool: usize,
+    pub topk: usize,
+    pub theta: f32,
+    pub eps: f32,
+}
+
+struct QsaGpu {
+    ctx: usize,
+    maxpools: usize,
+    khist: Buffer,
+    vhist: Buffer,
+    pool: Buffer,
+    prep_set: vk::DescriptorSet,
+    select_set: vk::DescriptorSet,
+    attend_set: vk::DescriptorSet,
+}
 /// Batch slots: X slots hold input vectors (`X_SLOT` f32 each; slot 0 shared
 /// by gate/up batches, slots 0..8 the selected experts' h for down, slot 8
 /// the shared h); O slots hold outputs (`O_SLOT` f32 each).
@@ -283,6 +328,21 @@ pub struct Qwen4Gpu {
     ring_fences: Vec<vk::Fence>,
     ring_pending: Vec<std::cell::Cell<bool>>,
     ring_next: std::cell::Cell<usize>,
+    /// QSA GPU attention (round 107): geometry, norms/rope-inv, scratch, and
+    /// the lazily allocated (ctx-sized) K/V history + pool state.
+    qsa_cfg: QsaGpuCfg,
+    qsa_slots: Vec<Option<usize>>,
+    qsa_n: usize,
+    qsa_norms: Buffer,
+    qsa_rope_inv: Buffer,
+    qsa_tmp: Buffer,
+    qsa_sel: Buffer,
+    qsa_attn: Buffer,
+    qsa_state: std::cell::RefCell<Option<QsaGpu>>,
+    qsa_on: std::cell::Cell<bool>,
+    qsa_ctx: std::cell::Cell<usize>,
+    qsa_attempted: std::cell::Cell<usize>,
+    wo_qsa_sets: std::cell::RefCell<std::collections::HashMap<u8, vk::DescriptorSet>>,
     x_buf: Buffer,
     o_buf: Buffer,
     extra_tab: Buffer,
@@ -507,6 +567,8 @@ impl Qwen4Gpu {
         ssm_rank: usize,
         ssm_state: usize,
         ssm_conv: usize,
+        qsa: QsaGpuCfg,
+        qsa_ctx_hint: Option<usize>,
     ) -> Result<Self, String> {
         let t0 = Instant::now();
         let vk = Vulkan::new()?;
@@ -1208,6 +1270,34 @@ impl Qwen4Gpu {
                 }
             }
         };
+        if slots_env.is_none()
+            && std::env::var_os("INF_QWEN4_HOST_QSA").is_none()
+            && std::env::var_os("INF_QWEN4_HOST_MOE").is_none()
+            && std::env::var_os("INF_QWEN4_GPU_TRACE").is_none()
+        {
+            if let Some(c) = qsa_ctx_hint.filter(|&c| c <= QSA_MAX_CTX) {
+                let ctx_al = (c.max(1) + QSA_KPOOL - 1) / QSA_KPOOL * QSA_KPOOL;
+                let qsa_layers = recurrent.iter().filter(|r| !**r).count();
+                let qsa_bytes = (2 * qsa_layers * ctx_al * QSA_NKV * QSA_HD
+                    + (qsa_layers * (ctx_al / QSA_KPOOL) * QSA_IDX_DIM
+                        + qsa_layers * QSA_KPOOL * QSA_IDX_DIM))
+                    * 4;
+                let qsa_bytes = qsa_bytes as u64;
+                if qsa_bytes > 120 * 1024 * 1024 {
+                    let per_slot = cache_data_for(1).max(1);
+                    let need =
+                        qsa_bytes + QSA_FREE_MARGIN_MIB * 1048576;
+                    let base = QSA_BASE_FREE_MIB * 1048576;
+                    let extra = need.saturating_sub(base);
+                    let cap = 90usize
+                        .saturating_sub(extra.div_ceil(per_slot) as usize)
+                        .max(8);
+                    if slots > cap {
+                        slots = cap;
+                    }
+                }
+            }
+        }
         let (cbuf, cache_base, cache_data) = loop {
             let mut base = Vec::with_capacity(n_layer);
             let mut data = 0u64;
@@ -1391,6 +1481,66 @@ impl Qwen4Gpu {
                 (&moe_meta, 0),
             ],
         );
+        // ---- QSA GPU attention (round 107): per-layer norm vectors, RoPE
+        //      inverse frequencies, fixed scratch; ctx-sized K/V history and
+        //      pool state are allocated in `prepare_qsa` once the context
+        //      length is known.
+        let qsa_tmp = alloc_f32(&vk, 8704, false)?;
+        let qsa_sel = alloc_f32(&vk, 2060, false)?;
+        let qsa_attn = alloc_f32(&vk, (QSA_NH * QSA_HD) as u64, false)?;
+        let mut qsa_norms_bytes = vec![0u8; n_layer * 768 * 4];
+        let mut qsa_slots: Vec<Option<usize>> = vec![None; n_layer];
+        let mut qsa_n = 0usize;
+        for l in 0..n_layer {
+            if recurrent.get(l).copied().unwrap_or(false) {
+                continue;
+            }
+            let pre = format!("blk.{l}.");
+            let qn = load_tensor_f32(&g, &format!("{pre}attn_q_norm.weight"))?;
+            let kn = load_tensor_f32(&g, &format!("{pre}attn_k_norm.weight"))?;
+            let iqn = load_tensor_f32(&g, &format!("{pre}indexer.q_norm.weight"))?;
+            let ikn = load_tensor_f32(&g, &format!("{pre}indexer.k_norm.weight"))?;
+            if qn.len() != QSA_HD
+                || kn.len() != QSA_HD
+                || iqn.len() != QSA_IDX_DIM
+                || ikn.len() != QSA_IDX_DIM
+            {
+                return Err(format!(
+                    "qsa norms: layer {l} lengths {}/{}/{}/{}",
+                    qn.len(),
+                    kn.len(),
+                    iqn.len(),
+                    ikn.len()
+                ));
+            }
+            qsa_slots[l] = Some(qsa_n);
+            qsa_n += 1;
+            let base = l * 768 * 4;
+            for (i, v) in qn.iter().enumerate() {
+                qsa_norms_bytes[base + i * 4..base + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            for (i, v) in kn.iter().enumerate() {
+                qsa_norms_bytes[base + (256 + i) * 4..base + (256 + i) * 4 + 4]
+                    .copy_from_slice(&v.to_le_bytes());
+            }
+            for (i, v) in iqn.iter().enumerate() {
+                qsa_norms_bytes[base + (512 + i) * 4..base + (512 + i) * 4 + 4]
+                    .copy_from_slice(&v.to_le_bytes());
+            }
+            for (i, v) in ikn.iter().enumerate() {
+                qsa_norms_bytes[base + (640 + i) * 4..base + (640 + i) * 4 + 4]
+                    .copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let qsa_norms = alloc_bytes(&vk, (n_layer * 768 * 4) as u64)?;
+        upload_bytes(&vk, &qsa_norms, &qsa_norms_bytes)?;
+        let mut rope_bytes = vec![0u8; 32 * 4];
+        for j in 0..32 {
+            let inv = qsa.theta.powf(-2.0 * j as f32 / QSA_NROT as f32);
+            rope_bytes[j * 4..j * 4 + 4].copy_from_slice(&inv.to_le_bytes());
+        }
+        let qsa_rope_inv = alloc_bytes(&vk, 32 * 4)?;
+        upload_bytes(&vk, &qsa_rope_inv, &rope_bytes)?;
         let poll = super::PollSync::new(&vk);
         eprintln!(
             "[qwen4-gpu] ready in {:.1}s: arena {:.2} GiB ({} tensors), scratch {:.1} MiB, cache {:.0} MiB ({} slots/layer), head {} MiB, shared {} MiB, dense {:.0} MiB",
@@ -1430,6 +1580,19 @@ impl Qwen4Gpu {
             ring_fences,
             ring_pending: (0..RING).map(|_| std::cell::Cell::new(false)).collect(),
             ring_next: std::cell::Cell::new(0),
+            qsa_cfg: qsa,
+            qsa_slots,
+            qsa_n,
+            qsa_norms,
+            qsa_rope_inv,
+            qsa_tmp,
+            qsa_sel,
+            qsa_attn,
+            qsa_state: std::cell::RefCell::new(None),
+            qsa_on: std::cell::Cell::new(false),
+            qsa_ctx: std::cell::Cell::new(0),
+            qsa_attempted: std::cell::Cell::new(0),
+            wo_qsa_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
             x_buf,
             o_buf,
             extra_tab,
@@ -2022,6 +2185,99 @@ impl Qwen4Gpu {
         Ok(())
     }
 
+    /// Deferred variant of `ple_pipe` for the GPU-MoE pipeline: the same
+    /// combine + PLE kernels are recorded on the async ring (no wait). Only
+    /// used when there is a single PLE layer per token (Qwen4 layer 1), so the
+    /// host `p.emb` upload cannot race an earlier deferred PLE.
+    pub fn ple_pipe_deferred(&self, emb: &[f32], comb_moe: bool) -> Result<(), String> {
+        let p = self.ple.as_ref().ok_or("PLE GPU pipeline not initialized")?;
+        let hc_dim = p.hc * p.hidden;
+        if emb.len() != p.emb_dim {
+            return Err(format!(
+                "ple_pipe_deferred: emb {} vs {}",
+                emb.len(),
+                p.emb_dim
+            ));
+        }
+        unsafe {
+            let q = self.vk.map_raw(&p.emb) as *mut f32;
+            std::ptr::copy_nonoverlapping(emb.as_ptr(), q, p.emb_dim);
+            self.vk.unmap(&p.emb);
+        }
+        let eps_bits = p.eps.to_bits();
+        let inv_sqrt = (1.0f32 / (p.hidden as f32).sqrt()).to_bits();
+        let hist_len = (p.kern - 1) * p.ngram;
+        let (ridx, cmd) = self.ring_acquire();
+        if comb_moe {
+            self.dispatch_combine(cmd, self.mhc_combine_moe_set);
+            barrier(&self.vk, cmd);
+        }
+        self.kernels.gemv_f32.dispatch(
+            &self.vk,
+            cmd,
+            p.set_key,
+            &push_u32s(&[0, p.emb_dim as u32, hc_dim as u32]),
+            [hc_dim as u32, 1, 1],
+        );
+        barrier(&self.vk, cmd);
+        self.kernels.gemv_f32.dispatch(
+            &self.vk,
+            cmd,
+            p.set_val,
+            &push_u32s(&[0, p.emb_dim as u32, p.hidden as u32]),
+            [p.hidden as u32, 1, 1],
+        );
+        barrier(&self.vk, cmd);
+        self.kernels.mhc_norm.dispatch(
+            &self.vk,
+            cmd,
+            p.set_norm_key,
+            &push_u32s(&[p.hidden as u32, p.hc as u32, eps_bits]),
+            [p.hc as u32, 1, 1],
+        );
+        barrier(&self.vk, cmd);
+        self.kernels.mhc_norm.dispatch(
+            &self.vk,
+            cmd,
+            p.set_norm_q,
+            &push_u32s(&[p.hidden as u32, p.hc as u32, eps_bits]),
+            [p.hc as u32, 1, 1],
+        );
+        barrier(&self.vk, cmd);
+        self.kernels.ple_gate.dispatch(
+            &self.vk,
+            cmd,
+            p.set_gate,
+            &push_u32s(&[p.hidden as u32, p.hc as u32, inv_sqrt]),
+            [p.hc as u32, 1, 1],
+        );
+        barrier(&self.vk, cmd);
+        self.kernels.ple_norm_gated.dispatch(
+            &self.vk,
+            cmd,
+            p.set_ng,
+            &push_u32s(&[p.hidden as u32, p.hc as u32, eps_bits]),
+            [p.hc as u32, 1, 1],
+        );
+        barrier(&self.vk, cmd);
+        self.kernels.ple_conv_add.dispatch(
+            &self.vk,
+            cmd,
+            p.set_conv,
+            &push_u32s(&[
+                p.hidden as u32,
+                p.hc as u32,
+                p.kern as u32,
+                p.ngram as u32,
+                hist_len as u32,
+            ]),
+            [(hc_dim as u32).div_ceil(256), 1, 1],
+        );
+        self.ring_submit(ridx);
+        self.calls.set(self.calls.get() + 1);
+        Ok(())
+    }
+
     /// Full GDN layer on GPU in one submit: qkv/beta-alpha projections from
     /// the dense buffer, causal conv+SiLU, gated delta rule, sigmoid-gated
     /// RMSNorm and ssm_out. Recurrent state stays in VRAM across calls.
@@ -2306,6 +2562,51 @@ impl Qwen4Gpu {
             );
         }
         self.poll.finish(&self.vk, self.cmd, self.fence);
+        self.calls.set(self.calls.get() + 1);
+        Ok(())
+    }
+
+    /// Deferred variant of `write_residual` for the GPU-MoE pipeline: the
+    /// staging->residual copy is queued on the async ring (no wait); the first
+    /// GDN/QSA layer and the head wait for it in queue order.
+    pub fn write_residual_deferred(&self, x: &[f32]) -> Result<(), String> {
+        let dim = self.mhc_hc * self.gdn_hidden;
+        if x.len() != dim {
+            return Err(format!("write_residual_deferred: len {} != {dim}", x.len()));
+        }
+        unsafe {
+            let p = self.vk.map_raw(&self.res_host) as *mut f32;
+            std::ptr::copy_nonoverlapping(x.as_ptr(), p, dim);
+            self.vk.unmap(&self.res_host);
+        }
+        let (ridx, cmd) = self.ring_acquire();
+        let mb = vk::MemoryBarrier {
+            src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+            dst_access_mask: vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+            ..Default::default()
+        };
+        unsafe {
+            self.vk.device.cmd_copy_buffer(
+                cmd,
+                self.res_host.buffer,
+                self.mhc_res.buffer,
+                &[vk::BufferCopy {
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: (dim * 4) as u64,
+                }],
+            );
+            self.vk.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[mb],
+                &[],
+                &[],
+            );
+        }
+        self.ring_submit(ridx);
         self.calls.set(self.calls.get() + 1);
         Ok(())
     }
@@ -3247,6 +3548,307 @@ impl Qwen4Gpu {
         Ok(())
     }
 
+    // ---- round 107: QSA attention on GPU (prep, selection, GQA, wo) ----
+
+    /// Allocate ctx-sized QSA history/pool state and build the QSA kernel
+    /// sets. Falls back to the host QSA attention path (returns with
+    /// `gpu_qsa_on() == false`) when disabled, out of VRAM, ctx > 32768, or
+    /// the model geometry differs from the specialised shaders.
+    pub fn prepare_qsa(&mut self, max_ctx: usize) {
+        if self.qsa_on.get() && self.qsa_ctx.get() >= max_ctx {
+            return;
+        }
+        if self.qsa_attempted.get() == max_ctx {
+            return;
+        }
+        self.qsa_attempted.set(max_ctx);
+        if !self.gpu_moe_on() || std::env::var_os("INF_QWEN4_HOST_QSA").is_some() {
+            self.qsa_on.set(false);
+            return;
+        }
+        let c = &self.qsa_cfg;
+        let shapes_ok = c.nh == QSA_NH
+            && c.nkv == QSA_NKV
+            && c.hd == QSA_HD
+            && c.nrot == QSA_NROT
+            && c.idx_h == QSA_IDX_H
+            && c.idx_dim == QSA_IDX_DIM
+            && c.kpool == QSA_KPOOL
+            && c.topk == QSA_TOPK;
+        if !shapes_ok || self.qsa_n == 0 || max_ctx > QSA_MAX_CTX {
+            if max_ctx > QSA_MAX_CTX {
+                eprintln!(
+                    "[qwen4-gpu] QSA GPU attention: ctx {max_ctx} > {QSA_MAX_CTX}; using host QSA attention"
+                );
+            }
+            self.qsa_on.set(false);
+            return;
+        }
+        let ctx = (max_ctx.max(1) + QSA_KPOOL - 1) / QSA_KPOOL * QSA_KPOOL;
+        let maxpools = ctx / QSA_KPOOL;
+        let kbytes = (self.qsa_n * ctx * QSA_NKV * QSA_HD * 4) as u64;
+        let pbytes = ((self.qsa_n * maxpools * QSA_IDX_DIM
+            + self.qsa_n * QSA_KPOOL * QSA_IDX_DIM)
+            * 4) as u64;
+        let khist = alloc_bytes(&self.vk, kbytes);
+        let vhist = alloc_bytes(&self.vk, kbytes);
+        let pool = alloc_bytes(&self.vk, pbytes);
+        let (khist, vhist, pool) = match (khist, vhist, pool) {
+            (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+            (a, b, c) => {
+                let bud = self
+                    .vk
+                    .device_memory_budget()
+                    .map(|(b, u)| format!(", budget {:.0}/{:.0} MiB", b as f64 / 1048576.0, u as f64 / 1048576.0))
+                    .unwrap_or_default();
+                eprintln!(
+                    "[qwen4-gpu] QSA GPU attention: state alloc failed (ctx {ctx}, {:.0} MiB{bud}: k={:?} v={:?} p={:?}); using host QSA attention",
+                    (2 * kbytes + pbytes) as f64 / 1048576.0,
+                    a.err().map(|e| e.split(':').next().unwrap_or("").to_string()),
+                    b.err().map(|e| e.split(':').next().unwrap_or("").to_string()),
+                    c.err().map(|e| e.split(':').next().unwrap_or("").to_string())
+                );
+                self.qsa_on.set(false);
+                return;
+            }
+        };
+        let prep_set = mk_set(
+            &self.vk,
+            &self.kernels.qsa_prep,
+            &[
+                (&self.o_buf, 0),
+                (&khist, 0),
+                (&vhist, 0),
+                (&pool, 0),
+                (&self.qsa_tmp, 0),
+                (&self.qsa_norms, 0),
+                (&self.qsa_rope_inv, 0),
+            ],
+        );
+        let select_set = mk_set(
+            &self.vk,
+            &self.kernels.qsa_select,
+            &[(&self.qsa_tmp, 0), (&pool, 0), (&self.qsa_sel, 0)],
+        );
+        let attend_set = mk_set(
+            &self.vk,
+            &self.kernels.qsa_attend,
+            &[
+                (&self.qsa_tmp, 0),
+                (&khist, 0),
+                (&vhist, 0),
+                (&self.qsa_sel, 0),
+                (&self.qsa_attn, 0),
+            ],
+        );
+        *self.qsa_state.borrow_mut() = Some(QsaGpu {
+            ctx,
+            maxpools,
+            khist,
+            vhist,
+            pool,
+            prep_set,
+            select_set,
+            attend_set,
+        });
+        self.qsa_ctx.set(ctx);
+        self.qsa_on.set(true);
+        eprintln!(
+            "[qwen4-gpu] QSA GPU attention: ctx={ctx}, {:.0} MiB K/V+pool state",
+            (2 * kbytes + pbytes) as f64 / 1048576.0
+        );
+    }
+
+    pub fn gpu_qsa_on(&self) -> bool {
+        self.qsa_on.get()
+    }
+
+    /// `wo` GEMV set reading the attention output from device `qsa_attn`.
+    fn wo_qsa_set(&self, ty: GgmlType) -> Result<vk::DescriptorSet, String> {
+        let (kid, is_extra) = if iq_extra_ty_code(ty).is_some() {
+            (7u8, true)
+        } else {
+            match ty {
+                GgmlType::Q4_K => (0, false),
+                GgmlType::Q5_K => (1, false),
+                GgmlType::Q6_K => (2, false),
+                GgmlType::Q8_0 => (3, false),
+                GgmlType::BF16 => (4, false),
+                GgmlType::IQ2_S
+                | GgmlType::IQ3_XXS
+                | GgmlType::IQ3_S
+                | GgmlType::IQ4_XS
+                | GgmlType::IQ4_NL => (5, false),
+                other => return Err(format!("wo_qsa_set: unsupported type {}", other.name())),
+            }
+        };
+        if let Some(&s) = self.wo_qsa_sets.borrow().get(&kid) {
+            return Ok(s);
+        }
+        let set = if is_extra {
+            mk_set(
+                &self.vk,
+                &self.kernels.gemv_iq_extra,
+                &[
+                    (&self.dense.buf, 0),
+                    (&self.qsa_attn, 0),
+                    (&self.wo_out, 0),
+                    (&self.extra_tab, 0),
+                ],
+            )
+        } else {
+            let k = match kid {
+                0 => {
+                    if gemv_r4_on() {
+                        &self.kernels.gemv_q4k_r4
+                    } else {
+                        &self.kernels.gemv_q4k
+                    }
+                }
+                1 => &self.kernels.gemv_q5k,
+                2 => &self.kernels.gemv_q6k,
+                3 => &self.kernels.gemv_q8k0,
+                4 => &self.kernels.gemv_bf16,
+                5 => &self.kernels.gemv_iq,
+                _ => return Err("wo_qsa_set: bad kernel id".into()),
+            };
+            mk_set(
+                &self.vk,
+                k,
+                &[(&self.dense.buf, 0), (&self.qsa_attn, 0), (&self.wo_out, 0)],
+            )
+        };
+        self.wo_qsa_sets.borrow_mut().insert(kid, set);
+        Ok(set)
+    }
+
+    /// Record the three QSA attention kernels for layer `l` at `pos`:
+    /// prep (norms/RoPE/pool/history) -> select (dense fill or indexer top-k)
+    /// -> attend (16-head GQA over selected cells -> `qsa_attn`).
+    fn record_qsa_attn(
+        &self,
+        cmd: vk::CommandBuffer,
+        l: usize,
+        pos: usize,
+    ) -> Result<(), String> {
+        let st = self.qsa_state.borrow();
+        let q = st
+            .as_ref()
+            .ok_or("record_qsa_attn: QSA GPU state not initialised")?;
+        let slot = self.qsa_slots[l].ok_or_else(|| format!("record_qsa_attn: layer {l} is not QSA"))?;
+        let ctx = q.ctx;
+        let n_cells = pos + 1;
+        let n_pool = n_cells / QSA_KPOOL;
+        let dense = n_cells <= QSA_TOPK + QSA_KPOOL - 1;
+        let n_sel = if dense { n_cells } else { QSA_TOPK + QSA_KPOOL - 1 };
+        let pooled_off = slot * q.maxpools * QSA_IDX_DIM;
+        let idx_scale = (1.0f32 / (QSA_IDX_DIM as f32).sqrt()).to_bits();
+        let theta_bits = self.qsa_cfg.theta.to_bits();
+        let eps_bits = self.qsa_cfg.eps.to_bits();
+        self.kernels.qsa_prep.dispatch(
+            &self.vk,
+            cmd,
+            q.prep_set,
+            &push_u32s(&[
+                l as u32,
+                slot as u32,
+                pos as u32,
+                ctx as u32,
+                (l * 768) as u32,
+                theta_bits,
+                eps_bits,
+                self.qsa_n as u32,
+            ]),
+            [1, 1, 1],
+        );
+        barrier(&self.vk, cmd);
+        self.kernels.qsa_select.dispatch(
+            &self.vk,
+            cmd,
+            q.select_set,
+            &push_u32s(&[
+                n_cells as u32,
+                n_pool as u32,
+                n_sel as u32,
+                pooled_off as u32,
+                idx_scale,
+            ]),
+            [1, 1, 1],
+        );
+        barrier(&self.vk, cmd);
+        self.kernels.qsa_attend.dispatch(
+            &self.vk,
+            cmd,
+            q.attend_set,
+            &push_u32s(&[slot as u32, ctx as u32, n_cells as u32, n_sel as u32]),
+            [QSA_NH as u32, 1, 1],
+        );
+        Ok(())
+    }
+
+    /// Whole QSA layer in one deferred ring submit: combine(prev MoE) -> attn
+    /// mHC -> five projections -> GPU QSA attention -> wo GEMV -> combine ->
+    /// FFN mHC -> router -> GPU-decided MoE. No host reads, no host attention.
+    pub fn qsa_layer_gpu(
+        &self,
+        l: usize,
+        qsa_mats: [MatRef; 6],
+        mhc_mats: (MatRef, MatRef),
+        comb_moe: bool,
+        pos: usize,
+        ff: usize,
+    ) -> Result<(), String> {
+        let (ridx, cmd) = self.ring_acquire();
+        if comb_moe {
+            self.dispatch_combine(cmd, self.mhc_combine_moe_set);
+            barrier(&self.vk, cmd);
+        }
+        self.mhc_stage(cmd, mhc_mats, self.mhc_norm_sets[l][0], true)?;
+        barrier(&self.vk, cmd);
+        for (i, mat) in qsa_mats.iter().take(5).enumerate() {
+            self.dispatch_dev(cmd, mat, i)?;
+        }
+        barrier(&self.vk, cmd);
+        self.record_qsa_attn(cmd, l, pos)?;
+        barrier(&self.vk, cmd);
+        let wo = qsa_mats[5];
+        let set = self.wo_qsa_set(wo.ty)?;
+        if let Some(code) = iq_extra_ty_code(wo.ty) {
+            dispatch_gemv_extra(&self.vk, &self.kernels, cmd, set, &wo, code, 0)?;
+        } else {
+            dispatch_gemv(
+                &self.vk,
+                &self.kernels,
+                cmd,
+                set,
+                &wo,
+                self.dense.tab_word,
+            )?;
+        }
+        barrier(&self.vk, cmd);
+        self.dispatch_combine(cmd, self.mhc_combine_wo_set);
+        barrier(&self.vk, cmd);
+        let mats = self.mhc_mats(l, false);
+        self.mhc_stage(cmd, mats, self.mhc_norm_sets[l][1], true)?;
+        barrier(&self.vk, cmd);
+        let roff = *self
+            .router_off
+            .get(l)
+            .ok_or_else(|| format!("qsa_layer_gpu: layer {l} out of range"))?;
+        self.kernels.gemv_f32.dispatch(
+            &self.vk,
+            cmd,
+            self.mhc_router_logits_set,
+            &push_u32s(&[roff, self.gdn_hidden as u32, self.router_n as u32]),
+            [self.router_n as u32, 1, 1],
+        );
+        barrier(&self.vk, cmd);
+        self.record_moe_gpu(cmd, l, self.gdn_hidden, ff)?;
+        self.ring_submit(ridx);
+        self.calls.set(self.calls.get() + 16);
+        Ok(())
+    }
+
     /// Fused attention mHC read + QSA input projections in ONE submit:
     /// optional leading combine(previous MoE, `moe_out_dev`) -> mHC read into
     /// `mhc_mix_dev` -> five GEMVs (`idx_q, idx_k, wq, wk, wv`) into O slots
@@ -4060,6 +4662,315 @@ mod dev_moe_bench {
                 per * 1000.0,
                 bytes / per / 1e9
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod qsa_gpu_bench {
+    use super::*;
+    use crate::qwen4exp::{QsaAttnShape, QsaKeyPool, qsa_attention_pre};
+
+    fn lcg(state: &mut u64) -> f32 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (((*state >> 33) as u32) as f32 / (u32::MAX as f32)) * 1.0 - 0.5
+    }
+
+    /// Validate qsa_prep/qsa_select/qsa_attend against the CPU reference
+    /// (dense short history + sparse 2100-cell history) and time a token.
+    #[test]
+    #[ignore]
+    fn qsa_gpu_bench() {
+        let vk = Vulkan::new().expect("vk");
+        let kernels = FwdKernels::new(&vk).expect("kernels");
+        let pool_cmd = vk.create_command_pool(vk.compute.family);
+        let cmd = vk.allocate_command_buffers(pool_cmd, 1)[0];
+        let fence = vk.create_fence();
+
+        const NH: usize = 16;
+        const NKV: usize = 2;
+        const HD: usize = 256;
+        const IH: usize = 4;
+        const ID: usize = 128;
+        const KPOOL: usize = 4;
+        const NROT: usize = 64;
+        const HALF: usize = 32;
+        const O_SLOT: usize = 12288;
+        const KV: usize = NKV * HD;
+        const CTX: usize = 2104; // aligned to kpool
+        const MAXPOOLS: usize = CTX / KPOOL;
+        let theta = 1000000.0f32;
+        let eps = 1e-6f32;
+        let sh = QsaAttnShape {
+            hidden: 2048,
+            n_head: NH,
+            n_kv: NKV,
+            hd: HD,
+            idx_h: IH,
+            idx_dim: ID,
+            kpool: KPOOL,
+            top_k: 2048,
+            n_rot: NROT,
+            theta,
+            eps,
+        };
+        let mut st = 0x1234_5678_9abc_def0u64;
+        let q_norm: Vec<f32> = (0..HD).map(|_| 0.5 + lcg(&mut st)).collect();
+        let k_norm: Vec<f32> = (0..HD).map(|_| 0.5 + lcg(&mut st)).collect();
+        let idx_q_norm: Vec<f32> = (0..ID).map(|_| 0.5 + lcg(&mut st)).collect();
+        let idx_k_norm: Vec<f32> = (0..ID).map(|_| 0.5 + lcg(&mut st)).collect();
+        let mut norms_v = vec![0f32; 768];
+        norms_v[0..HD].copy_from_slice(&q_norm);
+        norms_v[HD..2 * HD].copy_from_slice(&k_norm);
+        norms_v[512..512 + ID].copy_from_slice(&idx_q_norm);
+        norms_v[640..640 + ID].copy_from_slice(&idx_k_norm);
+        let ropeinv_v: Vec<f32> = (0..HALF)
+            .map(|j| theta.powf(-2.0 * j as f32 / NROT as f32))
+            .collect();
+
+        // Host-visible buffers (test only; production uses device-local).
+        let o = alloc_f32(&vk, (N_OSLOT * O_SLOT) as u64, true).unwrap();
+        let khist = alloc_f32(&vk, (CTX * KV) as u64, true).unwrap();
+        let vhist = alloc_f32(&vk, (CTX * KV) as u64, true).unwrap();
+        let poolb = alloc_f32(&vk, (MAXPOOLS * ID + KPOOL * ID) as u64, true).unwrap();
+        let tmp = alloc_f32(&vk, 8704, true).unwrap();
+        let norms = alloc_f32(&vk, 768, true).unwrap();
+        let ropeinv = alloc_f32(&vk, 32, true).unwrap();
+        let sel = alloc_f32(&vk, 2060, true).unwrap();
+        let attn = alloc_f32(&vk, (NH * HD) as u64, true).unwrap();
+        unsafe {
+            let p = vk.map_raw(&norms) as *mut f32;
+            for i in 0..768 {
+                *p.add(i) = norms_v[i];
+            }
+            vk.unmap(&norms);
+            let p = vk.map_raw(&ropeinv) as *mut f32;
+            for i in 0..HALF {
+                *p.add(i) = ropeinv_v[i];
+            }
+            vk.unmap(&ropeinv);
+        }
+        let prep_set = mk_set(
+            &vk,
+            &kernels.qsa_prep,
+            &[
+                (&o, 0),
+                (&khist, 0),
+                (&vhist, 0),
+                (&poolb, 0),
+                (&tmp, 0),
+                (&norms, 0),
+                (&ropeinv, 0),
+            ],
+        );
+        let select_set = mk_set(
+            &vk,
+            &kernels.qsa_select,
+            &[(&tmp, 0), (&poolb, 0), (&sel, 0)],
+        );
+        let attend_set = mk_set(
+            &vk,
+            &kernels.qsa_attend,
+            &[(&tmp, 0), (&khist, 0), (&vhist, 0), (&sel, 0), (&attn, 0)],
+        );
+        let scale_bits = (1.0f32 / (ID as f32).sqrt()).to_bits();
+        let theta_bits = theta.to_bits();
+        let eps_bits = eps.to_bits();
+
+        // Build projections for one token.
+        let mut proj = |st: &mut u64, o: &Buffer, vk: &Vulkan| -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+            let iq: Vec<f32> = (0..IH * ID).map(|_| lcg(st)).collect();
+            let rawkey: Vec<f32> = (0..ID).map(|_| lcg(st)).collect();
+            let qg: Vec<f32> = (0..NH * 2 * HD).map(|_| lcg(st)).collect();
+            let kraw: Vec<f32> = (0..KV).map(|_| lcg(st)).collect();
+            let vraw: Vec<f32> = (0..KV).map(|_| lcg(st)).collect();
+            unsafe {
+                let p = vk.map_raw(o) as *mut f32;
+                for i in 0..IQ_LEN { *p.add(i) = iq[i]; }
+                for i in 0..ID { *p.add(O_SLOT + i) = rawkey[i]; }
+                for i in 0..NH * 2 * HD { *p.add(2 * O_SLOT + i) = qg[i]; }
+                for i in 0..KV { *p.add(3 * O_SLOT + i) = kraw[i]; }
+                for i in 0..KV { *p.add(4 * O_SLOT + i) = vraw[i]; }
+                vk.unmap(o);
+            }
+            (iq, rawkey, qg, kraw, vraw)
+        };
+        const IQ_LEN: usize = IH * ID;
+
+        let run_gpu = |pos: usize, pool_slot: usize, p: &Vulkan, st: &mut u64| -> Vec<f32> {
+            let _ = st;
+            let n_cells = pos + 1;
+            let n_pool = n_cells / KPOOL;
+            let dense = n_cells <= 2048 + KPOOL - 1;
+            let n_sel = if dense { n_cells } else { 2048 + KPOOL - 1 };
+            p.reset_cmd(cmd);
+            p.begin_cmd(cmd);
+            kernels.qsa_prep.dispatch(
+                p,
+                cmd,
+                prep_set,
+                &push_u32s(&[0, 0, pos as u32, CTX as u32, 0, theta_bits, eps_bits, 1]),
+                [1, 1, 1],
+            );
+            barrier(p, cmd);
+            kernels.qsa_select.dispatch(
+                p,
+                cmd,
+                select_set,
+                &push_u32s(&[n_cells as u32, n_pool as u32, n_sel as u32, (0) as u32, scale_bits]),
+                [1, 1, 1],
+            );
+            barrier(p, cmd);
+            kernels.qsa_attend.dispatch(
+                p,
+                cmd,
+                attend_set,
+                &push_u32s(&[0, CTX as u32, n_cells as u32, n_sel as u32]),
+                [NH as u32, 1, 1],
+            );
+            p.end_cmd(cmd);
+            p.submit_wait(p.compute.handle, cmd, fence);
+            let mut v = vec![0f32; NH * HD];
+            unsafe {
+                let q = p.map_raw(&attn) as *const f32;
+                std::ptr::copy_nonoverlapping(q, v.as_mut_ptr(), NH * HD);
+                p.unmap(&attn);
+            }
+            v
+        };
+
+        // ---- dense: 8 tokens incrementally ----
+        let mut cpu_k: Vec<f32> = Vec::new();
+        let mut cpu_v: Vec<f32> = Vec::new();
+        let mut cpu_pool = QsaKeyPool::new(ID, KPOOL, NROT, theta, eps, idx_k_norm.clone());
+        let mut worst = 0f32;
+        for pos in 0..8usize {
+            let (iq, rawkey, qg, kraw, vraw) = proj(&mut st, &o, &vk);
+            let (c_attn, _sel, _mask, knew, vnew) = qsa_attention_pre(
+                &iq, &rawkey, &qg, &kraw, &vraw, pos, &cpu_k, &cpu_v, &mut cpu_pool,
+                &q_norm, &k_norm, &idx_q_norm, &idx_k_norm, &sh,
+            );
+            cpu_k.extend_from_slice(&knew);
+            cpu_v.extend_from_slice(&vnew);
+            let g = run_gpu(pos, 0, &vk, &mut st);
+            let mut d = 0f32;
+            for i in 0..NH * HD {
+                d = d.max((g[i] - c_attn[i]).abs());
+            }
+            worst = worst.max(d);
+            println!("dense pos={pos} maxdiff={d:e}");
+        }
+        println!("dense worst={worst:e}");
+
+        // ---- sparse: 2100-cell synthetic history ----
+        let mut st2 = 0xdead_beef_1234_5678u64;
+        let mut hist_k = vec![0f32; 2100 * KV];
+        let mut hist_v = vec![0f32; 2100 * KV];
+        for i in 0..hist_k.len() {
+            hist_k[i] = lcg(&mut st2);
+            hist_v[i] = lcg(&mut st2);
+        }
+        let mut pool2 = QsaKeyPool::new(ID, KPOOL, NROT, theta, eps, idx_k_norm.clone());
+        for c in 0..2100usize {
+            let rk: Vec<f32> = (0..ID).map(|_| lcg(&mut st2)).collect();
+            pool2.push_key(&rk);
+        }
+        assert_eq!(pool2.n_cells, 2100);
+        assert_eq!(pool2.n_pool(), 525);
+        unsafe {
+            let p = vk.map_raw(&khist) as *mut f32;
+            for i in 0..hist_k.len() { *p.add(i) = hist_k[i]; }
+            vk.unmap(&khist);
+            let p = vk.map_raw(&vhist) as *mut f32;
+            for i in 0..hist_v.len() { *p.add(i) = hist_v[i]; }
+            vk.unmap(&vhist);
+            let p = vk.map_raw(&poolb) as *mut f32;
+            // raw ring: cells 2096..2099 at slots 0..3
+            for c in 2096..2100usize {
+                for d in 0..ID {
+                    *p.add(MAXPOOLS * ID + (c % KPOOL) * ID + d) = pool2.raw[c * ID + d];
+                }
+            }
+            // pooled blocks at offset 0
+            for i in 0..pool2.pooled.len() {
+                *p.add(i) = pool2.pooled[i];
+            }
+            vk.unmap(&poolb);
+        }
+        let (iq, rawkey, qg, kraw, vraw) = proj(&mut st, &o, &vk);
+        let (c_attn, c_sel, _mask, _knew, _vnew) = qsa_attention_pre(
+            &iq, &rawkey, &qg, &kraw, &vraw, 2100, &hist_k, &hist_v, &mut pool2,
+            &q_norm, &k_norm, &idx_q_norm, &idx_k_norm, &sh,
+        );
+        let g = run_gpu(2100, 0, &vk, &mut st);
+        let mut d = 0f32;
+        for i in 0..NH * HD {
+            d = d.max((g[i] - c_attn[i]).abs());
+        }
+        let gsel: Vec<u32> = unsafe {
+            let p = vk.map_raw(&sel) as *const u32;
+            let v: Vec<u32> = (0..2051).map(|i| *p.add(i)).collect();
+            vk.unmap(&sel);
+            v
+        };
+        let sel_eq = gsel.len() == c_sel.len() && gsel.iter().zip(c_sel.iter()).all(|(a, b)| a == b);
+        println!("sparse pos=2100 maxdiff={d:e} n_sel_cpu={} sel_eq={sel_eq}", c_sel.len());
+        if !sel_eq {
+            let mut first = None;
+            for i in 0..gsel.len() {
+                if gsel[i] != c_sel[i] {
+                    first = Some(i);
+                    break;
+                }
+            }
+            if let Some(fi) = first {
+                println!(
+                    "first sel diff at {fi}: gpu={:?} cpu={:?}",
+                    &gsel[fi.saturating_sub(2)..(fi + 4).min(gsel.len())],
+                    &c_sel[fi.saturating_sub(2)..(fi + 4).min(c_sel.len())]
+                );
+            }
+            let mut gs = gsel.clone();
+            let mut cs = c_sel.clone();
+            gs.sort_unstable();
+            cs.sort_unstable();
+            println!("sel sets equal={}", gs == cs);
+        }
+        assert!(d < 2e-3, "QSA attention diff too large: {d}");
+
+        // ---- timing: dense token with 50 cells (repeated) ----
+        // Reuse current state; write 50 cells of history.
+        unsafe {
+            let p = vk.map_raw(&khist) as *mut f32;
+            for i in 0..50 * KV { *p.add(i) = 0.01 * (i % 7) as f32; }
+            vk.unmap(&khist);
+            let p = vk.map_raw(&vhist) as *mut f32;
+            for i in 0..50 * KV { *p.add(i) = 0.01 * (i % 5) as f32; }
+            vk.unmap(&vhist);
+        }
+        let run_dense = |pos: usize| {
+            let n_cells = pos + 1;
+            let n_pool = n_cells / KPOOL;
+            vk.reset_cmd(cmd);
+            vk.begin_cmd(cmd);
+            kernels.qsa_prep.dispatch(&vk, cmd, prep_set, &push_u32s(&[0, 0, pos as u32, CTX as u32, 0, theta_bits, eps_bits, 1]), [1, 1, 1]);
+            barrier(&vk, cmd);
+            kernels.qsa_select.dispatch(&vk, cmd, select_set, &push_u32s(&[n_cells as u32, n_pool as u32, n_cells as u32, 0, scale_bits]), [1, 1, 1]);
+            barrier(&vk, cmd);
+            kernels.qsa_attend.dispatch(&vk, cmd, attend_set, &push_u32s(&[0, CTX as u32, n_cells as u32, n_cells as u32]), [NH as u32, 1, 1]);
+            vk.end_cmd(cmd);
+            vk.submit_wait(vk.compute.handle, cmd, fence);
+        };
+        for pos in [50usize, 200, 1000, 2040] {
+            let reps = if pos > 500 { 4 } else { 8 };
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                run_dense(pos);
+            }
+            let per = t.elapsed().as_secs_f64() / reps as f64;
+            println!("attend pos={pos} n_sel={} : {:.1} us/token", pos + 1, per * 1e6);
         }
     }
 }

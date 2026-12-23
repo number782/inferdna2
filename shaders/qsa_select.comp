@@ -1,0 +1,67 @@
+#version 460
+// QSA block selection for one token (round 107), Qwen4 shapes:
+//   indexer score[p] = (1/sqrt(128)) * sum_{h<4} ReLU(qrows[h] . pooled[p])
+//   dense (n_cells <= top_k + kpool - 1 = 2051): every cell is attended, so
+//     sel = 0..n_cells-1 is filled directly (no indexer scores needed);
+//   sparse: rank all n_pool pools by (score desc, index asc), keep the top
+//     512 pools (top_k/kpool), emit their member cells in rank order, then the
+//     incomplete tail cells (padded with sentinel n_cells to kpool-1 = 3).
+// Bindings: Tmp(qrows at 0), Pool(pooled at pooled_off), Sel.
+// Push 20 B: n_cells, n_pool, n_sel, pooled_off, idx_scale_bits.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer TP { float tmp[]; };
+layout(set = 0, binding = 1) readonly buffer PL { float pool[]; };
+layout(set = 0, binding = 2) writeonly buffer SL { uint sel[]; };
+layout(push_constant) uniform PC {
+    uint n_cells;
+    uint n_pool;
+    uint n_sel;
+    uint pooled_off;
+    uint idx_scale_bits;
+};
+const uint ID = 128u;
+const uint IH = 4u;
+const uint KPOOL = 4u;
+const uint TOPK = 2048u;
+const uint NTOPPOOL = TOPK / KPOOL;
+shared float s_scores[8192];
+shared uint s_sel_pool[NTOPPOOL];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (n_cells <= TOPK + KPOOL - 1u) {
+        for (uint i = tid; i < n_sel; i += 256u) sel[i] = i;
+        return;
+    }
+    for (uint p = tid; p < n_pool; p += 256u) {
+        float acc = 0.0;
+        for (uint h = 0u; h < IH; h++) {
+            float dot = 0.0;
+            for (uint d = 0u; d < ID; d++) {
+                dot += tmp[h * ID + d] * pool[pooled_off + p * ID + d];
+            }
+            acc += max(dot, 0.0);
+        }
+        s_scores[p] = acc * uintBitsToFloat(idx_scale_bits);
+    }
+    barrier();
+    for (uint p = tid; p < n_pool; p += 256u) {
+        float sp = s_scores[p];
+        uint rank = 0u;
+        for (uint q = 0u; q < n_pool; q++) {
+            float sq = s_scores[q];
+            if (sq > sp || (sq == sp && q < p)) rank++;
+        }
+        if (rank < NTOPPOOL) s_sel_pool[rank] = p;
+    }
+    barrier();
+    for (uint i = tid; i < n_sel; i += 256u) {
+        if (i < NTOPPOOL * KPOOL) {
+            sel[i] = s_sel_pool[i >> 2] * KPOOL + (i & 3u);
+        } else {
+            uint t = i - NTOPPOOL * KPOOL;
+            uint rem = n_cells - n_pool * KPOOL;
+            uint tstart = n_cells - rem;
+            sel[i] = (t < rem) ? (tstart + t) : n_cells;
+        }
+    }
+}

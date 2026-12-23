@@ -454,7 +454,7 @@ impl Session {
         }
         let native_ctx = cfg.context_length.max(1);
         let ctx = o.ctx.unwrap_or(16384).max(1).min(native_ctx);
-        let mut eng = Qwen4Cpu::open(model)?;
+        let mut eng = Qwen4Cpu::open_with_ctx(model, ctx as usize)?;
         eng.set_max_ctx(ctx as usize);
         eprintln!(
             "[inferdna2] qwen4exp {} backend; ctx={} (stateful GDN/QSA: no prompt-prefix reuse yet)",

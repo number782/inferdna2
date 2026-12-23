@@ -999,3 +999,6 @@ only. Remaining:
 
 
 **Round 106 (GPU-decided MoE + deferred GDN/QSA-ffn; M6 2.110).** `shaders/moe_select.comp`, `moe_cache_copy.comp`, `moe_reduce_mix_dev.comp`, `gemv_iq_*_dev.comp` (via `tools/ref/gen_dev_moe.py`); `FwdKernels` fields; `qwen4_gpu.rs` `router_dev`/`mhc_router_logits_set`/`moe_meta`/`cache_ids_dev`/`cache_tick_dev`/ring/`record_moe_gpu`/`gdn_layer_gpu`/`qsa_ffn_moe_gpu`; `qwen4_cpu.rs` `gpu_moe` branch; ignored `qwen4_select_copy_bench`. Greedy ids exact; logits drift 2-3e-6 from GPU exp; ~1.8-2.5 ms/token.
+
+
+**Round 107 (QSA attention on GPU + one wait per token; M6 2.111).** `shaders/qsa_prep.comp`, `qsa_select.comp`, `qsa_attend.comp`; `FwdKernels` fields; `qwen4_gpu.rs` `QsaGpuCfg`/`qsa_slots`/`qsa_norms`/`qsa_rope_inv`/`qsa_tmp`/`qsa_sel`/`qsa_attn`/`prepare_qsa`/`wo_qsa_set`/`record_qsa_attn`/`qsa_layer_gpu`/`write_residual_deferred`/`ple_pipe_deferred`; cache reserve via `qsa_ctx_hint`; `qwen4_cpu.rs` `open_with_ctx` + `gpu_qsa` branch; `session.rs` `open_with_ctx`; ignored `qsa_gpu_bench`. Greedy ids exact; logits ~4e-6; ~1.7-1.9 ms/token.

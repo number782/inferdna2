@@ -429,3 +429,26 @@ first; host dense 4,948 → 0 MiB; load ~9.1 s); cache 80 tested no gain → 64.
   exact; `INF_QWEN4_DLD=6` works; `INF_QWEN4_MOE_STATS=1` miss stats.
 - Selection kernel history: single-thread 12.1 ms/token -> 256-thread top-8
   ~0.2-0.5 ms/token.
+
+## Round 107: QSA attention on GPU + one wait per token (ids exact, logits ~4e-6)
+- `qsa_prep` (RoPE/norm/pool/history), `qsa_select` (dense sel=0..n-1 when
+  n_cells <= 2051; sparse indexer top-512 pools + tail), `qsa_attend`
+  (16-head GQA, 2 KV heads, hd 256, scale 0.0625, sigmoid gate) ->
+  device `qsa_attn`; `wo` GEMV reads it; `qsa_layer_gpu` is one deferred ring
+  submit; residual copy + PLE deferred -> only `finish_head` waits.
+- QSA f32 K/V history 40 KB/token (10 layers x 2 KV heads x 256 x K+V) =
+  660 MiB at ctx 16384; cache auto-reserved 90 -> 76 slots (ctx 4096 -> 88,
+  2048 -> 90, 32768 -> 59). `INF_QWEN4_HOST_QSA=1` or ctx>32768 -> r106 host
+  QSA attention; explicit `INF_QWEN4_CACHE_SLOTS` may force that fallback.
+- 48-gen: **32.3/32.4** vs r106 default 34.0/34.2 ms (host QSA cache 76
+  33.6); prompt 284 vs 288 ms.
+- Greedy ids exact: 8-gen [11751,13,561,6511,314,9338,369,11751]; 24-gen
+  identical; 48-gen identical to host (`gpu==host`); 30-token prompt 16-gen
+  identical. Logits 17.591297/16.203794/16.121712 vs 17.591293/16.203793/
+  16.121712 (+4e-6/+1e-6/0; GPU exp/cos/sin + FMA); 30-token prompt
+  23.300217/18.476009/15.661877 vs 23.300215/18.476009/15.661871.
+- `qsa_gpu_bench` (ignored): dense 8 tokens 6e-8; sparse 2100-cell history
+  2.8e-7; selected cell sets equal (one near-tie pool rank swap).
+- `INF_QWEN4_HOST_MOE=1`/trace keep the bit-exact r105 path; `--ctx 512`
+  48-gen ids equal; `INF_QWEN4_CACHE_SLOTS=90` -> QSA alloc fails -> host
+  fallback, ids exact.

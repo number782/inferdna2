@@ -50,6 +50,11 @@ pub struct FwdKernels {
     pub gemv_iq_gateup_dev: Kernel,
     pub gemv_iq_down8_dev: Kernel,
     pub gemv_iq_extra_batch_dev: Kernel,
+    /// QSA attention on GPU (round 107): prep (norms/RoPE/pool/history),
+    /// indexer top-k pool selection, GQA attention over selected cells.
+    pub qsa_prep: Kernel,
+    pub qsa_select: Kernel,
+    pub qsa_attend: Kernel,
     /// 4 output rows per wave32 (shared x vec4 loads, 4x fewer waves);
     /// bitwise identical per row to gemv_q4k.
     pub gemv_q4k_r4: Kernel,
@@ -252,6 +257,9 @@ impl FwdKernels {
         gemv_iq_gateup_dev: vk.create_kernel(shaders::GEMV_IQ_GATEUP_DEV, Some(32), 4, 32)?,
         gemv_iq_down8_dev: vk.create_kernel(shaders::GEMV_IQ_DOWN8_DEV, Some(32), 4, 36)?,
         gemv_iq_extra_batch_dev: vk.create_kernel(shaders::GEMV_IQ_EXTRA_BATCH_DEV, Some(32), 5, 36)?,
+        qsa_prep: vk.create_kernel(shaders::QSA_PREP, None, 7, 32)?,
+        qsa_select: vk.create_kernel(shaders::QSA_SELECT, None, 3, 20)?,
+        qsa_attend: vk.create_kernel(shaders::QSA_ATTEND, None, 5, 16)?,
             gemv_q4k_r4: vk.create_kernel(shaders::GEMV_Q4_K_R4, Some(32), 3, 12)?,
             deq_q4k: vk.create_kernel(shaders::DEQUANT_ROW_Q4K, None, 2, 12)?,
             deq_q6k: vk.create_kernel(shaders::DEQUANT_ROW_Q6K, None, 2, 12)?,
