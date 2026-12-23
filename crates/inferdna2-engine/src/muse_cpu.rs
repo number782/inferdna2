@@ -3186,14 +3186,19 @@ impl MuseCpu {
         Ok((t_qkv, t_attn, t_ffn))
     }
 
-    /// Upload the host KV prefix `[0, pos)` into the VRAM caches of all
-    /// offloaded layers. Called when `gpu_kv_pos != pos` (after CPU prefill,
-    /// speculative verify or snapshot restore; normal decode keeps the VRAM
-    /// cache current, so there is no per-token upload).
+    /// Bring the VRAM KV caches up to `pos`: upload `[gpu_kv_pos, pos)` when
+    /// the cache is still valid (speculative verify accepted only a few draft
+    /// rows), else the whole active prefix (after prefill from scratch or a
+    /// snapshot restore). Normal decode keeps the VRAM cache current, so there
+    /// is no per-token upload.
     fn sync_gpu_kv(&mut self, pos: usize) -> Result<(), String> {
+        let from = match self.gpu_kv_pos {
+            p if p != usize::MAX && p <= pos => p,
+            _ => 0,
+        };
         {
             let gpu = self.gpu.as_ref().ok_or("muse: GPU offload not loaded")?;
-            gpu.upload_kv_all(&self.kcache, &self.vcache, pos)?;
+            gpu.upload_kv_all(&self.kcache, &self.vcache, from, pos)?;
         }
         self.gpu_kv_pos = pos;
         Ok(())

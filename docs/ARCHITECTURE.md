@@ -1881,3 +1881,38 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
     are deferred until the GPU power/memory state allows. Reports:
     `tools/ref/r99_research_llm_asm.md`, `r99_research_aidevgen.md`,
     `r99_research_prior_art.md`.
+
+- **ADR-36 — SWA ring wrap validation and incremental KV sync for long-context
+  speculation (round 99).** Follow-up to ADR-35.
+  - Ring-wrap run: p2 x40 (~2160-token prompt, `--ctx 4096`) exercises SWA
+    `cache_len` 2048 wrap end to end: `upload_kv_all` stages tokens 114..2160
+    (pos 2161, `start = pos+1-cache_len`), copies ranges `[114, 2048)` +
+    `[0, 113)` into the ring; `muse_qkprep` writes slot `pos % cache_len = 113`;
+    `muse_attn` scans `114..=2161` slots. Hybrid prompt 136.4 s, steps
+    332.8/277.7/283.1 ms (first includes full sync ~53 ms), ids
+    `[200007,200022,140680,328]`; CPU-only prompt 155.1 s, steps
+    464.2/457.5/461.9 ms, same ids -> hybrid 1.62x steady, 1.14x prompt.
+    Context 2k+ vs 973 costs +12 ms GPU attention (qkv 60.6 vs 48.5) and
+    +15 ms CPU-layer host attention (34.5 vs 19.8).
+  - `upload_kv_all(kc, vc, from, pos)`: SWA effective start is
+    `max(from, pos+1-cache_len)`; tokens staged in token order; copy runs split
+    at ring wraps (<=2); full layers `[from, pos)`; no-op when `from >= pos`.
+    `sync_gpu_kv` passes `gpu_kv_pos` when it is a valid position `<= pos`
+    (speculative verify: only accepted draft rows are missing), else `0`
+    (prefill from scratch, threshold crossing, snapshot restore; `MAX` stale).
+  - Ring prompt-lookup (`--spec prompt --spec-k 4 --max-new 12`, ~2160 tokens):
+    first decode step 327.9 ms (full 2161-token sync), later decode steps
+    271.8-289.5 ms (delta sync); 5 drafted / 1 accepted (20%), greedy ids
+    exact; at low acceptance long-ctx prompt-lookup is slower than plain decode
+    (376 vs ~280 ms/token) because verify stays CPU.
+  - Swap readiness: `Vulkan::new` scores "6600"/AMD discrete (picks RX 6600
+    XT), VRAM fit reads `VK_EXT_memory_budget` at open, no 6600M-specific
+    constants. Expected automatic uplift on the XT: GPU read ceiling 105-112 ->
+    ~200-218 GB/s (`llm.asm` desktop 6600), converting the ~70 ms GPU portion
+    of a 239 ms short step to ~35-45 ms; CPU 21 layers (~165 ms) then bind.
+    Kernel layout work (IQ3_XXS SoA/4-row/256-WG, Q5_K head 4-row, fused
+    gate+up+SwiGLU) stays queued until the measured ceiling moves; a startup
+    bandwidth probe can choose layouts if needed. `r99_research_ds4.md` report
+    added (no Vulkan/Windows/IQ3_XXS; MTP predictor cache-only prefill,
+    chained verify, in-kernel state snapshots, draft-head subset, DSpark
+    scheduler, ABBA/CI methodology are the transferable ideas).

@@ -975,3 +975,6 @@ only. Remaining:
 
 
 **Round 98 (Muse batched KV sync + parallel host path + metric fix; M6 2.102).** `muse_gpu.rs` `upload_kv_all` (single staging/transfer submit, SWA ring ranges, batched copies); `muse_cpu.rs` `attention_heads`/`attention_par` + `scores_par` + parallel SiLU + `microbench_iq3_row` diagnostic/test cleanup; `main.rs` `decode_steps` fix; `capabilities.rs`/help; docs/MUSE_LAYER_OFFLOAD.md round-98 section; research reports `r99_research_llm_asm.md` / `r99_research_aidevgen.md` / `r99_research_prior_art.md`; round98_handoff.md. Quiet window: short16 238.5 vs CPU 409.1; 970 tokens 256-280 vs CPU 423-428 (1.60x), prompt 55.0 vs 55.3 s; DFlash 2009 vs CPU-only 2017.
+
+
+**Round 99 (Muse SWA ring wrap + incremental KV sync; M6 2.103).** `muse_gpu.rs` `upload_kv_all(from, pos)` (SWA effective start, wrap-run split, full prefix, no-op), `muse_cpu.rs` `sync_gpu_kv` delta from `gpu_kv_pos` when valid; docs/MUSE_LAYER_OFFLOAD.md round-99 section; research/round99_handoff.md. Ring 2160-token test: hybrid prompt 136.4 s, steps 333/278/283 vs CPU 155.1 s, 464/458/462 (1.62x), ids match; ring lookup delta sync works (first step 328 ms full, later 272-290 ms).

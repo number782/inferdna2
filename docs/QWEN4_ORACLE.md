@@ -328,3 +328,11 @@ first; host dense 4,948 → 0 MiB; load ~9.1 s); cache 80 tested no gain → 64.
   16.121712, prompt 221.7 ms / 60.0 ms per step (420.1 ms for 7 decode passes;
   the CLI now divides non-spec decode_ms by N-1). The ignored oracle tests
   still hardcode the old model path.
+
+## Round 99: Muse-only ring wrap + delta KV sync; Qwen4 unchanged
+- Round 99 changes `muse_cpu.rs`/`muse_gpu.rs` only (`upload_kv_all(from, pos)`
+  and `sync_gpu_kv` delta) plus docs/research; no shader or shared-kernel
+  changes. Qwen4 was re-verified in round 98 on the same binary/profile (ids
+  `[11751,13,561,6511,314,9338,369,11751]`, logits 17.591295/16.203796/
+  16.121712) and is unaffected. Ignored oracle tests still hardcode the old
+  model path.

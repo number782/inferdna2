@@ -130,7 +130,7 @@ incl. IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S; QSA selection + sparse attention) plus wiring
 the existing primitives through the shared runtime and a recipe, rather than a
 third vertical engine.
 
-## 4b. Example: muse-glimmer (rounds 70-98, CPU backend + Vulkan layer offload + GPU attention/KV + batched KV sync)
+## 4b. Example: muse-glimmer (rounds 70-99, CPU backend + Vulkan layer offload + GPU attention/KV + ring/delta KV sync)
 
 `inferdna2 flow S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf`:
 52 full layers, GQA 32/2x128, no GDN/MoE, vocab 202048; quant formats F32
@@ -365,6 +365,23 @@ Key recipe notes:
   hoist (0.497), CPU gather (18-23 vs 22-27 GB/s), pair (3.77 vs 3.77 ms). GPU
   read ceiling ~105-112 GB/s (llm.asm desktop 6600 197-218). Details:
   `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.102 / `round98_handoff.md`.
+- Round 99 Muse SWA ring wrap + incremental KV sync: ~2160-token p2 x40 prompt
+  at ctx 4096 (ring `cache_len` 2048 wrap): hybrid prompt 136.4 s, steps
+  332.8/277.7/283.1 ms (first includes full ring sync ~53 ms) vs CPU-only
+  155.1 s / 464.2/457.5/461.9 ms = 1.62x steady, ids
+  `[200007,200022,140680,328]` match; ring slots 114..2161 exercised
+  (upload 2 ranges [114,2048)+[0,113), qkprep slot 113, attn 114..=2161).
+  `upload_kv_all(from, pos)`: SWA start `max(from, pos+1-cache_len)`, runs split
+  at wrap, full `[from, pos)`, no-op if `from >= pos`; `sync_gpu_kv` uses
+  `gpu_kv_pos` when valid `<= pos` (spec verify: only accepted draft rows),
+  else 0. Ring prompt-lookup (k4, 12 gen): first decode step 327.9 ms (full
+  sync), later 271.8-289.5 ms (delta), 5 drafted/1 accepted, greedy ids exact;
+  low acceptance makes long-ctx prompt-lookup slower than plain decode (376 vs
+  ~280 ms/token, verify still CPU). 2k+ costs +12 ms GPU attention (qkv 60.6 vs
+  48.5) and +15 ms CPU-layer host attention (34.5 vs 19.8). Swap-ready: RX 6600
+  XT auto-selected, dynamic VRAM fit, no 6600M constants; XT's ~2x GPU read
+  ceiling should convert automatically (CPU layers then bottleneck). Details
+  `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.103 / `round99_handoff.md`.
    - The flow's fast/missing split records the reusable capability pattern and
   the genuine gaps now closed for Muse (`flow`: gaps none). The vertical `muse_cpu.rs` is the
   current per-arch implementation before shared runtime extraction; a future

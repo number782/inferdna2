@@ -667,18 +667,25 @@ impl MuseGpu {
         Ok(())
     }
 
-    /// Upload the host KV prefix `[0, pos)` for all offloaded layers in one
+    /// Upload host KV tokens `[from, pos)` for all offloaded layers in one
     /// staging buffer and one transfer submit. `kc`/`vc` are the full host
     /// caches `[n_layer][n_kv][max_ctx][hd]`.
     ///
-    /// SWA layers stage the active ring tokens in token order and copy them
-    /// into destination ring slots (one range when `pos < cache_len`, two
-    /// wrapping ranges otherwise); the slot for the current token
-    /// (`pos % cache_len`) is written by `muse_qkprep`. Full layers copy the
-    /// contiguous prefix. Called only when the host `pos` no longer matches
-    /// the VRAM caches (after prefill/verify/restore); single-token decode
-    /// never uploads.
-    pub(crate) fn upload_kv_all(&self, kc: &[f32], vc: &[f32], pos: usize) -> Result<(), String> {
+    /// `from` is the first token the VRAM caches lack: 0 after prefill/restore
+    /// (full prefix), or `gpu_kv_pos` after speculative verify so only the
+    /// accepted draft rows are uploaded. SWA layers additionally cap the start
+    /// at `pos + 1 - cache_len` (the oldest token the next attention reads);
+    /// tokens are staged in token order and copied to destination ring slots
+    /// (up to two contiguous runs, wrapping at `cache_len`). The slot for the
+    /// current token (`pos % cache_len`) is written by `muse_qkprep`. Full
+    /// layers copy `[from, pos)` contiguously. No-op when `from >= pos`.
+    pub(crate) fn upload_kv_all(
+        &self,
+        kc: &[f32],
+        vc: &[f32],
+        from: usize,
+        pos: usize,
+    ) -> Result<(), String> {
         let hd = self.hd;
         let nkv = self.n_kv;
         let max_ctx = self.max_ctx;
@@ -693,42 +700,31 @@ impl MuseGpu {
         for l in 0..ngl {
             let ly = &self.layers[l];
             let cl = ly.cache_len;
-            let (start, end, ranges) = if ly.swa {
-                if pos < cl {
-                    let mut r = Vec::new();
-                    if pos > 0 {
-                        r.push((0usize, pos, 0usize));
-                    }
-                    (0usize, pos, r)
-                } else {
-                    let start = pos + 1 - cl;
-                    let s0 = start % cl;
-                    let mut r = Vec::new();
-                    if s0 == 0 {
-                        r.push((0usize, cl - 1, 0usize));
-                    } else {
-                        let la = cl - s0;
-                        r.push((s0, la, 0usize));
-                        if s0 > 1 {
-                            r.push((0usize, s0 - 1, la));
-                        }
-                    }
-                    (start, pos, r)
-                }
+            let start = if ly.swa {
+                (pos + 1).saturating_sub(cl)
             } else {
-                let end = pos.min(cl);
-                let mut r = Vec::new();
-                if end > 0 {
-                    r.push((0usize, end, 0usize));
-                }
-                (0usize, end, r)
+                0
             };
-            let active = end.saturating_sub(start);
+            let from_eff = from.max(start).min(pos);
+            let active = pos - from_eff;
             if active == 0 {
                 continue;
             }
+            let ranges: Vec<(usize, usize, usize)> = if ly.swa {
+                let mut r = Vec::with_capacity(2);
+                let mut t = from_eff;
+                while t < pos {
+                    let slot = t % cl;
+                    let run = (cl - slot).min(pos - t);
+                    r.push((slot, run, t - from_eff));
+                    t += run;
+                }
+                r
+            } else {
+                vec![(from_eff, active, 0)]
+            };
             total_floats += active * row;
-            plan.push((l, start, active, ranges));
+            plan.push((l, from_eff, active, ranges));
         }
         if total_floats == 0 {
             return Ok(());

@@ -1,7 +1,7 @@
-# Muse-Glimmer-1.5-30B layer offload (rounds 95-98)
+# Muse-Glimmer-1.5-30B layer offload (rounds 95-99)
 
 Status: **implemented (round 95), tuned (round 96), GPU attention/KV (round 97),
-host path & metric tuning (round 98)**.
+host path & metric tuning (round 98), ring wrap + delta KV sync (round 99)**.
 The Muse text decoder runs the first `ngl` decoder layers' projections, FFN and
 (when VRAM allows) the 924 MiB Q5_K LM head on Vulkan; round 97 also runs
 qk-norm/RoPE, causal GQA/SWA attention and the KV cache for those layers in
@@ -10,7 +10,9 @@ threshold (short prompts) the host attention path keeps the round-96 numerics
 for id parity. Host norms, snapshots/prefix reuse and CPU prefill/verify remain
 host-side. Round 98 batches the VRAM KV sync into one staged transfer, splits
 host attention heads and CPU-layer SiLU across the thread pool, and fixes the
-decode per-step metric. Details in the round-96..98 sections below.
+decode per-step metric; round 99 live-validates the SWA ring at >2048 tokens
+and uploads only the accepted draft rows when speculating at long ctx. Details
+in the round-96..99 sections below.
 
 ## Why
 
@@ -388,6 +390,66 @@ on the round-98 binary (`S:\qwen4\qwen4-35b-iq3\`): ids
 `[11751,13,561,6511,314,9338,369,11751]`, logits 17.591295 / 16.203796 /
 16.121712, prompt 221.7 ms / 60.0 ms/step (420.1 ms for 7 steps).
 
+## Round 99: SWA ring wrap live-verified (>2048 tokens) + incremental KV sync for long-context speculation
+
+**Ring wrap.** All earlier long runs stayed below `cache_len` (ctx 2048,
+~970-token prompts), so the wrapping path of `muse_attn`/`muse_qkprep`/
+`upload_kv_all` was reviewed but never exercised. Round 99 ran a ~2160-token
+prompt (p2 x40, `--ctx 4096`) through hybrid default and CPU-only:
+- Hybrid: prompt **136.4 s** (15.8 tok/s); steps 2161/2162/2163 = **332.8 /
+  277.7 / 283.1 ms** (first includes full ring KV sync ~53 ms), qkv 60.3-61.6,
+  attn 34.2-35.0 (21 CPU layers host attention + wo), ffn 170-178, head
+  11.5-12.7; ids `[200007,200022,140680,328]`.
+- CPU-only: prompt **155.1 s** (13.9 tok/s); steps **464.2 / 457.5 / 461.9**
+  (avg 461.6); same ids. Hybrid = **1.62x** steady (280 vs 460) and 1.14x
+  faster prompt at 2160 tokens.
+- Ring geometry exercised: for pos 2161 (SWA `cache_len` 2048) `start =
+  2161+1-2048 = 114`, `s0 = 114`; `upload_kv_all` staged tokens 114..2160 as
+  two destination ranges `[114, 2048)` + `[0, 113)` (2047 = cache_len-1 rows);
+  `muse_qkprep` wrote slot `2161 % 2048 = 113`; `muse_attn` scanned
+  `114..=2161` ring slots. Hybrid/CPU ids match, so ring write/read/sync are
+  consistent across the wrap.
+- Cost of 2k+ context (hybrid steady 280 vs 256 at 973): ~+12 ms GPU attention
+  inside qkv (60.6 vs 48.5), ~+15 ms CPU-layer host attention (34.5 vs 19.8;
+  the 21 CPU layers scan 2048 tokens/head with parallel heads). At ctx 4k the
+  full layers double again; GPU attention head-splitting (M6 round 98 open
+  item) stays the long-context lever after the CPU-layer dispatch work.
+
+**Incremental KV sync (`upload_kv_all(from, pos)`).** Round 98's batched sync
+always uploaded the whole active prefix (`[0, pos)` or ring window). After a
+speculative verify batch, the VRAM caches are still valid up to `gpu_kv_pos`
+and only the accepted draft rows `[gpu_kv_pos, new_pos)` are missing. Round 99:
+- `upload_kv_all(kc, vc, from, pos)`: SWA effective start is
+  `max(from, pos+1-cache_len)`; tokens are staged in token order and copy runs
+  are formed by splitting at ring wraps (up to 2 ranges); full layers copy
+  `[from, pos)`; no-op when `from >= pos`.
+- `sync_gpu_kv(pos)` passes `from = gpu_kv_pos` when it is a valid position
+  `<= pos` (speculative verify), else `0` (prefill from scratch, threshold
+  crossing, snapshot restore; `gpu_kv_pos == usize::MAX` marks stale).
+- Ring prompt-lookup test (`--ctx 4096`, ~2160-token p2 x40 prompt,
+  `--spec prompt --spec-k 4 --max-new 12`): prompt 135.9 s; decode 4512.9 ms
+  (376.1 ms/token); drafted 5 / accepted 1 (20%); ids
+  `[200007,200022,140680,328,76976,200023,954,7202,27756,92637,67072,1278]`
+  (first 4 = plain ring run, greedy spec exact). First `decode_token` after
+  prefill (full 2161-token sync) pos=2161 total **327.9 ms**; every later
+  decode step (delta sync of 0-1 accepted rows) **271.8-289.5 ms** - no
+  full-prefix re-upload. Note verify itself is still CPU: at 20% acceptance
+  long-context prompt-lookup is slower than plain decode (376 vs ~280
+  ms/token); spec at long ctx only pays when acceptance is high.
+
+**Swap readiness (no code changes for the RX 6600 XT).** Device selection
+already scores "6600"/AMD discrete (`Vulkan::new`), so a 6600 XT is picked
+automatically; VRAM fit reads `VK_EXT_memory_budget` at open (same 8 GiB, so
+default 31 + GPU head / `--ngl 40` 38 + CPU head at ctx 2048 remain); no code
+constants depend on the 6600M. Expected automatic uplift on the XT: GPU read
+ceiling 105-112 GB/s -> ~200-218 GB/s (desktop 6600 per `llm.asm`), so the
+~70 ms GPU portion of a 239 ms short step halves to ~35-45 ms (~205-215 ms/step
+short; long ~240 ms), CPU 21 layers (~165 ms) then become the bottleneck
+(CPU-only 409 ms vs llama CPU-only 380 ms same window). Kernel layout work
+(IQ3_XXS SoA/4-row/256-WG, Q5_K head 4-row, fused gate+up+SwiGLU) stays queued
+for when the measured ceiling moves; a startup bandwidth probe can select
+between layouts if the two cards differ in instruction/bandwidth balance.
+
 ## What is not done / next steps
 
 1. **GPU prompt / spec verify / MTP**: prefill and DFlash verify run on CPU
@@ -396,15 +458,15 @@ on the round-98 binary (`S:\qwen4\qwen4-35b-iq3\`): ids
    ~equal: 2009 vs 2017 ms, both 14/14) and is the stepping stone to GPU prompt
    batching/MTP. The Qwen4 work (M6 rounds 82-94) is a working template for
    batched GPU prefill on this card.
-2. **GPU attention at long context**: `muse_attn` runs one wave per query head
+2. **GPU attention at long context**: measured +12 ms at 2160 tokens (hybrid steady 280 vs 256 at 973); `muse_attn` runs one wave per query head
    and scans `start..=pos` online (31 heads = 31 waves per layer); at ctx 2k+
    split the heads/K across more workgroups and/or a two-pass LDS softmax
    (`r99_research_llm_asm.md`: `attn_decode_split_*` pattern; target
    `n_heads x n_splits >= ~112` workgroups). Also needed before dropping the
    64-token host-attention threshold (`INF_MUSE_GPU_ATTN=0` is host-only).
-3. **KV sync after long-context spec / snapshots**: batched upload is ~20-24 ms
-   at 1k tokens (~60 MB staged over PCIe); verify/snapshot/restore pays it once
-   per batch. A device-side copy/rollback (or GPU verify) would remove it.
+3. **KV sync after long-context spec / snapshots**: round 99 delta sync uploads only accepted draft rows after verify (post-verify steps 272-290 ms vs 328 first step at 2160 tokens); a full sync is ~53 ms at 2160 tokens (~20-24 ms
+   at 1k, ~53 ms at 2160) and snapshot/restore still pays it once; device-side
+   copy/rollback (or GPU verify) would remove it. A device-side copy/rollback (or GPU verify) would remove it.
 4. **GPU kernel layout** (only if the memory ceiling moves): this 6600M reads
    at ~105-112 GB/s across IQ3_XXS/Q4_K/Q5_K/Q5_K-head kernels (desktop 6600
    in `llm.asm` reaches 197-218). When/if the GPU power/memory clock state

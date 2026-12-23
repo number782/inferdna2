@@ -3772,3 +3772,43 @@ Round 98 (Muse batched KV sync + parallel host attention/SiLU + metric fix; M6 2
 - Docs: docs/MUSE_LAYER_OFFLOAD.md rounds 95-98, M6 2.102, README/STRETCH/
   ARCHITECTURE ADR-35/ENGINE_FLOW/QWEN4_ORACLE/REQUIREMENTS/IMPLEMENTATION_PLAN/
   capabilities, round98_handoff.md.
+
+
+Round 99 (Muse SWA ring wrap + incremental KV sync; M6 2.103)
+- Ring test: p2 x40 (~2160 tokens, --ctx 4096) at long ctx 4096:
+  hybrid default 31+GPU head: prompt 136403.5 ms (15.8 tok/s); steps pos=2161
+  332.8ms (qkv 61.6, attn 35.0, ffn 177.9, head 12.6), pos=2162 277.7
+  (60.3/34.2/170.3/12.7), pos=2163 283.1 (60.5/34.2/176.8/11.5); ids
+  [200007,200022,140680,328].
+  CPU-only: prompt 155123.3 ms (13.9 tok/s); steps 464.2 (qkv 54.7, attn 79.1,
+  ffn 301.7, head 28.5), 457.5 (53.2/78.7/296.4/29.0), 461.9
+  (54.8/78.2/300.4/28.3); ids same. Hybrid/CPU = 1.62x steady, 1.14x prompt.
+- Ring geometry: pos 2161, cache_len 2048 -> start=114, s0=114; upload staged
+  tokens 114..2160 as ranges [114,2048)+[0,113) (2047 rows); qkprep slot 113;
+  muse_attn scanned 114..=2161.
+- upload_kv_all(kc,vc,from,pos): SWA start=max(from,pos+1-cache_len), token-order
+  staging, runs split at wrap (<=2), full [from,pos), no-op when from>=pos.
+  sync_gpu_kv: from=gpu_kv_pos if valid ( != MAX && <=pos) else 0.
+- Ring prompt-lookup (ctx 4096, 2160-token prompt, --spec prompt --spec-k 4,
+  --max-new 12): prompt 135873.7 ms; decode 4512.9 ms (376.1 ms/token);
+  drafted 5 / accepted 1 (20%); ids [200007,200022,140680,328,76976,200023,954,
+  7202,27756,92637,67072,1278]. Decode steps pos=2161..2169,2171: 327.9 first
+  (full 2161-token sync), then 271.8-289.5 (delta sync of accepted rows). At
+  20% acceptance long-ctx spec slower than plain decode (376 vs ~280/token);
+  verify still CPU.
+- 2k+ overhead vs 973: qkv 60.6 vs 48.5 (+12 ms GPU attention); attn 34.5 vs
+  19.8 (+15 ms CPU-layer host attention).
+- Parity re-check with new binary (r98b_verify all, slightly different window):
+  short16 241.4, CPU 412.1; 24-gen 236.9; p2 240.6; lookup 14/14 3085.3 ms;
+  DFlash 14/14 2165.1 ms; all ids exact.
+- Swap readiness: Vulkan::new scores name "6600"/AMD discrete -> RX 6600 XT
+  auto-selected; VRAM fit from VK_EXT_memory_budget at open; no 6600M constants;
+  expected XT uplift ~2x GPU read ceiling (105-112 -> ~200-218 GB/s) automatic;
+  CPU 21 layers (~165 ms) then bottleneck. `--ngl 40` at ctx 2048 = 38+CPU head:
+  short 226.1 / p2 219.3 / 24-gen 220.9 ms/step vs default 245.6/238.8/241.0;
+  short/p2 exact, 24-gen token 18 flips.
+- Tests: cargo test --release --workspace green: engine 45 + 9 ignored, gguf 7,
+  model 1, serve 6, tokenizer 2. Qwen4 untouched (Muse-only change).
+- Docs: docs/MUSE_LAYER_OFFLOAD.md rounds 95-99, M6 2.103, README/STRETCH/
+  ARCHITECTURE ADR-36/ENGINE_FLOW/QWEN4_ORACLE/REQUIREMENTS/IMPLEMENTATION_PLAN/
+  capabilities, round99_handoff.md, research r99_research_ds4.md.
