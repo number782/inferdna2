@@ -2064,12 +2064,14 @@ fn gemm_q4k_batch(
 /// Causal GQA attention for one token at `pos`. `q` is [n_heads*hd]; caches are
 /// [n_kv][max_ctx][hd] for one layer; `out` is [n_heads*hd].
 #[allow(clippy::too_many_arguments)]
-fn attention_scalar(
+fn attention_scalar_heads(
     q: &[f32],
     kc: &[f32],
     vc: &[f32],
     out: &mut [f32],
     scores: &mut [f32],
+    h0: usize,
+    h1: usize,
     pos: usize,
     n_heads: usize,
     n_kv: usize,
@@ -2086,7 +2088,7 @@ fn attention_scalar(
         0
     };
     let n = pos + 1 - start;
-    for h in 0..n_heads {
+    for h in h0..h1 {
         let kvh = h / group;
         let kbase = kvh * max_ctx * hd;
         let qh = &q[h * hd..(h + 1) * hd];
@@ -2126,17 +2128,38 @@ fn attention_scalar(
     }
 }
 
-/// AVX2/FMA attention: 8-wide dot products (q·k) and 8-wide weighted V sums.
-/// Wire-level math is identical to `attention_scalar`; only the f32 reduction
-/// order differs, which is far below the Q8_K activation quantization noise.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn attention_avx2(
+fn attention_scalar(
     q: &[f32],
     kc: &[f32],
     vc: &[f32],
     out: &mut [f32],
     scores: &mut [f32],
+    pos: usize,
+    n_heads: usize,
+    n_kv: usize,
+    hd: usize,
+    max_ctx: usize,
+    swa: bool,
+    window: usize,
+) {
+    attention_scalar_heads(
+        q, kc, vc, out, scores, 0, n_heads, pos, n_heads, n_kv, hd, max_ctx, swa, window,
+    );
+}
+
+/// AVX2/FMA attention: 8-wide dot products (q·k) and 8-wide weighted V sums.
+/// Wire-level math is identical to `attention_scalar`; only the f32 reduction
+/// order differs, which is far below the Q8_K activation quantization noise.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn attention_avx2_heads(
+    q: &[f32],
+    kc: &[f32],
+    vc: &[f32],
+    out: &mut [f32],
+    scores: &mut [f32],
+    h0: usize,
+    h1: usize,
     pos: usize,
     n_heads: usize,
     n_kv: usize,
@@ -2160,7 +2183,7 @@ unsafe fn attention_avx2(
     let vp = vc.as_ptr();
     let op = out.as_mut_ptr();
     let sp = scores.as_mut_ptr();
-    for h in 0..n_heads {
+    for h in h0..h1 {
         let kvh = h / group;
         let kbase = kvh * max_ctx * hd;
         let qh = qp.add(h * hd);
@@ -2219,6 +2242,39 @@ unsafe fn attention_avx2(
     }
 }
 
+/// Dispatch a contiguous head range to the AVX2 or scalar per-head loop.
+fn attention_heads(
+    q: &[f32],
+    kc: &[f32],
+    vc: &[f32],
+    out: &mut [f32],
+    scores: &mut [f32],
+    h0: usize,
+    h1: usize,
+    pos: usize,
+    n_heads: usize,
+    n_kv: usize,
+    hd: usize,
+    max_ctx: usize,
+    swa: bool,
+    window: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if hd % 8 == 0 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            unsafe {
+                attention_avx2_heads(
+                    q, kc, vc, out, scores, h0, h1, pos, n_heads, n_kv, hd, max_ctx, swa, window,
+                );
+            }
+            return;
+        }
+    }
+    attention_scalar_heads(
+        q, kc, vc, out, scores, h0, h1, pos, n_heads, n_kv, hd, max_ctx, swa, window,
+    );
+}
+
 fn attention(
     q: &[f32],
     kc: &[f32],
@@ -2233,20 +2289,71 @@ fn attention(
     swa: bool,
     window: usize,
 ) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if hd % 8 == 0 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            unsafe {
-                attention_avx2(
-                    q, kc, vc, out, scores, pos, n_heads, n_kv, hd, max_ctx, swa, window,
-                );
-            }
-            return;
-        }
-    }
-    attention_scalar(
-        q, kc, vc, out, scores, pos, n_heads, n_kv, hd, max_ctx, swa, window,
+    attention_heads(
+        q, kc, vc, out, scores, 0, n_heads, pos, n_heads, n_kv, hd, max_ctx, swa, window,
     );
+}
+
+/// Parallel attention for a single token: split the query heads across the
+/// CPU pool (each worker gets its own `max_ctx` score scratch at
+/// `scores[worker*max_ctx..]`). Per-head math and reduction order are identical
+/// to `attention`, so results are bit-identical to the serial path. Short
+/// contexts stay serial (pool dispatch costs more than the work).
+#[allow(clippy::too_many_arguments)]
+fn attention_par(
+    pool: &MusePool,
+    q: &[f32],
+    kc: &[f32],
+    vc: &[f32],
+    out: &mut [f32],
+    scores: &mut [f32],
+    pos: usize,
+    n_heads: usize,
+    n_kv: usize,
+    hd: usize,
+    max_ctx: usize,
+    swa: bool,
+    window: usize,
+) {
+    let nt = pool.threads().max(1);
+    let n = if swa {
+        (pos + 1).min(window)
+    } else {
+        pos + 1
+    };
+    // ~32 heads x 64 tokens x 128 dim: below this the serial AVX2 loop is
+    // ~0.1-0.2 ms and the 25-30 us pool dispatch + scratch setup is not free.
+    let force_serial = std::env::var("INF_MUSE_ATTN_PAR")
+        .map(|v| v == "0")
+        .unwrap_or(false);
+    if force_serial || nt <= 1 || n_heads * n * hd < 32 * 64 * 128 || scores.len() < nt * max_ctx {
+        attention(q, kc, vc, out, scores, pos, n_heads, n_kv, hd, max_ctx, swa, window);
+        return;
+    }
+    let chunk = n_heads.div_ceil(nt);
+    let jobs = n_heads.div_ceil(chunk);
+    let qp = SendPtr(q.as_ptr() as *mut f32);
+    let kp = SendPtr(kc.as_ptr() as *mut f32);
+    let vp = SendPtr(vc.as_ptr() as *mut f32);
+    let op = SendPtr(out.as_mut_ptr());
+    let sp = SendPtr(scores.as_mut_ptr());
+    par_ranges(pool, jobs, move |j0, j1| unsafe {
+        let qs = std::slice::from_raw_parts(qp.get(), n_heads * hd);
+        let ks = std::slice::from_raw_parts(kp.get(), n_kv * max_ctx * hd);
+        let vs = std::slice::from_raw_parts(vp.get(), n_kv * max_ctx * hd);
+        let os_ = std::slice::from_raw_parts_mut(op.get(), n_heads * hd);
+        for j in j0..j1 {
+            let h0 = j * chunk;
+            let h1 = (h0 + chunk).min(n_heads);
+            if h0 >= h1 {
+                continue;
+            }
+            let sc = std::slice::from_raw_parts_mut(sp.get().add(j * max_ctx), max_ctx);
+            attention_heads(
+                qs, ks, vs, os_, sc, h0, h1, pos, n_heads, n_kv, hd, max_ctx, swa, window,
+            );
+        }
+    });
 }
 
 // ------------------------------------------------------------------- engine
@@ -2280,6 +2387,8 @@ pub struct MuseCpu {
     ffn_act: Vec<f32>,
     ffn_down: Vec<f32>,
     scores: Vec<f32>,
+    /// Per-worker score scratch for `attention_par` (`threads * max_ctx`).
+    scores_par: Vec<f32>,
     last_logits: Vec<f32>,
     /// Per-token logits captured by `verify_drafts` (one vector per draft).
     verify_logits: Vec<Vec<f32>>,
@@ -2504,6 +2613,7 @@ impl MuseCpu {
             None
         };
         let ngl = gpu.as_ref().map(|g| g.ngl()).unwrap_or(0);
+        let nthreads = pool.threads().max(1);
         Ok(Self {
             cfg,
             p,
@@ -2531,6 +2641,7 @@ impl MuseCpu {
             ffn_act: vec![0.0; ffn],
             ffn_down: vec![0.0; hidden],
             scores: vec![0.0; max_ctx as usize],
+            scores_par: vec![0.0; nthreads * max_ctx as usize],
             last_logits: vec![0.0; vocab],
             verify_logits: Vec::new(),
             image_ranges: Vec::new(),
@@ -2989,12 +3100,13 @@ impl MuseCpu {
                 let hd = self.p.hd;
                 let l_off = l * self.p.n_kv * max_ctx * hd;
                 let l_len = self.p.n_kv * max_ctx * hd;
-                attention(
+                attention_par(
+                    &self.pool,
                     &self.q,
                     &self.kcache[l_off..l_off + l_len],
                     &self.vcache[l_off..l_off + l_len],
                     &mut self.attn,
-                    &mut self.scores,
+                    &mut self.scores_par,
                     pos,
                     self.p.n_heads,
                     self.p.n_kv,
@@ -3079,16 +3191,9 @@ impl MuseCpu {
     /// speculative verify or snapshot restore; normal decode keeps the VRAM
     /// cache current, so there is no per-token upload).
     fn sync_gpu_kv(&mut self, pos: usize) -> Result<(), String> {
-        let max_ctx = self.max_ctx as usize;
-        let l_len = self.p.n_kv * max_ctx * self.p.hd;
-        let ngl = self.ngl;
         {
             let gpu = self.gpu.as_ref().ok_or("muse: GPU offload not loaded")?;
-            for l in 0..ngl {
-                let kc = &self.kcache[l * l_len..(l + 1) * l_len];
-                let vc = &self.vcache[l * l_len..(l + 1) * l_len];
-                gpu.upload_kv(l, kc, vc, pos)?;
-            }
+            gpu.upload_kv_all(&self.kcache, &self.vcache, pos)?;
         }
         self.gpu_kv_pos = pos;
         Ok(())
@@ -3668,12 +3773,13 @@ impl MuseCpu {
                 let hd = self.p.hd;
                 let l_off = l * self.p.n_kv * max_ctx * hd;
                 let l_len = self.p.n_kv * max_ctx * hd;
-                attention(
+                attention_par(
+                    &self.pool,
                     &self.q,
                     &self.kcache[l_off..l_off + l_len],
                     &self.vcache[l_off..l_off + l_len],
                     &mut self.attn,
-                    &mut self.scores,
+                    &mut self.scores_par,
                     pos,
                     self.p.n_heads,
                     self.p.n_kv,
@@ -3706,8 +3812,31 @@ impl MuseCpu {
             let xq_f = quantize_q8k(&self.normed);
             gemm_iq3xxs(&self.pool, layer.ffn_gate, base, &xq_f, &mut self.ffn_gate);
             gemm_iq3xxs(&self.pool, layer.ffn_up, base, &xq_f, &mut self.ffn_up);
-            for i in 0..self.p.ffn {
-                self.ffn_act[i] = silu(self.ffn_gate[i]) * self.ffn_up[i];
+            {
+                // Elementwise (no reductions): parallel partition is
+                // bit-identical to the serial loop, so ids are unchanged.
+                let ff = self.p.ffn;
+                let gp = SendPtr(self.ffn_gate.as_ptr() as *mut f32);
+                let up = SendPtr(self.ffn_up.as_ptr() as *mut f32);
+                let ap = SendPtr(self.ffn_act.as_mut_ptr());
+                let silu_par = std::env::var("INF_MUSE_SILU_PAR")
+                    .map(|v| v != "0")
+                    .unwrap_or(true);
+                if silu_par && ff >= 2048 && self.pool.threads() > 1 {
+                    par_ranges(&self.pool, ff, move |a, b| unsafe {
+                        for i in a..b {
+                            let g = *gp.get().add(i);
+                            let u = *up.get().add(i);
+                            *ap.get().add(i) = silu(g) * u;
+                        }
+                    });
+                } else {
+                    for i in 0..ff {
+                        unsafe {
+                            *ap.get().add(i) = silu(*gp.get().add(i)) * *up.get().add(i);
+                        }
+                    }
+                }
             }
             let xq_act = quantize_q8k(&self.ffn_act);
             gemm_iq3xxs(&self.pool, layer.ffn_down, base, &xq_act, &mut self.ffn_down);
@@ -4215,6 +4344,100 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn microbench_iq3_row() {
+        if std::env::var_os("INF_MUSE_ECOQOS").is_none() {
+            disable_power_throttling();
+        }
+        let threads: usize = std::env::var("INF_MUSE_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16);
+        let rows: usize = std::env::var("INF_MUSE_MICRO_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(19968);
+        let in_dim: usize = std::env::var("INF_MUSE_MICRO_IN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(6656);
+        let iters: usize = std::env::var("INF_MUSE_MICRO_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(40);
+        let mode = std::env::var("INF_MUSE_MICRO_MODE").unwrap_or_else(|_| "row".into());
+        assert!(in_dim % QK_K == 0);
+        let nb = in_dim / QK_K;
+        let rb = nb * 98;
+        let mut seed = 123u64;
+        let mut data = rand_bytes(&mut seed, rows * rb);
+        for blk in 0..rows * nb {
+            data[blk * 98] = 0x00;
+            data[blk * 98 + 1] = 0x3c; // f16 1.0 -> finite dot products
+        }
+        let pool = MusePool::new(threads).unwrap();
+        let mat = MatLoc {
+            off: 0,
+            in_dim,
+            out_dim: rows,
+            row_bytes: rb,
+            ty: GgmlType::IQ3_XXS,
+        };
+        let mut x = rand_f32(&mut seed, in_dim);
+        for v in x.iter_mut() {
+            *v = (*v).clamp(-3.0, 3.0);
+        }
+        let xq = quantize_q8k(&x);
+        let xqs = vec![quantize_q8k(&x)];
+        let mut out = vec![0f32; rows];
+        let base = data.as_ptr();
+        let wbytes = (rows * rb) as f64;
+        if mode == "dispatch" {
+            // Trivial 16-job dispatch overhead: one par_rows call.
+            let out = SendPtr(out.as_mut_ptr());
+            let n = 5000usize;
+            let t0 = Instant::now();
+            for _ in 0..n {
+                par_rows(&pool, 16, out.get(), |r| r as f32);
+            }
+            let el = t0.elapsed().as_secs_f64();
+            eprintln!(
+                "[micro-dispatch t={}] per_call={:.1}us",
+                threads,
+                el * 1e6 / n as f64
+            );
+            return;
+        }
+        for _ in 0..3 {
+            if mode == "batch1" {
+                gemm_iq3xxs_batch(&pool, mat, base, &xqs, &mut out, rows);
+            } else {
+                gemm_iq3xxs(&pool, mat, base, &xq, &mut out);
+            }
+        }
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            if mode == "batch1" {
+                gemm_iq3xxs_batch(&pool, mat, base, &xqs, &mut out, rows);
+            } else {
+                gemm_iq3xxs(&pool, mat, base, &xq, &mut out);
+            }
+        }
+        let el = t0.elapsed().as_secs_f64();
+        let per = el * 1000.0 / iters as f64;
+        eprintln!(
+            "[micro-row t={} mode={} rows={} in={}] per={:.2}ms {:.1} GB/s out0={}",
+            threads,
+            mode,
+            rows,
+            in_dim,
+            per,
+            wbytes / (per / 1000.0) / 1e9,
+            out[0]
+        );
+    }
+
+    #[test]
+    #[ignore]
     fn microbench_iq3_batch() {
         if std::env::var_os("INF_MUSE_ECOQOS").is_none() {
             disable_power_throttling();
@@ -4314,6 +4537,40 @@ mod tests {
                 }
                 assert!(md < 2e-5, "swa={swa} window={window}: max diff {md}");
             }
+        }
+    }
+
+    #[test]
+    fn attention_par_matches_serial() {
+        // Parallel heads must produce bit-identical output to the serial loop
+        // (each head's math is unchanged; only the scheduler differs).
+        let (nh, nkv, hd, max_ctx) = (32usize, 2usize, 128usize, 512usize);
+        let pool = MusePool::new(4).unwrap();
+        let nt = pool.threads();
+        for (pos, swa, window) in [
+            (200usize, false, 2048usize),
+            (200, true, 64),
+            (300, true, 128),
+            (40, true, 2048),
+        ] {
+            let mut seed = 0x51ed_270b_2a3c_4d5eu64 ^ (pos as u64) << 17 ^ (window as u64);
+            let mut q = rand_f32(&mut seed, nh * hd);
+            let mut kc = rand_f32(&mut seed, nkv * max_ctx * hd);
+            let mut vc = rand_f32(&mut seed, nkv * max_ctx * hd);
+            for v in q.iter_mut().chain(kc.iter_mut()).chain(vc.iter_mut()) {
+                *v = (*v).clamp(-2.0, 2.0);
+            }
+            let mut o1 = vec![0f32; nh * hd];
+            let mut o2 = vec![0f32; nh * hd];
+            let mut s1 = vec![0f32; max_ctx];
+            let mut s2 = vec![0f32; nt * max_ctx];
+            attention(
+                &q, &kc, &vc, &mut o1, &mut s1, pos, nh, nkv, hd, max_ctx, swa, window,
+            );
+            attention_par(
+                &pool, &q, &kc, &vc, &mut o2, &mut s2, pos, nh, nkv, hd, max_ctx, swa, window,
+            );
+            assert_eq!(o1, o2, "par != serial for pos={pos} swa={swa} window={window}");
         }
     }
 }

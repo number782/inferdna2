@@ -319,3 +319,12 @@ first; host dense 4,948 → 0 MiB; load ~9.1 s); cache 80 tested no gain → 64.
   `[11751,13,561,6511,314,9338,369,11751]`, logits 17.591295 / 16.203796 /
   16.121712, cold prompt 250.6 ms / decode 54.4 ms/step. The ignored oracle
   tests still hardcode the old model path.
+
+## Round 98: host-path/metric changes only; Qwen4 re-verified
+- Round 98 changes `muse_cpu.rs` (parallel host attention/SiLU, batched KV sync
+  in `muse_gpu.rs`), CLI metrics and tests; no shader changes, so Qwen4 is
+  unaffected. Re-verified on the round-98 binary: ids
+  `[11751,13,561,6511,314,9338,369,11751]`, logits 17.591295 / 16.203796 /
+  16.121712, prompt 221.7 ms / 60.0 ms per step (420.1 ms for 7 decode passes;
+  the CLI now divides non-spec decode_ms by N-1). The ignored oracle tests
+  still hardcode the old model path.

@@ -130,7 +130,7 @@ incl. IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S; QSA selection + sparse attention) plus wiring
 the existing primitives through the shared runtime and a recipe, rather than a
 third vertical engine.
 
-## 4b. Example: muse-glimmer (rounds 70-97, CPU backend + Vulkan layer offload + GPU attention/KV)
+## 4b. Example: muse-glimmer (rounds 70-98, CPU backend + Vulkan layer offload + GPU attention/KV + batched KV sync)
 
 `inferdna2 flow S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf`:
 52 full layers, GQA 32/2x128, no GDN/MoE, vocab 202048; quant formats F32
@@ -350,6 +350,21 @@ Key recipe notes:
   above); head-first fit for <= 32 layers. Long ctx ~970 tokens: hybrid 237.3 vs
   CPU 328.4 ms/step (1.38x), ids match; short bench 233-250 vs 417-458 ms/tok.
   Details: `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.101 / `round97_handoff.md`.
+- Round 98 Muse batched KV sync + parallel host path + metric fix: `upload_kv_all`
+  (one HOST_CACHED staging buffer, one transfer submit, batched copies; SWA ring
+  slot ranges; sync 1k ~20-24 ms vs ~130, first step 280 vs 256 steady; 220
+  ~12-19 ms vs ~50); `attention_par` (bit-identical head split over pool,
+  `scores_par` scratch; 1k attn 31-35 -> 19-20 ms; `INF_MUSE_ATTN_PAR=0`);
+  parallel CPU-layer SiLU (`INF_MUSE_SILU_PAR=0`); `decode_steps` = N-1
+  non-spec for run/bench metrics (round-97 restated: short16 272-280, 24-gen
+  265, DFlash 2563, long 316.4 vs CPU 437.9; ratio unchanged). Quiet window:
+  short16 238.5 vs CPU 409.1 (1.71x); 24-gen 241.0; p2 238.8; bench 239-242 vs
+  CPU 411.5; 220 tokens 227-250 vs CPU 412-414 (1.72x); 970 tokens prompt 55.02
+  vs 55.33 s, steps 256-280 vs CPU 423-428 (1.60x), ids match; DFlash 2009 ms
+  ≈ CPU-only 2017. Rejected: GPU unpack/sign-table (0.565 vs 0.476 ms), db
+  hoist (0.497), CPU gather (18-23 vs 22-27 GB/s), pair (3.77 vs 3.77 ms). GPU
+  read ceiling ~105-112 GB/s (llm.asm desktop 6600 197-218). Details:
+  `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.102 / `round98_handoff.md`.
    - The flow's fast/missing split records the reusable capability pattern and
   the genuine gaps now closed for Muse (`flow`: gaps none). The vertical `muse_cpu.rs` is the
   current per-arch implementation before shared runtime extraction; a future

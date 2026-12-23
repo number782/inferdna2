@@ -667,50 +667,160 @@ impl MuseGpu {
         Ok(())
     }
 
-    /// Upload the host KV prefix `[0, pos)` for offloaded layer `l` into its
-    /// VRAM cache (ring order for SWA layers). Called only when the host `pos`
-    /// no longer matches the GPU cache (after prefill/verify/restore).
-    pub(crate) fn upload_kv(
-        &self,
-        l: usize,
-        kc: &[f32],
-        vc: &[f32],
-        pos: usize,
-    ) -> Result<(), String> {
-        let ly = &self.layers[l];
+    /// Upload the host KV prefix `[0, pos)` for all offloaded layers in one
+    /// staging buffer and one transfer submit. `kc`/`vc` are the full host
+    /// caches `[n_layer][n_kv][max_ctx][hd]`.
+    ///
+    /// SWA layers stage the active ring tokens in token order and copy them
+    /// into destination ring slots (one range when `pos < cache_len`, two
+    /// wrapping ranges otherwise); the slot for the current token
+    /// (`pos % cache_len`) is written by `muse_qkprep`. Full layers copy the
+    /// contiguous prefix. Called only when the host `pos` no longer matches
+    /// the VRAM caches (after prefill/verify/restore); single-token decode
+    /// never uploads.
+    pub(crate) fn upload_kv_all(&self, kc: &[f32], vc: &[f32], pos: usize) -> Result<(), String> {
         let hd = self.hd;
         let nkv = self.n_kv;
         let max_ctx = self.max_ctx;
-        let cl = ly.cache_len;
-        let (start, count, stage_slots) = if ly.swa {
-            if pos < cl {
-                (0usize, pos, pos)
+        let row = nkv * hd;
+        let l_len = nkv * max_ctx * hd;
+        let ngl = self.layers.len();
+        // Per layer: (layer, first token t, active token count, destination
+        // ranges (dst_slot, slot_count, staging_token_offset)).
+        let mut plan: Vec<(usize, usize, usize, Vec<(usize, usize, usize)>)> =
+            Vec::with_capacity(ngl);
+        let mut total_floats = 0usize;
+        for l in 0..ngl {
+            let ly = &self.layers[l];
+            let cl = ly.cache_len;
+            let (start, end, ranges) = if ly.swa {
+                if pos < cl {
+                    let mut r = Vec::new();
+                    if pos > 0 {
+                        r.push((0usize, pos, 0usize));
+                    }
+                    (0usize, pos, r)
+                } else {
+                    let start = pos + 1 - cl;
+                    let s0 = start % cl;
+                    let mut r = Vec::new();
+                    if s0 == 0 {
+                        r.push((0usize, cl - 1, 0usize));
+                    } else {
+                        let la = cl - s0;
+                        r.push((s0, la, 0usize));
+                        if s0 > 1 {
+                            r.push((0usize, s0 - 1, la));
+                        }
+                    }
+                    (start, pos, r)
+                }
             } else {
-                (pos + 1 - cl, cl - 1, cl)
+                let end = pos.min(cl);
+                let mut r = Vec::new();
+                if end > 0 {
+                    r.push((0usize, end, 0usize));
+                }
+                (0usize, end, r)
+            };
+            let active = end.saturating_sub(start);
+            if active == 0 {
+                continue;
             }
-        } else {
-            let n = pos.min(cl);
-            (0usize, n, n)
-        };
-        if count == 0 {
+            total_floats += active * row;
+            plan.push((l, start, active, ranges));
+        }
+        if total_floats == 0 {
             return Ok(());
         }
-        let mut hk = vec![0f32; stage_slots * nkv * hd];
-        let mut hv = vec![0f32; stage_slots * nkv * hd];
-        for ti in 0..count {
-            let t = start + ti;
-            let slot = if ly.swa { t % cl } else { t };
-            for kvh in 0..nkv {
-                let src = (kvh * max_ctx + t) * hd;
-                let dst = (slot * nkv + kvh) * hd;
-                hk[dst..dst + hd].copy_from_slice(&kc[src..src + hd]);
-                hv[dst..dst + hd].copy_from_slice(&vc[src..src + hd]);
+        let k_bytes = total_floats * 4;
+        let total_bytes = k_bytes * 2;
+        let staging = self.vk.create_buffer(
+            total_bytes as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
+        )?;
+        let mut kcopies: Vec<(usize, u64, u64, u64)> = Vec::new();
+        let mut vcopies: Vec<(usize, u64, u64, u64)> = Vec::new();
+        let mut flat = 0usize;
+        unsafe {
+            let base = self.vk.map_raw(&staging) as *mut u8;
+            for (l, start, active, ranges) in &plan {
+                let l = *l;
+                let kb = flat * 4;
+                let vb = k_bytes + flat * 4;
+                for ti in 0..*active {
+                    let t = *start + ti;
+                    for kvh in 0..nkv {
+                        let src = l * l_len + (kvh * max_ctx + t) * hd;
+                        let dst = (ti * row + kvh * hd) * 4;
+                        std::ptr::copy_nonoverlapping(
+                            kc.as_ptr().add(src) as *const u8,
+                            base.add(kb + dst),
+                            hd * 4,
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            vc.as_ptr().add(src) as *const u8,
+                            base.add(vb + dst),
+                            hd * 4,
+                        );
+                    }
+                }
+                for &(slot, count, tok) in ranges {
+                    let dst = (slot * row) as u64 * 4;
+                    let so = (tok * row) as u64 * 4;
+                    let len = (count * row) as u64 * 4;
+                    kcopies.push((l, dst, kb as u64 + so, len));
+                    vcopies.push((l, dst, vb as u64 + so, len));
+                }
+                flat += *active * row;
+            }
+            self.vk.unmap(&staging);
+        }
+        let pool = self.vk.create_command_pool(self.vk.transfer.family);
+        let cmd = self.vk.allocate_command_buffers(pool, 1)[0];
+        let fence = self.vk.create_fence();
+        self.vk.reset_cmd(cmd);
+        self.vk.begin_cmd(cmd);
+        for &(l, dst_off, src_off, size) in &kcopies {
+            let dst = self.layers[l]._bufs[1].buffer;
+            unsafe {
+                self.vk.device.cmd_copy_buffer(
+                    cmd,
+                    staging.buffer,
+                    dst,
+                    &[vk::BufferCopy {
+                        src_offset: src_off,
+                        dst_offset: dst_off,
+                        size,
+                    }],
+                );
             }
         }
-        let kb = unsafe { std::slice::from_raw_parts(hk.as_ptr() as *const u8, hk.len() * 4) };
-        let vb = unsafe { std::slice::from_raw_parts(hv.as_ptr() as *const u8, hv.len() * 4) };
-        upload_bytes(&self.vk, &ly._bufs[1], kb)?;
-        upload_bytes(&self.vk, &ly._bufs[2], vb)?;
+        for &(l, dst_off, src_off, size) in &vcopies {
+            let dst = self.layers[l]._bufs[2].buffer;
+            unsafe {
+                self.vk.device.cmd_copy_buffer(
+                    cmd,
+                    staging.buffer,
+                    dst,
+                    &[vk::BufferCopy {
+                        src_offset: src_off,
+                        dst_offset: dst_off,
+                        size,
+                    }],
+                );
+            }
+        }
+        self.vk.end_cmd(cmd);
+        self.vk.submit_wait(self.vk.transfer.handle, cmd, fence);
+        unsafe {
+            self.vk.device.destroy_fence(fence, None);
+            self.vk.device.destroy_command_pool(pool, None);
+        }
+        self.vk.destroy_buffer(staging);
         Ok(())
     }
 
@@ -823,6 +933,8 @@ mod bench {
             ("IQ3_XXS ffn gate/up 19968x6656", GgmlType::IQ3_XXS, 19968, 6656),
             ("IQ3_XXS ffn down 6656x19968", GgmlType::IQ3_XXS, 6656, 19968),
             ("IQ3_XXS wq 4096x6656", GgmlType::IQ3_XXS, 4096, 6656),
+            ("Q4_K ffn gate/up 19968x6656", GgmlType::Q4_K, 19968, 6656),
+            ("Q5_K ffn gate/up 19968x6656", GgmlType::Q5_K, 19968, 6656),
             ("Q4_K wk 256x6656", GgmlType::Q4_K, 256, 6656),
             ("Q5_K head 202048x6656", GgmlType::Q5_K, 202048, 6656),
         ];
@@ -877,7 +989,10 @@ mod bench {
                 }
                 total
             };
-            let n = if wbytes > 100_000_000 { 12 } else { 40 };
+            let n = std::env::var("INF_MUSE_GPU_BENCH_N")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(if wbytes > 100_000_000 { 12 } else { 40 });
             let t = run(n);
             let per = t / (n - 2) as f64;
             println!("{name}: {:.3} ms/gemv, {:.1} GB/s", per * 1000.0, wbytes as f64 / per / 1e9);

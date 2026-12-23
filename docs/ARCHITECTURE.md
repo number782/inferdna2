@@ -1839,3 +1839,45 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
     (~1.8x); DFlash 14/14 (2403 ms, verify CPU); prompt-lookup 14/14 (3183 ms).
     Ring wrap at ctx > 2048 is reviewed but not yet exercised live; GPU
     prompt/spec verify and faster CPU IQ decode remain open.
+
+- **ADR-35 — Muse batched KV sync, parallel host attention/SiLU, fixed per-step
+  metric (round 98).** Follow-up to ADR-34.
+  - `MuseGpu::upload_kv_all` replaces per-layer `upload_kv` (31 layers x 2
+    `upload_bytes` = 62 staging allocations/submits). One HOST_CACHED staging
+    buffer holds all layers' active K then V tokens (filled through the
+    mapping) and one transfer submit issues batched `cmd_copy_buffer` regions.
+    SWA layers stage active ring tokens in token order (`t = start..pos`) and
+    copy into destination ring slots: one range when `pos < cache_len`, two
+    wrapping ranges otherwise; full layers copy the contiguous prefix. The
+    current token's slot is written by `muse_qkprep`. First 1k-token step:
+    280 ms vs 256-260 steady (sync ~20-24 ms, was ~130 ms); 220-token sync
+    ~12-19 ms (was ~50 ms).
+  - `attention_heads(q, kc, vc, out, scores, h0, h1, ...)` is the shared
+    per-head-range kernel (AVX2 or scalar); `attention_par` splits the query
+    heads over the pool with `scores_par` (`threads * max_ctx` f32) as
+    per-worker score scratch. Identical per-head math/order -> bit-identical
+    (`attention_par_matches_serial`); serial below ~32 heads x 64 tokens x 128
+    dim or `INF_MUSE_ATTN_PAR=0`. At 1k hybrid the `attn` stage drops 31-35 ->
+    19-20 ms.
+  - `forward_one` CPU-layer SwiGLU `silu(g)*u` is parallel over the pool
+    (`INF_MUSE_SILU_PAR=0` disables).
+  - Metric: non-spec generation's `decode_ms` covers N-1 forward passes
+    (token 1 is sampled from the prefill logits). `decode_steps(tokens, spec)`
+    = `max(N-1,1)` (spec: N); run/bench `decode_step avg`, `ms/tok`, `gen t/s`
+    and JSON `decode_tps`/`ms_per_token` use it (`decode_steps` added). Old
+    numbers undercounted per-step by N/(N-1); round-97 restated: short16
+    272-280, 24-gen 265, p2 268, DFlash 2563, long 970 hybrid 316.4 vs CPU
+    437.9 (1.38x ratio unchanged), bench 241-258; llama `eval time/runs`
+    633.7/200-216 already per-pass.
+  - Rejected (removed): GPU `unpackUnorm4x8`/`unpackSnorm4x8` + sign-nibble
+    LDS table (0.565 vs 0.476 ms), db hoist (0.497), CPU `vpgatherdd`
+    (18-23 vs 22-27 GB/s), CPU 2-row pair (3.77 vs 3.77 ms).
+  - GPU read ceiling probe: IQ3_XXS 104-107, Q4_K 109, Q5_K 102-103, Q5_K
+    head 111-112 GB/s, unchanged at 1000 iters -> ~105-112 GB/s effective
+    device read bandwidth on this 6600M (desktop RX 6600 per `llm.asm`:
+    197-218 GB/s, 224 spec). This makes the IQ3_XXS GEMV memory-bound here;
+    llm.asm layout ideas (IQ3_XXS SoA repack, 4 rows/wave 256-thread WG,
+    factored Q5_K/Q4_K formula, fused gate+up+SwiGLU, split-head attention)
+    are deferred until the GPU power/memory state allows. Reports:
+    `tools/ref/r99_research_llm_asm.md`, `r99_research_aidevgen.md`,
+    `r99_research_prior_art.md`.

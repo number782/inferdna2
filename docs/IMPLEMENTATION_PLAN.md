@@ -972,3 +972,6 @@ only. Remaining:
 
 
 **Round 97 (Muse GPU attention + VRAM KV; M6 2.101).** `shaders/muse_qkprep.comp`, `shaders/muse_attn.comp`; `inferdna2-kernels` `FwdKernels.muse_qkprep`/`muse_attn`; `muse_gpu.rs` per-layer KV caches + q/k-norm upload, `qkv_attn_wo`, `upload_kv`, `qkv_host`/`wo_host`, head-first greedy fit; `muse_cpu.rs` `gpu_attn_min`, `gpu_kv_pos`, `sync_gpu_kv`, dual-path `forward_layer_gpu`, `kout`/`vout`/`rope_cs`; `main.rs` help, `capabilities.rs`; docs/MUSE_LAYER_OFFLOAD.md round-97 section; round97_handoff.md. Long ctx ~970 tokens hybrid 237.3 vs CPU 328.4 ms/step (1.38x), ids match; bench 233-250 vs 417-458 ms/tok; DFlash 14/14; prompt-lookup 14/14; Qwen4 re-verified.
+
+
+**Round 98 (Muse batched KV sync + parallel host path + metric fix; M6 2.102).** `muse_gpu.rs` `upload_kv_all` (single staging/transfer submit, SWA ring ranges, batched copies); `muse_cpu.rs` `attention_heads`/`attention_par` + `scores_par` + parallel SiLU + `microbench_iq3_row` diagnostic/test cleanup; `main.rs` `decode_steps` fix; `capabilities.rs`/help; docs/MUSE_LAYER_OFFLOAD.md round-98 section; research reports `r99_research_llm_asm.md` / `r99_research_aidevgen.md` / `r99_research_prior_art.md`; round98_handoff.md. Quiet window: short16 238.5 vs CPU 409.1; 970 tokens 256-280 vs CPU 423-428 (1.60x), prompt 55.0 vs 55.3 s; DFlash 2009 vs CPU-only 2017.

@@ -15,6 +15,19 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::Instant;
 
+/// Number of decode-phase forward passes covered by `decode_ms`.
+/// Non-speculative generation samples token 1 from the prefill logits, so N
+/// generated tokens cover N-1 decode steps (dividing by N under-reported
+/// per-step latency by N/(N-1)); speculative runs report per generated token
+/// because a verify pass emits several tokens at once.
+fn decode_steps(tokens: usize, spec_drafted: usize) -> usize {
+    if spec_drafted > 0 {
+        tokens.max(1)
+    } else {
+        tokens.saturating_sub(1).max(1)
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
@@ -157,7 +170,8 @@ fn print_help() {
     println!("      INF_MUSE_BATCH (batched prompt prefill chunk, default 16; 0/1 = token-by-token),");
     println!("      INF_MUSE_PROF=1 (per-token stage timings); INF_MUSE_Q8K=0 = raw f32 GPU activations;");
     println!("      INF_MUSE_GPU_ATTN=0 = host attention only, INF_MUSE_GPU_ATTN_MIN=n (default 64) = GPU attention");
-    println!("      threshold; INF_MUSE_ECOQOS=1 leaves Windows power throttling on");
+    println!("      threshold; INF_MUSE_ATTN_PAR=0 / INF_MUSE_SILU_PAR=0 disable the parallel host attention");
+    println!("      heads / CPU-layer SiLU; INF_MUSE_ECOQOS=1 leaves Windows power throttling on");
     println!("      (default off: Windows 11 EcoQoS otherwise parks a windowless process on ~2 cores after ~3 s).");
     println!("      Muse vision: INF_VISION_THREADS (default INF_MUSE_THREADS/avail, max 16),");
     println!("      INF_VISION_PROGRESS=1 (per-layer/total timings), INF_VISION_ONLY=1 (encode+dump, no text run),");
@@ -805,16 +819,13 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             res.prompt_tokens as f64 / (res.prefill_ms / 1000.0).max(1e-9)
         );
     }
+    let steps = decode_steps(res.tokens.len(), res.spec_drafted);
     eprintln!(
         "[inferdna2] generated {} tokens in {:.1} ms ({:.1} tok/s); decode_step avg {:.1} ms",
         res.tokens.len(),
         res.decode_ms,
-        res.tokens.len() as f64 / (res.decode_ms / 1000.0).max(1e-9),
-        if res.tokens.is_empty() {
-            0.0
-        } else {
-            res.decode_ms / res.tokens.len() as f64
-        }
+        steps as f64 / (res.decode_ms / 1000.0).max(1e-9),
+        res.decode_ms / steps as f64
     );
     if res.spec_drafted > 0 {
         eprintln!(
@@ -1016,6 +1027,7 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
         match sess.generate(&prompt_ids, &params, &mut cb) {
             Ok(res) => {
                 println!();
+                let steps = decode_steps(res.tokens.len(), res.spec_drafted);
                 eprintln!(
                     "[chat] prompt {} tok ({} cached, {} new, {:.0} ms), generated {} tok in {:.0} ms ({:.1} tok/s){}",
                     res.prompt_tokens,
@@ -1024,7 +1036,7 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
                     res.prefill_ms,
                     res.tokens.len(),
                     res.decode_ms,
-                    res.tokens.len() as f64 / (res.decode_ms / 1000.0).max(1e-9),
+                    steps as f64 / (res.decode_ms / 1000.0).max(1e-9),
                     if res.finish_reason == "stop" { "" } else { " [length]" }
                 );
                 if res.spec_drafted > 0 {
@@ -1111,6 +1123,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut rows: Vec<serde_json::Value> = Vec::new();
     let mut agg_prompt = 0usize;
     let mut agg_gen = 0usize;
+    let mut agg_steps = 0usize;
     let mut agg_prefill_ms = 0.0f64;
     let mut agg_decode_ms = 0.0f64;
     if !json {
@@ -1158,9 +1171,11 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             let after = sess.runner.stats();
             let delta = stats_delta(before, after);
             let p_tps = res.prompt_tokens as f64 / (res.prefill_ms / 1000.0).max(1e-9);
-            let g_tps = res.tokens.len() as f64 / (res.decode_ms / 1000.0).max(1e-9);
+            let steps = decode_steps(res.tokens.len(), res.spec_drafted);
+            let g_tps = steps as f64 / (res.decode_ms / 1000.0).max(1e-9);
             agg_prompt += res.prompt_tokens;
             agg_gen += res.tokens.len();
+            agg_steps += steps;
             agg_prefill_ms += res.prefill_ms;
             agg_decode_ms += res.decode_ms;
             let short: String = text.chars().take(32).collect();
@@ -1181,7 +1196,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                     p_tps,
                     res.prefill_ms,
                     g_tps,
-                    res.decode_ms / res.tokens.len().max(1) as f64,
+                    res.decode_ms / steps as f64,
                     hit,
                     mbtok
                 );
@@ -1196,8 +1211,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 "prefill_ms": res.prefill_ms,
                 "prefill_tps": p_tps,
                 "decode_ms": res.decode_ms,
+                "decode_steps": steps,
                 "decode_tps": g_tps,
-                "ms_per_token": res.decode_ms / res.tokens.len().max(1) as f64,
+                "ms_per_token": res.decode_ms / steps as f64,
                 "finish_reason": res.finish_reason,
                 "spec_drafted": res.spec_drafted,
                 "spec_accepted": res.spec_accepted,
@@ -1209,7 +1225,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         }
     }
     let overall_p = agg_prompt as f64 / (agg_prefill_ms / 1000.0).max(1e-9);
-    let overall_g = agg_gen as f64 / (agg_decode_ms / 1000.0).max(1e-9);
+    let overall_g = agg_steps as f64 / (agg_decode_ms / 1000.0).max(1e-9);
     let spec_drafted: usize = rows
         .iter()
         .map(|r| r.get("spec_drafted").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
@@ -1230,6 +1246,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 "overall": {
                     "prompt_tokens": agg_prompt,
                     "generated_tokens": agg_gen,
+                    "decode_steps": agg_steps,
                     "prefill_ms": agg_prefill_ms,
                     "prefill_tps": overall_p,
                     "decode_ms": agg_decode_ms,

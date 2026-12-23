@@ -3719,3 +3719,56 @@ Round 97 (Muse GPU attention + VRAM KV; M6 2.101)
 - Docs: docs/MUSE_LAYER_OFFLOAD.md (rounds 95-97), M6 2.101, README/STRETCH/
   ARCHITECTURE ADR-34/ENGINE_FLOW/ORACLE/REQUIREMENTS/IMPLEMENTATION_PLAN/
   capabilities, round97_handoff.md.
+
+
+Round 98 (Muse batched KV sync + parallel host attention/SiLU + metric fix; M6 2.102)
+- muse_gpu.rs upload_kv_all: one HOST_CACHED staging buffer (active K then V for
+  all ngl layers, filled via mapping) + one transfer submit with batched
+  cmd_copy_buffer; SWA ring active tokens t=start..pos staged in token order and
+  copied to dest slots (1 range pos<cache_len, 2 wrapping ranges otherwise); full
+  layers contiguous prefix; slot pos%cache_len written by qkprep; replaces
+  per-layer upload_kv (62 staging allocs/submits). sync_gpu_kv calls once.
+- muse_cpu.rs: attention_heads range refactor; attention_par splits heads over
+  pool with scores_par (threads*max_ctx f32), threshold 32*64*128, env
+  INF_MUSE_ATTN_PAR=0; bit-identical (attention_par_matches_serial test: 4 cases
+  incl. SWA 64/128 and low-pos fallback). Parallel CPU-layer SiLU*up
+  (INF_MUSE_SILU_PAR=0), elementwise exact. Removed rejected gather/pair row
+  kernels; kept ignored microbench_iq3_row (row/batch1/dispatch; dispatch 28.1us
+  at 16t, 15.7us at 12t).
+- main.rs decode_steps(tokens,spec)=N-1 non-spec else N; run/bench decode_step
+  avg, ms/tok, gen t/s, JSON decode_tps/ms_per_token (+decode_steps). Round-97
+  restated: short16 247-255 -> 272-280; 24-gen 254 -> 265; p2 251 -> 268; DFlash
+  2403 -> 2563; long 237.3 -> 316.4 vs CPU 328.4 -> 437.9 (1.38x unchanged);
+  bench 233-250 -> 241-258. llama eval/runs 633.7/200-216 already per-pass.
+- Quiet window (2026-12-23 ~10:50-11:10, fixed metric, ctx 2048):
+  short16 default 3578.1ms/15 = 238.5 ms/step (4.2 steps/s), prompt 995.9ms;
+  CPU 6136.6/15 = 409.1, prompt 1181.9 -> 1.71x. 24-gen 5543.6/23 = 241.0.
+  p2 3581.3/15 = 238.8, prompt 3165.6. lookup 14/14 2929.3ms. DFlash k14 14/14
+  2009.1ms = 8.0 tok/s; CPU-only DFlash 14/14 2017.3ms -> equal.
+  bench: default 31+GPU head 239.0/242.3/239.7/240.6 ms/step (4.13-4.18
+  steps/s), CPU 2.43 steps/s = 411.5 ms/step -> 1.72x; prefill 9.7 vs 9.0 t/s.
+  220 tok (p2 x4): prompt 12169.1 / 12131.3 ms; hybrid steps 249.9/226.6/240.8
+  (avg 239.6), CPU 412.4/414.3/411.8 (avg 413.3) -> 1.72x; ids
+  [200007,200022,140680,328].
+  970 tok (p2 x18): prompt 55019.6 hybrid / 55327.1 CPU ms; hybrid steps
+  280.2/255.9/260.0 (avg 265.9; first includes KV sync ~20-24ms), CPU
+  422.9/427.5/426.4 (avg 426.1) -> 1.60x; ids match. INF_MUSE_ATTN_PAR=0: attn
+  31.4-34.8 vs 19.3-20.3 ms, steps 294.0/258.4/273.0.
+  llama b13171 quiet ref (round97): 633.7 ms/step long, 78.84s prompt, 200-216
+  short; current-window llama hybrid anomalous (~805ms) not used.
+- Negative/probe: GPU unpackUnorm/Snorm+snib 0.565/0.534 vs 0.476/0.510ms; db
+  hoist 0.497/0.547; CPU vpgatherdd 18-23 vs 22-27 GB/s; CPU pair 3.77 vs
+  3.77ms; all removed/reverted. Bench N override INF_MUSE_GPU_BENCH_N: IQ3_XXS
+  gate/up 104-107 GB/s, down 99-100, Q4_K 109, Q5_K 102-103, Q5_K head 111-112,
+  sustained 1000 iters unchanged -> ~105-112 GB/s effective read ceiling on this
+  6600M; desktop 6600 in llm.asm 197-218 GB/s. Reports r99_research_llm_asm.md,
+  r99_research_aidevgen.md, r99_research_prior_art.md.
+- Parity: short16/24-gen/p2/DFlash/lookup ids exact; 220/970 ids match CPU.
+  Qwen4: ids [11751,13,561,6511,314,9338,369,11751], logits 17.591295/16.203796/
+  16.121712, prompt 221.7ms / 60.0ms step (420.1ms/7 passes).
+- Tests: cargo test --release --workspace green: engine 45 + 9 ignored (new
+  attention_par_matches_serial; new ignored microbench_iq3_row), gguf 7, model
+  1, serve 6, tokenizer 2. No leftover processes.
+- Docs: docs/MUSE_LAYER_OFFLOAD.md rounds 95-98, M6 2.102, README/STRETCH/
+  ARCHITECTURE ADR-35/ENGINE_FLOW/QWEN4_ORACLE/REQUIREMENTS/IMPLEMENTATION_PLAN/
+  capabilities, round98_handoff.md.
