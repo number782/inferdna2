@@ -4004,3 +4004,35 @@ Round 104 (Qwen4 fused GDN delta+gnorm + fused gate+up+SwiGLU; M6 2.108)
   0.009/29.6; Q8_0 mhc down 260x8192 0.016/142.4, mhc up 8192x256 0.014/157.9.
 - Tests: cargo test --release --workspace green: engine 45 passed + 10 ignored,
   gguf 7, model 1, serve 6, tokenizer 2.
+
+
+Round 105 (8-row routed-down batch + shared-Q8 fix + deferred MoE; M6 2.109)
+- `shaders/gemv_iq_down8.comp` (gen_down8.py from gemv_iq): small in_dim
+  (nblocks<=2) routed IQ down batch. 8 rows/wave (two 16-lane halves x 4 rows);
+  each lane loads its x slice (8 vec4 per ib) once and reuses it via
+  `iq_block_dot_x` for 4 rows; 17 u32 push (w0..w7, in_dim, out_dim, ty, tab,
+  x_base, x_stride, o_base, o_stride, n_exp); grid ceil(out/64) x n_exp; 16-lane
+  in-order reduction -> bit-identical. `FwdKernels.gemv_iq_down8`,
+  `moe_down8_iq_set`; used when ff<=512; `INF_QWEN4_NO_DOWN8=1` fallback.
+- `shaders/gemv_q8_gateup.comp`: low-register rewrite (per-block d0/d1, direct
+  x loads, local s0/s1, a0 += s0); 0.0361 -> 0.0175-0.0184 ms/layer.
+- Deferred MoE: `moe_cmd` (2nd command buffer same pool), `moe_fence`,
+  `moe_pending: Cell<bool>`; `moe()` records into moe_cmd; defer default (off
+  under INF_QWEN4_GPU_TRACE or INF_QWEN4_MOE_DEFER=0) ends + submit_async;
+  next pipe's marker/fence wait orders it on the compute queue; next moe()
+  waits/resets fence; non-defer poll.finish(moe_cmd, moe_fence).
+  `moe_gate_dispatch` now takes cmd (shared/extra fallback had used self.cmd).
+- Exact: ids [11751,13,561,6511,314,9338,369,11751], logits 17.591295/
+  16.203796/16.121712; 24-gen ids identical; INF_GPU_POLL=0 exact; trace path
+  works (defer off, 40 lines/token).
+- 48-gen A/B defer vs sync: 35.1/36.5/37.3 vs 37.7/37.8/38.7 ms (~1.3-1.6
+  ms/token); prompt 144.7 vs 157.5 ms. down8 A/B: all 39.7/39.1/39.2 vs
+  down8-off 40.5/40.2/39.9 ms (~0.8-1.0 ms/token; earlier window).
+- Microbench `qwen4_moe_kernels_bench` (ignored, burst 20, ms/layer): old
+  routed gate/up+silu 0.0884-0.0904 vs fused 0.061-0.064; old shared
+  0.0143-0.0157 vs fused 0.0175-0.0184; routed down 0.0519-0.0547 vs down8
+  0.0348-0.0361; shared down 0.0094-0.0111.
+- mHC fusion tried/reverted: mhc_down_lo 0.0164 vs old down+lo 0.0160;
+  mhc_up_mixed 0.0164 vs old up+mixed 0.0151 ms/stage (slightly slower).
+- Tests: cargo test --release --workspace green: engine 45 passed + 11
+  ignored (new ignored bench), gguf 7, model 1, serve 6, tokenizer 2.

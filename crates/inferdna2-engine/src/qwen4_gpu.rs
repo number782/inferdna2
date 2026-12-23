@@ -253,6 +253,12 @@ pub struct Qwen4Gpu {
     kernels: FwdKernels,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
+    /// Dedicated MoE command buffer/fence so the MoE submit can be deferred
+    /// (submitted async, waited by the next pipe's submit) and overlap the
+    /// next pipe's host recording.
+    moe_cmd: vk::CommandBuffer,
+    moe_fence: vk::Fence,
+    moe_pending: std::cell::Cell<bool>,
     x_buf: Buffer,
     o_buf: Buffer,
     extra_tab: Buffer,
@@ -343,6 +349,9 @@ pub struct Qwen4Gpu {
     moe_gate_batch_extra: vk::DescriptorSet,
     moe_down_batch_iq: vk::DescriptorSet,
     moe_down_batch_extra: vk::DescriptorSet,
+    /// Small-in_dim (<=512) routed down: 8-row/wave IQ batch (W=cache,
+    /// X=x_buf, O=o_buf).
+    moe_down8_iq_set: vk::DescriptorSet,
     /// Fused gate+up+SwiGLU sets: routed IQ batch (W=cache, X=mhc_mix_dev,
     /// O=x_buf slot 0) and shared Q8_0 (W=shared, X=mhc_mix_dev, O=x_buf
     /// slot 8).
@@ -479,8 +488,11 @@ impl Qwen4Gpu {
         let vk = Vulkan::new()?;
         let kernels = FwdKernels::new(&vk)?;
         let pool = vk.create_command_pool(vk.compute.family);
-        let cmd = vk.allocate_command_buffers(pool, 1)[0];
+        let cmds = vk.allocate_command_buffers(pool, 2);
+        let cmd = cmds[0];
+        let moe_cmd = cmds[1];
         let fence = vk.create_fence();
+        let moe_fence = vk.create_fence();
         // Host-visible mapped I/O vectors.
         let x_cap = X_SLOT;
         let o_cap = vocab.max(O_SLOT * N_OSLOT);
@@ -1235,6 +1247,11 @@ impl Qwen4Gpu {
                 (&extra_tab, 0),
             ],
         );
+        let moe_down8_iq_set = mk_set(
+            &vk,
+            &kernels.gemv_iq_down8,
+            &[(&cache.buf, 0), (&x_buf, 0), (&o_buf, 0)],
+        );
         let moe_gateup_iq_set = mk_set(
             &vk,
             &kernels.gemv_iq_gateup,
@@ -1267,6 +1284,9 @@ impl Qwen4Gpu {
             kernels,
             cmd,
             fence,
+            moe_cmd,
+            moe_fence,
+            moe_pending: std::cell::Cell::new(false),
             x_buf,
             o_buf,
             extra_tab,
@@ -1334,6 +1354,7 @@ impl Qwen4Gpu {
             moe_gate_batch_extra,
             moe_down_batch_iq,
             moe_down_batch_extra,
+            moe_down8_iq_set,
             moe_gateup_iq_set,
             shexp_gateup_set,
             gdn_aux,
@@ -2066,13 +2087,19 @@ impl Qwen4Gpu {
         Ok(set)
     }
 
-    fn moe_gate_dispatch(&self, kind: WKind, mat: &MatRef, os: usize) -> Result<(), String> {
+    fn moe_gate_dispatch(
+        &self,
+        cmd: vk::CommandBuffer,
+        kind: WKind,
+        mat: &MatRef,
+        os: usize,
+    ) -> Result<(), String> {
         let set = self.moe_gate_set(kind, mat.ty, os)?;
         if let Some(code) = iq_extra_ty_code(mat.ty) {
-            dispatch_gemv_extra(&self.vk, &self.kernels, self.cmd, set, mat, code, 0)?;
+            dispatch_gemv_extra(&self.vk, &self.kernels, cmd, set, mat, code, 0)?;
         } else {
             let wb = self.wbuf(kind);
-            dispatch_gemv(&self.vk, &self.kernels, self.cmd, set, mat, wb.tab_word)?;
+            dispatch_gemv(&self.vk, &self.kernels, cmd, set, mat, wb.tab_word)?;
         }
         Ok(())
     }
@@ -2702,6 +2729,16 @@ impl Qwen4Gpu {
         ff: usize,
     ) -> Result<(), String> {
         let t_moe = Instant::now();
+        // Deferred MoE submit: the MoE output is only consumed on the device
+        // by the next pipe (combine -> mHC -> ...), so MoE can be submitted
+        // async and waited for by that pipe's own marker/fence; this hides
+        // the submit/wake gap and overlaps the next pipe's host recording.
+        let trace_on = std::env::var_os("INF_QWEN4_GPU_TRACE").is_some();
+        let defer = !trace_on && std::env::var_os("INF_QWEN4_MOE_DEFER").is_none();
+        if defer && self.moe_pending.get() {
+            self.vk.wait_fence(self.moe_fence);
+            self.moe_pending.set(false);
+        }
         let e = &self.exp[l];
         // ---- expert cache lookup (64 LRU slots/layer) + DMA misses from the
         //      imported host arena into cache slots.
@@ -2771,8 +2808,8 @@ impl Qwen4Gpu {
         }
         let t_copy = t_moe.elapsed().as_secs_f64() * 1000.0;
         let t_build = Instant::now();
-        self.vk.reset_cmd(self.cmd);
-        self.vk.begin_cmd(self.cmd);
+        self.vk.reset_cmd(self.moe_cmd);
+        self.vk.begin_cmd(self.moe_cmd);
         if !gc.is_empty() {
             let mb = vk::MemoryBarrier {
                 src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
@@ -2781,25 +2818,25 @@ impl Qwen4Gpu {
             };
             unsafe {
                 self.vk.device.cmd_copy_buffer(
-                    self.cmd,
+                    self.moe_cmd,
                     self.arena[self.arena_idx[l][0]].buffer,
                     self.cache.buf.buffer,
                     &gc,
                 );
                 self.vk.device.cmd_copy_buffer(
-                    self.cmd,
+                    self.moe_cmd,
                     self.arena[self.arena_idx[l][1]].buffer,
                     self.cache.buf.buffer,
                     &uc,
                 );
                 self.vk.device.cmd_copy_buffer(
-                    self.cmd,
+                    self.moe_cmd,
                     self.arena[self.arena_idx[l][2]].buffer,
                     self.cache.buf.buffer,
                     &dc,
                 );
                 self.vk.device.cmd_pipeline_barrier(
-                    self.cmd,
+                    self.moe_cmd,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::DependencyFlags::empty(),
@@ -2844,14 +2881,14 @@ impl Qwen4Gpu {
             ]);
             self.kernels.gemv_iq_gateup.dispatch(
                 &self.vk,
-                self.cmd,
+                self.moe_cmd,
                 self.moe_gateup_iq_set,
                 &push_u32s(&pc),
                 [(ff as u32).div_ceil(8).max(1), 1, n],
             );
             self.kernels.gemv_q8_gateup.dispatch(
                 &self.vk,
-                self.cmd,
+                self.moe_cmd,
                 self.shexp_gateup_set,
                 &push_u32s(&[sg.off, su.off, hidden as u32, ff as u32]),
                 [ff as u32, 1, 1],
@@ -2868,7 +2905,7 @@ impl Qwen4Gpu {
                     dispatch_gemv_iq_batch(
                         &self.vk,
                         &self.kernels,
-                        self.cmd,
+                        self.moe_cmd,
                         self.moe_gate_batch_iq,
                         hidden as u32,
                         (2 * ff) as u32,
@@ -2885,7 +2922,7 @@ impl Qwen4Gpu {
                     dispatch_gemv_extra_batch(
                         &self.vk,
                         &self.kernels,
-                        self.cmd,
+                        self.moe_cmd,
                         self.moe_gate_batch_extra,
                         hidden as u32,
                         (2 * ff) as u32,
@@ -2909,26 +2946,26 @@ impl Qwen4Gpu {
                         in_dim: hidden as u32,
                         out_dim: (2 * ff) as u32,
                     };
-                    self.moe_gate_dispatch(WKind::Cache, &mat, k)?;
+                    self.moe_gate_dispatch(self.moe_cmd, WKind::Cache, &mat, k)?;
                     g_disp += 1;
                 }
             }
             // Shared expert gate/up stay separate (O slots 16/17).
-            self.moe_gate_dispatch(WKind::Shared, &sg, 16)?;
-            self.moe_gate_dispatch(WKind::Shared, &su, 17)?;
+            self.moe_gate_dispatch(self.moe_cmd, WKind::Shared, &sg, 16)?;
+            self.moe_gate_dispatch(self.moe_cmd, WKind::Shared, &su, 17)?;
             g_disp += 2;
         }
-        barrier(&self.vk, self.cmd);
+        barrier(&self.vk, self.moe_cmd);
         if !fuse_gateup {
             // One dispatch for all 9 SiLU*mul (O slots -> X slots 0..8).
             self.kernels.silu_mul_multi.dispatch(
                 &self.vk,
-                self.cmd,
+                self.moe_cmd,
                 self.moe_silu_set,
                 &push_u32s(&[ff as u32]),
                 [(ff as u32).div_ceil(64), 9, 1],
             );
-            barrier(&self.vk, self.cmd);
+            barrier(&self.vk, self.moe_cmd);
         }
         // Down projections read X slot k and write O slot k (shared at 8).
         // Batched across routed experts when the type is in an IQ family:
@@ -2945,27 +2982,50 @@ impl Qwen4Gpu {
             let n = ids.len() as u32;
             let x_stride = (X_SLOT / 4) as u32;
             if let Some(code) = down_std {
-                dispatch_gemv_iq_batch(
-                    &self.vk,
-                    &self.kernels,
-                    self.cmd,
-                    self.moe_down_batch_iq,
-                    ff as u32,
-                    hidden as u32,
-                    code,
-                    self.cache.tab_word,
-                    &w_offs,
-                    n,
-                    0,
-                    x_stride,
-                    0,
-                    O_SLOT as u32,
-                )?;
+                if ff <= 512 && std::env::var_os("INF_QWEN4_NO_DOWN8").is_none() {
+                    let mut pc = [0u32; 17];
+                    pc[..8].copy_from_slice(&w_offs);
+                    pc[8..].copy_from_slice(&[
+                        ff as u32,
+                        hidden as u32,
+                        code,
+                        self.cache.tab_word,
+                        0,
+                        x_stride,
+                        0,
+                        O_SLOT as u32,
+                        n,
+                    ]);
+                    self.kernels.gemv_iq_down8.dispatch(
+                        &self.vk,
+                        self.moe_cmd,
+                        self.moe_down8_iq_set,
+                        &push_u32s(&pc),
+                        [(hidden as u32).div_ceil(64).max(1), 1, n],
+                    );
+                } else {
+                    dispatch_gemv_iq_batch(
+                        &self.vk,
+                        &self.kernels,
+                        self.moe_cmd,
+                        self.moe_down_batch_iq,
+                        ff as u32,
+                        hidden as u32,
+                        code,
+                        self.cache.tab_word,
+                        &w_offs,
+                        n,
+                        0,
+                        x_stride,
+                        0,
+                        O_SLOT as u32,
+                    )?;
+                }
             } else {
                 dispatch_gemv_extra_batch(
                     &self.vk,
                     &self.kernels,
-                    self.cmd,
+                    self.moe_cmd,
                     self.moe_down_batch_extra,
                     ff as u32,
                     hidden as u32,
@@ -2991,12 +3051,12 @@ impl Qwen4Gpu {
                 };
                 let set = self.batch_set(WKind::Cache, mat.ty, k, k)?;
                 if let Some(code) = iq_extra_ty_code(mat.ty) {
-                    dispatch_gemv_extra(&self.vk, &self.kernels, self.cmd, set, &mat, code, 0)?;
+                    dispatch_gemv_extra(&self.vk, &self.kernels, self.moe_cmd, set, &mat, code, 0)?;
                 } else {
                     dispatch_gemv(
                         &self.vk,
                         &self.kernels,
-                        self.cmd,
+                        self.moe_cmd,
                         set,
                         &mat,
                         self.cache.tab_word,
@@ -3011,19 +3071,19 @@ impl Qwen4Gpu {
             mat.out_dim = hidden as u32;
             let set = self.batch_set(WKind::Shared, mat.ty, 8, 8)?;
             if let Some(code) = iq_extra_ty_code(mat.ty) {
-                dispatch_gemv_extra(&self.vk, &self.kernels, self.cmd, set, &mat, code, 0)?;
+                dispatch_gemv_extra(&self.vk, &self.kernels, self.moe_cmd, set, &mat, code, 0)?;
             } else {
                 dispatch_gemv(
                     &self.vk,
                     &self.kernels,
-                    self.cmd,
+                    self.moe_cmd,
                     set,
                     &mat,
                     self.shared.tab_word,
                 )?;
             }
         }
-        barrier(&self.vk, self.cmd);
+        barrier(&self.vk, self.moe_cmd);
         // Weighted sum + shared-expert sigmoid gate -> moe_out_dev.
         let mut pc: Vec<u32> = Vec::with_capacity(11);
         pc.push(hidden as u32);
@@ -3034,14 +3094,21 @@ impl Qwen4Gpu {
         }
         self.kernels.moe_reduce_mix.dispatch(
             &self.vk,
-            self.cmd,
+            self.moe_cmd,
             self.moe_reduce_set,
             &push_u32s(&pc),
             [(hidden as u32).div_ceil(256), 1, 1],
         );
         let t_pre_submit = t_build.elapsed().as_secs_f64() * 1000.0;
         let t_wait0 = Instant::now();
-        self.poll.finish(&self.vk, self.cmd, self.fence);
+        if defer {
+            self.vk.end_cmd(self.moe_cmd);
+            self.vk
+                .submit_async(self.vk.compute.handle, self.moe_cmd, self.moe_fence);
+            self.moe_pending.set(true);
+        } else {
+            self.poll.finish(&self.vk, self.moe_cmd, self.moe_fence);
+        }
         self.calls.set(
             self.calls.get() + g_disp + d_disp + if fuse_gateup { 2 } else { 3 },
         );

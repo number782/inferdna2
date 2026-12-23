@@ -26,19 +26,6 @@ float qs8(uint b) {
     uint v = w8(b);
     return float(int(v) - (v >= 128u ? 256 : 0));
 }
-float q8_block_dot_x(uint boff, vec4 xs[8]) {
-    float d = wh(boff + 0u);
-    uint qb = boff + 2u;
-    float acc = 0.0;
-    for (uint g = 0; g < 8u; g++) {
-        vec4 x = xs[g];
-        acc += (d * qs8(qb + 4u * g + 0u)) * x.x;
-        acc += (d * qs8(qb + 4u * g + 1u)) * x.y;
-        acc += (d * qs8(qb + 4u * g + 2u)) * x.z;
-        acc += (d * qs8(qb + 4u * g + 3u)) * x.w;
-    }
-    return acc;
-}
 void main() {
     uint lane = gl_SubgroupInvocationID;
     uint nblocks = in_dim >> 5u;
@@ -50,11 +37,28 @@ void main() {
     float a0 = 0.0;
     float a1 = 0.0;
     for (uint b = lane; b < nblocks; b += 32u) {
-        vec4 xs[8];
+        uint gb = bg + b * 34u;
+        uint ub = bu + b * 34u;
+        float d0 = wh(gb);
+        float d1 = wh(ub);
+        uint q0 = gb + 2u;
+        uint q1 = ub + 2u;
         uint xb = b * 8u;
-        for (uint i = 0u; i < 8u; i++) xs[i] = xv[xb + i];
-        a0 += q8_block_dot_x(bg + b * 34u, xs);
-        a1 += q8_block_dot_x(bu + b * 34u, xs);
+        float s0 = 0.0;
+        float s1 = 0.0;
+        for (uint g = 0u; g < 8u; g++) {
+            vec4 x = xv[xb + g];
+            s0 += (d0 * qs8(q0 + 4u * g + 0u)) * x.x;
+            s0 += (d0 * qs8(q0 + 4u * g + 1u)) * x.y;
+            s0 += (d0 * qs8(q0 + 4u * g + 2u)) * x.z;
+            s0 += (d0 * qs8(q0 + 4u * g + 3u)) * x.w;
+            s1 += (d1 * qs8(q1 + 4u * g + 0u)) * x.x;
+            s1 += (d1 * qs8(q1 + 4u * g + 1u)) * x.y;
+            s1 += (d1 * qs8(q1 + 4u * g + 2u)) * x.z;
+            s1 += (d1 * qs8(q1 + 4u * g + 3u)) * x.w;
+        }
+        a0 += s0;
+        a1 += s1;
     }
     a0 = subgroupAdd(a0);
     a1 = subgroupAdd(a1);

@@ -36,6 +36,9 @@ pub struct FwdKernels {
     /// Fused Qwen4 shared-expert gate+up+SwiGLU (Q8_0, large in_dim): one
     /// wave per row, writes X slot 8; push g_off, u_off, in_dim, out_dim.
     pub gemv_q8_gateup: Kernel,
+    /// Batched routed-IQ down GEMV for small in_dim (<=512): 8 rows/wave,
+    /// x slice shared across 4 rows per 16-lane half; 17 u32 push.
+    pub gemv_iq_down8: Kernel,
     /// 4 output rows per wave32 (shared x vec4 loads, 4x fewer waves);
     /// bitwise identical per row to gemv_q4k.
     pub gemv_q4k_r4: Kernel,
@@ -231,6 +234,7 @@ impl FwdKernels {
         gemv_iq_extra_batch: vk.create_kernel(shaders::GEMV_IQ_EXTRA_BATCH, Some(32), 4, 64)?,
         gemv_iq_gateup: vk.create_kernel(shaders::GEMV_IQ_GATEUP, Some(32), 3, 64)?,
         gemv_q8_gateup: vk.create_kernel(shaders::GEMV_Q8_GATEUP, Some(32), 3, 16)?,
+        gemv_iq_down8: vk.create_kernel(shaders::GEMV_IQ_DOWN8, Some(32), 3, 68)?,
             gemv_q4k_r4: vk.create_kernel(shaders::GEMV_Q4_K_R4, Some(32), 3, 12)?,
             deq_q4k: vk.create_kernel(shaders::DEQUANT_ROW_Q4K, None, 2, 12)?,
             deq_q6k: vk.create_kernel(shaders::DEQUANT_ROW_Q6K, None, 2, 12)?,

@@ -2050,3 +2050,30 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
     expert DMA ~6.0 ms/token; MoE non-DMA is small-kernel row work (~50-70
     GB/s effective); GDN near DRAM floor (12.6 ms). Qwen4-shape burst bench
     added. Tests: engine 45 + 10 ignored, gguf 7, model 1, serve 6, tokenizer 2.
+
+- **ADR-42 — 8-row routed-down batch, fixed shared Q8 fusion, deferred MoE
+  submit (round 105).**
+  - `gemv_iq_down8.comp` (gen_down8.py): small-in_dim routed IQ down batch; 8
+    rows/wave (2 halves x 4 rows), x slice loaded once per ib per half and
+    reused via `iq_block_dot_x`; 17 u32 push, grid ceil(out/64) x n_exp,
+    16-lane in-order reduction -> bit-identical. 0.0519-0.0547 -> 0.0348-0.0361
+    ms/layer; 48-gen ~0.8-1.0 ms/token; `INF_QWEN4_NO_DOWN8=1` fallback.
+  - `gemv_q8_gateup.comp`: low-register rewrite (d0/d1 per block, direct x
+    loads, local s0/s1, a0 += s0) -> 0.0361 -> 0.0175-0.0184 ms/layer.
+  - Deferred MoE: `moe_cmd` (2nd command buffer same pool), `moe_fence`,
+    `moe_pending`; `moe()` records into `moe_cmd`; defer default (off under
+    trace or `INF_QWEN4_MOE_DEFER=0`) ends and `submit_async`s; next pipe's
+    marker/fence wait provides ordering on the compute queue; next `moe()`
+    waits/resets fence; non-defer uses `poll.finish(moe_cmd, moe_fence)`.
+    `moe_gate_dispatch` takes cmd (fixes shared/extra fallback recording into
+    self.cmd). 48-gen defer 35.1/36.5/37.3 vs sync 37.7/37.8/38.7 ms (~1.3-1.6
+    ms/token); prompt 144.7 vs 157.5; exact ids/logits, 24-gen exact, poll-off
+    exact.
+  - mHC fusion (`mhc_down_lo`, `mhc_up_mixed`) tried and reverted: 0.0164 vs
+    0.0160 and 0.0164 vs 0.0151 ms/stage (slightly slower; tiny separate
+    kernels are nearly free).
+  - New ignored microbench `qwen4_moe_kernels_bench` (burst): old routed
+    gate/up+silu 0.0884-0.0904 vs fused 0.061-0.064; shared 0.0143-0.0157 vs
+    0.0175-0.0184; down 0.0519-0.0547 vs down8 0.0348-0.0361; shared down
+    0.0094-0.0111. Tests: engine 45 + 11 ignored, gguf 7, model 1, serve 6,
+    tokenizer 2.

@@ -1240,4 +1240,155 @@ mod bench {
             assert!(exact, "SoA kernel differs from generic at rows={rows} in={in_dim}: max_diff={md:e}");
         }
     }
+
+    /// Qwen4 MoE kernel timing (IQ3_S gate/up + shared Q8_0 + down), old path
+    /// vs round-104 fused kernels, burst so per-layer GPU time is measured
+    /// without a submit wait per kernel.
+    #[test]
+    #[ignore]
+    fn qwen4_moe_kernels_bench() {
+        use crate::dispatch_gemv_iq_batch;
+        let vk = Vulkan::new().expect("vk");
+        let kernels = FwdKernels::new(&vk).expect("kernels");
+        let pool = vk.create_command_pool(vk.compute.family);
+        let cmd = vk.allocate_command_buffers(pool, 1)[0];
+        let fence = vk.create_fence();
+        let tw = inferdna2_gguf::iq_tables::table_words();
+        let mut tbytes = vec![0u8; tw.len() * 4];
+        for (i, w) in tw.iter().enumerate() {
+            tbytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let hidden = 2048usize;
+        let ff = 512usize;
+        let nexp = 8usize;
+        // IQ3_S: 110 B per 256-value block; gate/up rows = ff (hidden=2048 ->
+        // 8 blocks), down rows = hidden (ff=512 -> 2 blocks).
+        let gate_b = ff * (hidden / 256) * 110;
+        let down_b = hidden * (ff / 256) * 110;
+        let stride = gate_b * 2 + down_b;
+        let wbytes = stride * nexp;
+        let mut wdata = vec![0u8; wbytes];
+        for (i, b) in wdata.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37).wrapping_add(11) & 0xFF) as u8;
+        }
+        for p in (0..wbytes).step_by(110) {
+            wdata[p] = 0x00;
+            wdata[p + 1] = 0x3c; // f16 1.0 scale
+        }
+        let tab_off = (wbytes + 3) & !3usize;
+        let tab_word = (tab_off / 4) as u32;
+        let mut wfull = vec![0u8; tab_off as usize + tbytes.len()];
+        wfull[..wbytes].copy_from_slice(&wdata);
+        wfull[tab_off as usize..].copy_from_slice(&tbytes);
+        let w = alloc_bytes(&vk, wfull.len() as u64).expect("w");
+        upload_bytes(&vk, &w, &wfull).expect("upload w");
+        // Shared Q8_0: gate [ff, hidden], up [ff, hidden], down [hidden, ff].
+        let q8_gu = ff * (hidden / 32) * 34;
+        let q8_d = hidden * (ff / 32) * 34;
+        let sbytes = 2 * q8_gu + q8_d;
+        let mut sdata = vec![0u8; sbytes];
+        for (i, b) in sdata.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(29).wrapping_add(7) & 0xFF) as u8;
+        }
+        for p in (0..sbytes).step_by(34) {
+            sdata[p] = 0x00;
+            sdata[p + 1] = 0x3c;
+        }
+        let sw = alloc_bytes(&vk, sbytes as u64).expect("sw");
+        upload_bytes(&vk, &sw, &sdata).expect("upload sw");
+        // X/O: same layout/size class as Qwen4 (X 9*8192, O 20*12288 f32).
+        let xin = alloc_f32(&vk, hidden as u64, true).expect("xin");
+        let xbuf = alloc_f32(&vk, (9 * 8192) as u64, true).expect("xbuf");
+        let obuf = alloc_f32(&vk, (20 * 12288) as u64, true).expect("obuf");
+        for (name, b, n) in [("xin", &xin, hidden), ("xbuf", &xbuf, 9 * 8192), ("obuf", &obuf, 20 * 12288)] {
+            unsafe {
+                let p = vk.map_raw(b) as *mut f32;
+                for i in 0..n {
+                    *p.add(i) = ((i + name.len()) % 11) as f32 * 0.01 - 0.05;
+                }
+                vk.unmap(b);
+            }
+        }
+        let g_old = mk_set(&vk, &kernels.gemv_iq_batch, &[(&w, 0), (&xin, 0), (&obuf, 0)]);
+        let g_fused = mk_set(&vk, &kernels.gemv_iq_gateup, &[(&w, 0), (&xin, 0), (&xbuf, 0)]);
+        let silu = mk_set(&vk, &kernels.silu_mul_multi, &[(&obuf, 0), (&xbuf, 0)]);
+        let sg_old = mk_set(&vk, &kernels.gemv_q8k0, &[(&sw, 0), (&xin, 0), (&obuf, (16 * 12288 * 4) as u64)]);
+        let su_old = mk_set(&vk, &kernels.gemv_q8k0, &[(&sw, 0), (&xin, 0), (&obuf, (17 * 12288 * 4) as u64)]);
+        let su_fused = mk_set(
+            &vk,
+            &kernels.gemv_q8_gateup,
+            &[(&sw, 0), (&xin, 0), (&xbuf, (8 * 8192 * 4) as u64)],
+        );
+        let d_old = mk_set(&vk, &kernels.gemv_iq_batch, &[(&w, 0), (&xbuf, 0), (&obuf, 0)]);
+        let d8 = mk_set(&vk, &kernels.gemv_iq_down8, &[(&w, 0), (&xbuf, 0), (&obuf, 0)]);
+        let sd_old = mk_set(
+            &vk,
+            &kernels.gemv_q8k0,
+            &[(&sw, 0), (&xbuf, (8 * 8192 * 4) as u64), (&obuf, (8 * 12288 * 4) as u64)],
+        );
+        let w_offs: [u32; 8] = std::array::from_fn(|k| (k as u64 * stride as u64) as u32);
+        let w_offs_d: [u32; 8] =
+            std::array::from_fn(|k| (k as u64 * stride as u64 + 2 * gate_b as u64) as u32);
+        let burst = 20usize;
+        let mut run = |name: &str, issue: &dyn Fn()| {
+            for _ in 0..2 {
+                vk.reset_cmd(cmd);
+                vk.begin_cmd(cmd);
+                for _ in 0..burst {
+                    issue();
+                }
+                vk.end_cmd(cmd);
+                vk.submit_wait(vk.compute.handle, cmd, fence);
+            }
+            let t = Instant::now();
+            for _ in 0..4 {
+                vk.reset_cmd(cmd);
+                vk.begin_cmd(cmd);
+                for _ in 0..burst {
+                    issue();
+                }
+                vk.end_cmd(cmd);
+                vk.submit_wait(vk.compute.handle, cmd, fence);
+            }
+            let per = t.elapsed().as_secs_f64() / (4 * burst) as f64;
+            println!("{name}: {:.4} ms/layer", per * 1000.0);
+        };
+        // Old routed gate/up: batch (out=1024) + silu_mul_multi.
+        run("old routed gate/up+silu", &|| {
+            let mut pc = [0u32; 17];
+            pc[..8].copy_from_slice(&w_offs);
+            pc[8..].copy_from_slice(&[hidden as u32, (2 * ff) as u32, 3, tab_word, 0, 0, 0, 12288, nexp as u32]);
+            kernels.gemv_iq_batch.dispatch(&vk, cmd, g_old, &push_u32s(&pc), [128, 1, nexp as u32]);
+            kernels.silu_mul_multi.dispatch(&vk, cmd, silu, &push_u32s(&[ff as u32]), [8, 9, 1]);
+        });
+        // Fused routed gate/up+SwiGLU.
+        run("fused routed gate/up", &|| {
+            let mut pc = [0u32; 16];
+            pc[..8].copy_from_slice(&w_offs);
+            pc[8..].copy_from_slice(&[gate_b as u32, hidden as u32, ff as u32, 3, tab_word, 0, 8192, nexp as u32]);
+            kernels.gemv_iq_gateup.dispatch(&vk, cmd, g_fused, &push_u32s(&pc), [64, 1, nexp as u32]);
+        });
+        // Old shared Q8_0 gate/up (2 GEMVs) vs fused.
+        run("old shared gate/up", &|| {
+            dispatch_gemv(&vk, &kernels, cmd, sg_old, &MatRef { off: 0, ty: GgmlType::Q8_0, in_dim: hidden as u32, out_dim: ff as u32 }, 0).unwrap();
+            dispatch_gemv(&vk, &kernels, cmd, su_old, &MatRef { off: q8_gu as u32, ty: GgmlType::Q8_0, in_dim: hidden as u32, out_dim: ff as u32 }, 0).unwrap();
+        });
+        run("fused shared gate/up", &|| {
+            kernels.gemv_q8_gateup.dispatch(&vk, cmd, su_fused, &push_u32s(&[0, q8_gu as u32, hidden as u32, ff as u32]), [ff as u32, 1, 1]);
+        });
+        // Routed down batch.
+        run("routed down batch", &|| {
+            dispatch_gemv_iq_batch(&vk, &kernels, cmd, d_old, ff as u32, hidden as u32, 3, tab_word, &w_offs_d, nexp as u32, 0, 2048, 0, 12288).unwrap();
+        });
+        run("routed down 8-row", &|| {
+            let mut pc = [0u32; 17];
+            pc[..8].copy_from_slice(&w_offs_d);
+            pc[8..].copy_from_slice(&[ff as u32, hidden as u32, 3, tab_word, 0, 2048, 0, 12288, nexp as u32]);
+            kernels.gemv_iq_down8.dispatch(&vk, cmd, d8, &push_u32s(&pc), [(hidden as u32).div_ceil(64).max(1), 1, nexp as u32]);
+        });
+        // Shared down Q8_0.
+        run("shared down", &|| {
+            dispatch_gemv(&vk, &kernels, cmd, sd_old, &MatRef { off: (2 * q8_gu) as u32, ty: GgmlType::Q8_0, in_dim: ff as u32, out_dim: hidden as u32 }, 0).unwrap();
+        });
+    }
 }

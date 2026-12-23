@@ -398,3 +398,16 @@ first; host dense 4,948 → 0 MiB; load ~9.1 s); cache 80 tested no gain → 64.
   (~0.1-0.3 ms/token). NODMA (timing only): 38.3 vs 32.3/32.4 -> expert DMA
   ~6.0 ms/token. LFU cache == LRU misses (reverted); decay-write recompute
   drifted 1-2 ulp (rejected).
+
+## Round 105: down8 + shared-Q8 fix + deferred MoE submit (exact)
+- `gemv_iq_down8` (8 rows/wave, two 16-lane halves x 4 rows, x reused):
+  routed down 0.054 -> 0.036 ms/layer (~0.9 ms/token).
+- `gemv_q8_gateup` low-register rewrite: 0.036 -> 0.018 ms/layer.
+- Deferred MoE submit: second `moe_cmd`/`moe_fence`, `submit_async`, next
+  pipe's marker/fence wait orders it; `moe_gate_dispatch(cmd)` fix. 48-gen
+  defer **35.1/36.5/37.3** vs sync 37.7/37.8/38.7 ms (~1.4 ms/token); prompt
+  144.7 ms; `INF_QWEN4_MOE_DEFER=0` fallback; trace disables defer.
+- Exact: ids [11751,13,561,6511,314,9338,369,11751], logits 17.591295 /
+  16.203796 / 16.121712; 24-gen ids identical; `INF_GPU_POLL=0` exact.
+- mHC fusion (`mhc_down_lo`, `mhc_up_mixed`) tried and reverted: 0.0164 vs
+  0.0160/0.0151 ms/stage. New ignored `qwen4_moe_kernels_bench` (burst).

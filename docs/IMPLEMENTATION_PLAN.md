@@ -993,3 +993,6 @@ only. Remaining:
 
 
 **Round 104 (Qwen4 exact fusions; M6 2.108).** `shaders/q4_delta_gnorm.comp`, `shaders/gemv_iq_gateup.comp` (via `tools/ref/gen_gateup.py`), `shaders/gemv_q8_gateup.comp`; `FwdKernels` fields; `qwen4_gpu.rs` `gdn_delta_gnorm_set`, `moe_gateup_iq_set`, `shexp_gateup_set`, `gdn_delta_gnorm()` helper + `moe()` fused path; `muse_gpu.rs` Qwen4-shape bench cases. Exact; ~0.1-0.3 ms.
+
+
+**Round 105 (down8 + shared-Q8 fix + deferred MoE; M6 2.109).** `shaders/gemv_iq_down8.comp` (via `tools/ref/gen_down8.py`), `gemv_q8_gateup.comp` rewrite; `FwdKernels.gemv_iq_down8`; `qwen4_gpu.rs` `moe_down8_iq_set`, `moe_cmd`/`moe_fence`/`moe_pending`, deferred submit + `moe_gate_dispatch(cmd)`; ignored bench `qwen4_moe_kernels_bench` in `muse_gpu.rs`. Exact, ~2.3 ms A/B.
