@@ -19,7 +19,7 @@ current state: [STATUS.md](STATUS.md); round history:
 | **M6** | Optimisation rounds 1–112 + model-family extensions (ERNIE, Qwen35, Muse, Qwen4, femto-mini) + docs restructure (goal 6) | **Ongoing** | [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md), [M6_ROUNDS.md](HISTORY/M6_ROUNDS.md) |
 
 Round highlights by era are in [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md); the
-last five rounds (108–112) are summarised in [STATUS.md](STATUS.md#recent-milestones-rounds-108113).
+last five rounds (108–112) are summarised in [STATUS.md](STATUS.md#recent-milestones-rounds-108114).
 
 ## 2. Current roadmap (ranked)
 
@@ -62,7 +62,9 @@ loader/config/oracle already done.
 ### P3 — Serving usability
 - **Better multi-turn `cached_tokens`:** retain generated token ids/history so
   assistant text re-tokenisation does not stop LCP at the header boundary;
-  validate against identical-prompt + canonical chat cases.
+  validate against identical-prompt + canonical chat cases. (Qwen4 now uses the
+  real GGUF template — round 114 — so re-run the round-111 multi-turn 13/40 and
+  64/90 reuse checks; identical 28-token prompt already passes 28/28.)
 - **Optional OpenAI API surface:** tools/function-calling messages pass-through,
   JSON mode, logprobs; keep single-flight serving contract documented.
 - **One model per process** stays the design; document model routing absence.
@@ -83,12 +85,14 @@ loader/config/oracle already done.
 
 ### P6 — Docs / engineering hygiene (goal 6)
 - Keep active docs current each round; archive round logs in HISTORY and
-  `tools/ref/roundNN_handoff.md`; regenerate/refresh
-  [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md) when new rounds land.
-- Optional: make `flow` capability output model-aware (including femto);
-  fix stale paths inside archived docs (mapping in [INDEX.md](INDEX.md)).
-- Add cross-model smoke-test script (Qwen3-0.6B, Qwen35-4B, Muse short, Qwen4
-  short, femto short) for shared-kernel/session changes.
+  `tools/ref/roundNN_handoff.md`; refresh [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md)
+  when new rounds land; run `python tools/ref/check_links.py --all`.
+- **Done round 113–114:** docs restructure (goal 6), `flow` now Qwen4/
+  Qwen35-MoE/Muse/femto-aware, Qwen4 real chat template, tokenizer
+  `reasoning_effort`/map-get regression tests, Muse template fix.
+- Open: fix stale plain-text old paths inside archive prose (links are fixed;
+  mapping in [INDEX.md](INDEX.md)); optional cross-model smoke-test script
+  (Qwen3-0.6B, Qwen35-4B, Muse short, Qwen4 short, femto short).
 
 ## 3. Risk register
 

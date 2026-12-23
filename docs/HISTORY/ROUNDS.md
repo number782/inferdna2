@@ -259,3 +259,39 @@ summaries) are archived under [HISTORY/](README.md) and indexed here and in
 injection into every template broke Muse chat/serve/vision with
 `Unsupported reasoning_effort: 0.9`; verified `tok --chat`), and the Qwen4
 startup log no longer says "no prompt-prefix reuse yet".
+
+## Round 114 — flow registry refresh, Qwen4 real chat template, template tests
+
+- **`flow` / capabilities (`crates/inferdna2-engine/src/capabilities.rs`):**
+  rewrote the stale Qwen4/Qwen35-MoE cards and added femto (`inkling2_loop`)
+  cards + feature probe (fused `ffn_gate_up_exps`, loop 12x3=48 slots,
+  shortconv 4, rel bias, prism; `residual.depth`, `mixer.loop`,
+  `mixer.shortconv`, `state.loop_slots`, `prism.hadamard`, `engine.gpu`).
+  Current output: Qwen4 = engine/QSA/indexer/GDN/PLE/MoE/router/cache/
+  snapshots `fast`; gaps `moe.grouped` (partial, not on token path),
+  `schedule.read` (generic, token-by-token prefill), `schedule.spec`
+  (missing, MTP). Qwen35 dense = all fast except `schedule.spec` generic
+  (added Q8_0 to the GDN card). Qwen35-MoE = grouped routed MoE `fast`
+  (GrpBatch, all IQ2_S/IQ3_XXS/IQ4_XS); generic rows for the wired per-token
+  fallback (`moe.fallback`) and MTP (sequential, no speedup).
+  femto = CPU reference pieces `generic`, phase-2 gaps (`moe.grouped`,
+  `moe.cache`, `state.snapshot` partial, `engine.gpu`); feature line shows
+  `loop: 12 core layers x3 passes = 48 slots; shortconv k=4; rel_bias=true;
+  prism=true`. Muse unchanged (all fast). Capabilities tests: 2 -> 4 (qwen4
+  wiring, femto recipe, muse complete).
+- **Qwen4 real chat template (`crates/inferdna2-tokenizer/src/lib.rs`):**
+  generic `rewrite_py_map_get`: `.get('key')` -> `['key']`,
+  `.get('key', default)` -> `['key'] | default(default)`. Qwen4's template
+  now renders instead of falling back to built-in ChatML:
+  `<|im_start|>system\nReasoning effort is set to off.<|im_end|>…` (28 tokens
+  for "The capital of France is"; `--think` sets effort `high`). Validated:
+  `run --prompt` → `[760,6511,314,9338,369,2972,57590,159034]`
+  (`"The capital of France is **Paris**."`); serve identical prompt 1548 ->
+  297 ms with `cached_tokens=28/28`, snapshot save 43.9/40.5 ms, restore
+  16.4 ms.
+- **Tokenizer context helper + tests:** `chat_template_context` injects
+  `reasoning_effort => 0.9` only for `pre == "inkling2"`; +2 tests (Muse-style
+  strict enum sees `xhigh`, Inkling sees `0.9`; map-get rewrite cases).
+  Tokenizer tests 2 -> 4.
+- Tests: engine 60 + 13 ignored, gguf 10, model 3, serve 6, tokenizer 4.
+- Handoff: `tools/ref/round114_handoff.md`.

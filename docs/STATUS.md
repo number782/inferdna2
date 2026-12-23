@@ -36,15 +36,15 @@ unimplemented-architecture assessments.
 |---|---|
 | `info`, `m0`, `gguf`, `tok`, `q4`, `flow`, `run`, `chat`, `bench`/`profile`, `calibrate`, `serve` | Implemented; per-arch availability below |
 | OpenAI-compatible serve: `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, SSE streaming, sampling, `usage.cached_tokens`, stop strings/ids | Yes; single-flight worker, no auth, no tools/JSON-mode/logprobs, one model per process |
-| Chat templates | GGUF Jinja (Qwen3/Qwen35/ERNIE/Muse/Qwen4) + Inkling template (plain text; tool branches approximate); fallback Qwen3 template |
+| Chat templates | GGUF Jinja (Qwen3/Qwen35/ERNIE/Muse/Qwen4) + Inkling template; Qwen4 real template renders since round 114 (generic `.get` rewrite), Muse effort fixed round 113, Inkling effort `0.9` only for `inkling2`; tool branches approximate; fallback Qwen3 template |
 | Speculative decoding | `--spec prompt` (n-gram lookup: Muse, dense/Qwen3), `--spec draft` (dense draft; Muse DFlash2 `dflash` GGUF), `--spec mtp` (qwen35 dense + qwen35moe where block present; greedy; snapshots disabled; qwen35moe verify sequential = exact but no speedup yet). Not supported for Qwen4. |
-| Prefix reuse / snapshots | Legacy KV rollback for Qwen3/30B; full-state snapshots for Qwen35/Qwen35-MoE/Muse; **Qwen4** `Q4SN` snapshots (GDN conv/delta, PLE hist, QSA K/V+pool, tokens; save ~40 ms, restore ~15 ms). Identical prompts: full reuse; multi-turn: LCP/assistant-header boundary. |
-| KV formats | `q8` default (16K / Muse), `f16`, `q4` (128K path for Qwen3-30B); Qwen4 uses its own QSA history (q8 default, f16 via `INF_QWEN4_QSA_KV=f16`); YaRN auto when `--ctx` > native (Qwen3/Qwen35/dense; not wired for Qwen4/Muse). |
+| Prefix reuse / snapshots | Legacy KV rollback for Qwen3/30B; full-state snapshots for Qwen35/Qwen35-MoE/Muse; **Qwen4** `Q4SN` snapshots (GDN conv/delta, PLE hist, QSA K/V+pool, tokens; save ~40 ms, restore ~15 ms). Identical prompts: full reuse; multi-turn: LCP/assistant-header boundary. Round 114 with the real 28-token Qwen4 template: serve req1 1548 ms → req2 297 ms, `cached_tokens=28` (round-111 17/17, 13/40, 64/90 used the earlier ChatML fallback prompt). |
+| KV formats | `q8` default (16K / Muse), `f16`, `q4` (128K path for Qwen3-30B); Qwen35/Muse use f32 KV only (`--kv` not wired); Qwen4 uses its own QSA history (q8 default, f16 via `INF_QWEN4_QSA_KV=f16`); YaRN auto when `--ctx` > native for Qwen3 dense/MoE only (not wired for Qwen35/Qwen4/Muse). |
 | MoE | Expert streaming from host arena, per-layer LRU VRAM cache, calibration hot-expert profile, CPU-share of missed experts (`--cpu-share`), grouped/chunked prefill, Qwen4 GPU-decided top-8/LRU/cache-fill + deferred GDN/QSA/ffn ring. |
 | Vision | Muse-Glimmer only: CLIP tower + injection via `--mmproj`/`--image`/serve `image_url` (data/file/local; no HTTP fetch). |
 | Qwen4 | GPU QSA attention (prep/RoPE/pool/select/attend), GDN/mHC/PLE/head on GPU, one host wait per token, prompt-prefix snapshots, q8/f16 QSA K/V, host fallbacks (`INF_QWEN4_HOST_QSA=1`, `INF_QWEN4_HOST_MOE=1`). |
 | femto-mini | Phase 1 CPU reference: PTQ1_0 (type 143) loader/dequant, Inkling2/Prism config, tokenizer `inkling2`+`ignore_merges`, Hadamard folding, full f32 forward, snapshots ≤256 positions. No Vulkan/serve/bench/vision/--spec. |
-| `flow` capability table | Generic/not femto-aware; does not yet reflect femto capabilities. |
+| `flow` capability table | Updated round 114: Qwen4 GPU paths (engine/QSA/GDN/PLE/MoE/snapshots fast; gaps = grouped/batched prefill + MTP), Qwen35-MoE grouped fast (only MTP-generic), femto CPU reference (loop/shortconv/prism/rel-bias features; generic CPU pieces + phase-2 gaps), Muse unchanged. `Generic`/`Partial`/`Missing` rows appear under `gaps`; still a wiring diagnostic, not a speed report (e.g. femto CPU reference is `generic`). |
 
 ## Performance detail (selected)
 
@@ -99,16 +99,18 @@ unimplemented-architecture assessments.
   `INF_QWEN4_QSA_KV=f16` or host fallback for long-context near-tie checks.
 - **Qwen4 prefix reuse:** restored state + suffix gives content identical to a
   fresh full replay in serve tests (identical prompt, 13/40 turn, 64/90
-  long-prefix turn).
+  long-prefix turn with the round-111 ChatML-fallback prompt; round 114 with
+  the real 28-token template: identical prompt cached 28/28, 1548 → 297 ms,
+  same `"The capital of France is **Paris**."`).
 - **Muse:** greedy parity on validation prompts; tiled numeric drift
   documented; DFlash2/prompt-lookup accepted prefixes exact.
 - **femto-mini:** prompt1 8/8 and "Hello" 16/16 greedy ids exact vs a locally
   patched llama.cpp master 70138320 oracle; first-step logits r=0.999970,
   mean|diff| 0.028, top-20 20/20 (residual = oracle q8_0 expert-activation
   quantisation vs our f32); tokenizer probes match.
-- `cargo test --release --workspace` green at round 112: engine 58 passed +
-  13 ignored (pre-existing GPU/microbench `#[ignore]`s), gguf 10, model 3,
-  serve 6, tokenizer 2.
+- `cargo test --release --workspace` green at round 114: engine 60 passed +
+  13 ignored (pre-existing GPU/microbench `#[ignore]`s; +2 flow/capability
+  tests), gguf 10, model 3, serve 6, tokenizer 4 (+2 chat-template tests).
 
 ## Known limitations / issues
 
@@ -142,7 +144,7 @@ unimplemented-architecture assessments.
    `tools/ref/round*_handoff.md`; some historical links point to old paths
    (mapping in [INDEX.md](INDEX.md)).
 
-## Recent milestones (rounds 108–113)
+## Recent milestones (rounds 108–114)
 
 - **108:** QSA K/V history f16 (660→340 MiB @16k, cache 76→83; ids exact,
   logits ~1.3e-4).
@@ -156,6 +158,7 @@ unimplemented-architecture assessments.
 - **111:** Qwen4 `Q4SN` full-state snapshots + Session prefix reuse (identical
   prompt 17/17 cached, 315 vs 1199 ms; turn2 13/40, 1264 vs 2057 ms;
   long-prefix 64/90, 1060 vs 3400 ms; content identical to fresh replay).
+- **114:** `flow` registry updated for Qwen4/Qwen35-MoE/femto (Qwen4: engine/QSA/GDN/MoE/snapshots fast; gaps grouped+batched prefill, MTP; Qwen35-MoE grouped fast; femto features + CPU-ref generics + phase-2 gaps); Qwen4 real GGUF chat template now renders via a generic `.get` rewrite (`tok --chat` 28 tokens; `--think` sets effort high), validated end-to-end: `run` chat output `"The capital of France is **Paris**."`, serve 1548 → 297 ms with `cached_tokens=28`, snapshots 44 ms save / 16 ms restore; tokenizer regression tests for `reasoning_effort` injection and map-get rewrite. Tests: engine 60 + 13 ignored, gguf 10, model 3, serve 6, tokenizer 4.
 - **112:** femto-mini-1.0_26B (`inkling2_loop`) phase 1 CPU reference:
   PTQ1_0, Inkling2/Prism config, tokenizer, Hadamard folding, full f32
   forward; validated vs locally patched llama.cpp oracle (prompt1 8/8, Hello
@@ -169,12 +172,14 @@ unimplemented-architecture assessments.
   prefix reuse. Build/tests green.
 
 Full round index: [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md). Handoffs for these
-rounds: `tools/ref/round108_handoff.md` … `round112_handoff.md`.
+rounds: `tools/ref/round108_handoff.md` … `round114_handoff.md`; details for
+114: `tools/ref/round114_handoff.md`.
 
 ## Next steps (ranked; details in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md))
 
 1. **femto-mini phase 2:** Vulkan PTQ1_0 GEMV + expert cache, serve/bench,
-   long-context SWA validation, Inkling chat/tool parser, vision (`inkling2v`).
+   long-context SWA validation, Inkling chat/tool parser, vision (`inkling2v`);
+   `flow femto` already names these as phase-2 gaps.
 2. **Qwen4 long-context quality/perf:** decide f16 default for >1k contexts or
    hot f32/f16 ring; sparse-path near-tie validation; MTP + batched verify
    (assessed, ~2–4 weeks) and/or prompt batching.

@@ -55,9 +55,14 @@ GGUF ──▶ inf-gguf (metadata/tensors/quant) ──▶ inferdna2-model (conf
 | **planned** | Designed/assessed but not implemented (e.g. Qwen4 MTP, femto Vulkan). |
 | **not supported** | Explicitly rejected/out of scope (unsupported arch/quant). |
 
-`inferdna2 flow <model.gguf>` prints the generic capability table; it is not
-yet femto-aware and is a diagnostic aid, not the source of truth
-([STATUS.md](STATUS.md) is).
+`inferdna2 flow <model.gguf>` prints the capability table from the registry
+in `crates/inferdna2-engine/src/capabilities.rs` (round 114: Qwen4,
+Qwen35-MoE, Muse and femto-mini are all modelled; femto shows the looped/
+shortconv/prism/rel-bias features, the wired CPU reference as `generic`, and
+phase-2 gaps `moe.grouped`, `moe.cache`, `state.snapshot` partial,
+`engine.gpu`). `generic`/`partial`/`missing` rows are listed under `gaps`, so
+it is a wiring diagnostic, not a speed report; [STATUS.md](STATUS.md) and
+the model pages remain the source of truth.
 
 ## 4. Current recipes (short)
 
@@ -66,9 +71,9 @@ yet femto-aware and is a diagnostic aid, not the source of truth
 | Qwen3 dense | GQA+RoPE, SwiGLU, Q4_K/Q6_K/IQ GEMV/GEMM, q8/f16/q4 KV, YaRN | Vulkan dense (`Runner::Vulkan`-style engine) |
 | Qwen3-MoE / ERNIE | + 128-expert top-8 streaming, LRU expert cache, calibration, grouped prefill, CPU-share | Vulkan `MoeEngine` |
 | Qwen35 dense | Gated DeltaNet (conv/state) + full attention every 4th layer, hybrid masking, MTP block | Vulkan `Qwen35Engine`; CPU `Qwen35Ref` fallback (`INF_QWEN35_CPU=1`) |
-| Qwen35-MoE | Qwen35 + routed/shared experts, host arena, grouped prefill, MTP | Vulkan hybrid MoE + `MoeEngine` |
+| Qwen35-MoE | Qwen35 + routed/shared experts, host arena, grouped routed prefill (`GrpBatch`), MTP (sequential verify) | Vulkan hybrid MoE + `MoeEngine` |
 | Muse-Glimmer | CPU Q8_K/int8 AVX2 decode, Vulkan layer offload (`--ngl`), SWA/NoPE+RoPE, logit scaling, DFlash2/prompt-lookup, vision tower, snapshots | `MuseCpu` + offload path |
-| Qwen4 | split GGUF 2-shard, mHC, GDN recurrent state, QSA (sparse attention) + PLE + MoE on GPU, deferred submit ring, `Q4SN` snapshots, q8/f16 QSA K/V | `Qwen4Gpu` (`Qwen4Cpu` reference, host fallbacks) |
+| Qwen4 | split GGUF 2-shard, mHC, GDN recurrent state, QSA (sparse attention) + PLE + GPU-decided MoE, deferred submit ring, `Q4SN` snapshots, q8/f16 QSA K/V; real GGUF chat template (round 114) | `Qwen4Gpu` (`Qwen4Cpu` reference, host fallbacks); `flow` gaps: grouped/batched prefill, MTP |
 | femto-mini | PTQ1_0 experts, prism Hadamard folding, inkling2 loop with 3 passes/48 slots, rel-bias/sink attention, shortconv, depth mix, control MLPs, SiTU MoE | `FemtoCpu` reference only |
 
 ## 5. Adding a new architecture — checklist

@@ -42,7 +42,7 @@ supported** — see [STATUS.md](STATUS.md#models).
 | `inferdna2 m0` | Hardware microbenchmarks (PCIe, sync, ALU) |
 | `inferdna2 gguf <model.gguf>` | GGUF/split-set metadata + tensor inventory |
 | `inferdna2 q4 <model.gguf>` | qwen4exp plan: config, mHC/PLE/QSA/MoE roles, quant gaps |
-| `inferdna2 flow <model.gguf>` | feature → capability → reusable module flow + gaps (generic; not femto-aware) |
+| `inferdna2 flow <model.gguf>` | feature → capability → reusable module flow + gaps (round 114: Qwen4/Qwen35-MoE/Muse/femto-aware; `generic`/`partial`/`missing` rows are listed under gaps; wiring diagnostic, not a speed report) |
 | `inferdna2 tok <model.gguf> <text…>` | Tokenizer round-trip/piece dump (`--chat`, `--think`) |
 | `inferdna2 run <model.gguf> [opts]` | One-shot generation (`--raw`, `--max-new`, `--prompt`, `--prompt-ids`, `--ids-file`, `--dump-logits`, `--token-ids`) |
 | `inferdna2 chat <model.gguf> [opts]` | Interactive multi-turn chat, streams tokens; `/exit /quit /clear /think` |
@@ -136,6 +136,12 @@ Behaviour and limits:
   uses `Q4SN` full-state snapshots (identical prompt ≈ full reuse; multi-turn
   reuse to the assistant-header boundary; `INF_SNAP_DEBUG=1` logs save/restore
   positions, bytes, ms). Host fallbacks for Qwen4 disable snapshots.
+  Qwen4 chat prompts use the real GGUF template (round 114: 28 tokens for
+  `"The capital of France is"`, system line `Reasoning effort is set to off.`;
+  `--think` sets effort high). Serve test: req1 1548 ms (`cached_tokens=0`),
+  identical req2 297 ms (`cached_tokens=28`, prompt 0 ms); prefill/end snapshot
+  save ≈ 44/41 ms, restore ≈ 16 ms. Round-111 multi-turn numbers (13/40,
+  64/90) were measured with the built-in ChatML fallback prompt.
 - **Speculation:** greedy (`temperature 0`) requests only; Muse DFlash2
   disables prefix reuse; prompt-lookup reuses; `--spec mtp` qwen35 only.
 - **Vision:** Muse only; `image_url` accepts `data:image/...;base64,`,
@@ -145,10 +151,11 @@ Behaviour and limits:
 
 Typical timings on the dev box (loaded desktop): Qwen3-0.6B 17-token chat +
 8 gen ≈ 0.10 s (repeat ≈ 0.096 s, 16/17 cached); Qwen3-30B IQ3 8-gen ≈ 0.4 s
-after prompt; Qwen4 17-token chat + 8 gen ≈ 1.0 s cold / 0.64 s warm; repeat
-identical prompt ≈ 0.32 s (`cached_tokens=17`); Qwen4 90-token turn-2 with
-64 cached ≈ 1.06 s vs 3.40 s fresh. First Muse request after a cold boot can
-be dominated by mmap/disk reads (~9.6 s prompt).
+after prompt; Qwen4 28-token chat + 8 gen ≈ 1.55 s cold / 0.30 s warm (repeat
+identical prompt, `cached_tokens=28`); round-111 fallback-prompt equivalents:
+17-token 1.0 s cold / 0.64 s warm, 90-token turn-2 with 64 cached ≈ 1.06 s vs
+3.40 s fresh. First Muse request after a cold boot can be dominated by
+mmap/disk reads (~9.6 s prompt).
 
 ## Environment variables
 
@@ -245,13 +252,16 @@ The full set is large; the ones worth knowing (defaults in parentheses):
 ```powershell
 cargo build --release
 cargo test --release --workspace
+python tools/ref/check_links.py --all
+.\target\release\inferdna2.exe tok <qwen4> "The capital of France is" --chat   # 28-token real template
+.\target\release\inferdna2.exe flow <model.gguf>                               # Qwen4/Qwen35-MoE/Muse/femto-aware
 .\target\release\inferdna2.exe run <qwen4> --prompt "The capital of France is" --raw --max-new 8 --token-ids --dump-logits
 $env:INF_QWEN4_QSA_KV='f16'; .\target\release\inferdna2.exe run <qwen4> --prompt "The capital of France is" --raw --max-new 8 --token-ids
 .\target\release\inferdna2.exe run S:\qwen4\femto-mini-1.0_26B.gguf --raw --prompt "The capital of France is" --max-new 8 --token-ids
 .\target\release\inferdna2.exe serve <qwen4> --ctx 4096 --port 8080   # with INF_SNAP_DEBUG=1 for reuse logs
 ```
 
-`cargo test --release --workspace` at round 112: engine 58 passed + 13 ignored
-(GPU/microbench `#[ignore]`s), gguf 10, model 3, serve 6, tokenizer 2; all
-other crates 0. See `tools/ref/round108_handoff.md` … `round112_handoff.md` and
-`docs/HISTORY/M6_VALIDATION.txt` for the validation trail.
+`cargo test --release --workspace` at round 114: engine 60 passed + 13 ignored
+(GPU/microbench `#[ignore]`s), gguf 10, model 3, serve 6, tokenizer 4; all
+other crates 0. See `tools/ref/round108_handoff.md` … `round114_handoff.md`
+and `docs/HISTORY/M6_VALIDATION.txt` for the validation trail.
