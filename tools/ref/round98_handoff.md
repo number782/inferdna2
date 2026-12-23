@@ -85,6 +85,17 @@ llama addendum). Machine quiet (strata/hy4 closed); RX 6600M 8 GB, Ryzen 7 5700X
   CPU 409 ms), so llama numbers are the earlier quiet-window reference, not
   same-window.
 
+### Max-layer `--ngl 40` addendum (ctx 2048, ~7.3 GiB free)
+
+`--ngl 40` fits **38 layers + CPU head** at default ctx now (round 97's 36 was a
+tighter-VRAM window; 38 layers = 7.04 GiB weights + ~0.19 GiB KV at ctx 2048,
+ctx 4096 slightly more). Steps: short 16-gen **226.1 ms/step** (default 245.6 in
+same window), p2 16-gen **219.3** (default 238.8), 24-gen 220.9 (default 241.0)
+= ~8% faster. Ids: short 16 and p2 **exact**; 24-gen **flips token 18**
+(`...20614,26,4802,66519,38312,71048,24024,24`) - known f32-vs-Q8_K near-tie of
+the 38-layer split. Default stays 31 + GPU head for parity; document `--ngl 40`
+as the faster option when the 24-gen near-tie is acceptable.
+
 ## 3. Negative results / GPU ceiling probe
 
 - GPU IQ3_XXS `unpackUnorm4x8`/`unpackSnorm4x8` + 16-entry sign-nibble LDS

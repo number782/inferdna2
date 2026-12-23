@@ -7310,6 +7310,13 @@ ids `[200007,200022,140680,328]`. `INF_MUSE_ATTN_PAR=0`: 1k `attn` 31.4-34.8
 vs 19.3-20.3 ms, steps 294.0/258.4/273.0. llama reference (round-97 quiet
 window): 633.7 ms/step long, 78.84 s prompt, 200-216 short.
 
+**Max-layer `--ngl 40` (ctx 2048, ~7.3 GiB free).** Fits **38 layers + CPU
+head**; short 16-gen **226.1 ms/step**, p2 **219.3**, 24-gen **220.9** (~8%
+faster than default 245.6/238.8/241.0 in the same window). Short and p2 ids
+exact; 24-gen flips token 18 (`...20614,26,4802...` vs `...20614,24,341...`) -
+known f32-vs-Q8_K near-tie of the 38-layer split. Default stays 31 + GPU head
+for parity.
+
 **Rejected / probe.** GPU `unpackUnorm4x8`/`unpackSnorm4x8` + sign-nibble
 table slower (gate/up 0.476 -> 0.565 ms); db hoist 0.497; CPU gather 18-23 vs
 22-27 GB/s; CPU 2-row pair 3.77 vs 3.77 ms; all removed. Bandwidth probe

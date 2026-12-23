@@ -363,6 +363,13 @@ the next pass does not repeat them:
   CPU **422.9 / 427.5 / 426.4** (avg 426.1) -> **1.60x** steady ~258 vs 426;
   `INF_MUSE_ATTN_PAR=0`: attn 31.4-34.8 vs 19.3-20.3 ms, steps 294.0 / 258.4 /
   273.0; ids match CPU `[200007,200022,140680,328]`.
+- Max-layer config: with ~7.3 GiB free, `--ngl 40` now fits **38 layers + CPU
+  head** at default ctx (round 97's 36 was a tighter-VRAM window; at ctx 4096
+  KV adds ~0.19 GiB). Short 16-gen **226.1 ms/step** (8% faster than default
+  245.6 in the same window), p2 16-gen **219.3** (vs 238.8), 24-gen 220.9 (vs
+  241.0). Ids: short 16 and p2 exact; **24-gen flips token 18** (`...20614,26,
+  4802...` vs `...20614,24,341...`) - the known near-tie of the 38-layer split,
+  so default stays 31 + GPU head for parity.
 - llama b13171 reference (round-97 quiet window, same 973-token prompt):
   prompt 78.84 s, decode **633.7 ms/step**; short prompt 200-216 ms/step. Our
   long-context lead is now **~2.3-2.5x decode** and **1.43x prefill** (was

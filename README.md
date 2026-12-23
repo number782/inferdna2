@@ -454,7 +454,9 @@ attention, Q5_K output, IQ3_XXS/Q4_K body, IQ3_S embedding):
   id parity. Default `--ngl 31` + GPU head (greedy fit; the head is reserved
   first for requests <= 32 layers); `--ngl 0` = CPU-only; `--ngl 40` = max
   layers (~36 + CPU head at ctx 4096 with VRAM KV, faster but near-ties can
-  flip). Round 96 adds a 2-row IQ3_XXS GEMV with LDS tables (~106 GB/s),
+  flip; at ctx 2048 `--ngl 40` now fits 38 layers + CPU head = ~8% faster
+  (short 226, p2 219 ms/step) with short/p2 ids exact but 24-gen token 18
+  flipping). Round 96 adds a 2-row IQ3_XXS GEMV with LDS tables (~106 GB/s),
   AVX2/FMA host attention and Q8_K-aligned GPU activations. Round 98 batches
   the VRAM KV sync into one staged transfer (`upload_kv_all`; first 1k-token
   step sync ~20-24 ms, was ~130 ms), parallelizes host attention heads
