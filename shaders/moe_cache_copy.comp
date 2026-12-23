@@ -1,0 +1,55 @@
+#version 460
+// Device-side expert cache fill for GPU-decided MoE: copies the gate/up/down
+// matrices of missed experts from the host-imported arena buffers into the
+// selected cache slots. Driven by `moe_select`'s meta:
+//   [0..8) gate_off, [8..16) down_off, [16..24) ids, [24] miss_mask, [25] n_used.
+// Bindings AG, AU, AD (arena gate/up/down, uvec4), Cache (uvec4), Meta.
+// Push 20 B: meta_off, gate_b, up_b, down_b, ag. Grid: x = ceil(max_bytes/4096),
+// z = 24 (expert k = z/3, matrix m = z%3); local 256 -> one uvec4 per thread.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer AG { uvec4 ag[]; };
+layout(set = 0, binding = 1) readonly buffer AU { uvec4 au[]; };
+layout(set = 0, binding = 2) readonly buffer AD { uvec4 ad[]; };
+layout(set = 0, binding = 3) buffer Cache { uvec4 cache[]; };
+layout(set = 0, binding = 4) readonly buffer Meta { uint meta[]; };
+layout(push_constant) uniform PC {
+    uint meta_off;
+    uint gate_b;
+    uint up_b;
+    uint down_b;
+    uint agoff;     // gate->up offset in the slot (e.ag)
+};
+void main() {
+    uint k = gl_WorkGroupID.z / 3u;
+    uint m = gl_WorkGroupID.z % 3u;
+    uint n_used = meta[meta_off + 25u];
+    if (k >= n_used) return;
+    uint mask = meta[meta_off + 24u];
+    if (((mask >> k) & 1u) == 0u) return;
+    uint id = meta[meta_off + 16u + k];
+    uint gate_off = meta[meta_off + k];
+    uint down_off = meta[meta_off + 8u + k];
+    uint idx = gl_WorkGroupID.x * 256u + gl_LocalInvocationIndex;
+    uint sz = gate_b;
+    uint src = id * gate_b;
+    uint dst = gate_off;
+    if (m == 1u) {
+        sz = up_b;
+        src = id * up_b;
+        dst = gate_off + agoff;
+    } else if (m == 2u) {
+        sz = down_b;
+        src = id * down_b;
+        dst = down_off;
+    }
+    if (idx * 16u >= sz) return;
+    uint s = (src >> 4u) + idx;
+    uint d = (dst >> 4u) + idx;
+    if (m == 0u) {
+        cache[d] = ag[s];
+    } else if (m == 1u) {
+        cache[d] = au[s];
+    } else {
+        cache[d] = ad[s];
+    }
+}

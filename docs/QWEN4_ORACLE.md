@@ -411,3 +411,21 @@ first; host dense 4,948 → 0 MiB; load ~9.1 s); cache 80 tested no gain → 64.
   16.203796 / 16.121712; 24-gen ids identical; `INF_GPU_POLL=0` exact.
 - mHC fusion (`mhc_down_lo`, `mhc_up_mixed`) tried and reverted: 0.0164 vs
   0.0160/0.0151 ms/stage. New ignored `qwen4_moe_kernels_bench` (burst).
+
+## Round 106: GPU-decided MoE + deferred GDN/QSA-ffn (ids exact, logits 2-3e-6)
+- Router top-8 + softmax + expert-cache LRU on GPU (`moe_select`), device
+  cache fill (`moe_cache_copy`, 7.0-7.25 GB/s), meta-driven gate/up/down/
+  reduce kernels (`gen_dev_moe.py`). GDN layers are one deferred ring submit;
+  QSA ffn+MoE deferred after host QSA attention; syncs/token ~51 -> ~13.
+- 48-gen: **33.7/34.3** vs host r105 35.5/35.9 ms (~1.8-2.5 ms/token);
+  prompt neutral 289-292 ms (copy-bound; 320 cold misses = 432 MB, steady
+  20-65/token on 90 slots).
+- Greedy ids exact: 8-gen [11751,13,561,6511,314,9338,369,11751]; 24-gen
+  ids identical; 48-gen greedy text identical. **Logits are not bit-exact:**
+  17.591293/16.203793/16.121712 vs 17.591295/16.203796/16.121712; GPU exp
+  vs CPU expf in the softmax (ws <= 1.49e-8; select ids/cache match CPU LRU
+  over 20 near-tie steps; DLD6 ids/n_used/tail match). `INF_QWEN4_HOST_MOE=1`
+  or `INF_QWEN4_GPU_TRACE=1` -> bit-exact r105 path. `INF_GPU_POLL=0` ids
+  exact; `INF_QWEN4_DLD=6` works; `INF_QWEN4_MOE_STATS=1` miss stats.
+- Selection kernel history: single-thread 12.1 ms/token -> 256-thread top-8
+  ~0.2-0.5 ms/token.

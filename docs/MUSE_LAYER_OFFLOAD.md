@@ -1,7 +1,7 @@
-# Muse-Glimmer-1.5-30B layer offload (rounds 95-105)
+# Muse-Glimmer-1.5-30B layer offload (rounds 95-106)
 
 Status: **implemented (round 95), tuned (round 96), GPU attention/KV (round 97),
-host path & metric tuning (round 98), ring wrap + delta KV sync (round 99), research IQ3_XXS SoA + 256-thread-WG kernels (round 100), Q4_K 256-thread WG (round 101), Qwen4 MoE batched expert GEMV (round 102), GPU submit polling + opt-in DLD (round 103), fused GDN delta+gnorm + fused gate/up+SwiGLU (round 104), 8-row routed-down batch + deferred MoE submit (round 105)**.
+host path & metric tuning (round 98), ring wrap + delta KV sync (round 99), research IQ3_XXS SoA + 256-thread-WG kernels (round 100), Q4_K 256-thread WG (round 101), Qwen4 MoE batched expert GEMV (round 102), GPU submit polling + opt-in DLD (round 103), fused GDN delta+gnorm + fused gate/up+SwiGLU (round 104), 8-row routed-down batch + deferred MoE submit (round 105), GPU-decided MoE (top-8 + LRU cache + device cache fill) + deferred GDN/QSA-ffn (round 106)**.
 The Muse text decoder runs the first `ngl` decoder layers' projections, FFN and
 (when VRAM allows) the 924 MiB Q5_K LM head on Vulkan; round 97 also runs
 qk-norm/RoPE, causal GQA/SWA attention and the KV cache for those layers in
@@ -22,8 +22,12 @@ replaces Qwen4 GPU fence waits with device-coherent marker polling (48-gen 42 ->
 bit-identical; the gains are only ~0.2-0.3 ms because the remaining MoE/GDN
 time is small-kernel row work + DMA, not launches/barriers. Round 105 adds an 8-row/wave routed-down batch kernel (35% faster down),
 fixes the fused shared Q8 gate/up kernel, and defers the MoE submit so the
-next pipe waits for it in queue order (48-gen ~36-37 ms, exact). Details in
-the round-96..105 sections below.
+next pipe waits for it in queue order (48-gen ~36-37 ms, exact). Round 106
+moves the router top-8, softmax, expert-cache LRU decision and cache fill to
+the GPU (no router-logit host read), driving the MoE kernels from per-layer
+metadata, and defers the GDN and QSA-ffn submits on an async command-buffer
+ring (48-gen ~34 ms; greedy ids exact, logits drift 2-3e-6 from GPU exp).
+Details in the round-96..106 sections below.
 
 ## Why
 
@@ -780,6 +784,98 @@ a submit wait per kernel; it pinpointed both.
   the pre-r104 ~39-40 ms to ~35-37 ms in the current window (relative A/B:
   down8 ~0.9, defer ~1.4, shared fix ~0.5, gate/up+GDN ~0.3, total ~3 ms).
 
+## Round 106: GPU-decided MoE and deferred GDN/QSA-ffn submits
+
+**Why.** Rounds 103/105 removed most submit/wake overhead, but every layer
+still read the 256 router logits to the host for top-k + cache lookup: 30 GDN
+pipes and 10 QSA projection pipes waited for router/projection vectors, and
+the MoE was the only pipe that could be deferred. If the top-8, softmax,
+expert-cache LRU and cache fill all run on the GPU, the whole GDN layer and
+the QSA ffn+MoE block need no host read and can be recorded into async ring
+command buffers; the next host-visible sync (QSA projection pipe, PLE pipe,
+head) waits for them in queue order.
+
+**What.**
+- `shaders/moe_select.comp` (local 256, 4 bindings, 40 B push): parallel
+  top-8 over the 256 logits via shared-memory reduction (logit desc, ties by
+  id asc); lane 0 computes the top-8 softmax (max = top1), optional DLD k
+  renormalization, and the exact host-LRU-equivalent cache update (hit ->
+  tick = clock; miss -> victim = min tick, lowest slot on ties), writing
+  per-layer meta (64 u32 words): gate_off[8], down_off[8], ids[8],
+  miss_mask, n_used, slots[8], ws[8] (f32 bits), miss_count.
+- `shaders/moe_cache_copy.comp` (local 256, 5 bindings, 20 B push): device
+  cache fill for missed experts from the host-imported arena (now imported
+  with STORAGE_BUFFER as well as TRANSFER_SRC) into cache slots, uvec4
+  copies; grid x = ceil(max matrix bytes / 4096), z = 24 (expert k = z/3,
+  matrix m = z%3); identical bytes to the old DMA copies. Bench: 1 miss
+  0.191 ms (7.09 GB/s), 8 misses 1.55 ms (6.98 GB/s) -- the PCIe ceiling,
+  same as the timeout-free DMA engine.
+- Device-decided MoE kernels (`tools/ref/gen_dev_moe.py` from the existing
+  kernels, so per-row math/reduction stay identical): `gemv_iq_gateup_dev`
+  (4 bindings, 32 B push), `gemv_iq_down8_dev` (4 bindings, 36 B push),
+  `gemv_iq_extra_batch_dev` (5 bindings, 36 B push, both extra-IQ gate/up
+  and down); grid z fixed at 8, experts >= n_used exit, gate/down offsets
+  read from meta. `moe_reduce_mix_dev` (5 bindings, 12 B push) reads n_used
+  and ws from meta. Shared Q8 gate/up fusion and shared down are unchanged
+  (static offsets), as is the extra-layer shared path + `silu_mul_multi`.
+- `Qwen4Gpu`: `router_dev` + `mhc_router_logits_set` (router GEMV stays on
+  device); `moe_meta` (40 x 64 u32) + `moe_meta_host` (debug); device
+  `cache_ids_dev`/`cache_tick_dev` (init 0xFFFFFFFF/0); select/copy/dev sets;
+  `moe_clock`; an 8-slot async ring (`ring_cmds`/`ring_fences`/
+  `ring_pending`/`ring_next` + `ring_acquire`/`ring_submit`).
+  `record_moe_gpu` records select -> barrier -> copy -> barrier -> gate/up
+  (+shared) -> barrier -> down (+shared) -> barrier -> reduce.
+  `gdn_layer_gpu` records the whole GDN layer (combine -> attn mHC -> GDN ->
+  combine -> ffn mHC -> router -> `record_moe_gpu`) in one ring command
+  buffer and submits async; `qsa_ffn_moe_gpu` uploads the host attention
+  block and records wo + combine + ffn mHC + router + `record_moe_gpu`
+  async. `gdn_delta_gnorm`/`dispatch_dev` take a command buffer.
+- `qwen4_cpu`: `gpu_moe_on()` default; GDN layers call `gdn_layer_gpu`,
+  QSA layers keep the host attention (`qsa_mix_pipe` still syncs for the five
+  projection vectors) and then call `qsa_ffn_moe_gpu`; `INF_QWEN4_HOST_MOE=1`
+  or `INF_QWEN4_GPU_TRACE=1` keep the round-105 host top-k/cache path
+  (`moe`, `gdn_mix_pipe`, `mhc_ffn_pipe` untouched). `dld_k` is shared.
+- Sync points per token drop from ~51 waits (30 GDN router + 10 QSA proj +
+  10 QSA ffn + head) to ~13 (10 QSA proj, PLE, head). QSA sparse attention
+  itself remains a host step; moving it to the GPU would remove the last
+  10 waits + `qsa_host`.
+
+**Correctness.**
+- `qwen4_select_copy_bench` (ignored test): over 20 steps with near-tie
+  logits the GPU top-8 ids and cache state (ids/tick/slots/miss mask/offsets)
+  match the CPU model exactly; DLD6 ids/n_used/ws-tail match; softmax ws
+  differs by at most 1.49e-8 because GPU `exp` != CPU `expf` (UCRT `expf` is
+  itself 1 ulp below correctly rounded on ~8e-5 of inputs, so no GPU exp can
+  be bit-identical in general).
+- Greedy ids are exact: 8-gen `[11751,13,561,6511,314,9338,369,11751]`;
+  24-gen ids identical to round 105; 48-gen greedy text identical.
+- Logits are *not* bit-identical: 17.591293 / 16.203793 / 16.121712 vs
+  17.591295 / 16.203796 / 16.121712 (drift 2-3e-6 from the 8-way softmax
+  weights). `INF_QWEN4_HOST_MOE=1` keeps the bit-exact reference
+  (17.591295/16.203796/16.121712, 24-gen exact). This is the first
+  non-bit-exact default Qwen4 path; the trade is the GPU top-k/softmax.
+- New path ids exact with `INF_GPU_POLL=0`; `INF_QWEN4_DLD=6` runs (GPU DLD
+  n_used/ws); trace path still old (280 moe lines / 7 tokens).
+- `INF_QWEN4_MOE_STATS=1` prints per-layer miss counts after each token.
+
+**Measured** (loaded desktop; same-window A/B).
+- 48-gen, host round-105 vs GPU round-106: host **35.5/35.9** (also
+  35.2/35.9/36.7 in the previous window) vs new **33.7/34.3** (also
+  33.9/34.0/34.2) ms/step -> **~1.8-2.5 ms/token (~5-6%)**; prompt neutral
+  (289-292 ms; first token is copy-bound: 320 cold misses x 1.35 MB =
+  432 MB at ~7 GB/s). Greedy 48-gen text identical.
+- Breakdown (8-gen, earlier window): single-thread select was **12.1 ms/token
+  (0.3 ms/layer)**; rewriting top-8 as a 256-thread reduction cut the new
+  path from 49.3 -> 38.4 ms/step and select to ~0.2-0.5 ms/token. Cache copy
+  ~9.5 ms over 8 gen with ~40-60 misses/token (cold/transitional) at
+  6.8-7.0 GB/s; steady miss counts over 24 gen: 133, 82, 127, 68, 50, 44, 54,
+  43, 66, 61, 32, 42, 84, 34, 35, 46, 24, 65, 28, 21, 23, 23, 26, 24 (~20-65
+  per token; 90 slots cover the hot set); first prompt token 320 misses,
+  then 202/271/153/141.
+- Microbench: copy 1 miss 0.191 ms (7.09 GB/s), 8 misses 1.55 ms (6.98
+  GB/s); old DMA ~6.5 GB/s. Cache-fill bytes are the same as round 105; the
+  win is the removed host reads/top-k/cache work and ~38 fewer syncs.
+
 ## What is not done / next steps
 
 1. **GPU prompt / spec verify / MTP**: prefill and DFlash verify run on CPU
@@ -810,7 +906,7 @@ a submit wait per kernel; it pinpointed both.
    could recover most of that. Pair fusion gives no kernel gain (measured);
    CPU attention now parallel at long ctx. `INF_MUSE_THREADS` default 16: at
    short ctx 16 > 12 > 8 (e.g. CPU-only 389 vs 447/575 ms in the quiet scan).
-6. **Qwen4 / other engines**: **round 105: 8-row routed-down batch + fixed fused shared Q8 + deferred MoE submit** (all exact). `gemv_iq_down8` (8 rows/wave, x reused x4; 0.0547 -> 0.0361 ms/layer; ~0.9 ms/token; `INF_QWEN4_NO_DOWN8`), `gemv_q8_gateup` low-register rewrite (0.0361 -> 0.018 ms/layer), deferred MoE submit on a second `moe_cmd`/`moe_fence` waited by the next pipe in queue order (~1.4 ms/token; `INF_QWEN4_MOE_DEFER=0`; trace disables it; `moe_gate_dispatch` takes cmd). 48-gen defer 35.1/36.5/37.3 vs sync 37.7/37.8/38.7 ms; prompt 144.7 ms; ids/logits exact, 24-gen exact, poll-off exact. mHC fusion tried/reverted (fused kernels 0.0164 vs 0.0160/0.0151 ms, slightly slower). New microbench `qwen4_moe_kernels_bench` (ignored; burst): old routed gate/up+silu 0.089 vs fused 0.062; down 0.054 vs 0.036. Round 104: exact `q4_delta_gnorm` + `gemv_iq_gateup`/`gemv_q8_gateup`; LFU/decay-write negatives; NODMA DMA ~6 ms/token; non-DMA MoE small-kernel row work, GDN near DRAM floor. Remaining: DLD with a real quality harness (~4-5 ms, lossy; M6 2.105-2.109); research reports
+6. **Qwen4 / other engines**: **round 106: GPU-decided MoE + deferred GDN/QSA-ffn.** Router top-8, softmax, expert-cache LRU and cache fill now run on the GPU (`moe_select` 256-thread parallel top-8 + host-LRU-equivalent cache state, `moe_cache_copy` arena->cache uvec4 at 7.0-7.25 GB/s = PCIe ceiling, `gemv_iq_gateup_dev`/`gemv_iq_down8_dev`/`gemv_iq_extra_batch_dev`/`moe_reduce_mix_dev` reading meta; `tools/ref/gen_dev_moe.py`). GDN layers are one deferred ring submit (attn+GDN+ffn+router+select+copy+MoE); QSA ffn+MoE is deferred after the host QSA attention. Syncs/token ~51 -> ~13. 48-gen: **33.7/34.3 vs 35.5/35.9 ms** host round-105 (also 33.9-34.2 vs 35.2-36.7; ~1.8-2.5 ms/token); prompt neutral (289-292 ms, copy-bound). Greedy ids exact (8/24/48-gen); 24-gen ids identical; logits drift 2-3e-6 (17.591293/16.203793/16.121712 vs 17.591295/16.203796/16.121712) because GPU `exp` != CPU `expf` in the 8-way softmax (ws <= 1.49e-8; CPU model ids/cache exact over 20 near-tie steps); `INF_QWEN4_HOST_MOE=1`/`INF_QWEN4_GPU_TRACE=1` keep the bit-exact r105 path. Misses: 320 cold on token 1, then 20-65/token steady on a 90-slot cache (~6-8 ms copy; same bytes as DMA). New ignored `qwen4_select_copy_bench`; `INF_QWEN4_MOE_STATS=1` miss stats. Remaining lever: move QSA sparse attention to GPU (last 10 syncs + ~0.7 ms qsa_host); cache slots >90 need u64 cache offsets. Round 105: down8 + shared-Q8 fix + deferred MoE (~2.3 ms); mHC fusion negative. Round 104: GDN/gate-up fusions; LFU/decay-write negatives; NODMA DMA ~6 ms/token; GDN near DRAM floor. Research reports
    `r99_research_aidevgen.md` (aidevgen-engine is a llama.cpp fork: Vulkan is
    stock, no RDNA2 benchmarks, no stock GSQ-RCO IQ3_XXS release; DLD top-5/6
    expert reduction, FR-Spec 65k draft vocab and BF16 ngram table are the

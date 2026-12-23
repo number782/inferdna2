@@ -44,6 +44,8 @@ const MEM_RELEASE: u32 = 0x8000;
 const PAGE_READWRITE: u32 = 0x04;
 
 const ALIGN: u64 = 256;
+/// Words per layer in `moe_meta` (round 106 GPU-decided MoE).
+const GPU_MOE_META_WORDS: usize = 64;
 /// Batch slots: X slots hold input vectors (`X_SLOT` f32 each; slot 0 shared
 /// by gate/up batches, slots 0..8 the selected experts' h for down, slot 8
 /// the shared h); O slots hold outputs (`O_SLOT` f32 each).
@@ -259,6 +261,28 @@ pub struct Qwen4Gpu {
     moe_cmd: vk::CommandBuffer,
     moe_fence: vk::Fence,
     moe_pending: std::cell::Cell<bool>,
+    /// GPU-decided MoE (round 106): router logits stay on device, top-8 +
+    /// expert-cache LRU state + cache fill + meta-driven MoE kernels all run
+    /// without a host read. `ring_*` is the async submit ring for GDN/QSA-ffn
+    /// submits (deferred; waited only at the next host-visible sync point).
+    router_dev: Buffer,
+    mhc_router_logits_set: vk::DescriptorSet,
+    moe_meta: Buffer,
+    moe_meta_host: Buffer,
+    cache_ids_dev: Buffer,
+    cache_tick_dev: Buffer,
+    moe_select_set: vk::DescriptorSet,
+    moe_cache_copy_sets: Vec<vk::DescriptorSet>,
+    moe_gateup_iq_dev_set: vk::DescriptorSet,
+    moe_down8_iq_dev_set: vk::DescriptorSet,
+    moe_extra_gateup_dev_set: vk::DescriptorSet,
+    moe_extra_down_dev_set: vk::DescriptorSet,
+    moe_reduce_dev_set: vk::DescriptorSet,
+    moe_clock: std::cell::Cell<u32>,
+    ring_cmds: Vec<vk::CommandBuffer>,
+    ring_fences: Vec<vk::Fence>,
+    ring_pending: Vec<std::cell::Cell<bool>>,
+    ring_next: std::cell::Cell<usize>,
     x_buf: Buffer,
     o_buf: Buffer,
     extra_tab: Buffer,
@@ -488,11 +512,14 @@ impl Qwen4Gpu {
         let vk = Vulkan::new()?;
         let kernels = FwdKernels::new(&vk)?;
         let pool = vk.create_command_pool(vk.compute.family);
-        let cmds = vk.allocate_command_buffers(pool, 2);
+        const RING: usize = 8;
+        let cmds = vk.allocate_command_buffers(pool, 2 + RING as u32);
         let cmd = cmds[0];
         let moe_cmd = cmds[1];
+        let ring_cmds: Vec<vk::CommandBuffer> = cmds[2..].to_vec();
         let fence = vk.create_fence();
         let moe_fence = vk.create_fence();
+        let ring_fences: Vec<vk::Fence> = (0..RING).map(|_| vk.create_fence()).collect();
         // Host-visible mapped I/O vectors.
         let x_cap = X_SLOT;
         let o_cap = vocab.max(O_SLOT * N_OSLOT);
@@ -855,6 +882,7 @@ impl Qwen4Gpu {
         upload_bytes(&vk, &router_w, &rbytes)?;
         drop(rbytes);
         let router_out = alloc_f32(&vk, n_experts as u64, true)?;
+        let router_dev = alloc_f32(&vk, n_experts as u64, false)?;
         let mhc_router_set = mk_set(
             &vk,
             &kernels.gemv_f32,
@@ -864,6 +892,11 @@ impl Qwen4Gpu {
             &vk,
             &kernels.gemv_f32,
             &[(&router_w, 0), (&mhc_mix_dev, 0), (&router_out, 0)],
+        );
+        let mhc_router_logits_set = mk_set(
+            &vk,
+            &kernels.gemv_f32,
+            &[(&router_w, 0), (&mhc_mix_dev, 0), (&router_dev, 0)],
         );
         // Shared-expert gate vectors (f32, device) for the GPU MoE reduction.
         let mut sgbytes: Vec<u8> = Vec::with_capacity(n_layer * hidden * 4);
@@ -1064,7 +1097,11 @@ impl Qwen4Gpu {
                 unsafe {
                     std::ptr::copy_nonoverlapping(data.as_ptr(), host, data.len());
                 }
-                match vk.import_host_buffer(host as *mut c_void, data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC) {
+                match vk.import_host_buffer(
+                    host as *mut c_void,
+                    data.len() as u64,
+                    vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::STORAGE_BUFFER,
+                ) {
                     Ok(b) => {
                         arena_idx[l][k] = arena.len();
                         arena.push(b);
@@ -1266,6 +1303,94 @@ impl Qwen4Gpu {
                 (&x_buf, (8 * X_SLOT * 4) as u64),
             ],
         );
+        // ---- GPU-decided MoE (round 106): per-layer meta (64 u32 words),
+        //      device cache LRU state (ids/tick per layer x slot), select +
+        //      device cache-fill + meta-driven MoE kernel sets, and the async
+        //      submit ring.
+        let moe_meta = alloc_bytes(&vk, (n_layer * GPU_MOE_META_WORDS * 4) as u64)?;
+        let moe_meta_host = alloc_f32(&vk, (n_layer * GPU_MOE_META_WORDS) as u64, true)?;
+        let cache_ids_dev = alloc_bytes(&vk, (n_layer * slots * 4) as u64)?;
+        upload_bytes(&vk, &cache_ids_dev, &vec![0xFFu8; n_layer * slots * 4])?;
+        let cache_tick_dev = alloc_bytes(&vk, (n_layer * slots * 4) as u64)?;
+        upload_bytes(&vk, &cache_tick_dev, &vec![0u8; n_layer * slots * 4])?;
+        let moe_select_set = mk_set(
+            &vk,
+            &kernels.moe_select,
+            &[
+                (&router_dev, 0),
+                (&moe_meta, 0),
+                (&cache_ids_dev, 0),
+                (&cache_tick_dev, 0),
+            ],
+        );
+        let moe_cache_copy_sets: Vec<vk::DescriptorSet> = (0..n_layer)
+            .map(|l| {
+                mk_set(
+                    &vk,
+                    &kernels.moe_cache_copy,
+                    &[
+                        (&arena[arena_idx[l][0]], 0),
+                        (&arena[arena_idx[l][1]], 0),
+                        (&arena[arena_idx[l][2]], 0),
+                        (&cache.buf, 0),
+                        (&moe_meta, 0),
+                    ],
+                )
+            })
+            .collect();
+        let moe_gateup_iq_dev_set = mk_set(
+            &vk,
+            &kernels.gemv_iq_gateup_dev,
+            &[
+                (&cache.buf, 0),
+                (&mhc_mix_dev, 0),
+                (&x_buf, 0),
+                (&moe_meta, 0),
+            ],
+        );
+        let moe_down8_iq_dev_set = mk_set(
+            &vk,
+            &kernels.gemv_iq_down8_dev,
+            &[
+                (&cache.buf, 0),
+                (&x_buf, 0),
+                (&o_buf, 0),
+                (&moe_meta, 0),
+            ],
+        );
+        let moe_extra_gateup_dev_set = mk_set(
+            &vk,
+            &kernels.gemv_iq_extra_batch_dev,
+            &[
+                (&cache.buf, 0),
+                (&mhc_mix_dev, 0),
+                (&o_buf, 0),
+                (&extra_tab, 0),
+                (&moe_meta, 0),
+            ],
+        );
+        let moe_extra_down_dev_set = mk_set(
+            &vk,
+            &kernels.gemv_iq_extra_batch_dev,
+            &[
+                (&cache.buf, 0),
+                (&x_buf, 0),
+                (&o_buf, 0),
+                (&extra_tab, 0),
+                (&moe_meta, 0),
+            ],
+        );
+        let moe_reduce_dev_set = mk_set(
+            &vk,
+            &kernels.moe_reduce_mix_dev,
+            &[
+                (&o_buf, 0),
+                (&mhc_mix_dev, 0),
+                (&shexp_gate_gpu, 0),
+                (&moe_out_dev, 0),
+                (&moe_meta, 0),
+            ],
+        );
         let poll = super::PollSync::new(&vk);
         eprintln!(
             "[qwen4-gpu] ready in {:.1}s: arena {:.2} GiB ({} tensors), scratch {:.1} MiB, cache {:.0} MiB ({} slots/layer), head {} MiB, shared {} MiB, dense {:.0} MiB",
@@ -1287,6 +1412,24 @@ impl Qwen4Gpu {
             moe_cmd,
             moe_fence,
             moe_pending: std::cell::Cell::new(false),
+            router_dev,
+            mhc_router_logits_set,
+            moe_meta,
+            moe_meta_host,
+            cache_ids_dev,
+            cache_tick_dev,
+            moe_select_set,
+            moe_cache_copy_sets,
+            moe_gateup_iq_dev_set,
+            moe_down8_iq_dev_set,
+            moe_extra_gateup_dev_set,
+            moe_extra_down_dev_set,
+            moe_reduce_dev_set,
+            moe_clock: std::cell::Cell::new(0),
+            ring_cmds,
+            ring_fences,
+            ring_pending: (0..RING).map(|_| std::cell::Cell::new(false)).collect(),
+            ring_next: std::cell::Cell::new(0),
             x_buf,
             o_buf,
             extra_tab,
@@ -1884,11 +2027,17 @@ impl Qwen4Gpu {
     /// RMSNorm and ssm_out. Recurrent state stays in VRAM across calls.
     /// Fused delta + gnorm (Qwen4) with `INF_QWEN4_GDN_OLD=1` fallback to the
     /// separate `q35_delta` + `q4_gnorm` pair.
-    fn gdn_delta_gnorm(&self, l: usize, off: [u32; 4], eps: f32) -> Result<(), String> {
+    fn gdn_delta_gnorm(
+        &self,
+        cmd: vk::CommandBuffer,
+        l: usize,
+        off: [u32; 4],
+        eps: f32,
+    ) -> Result<(), String> {
         if std::env::var_os("INF_QWEN4_GDN_OLD").is_none() {
             self.kernels.q4_delta_gnorm.dispatch(
                 &self.vk,
-                self.cmd,
+                cmd,
                 self.gdn_delta_gnorm_set,
                 &push_u32s(&[
                     l as u32 * self.gdn_delta_stride,
@@ -1907,7 +2056,7 @@ impl Qwen4Gpu {
         }
         self.kernels.q35_delta.dispatch(
             &self.vk,
-            self.cmd,
+            cmd,
             self.gdn_delta_set,
             &push_u32s(&[
                 l as u32 * self.gdn_delta_stride,
@@ -1921,10 +2070,10 @@ impl Qwen4Gpu {
             ]),
             [self.gdn_rank as u32, 1, 1],
         );
-        barrier(&self.vk, self.cmd);
+        barrier(&self.vk, cmd);
         self.kernels.q4_gnorm.dispatch(
             &self.vk,
-            self.cmd,
+            cmd,
             self.gdn_gnorm_set,
             &push_u32s(&[
                 off[3],
@@ -1991,7 +2140,7 @@ impl Qwen4Gpu {
             [(self.gdn_conv_ch as u32).div_ceil(256), 1, 1],
         );
         barrier(&self.vk, self.cmd);
-        self.gdn_delta_gnorm(l, off, eps)?;
+        self.gdn_delta_gnorm(self.cmd, l, off, eps)?;
         barrier(&self.vk, self.cmd);
         dispatch_gemv(
             &self.vk,
@@ -2331,6 +2480,35 @@ impl Qwen4Gpu {
         v
     }
 
+    /// Debug: download the per-layer MoE meta (round 106). Must only be called
+    /// at a sync point (after `finish_head`); forces a small sync submit.
+    pub fn read_moe_stats(&self) -> Vec<u32> {
+        let n = self.exp.len() * GPU_MOE_META_WORDS;
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        unsafe {
+            self.vk.device.cmd_copy_buffer(
+                self.cmd,
+                self.moe_meta.buffer,
+                self.moe_meta_host.buffer,
+                &[vk::BufferCopy {
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: (n * 4) as u64,
+                }],
+            );
+        }
+        self.poll.finish(&self.vk, self.cmd, self.fence);
+        self.calls.set(self.calls.get() + 1);
+        let mut v = vec![0u32; n];
+        unsafe {
+            let p = self.vk.map_raw(&self.moe_meta_host) as *const u32;
+            std::ptr::copy_nonoverlapping(p, v.as_mut_ptr(), n);
+            self.vk.unmap(&self.moe_meta_host);
+        }
+        v
+    }
+
     /// Cached GEMV descriptor set reading X directly from `mhc_mix_dev` and
     /// writing O slot `os` (dense weights). Supports the same quant types as
     /// `dispatch_gemv` including extra-IQ tables.
@@ -2400,15 +2578,15 @@ impl Qwen4Gpu {
         Ok(set)
     }
 
-    fn dispatch_dev(&self, mat: &MatRef, os: usize) -> Result<(), String> {
+    fn dispatch_dev(&self, cmd: vk::CommandBuffer, mat: &MatRef, os: usize) -> Result<(), String> {
         let set = self.dev_set(mat.ty, os)?;
         if let Some(code) = iq_extra_ty_code(mat.ty) {
-            dispatch_gemv_extra(&self.vk, &self.kernels, self.cmd, set, mat, code, 0)
+            dispatch_gemv_extra(&self.vk, &self.kernels, cmd, set, mat, code, 0)
         } else {
             dispatch_gemv(
                 &self.vk,
                 &self.kernels,
-                self.cmd,
+                cmd,
                 set,
                 mat,
                 self.dense.tab_word,
@@ -2613,7 +2791,7 @@ impl Qwen4Gpu {
             [(self.gdn_conv_ch as u32).div_ceil(256), 1, 1],
         );
         barrier(&self.vk, self.cmd);
-        self.gdn_delta_gnorm(l, off, eps)?;
+        self.gdn_delta_gnorm(self.cmd, l, off, eps)?;
         barrier(&self.vk, self.cmd);
         dispatch_gemv(
             &self.vk,
@@ -2651,6 +2829,424 @@ impl Qwen4Gpu {
         }
     }
 
+    // ---- round 106: GPU-decided MoE + deferred GDN/QSA-ffn submits ----
+
+    /// True when the GPU-decided MoE path is enabled (default; `INF_QWEN4_HOST_MOE=1`
+    /// or `INF_QWEN4_GPU_TRACE=1` fall back to the round-105 host top-k/cache path).
+    pub fn gpu_moe_on(&self) -> bool {
+        std::env::var_os("INF_QWEN4_HOST_MOE").is_none()
+            && std::env::var_os("INF_QWEN4_GPU_TRACE").is_none()
+            && self.router_n <= 256
+    }
+
+    fn ring_acquire(&self) -> (usize, vk::CommandBuffer) {
+        let idx = self.ring_next.get();
+        let n = self.ring_cmds.len();
+        self.ring_next.set((idx + 1) % n);
+        let cmd = self.ring_cmds[idx];
+        if self.ring_pending[idx].get() {
+            self.vk.wait_fence(self.ring_fences[idx]);
+            self.ring_pending[idx].set(false);
+        }
+        self.vk.reset_cmd(cmd);
+        self.vk.begin_cmd(cmd);
+        (idx, cmd)
+    }
+
+    fn ring_submit(&self, idx: usize) {
+        let cmd = self.ring_cmds[idx];
+        self.vk.end_cmd(cmd);
+        self.vk
+            .submit_async(self.vk.compute.handle, cmd, self.ring_fences[idx]);
+        self.ring_pending[idx].set(true);
+    }
+
+    /// Record the whole GPU-decided MoE block for layer `l` into `cmd`:
+    /// `moe_select` (top-8 + softmax + exact host-LRU-equivalent cache update)
+    /// -> `moe_cache_copy` (device-side fill of missed experts) -> routed
+    /// gate/up+SwiGLU (+ shared) -> routed down (+ shared) -> `moe_reduce_mix_dev`.
+    /// All per-expert offsets/ids/weights stay in the layer's meta; no host read.
+    fn record_moe_gpu(
+        &self,
+        cmd: vk::CommandBuffer,
+        l: usize,
+        hidden: usize,
+        ff: usize,
+    ) -> Result<(), String> {
+        let e = &self.exp[l];
+        let sg = self.shared_mats[l][0];
+        let su = self.shared_mats[l][1];
+        let sd = self.shared_mats[l][2];
+        let meta_off = (l * GPU_MOE_META_WORDS) as u32;
+        let cache_base_l = u32::try_from(self.cache_base[l])
+            .map_err(|_| format!("record_moe_gpu: layer {l} cache_base exceeds u32"))?;
+        let stride = u32::try_from(e.stride)
+            .map_err(|_| format!("record_moe_gpu: layer {l} stride exceeds u32"))?;
+        let ag = e.ag as u32;
+        let au = e.au as u32;
+        let gate_b = e.gate_b as u32;
+        let up_b = e.up_b as u32;
+        let down_b = e.down_b as u32;
+        let clock = if self.moe_clock.get() == 0 {
+            1
+        } else {
+            self.moe_clock.get().wrapping_add(1).max(1)
+        };
+        self.moe_clock.set(clock);
+        let dld = crate::qwen4_cpu::dld_k().unwrap_or(8);
+        self.kernels.moe_select.dispatch(
+            &self.vk,
+            cmd,
+            self.moe_select_set,
+            &push_u32s(&[
+                meta_off,
+                l as u32,
+                self.cache_slots as u32,
+                self.router_n as u32,
+                cache_base_l,
+                stride,
+                ag,
+                au,
+                clock,
+                dld as u32,
+            ]),
+            [1, 1, 1],
+        );
+        barrier(&self.vk, cmd);
+        let gx = gate_b.max(up_b).max(down_b).div_ceil(4096);
+        self.kernels.moe_cache_copy.dispatch(
+            &self.vk,
+            cmd,
+            self.moe_cache_copy_sets[l],
+            &push_u32s(&[meta_off, gate_b, up_b, down_b, ag]),
+            [gx, 1, 24],
+        );
+        barrier(&self.vk, cmd);
+
+        let gate_iq = iq_ty_code(e.gate_ty);
+        let gate_extra = iq_extra_ty_code(e.gate_ty);
+        if let Some(code) = gate_iq {
+            if e.up_ty != e.gate_ty || e.ag != e.gate_b {
+                return Err(format!(
+                    "record_moe_gpu: layer {l} routed gate/up layout unsupported (ty {:?}/{:?}, ag {} gate_b {})",
+                    e.gate_ty, e.up_ty, e.ag, e.gate_b
+                ));
+            }
+            self.kernels.gemv_iq_gateup_dev.dispatch(
+                &self.vk,
+                cmd,
+                self.moe_gateup_iq_dev_set,
+                &push_u32s(&[
+                    meta_off,
+                    ag,
+                    hidden as u32,
+                    ff as u32,
+                    code,
+                    self.cache.tab_word,
+                    0,
+                    X_SLOT as u32,
+                ]),
+                [(ff as u32).div_ceil(8).max(1), 1, 8],
+            );
+            if sg.ty != GgmlType::Q8_0 || su.ty != GgmlType::Q8_0 {
+                return Err(format!(
+                    "record_moe_gpu: layer {l} shared gate/up must be Q8_0 (got {:?}/{:?})",
+                    sg.ty, su.ty
+                ));
+            }
+            self.kernels.gemv_q8_gateup.dispatch(
+                &self.vk,
+                cmd,
+                self.shexp_gateup_set,
+                &push_u32s(&[sg.off, su.off, hidden as u32, ff as u32]),
+                [ff as u32, 1, 1],
+            );
+        } else if let Some(code) = gate_extra {
+            let out = 2 * ff;
+            let (gx, gy) = if hidden > 512 {
+                let gx = out.min(2048).max(1);
+                (gx, out.div_ceil(gx))
+            } else {
+                (out.div_ceil(2).max(1), 1)
+            };
+            self.kernels.gemv_iq_extra_batch_dev.dispatch(
+                &self.vk,
+                cmd,
+                self.moe_extra_gateup_dev_set,
+                &push_u32s(&[
+                    meta_off,
+                    hidden as u32,
+                    out as u32,
+                    code,
+                    0,
+                    0,
+                    0,
+                    O_SLOT as u32,
+                    0,
+                ]),
+                [gx as u32, gy as u32, 8],
+            );
+            self.moe_gate_dispatch(cmd, WKind::Shared, &sg, 16)?;
+            self.moe_gate_dispatch(cmd, WKind::Shared, &su, 17)?;
+            barrier(&self.vk, cmd);
+            self.kernels.silu_mul_multi.dispatch(
+                &self.vk,
+                cmd,
+                self.moe_silu_set,
+                &push_u32s(&[ff as u32]),
+                [(ff as u32).div_ceil(64), 9, 1],
+            );
+        } else {
+            return Err(format!(
+                "record_moe_gpu: layer {l} routed gate type {:?} unsupported",
+                e.gate_ty
+            ));
+        }
+        barrier(&self.vk, cmd);
+
+        if let Some(code) = iq_ty_code(e.down_ty) {
+            if ff > 512 {
+                return Err(format!(
+                    "record_moe_gpu: layer {l} IQ down path needs ff <= 512 (ff={ff})"
+                ));
+            }
+            self.kernels.gemv_iq_down8_dev.dispatch(
+                &self.vk,
+                cmd,
+                self.moe_down8_iq_dev_set,
+                &push_u32s(&[
+                    meta_off,
+                    ff as u32,
+                    hidden as u32,
+                    code,
+                    self.cache.tab_word,
+                    0,
+                    2048,
+                    0,
+                    O_SLOT as u32,
+                ]),
+                [(hidden as u32).div_ceil(64).max(1), 1, 8],
+            );
+        } else if let Some(code) = iq_extra_ty_code(e.down_ty) {
+            if ff > 512 {
+                return Err(format!(
+                    "record_moe_gpu: layer {l} extra down needs ff <= 512 (ff={ff})"
+                ));
+            }
+            let gx = (hidden as u32).div_ceil(2).max(1);
+            self.kernels.gemv_iq_extra_batch_dev.dispatch(
+                &self.vk,
+                cmd,
+                self.moe_extra_down_dev_set,
+                &push_u32s(&[
+                    meta_off,
+                    ff as u32,
+                    hidden as u32,
+                    code,
+                    0,
+                    2048,
+                    0,
+                    O_SLOT as u32,
+                    1,
+                ]),
+                [gx, 1, 8],
+            );
+        } else {
+            return Err(format!(
+                "record_moe_gpu: layer {l} routed down type {:?} unsupported",
+                e.down_ty
+            ));
+        }
+        {
+            let mut mat = sd;
+            mat.in_dim = ff as u32;
+            mat.out_dim = hidden as u32;
+            let set = self.batch_set(WKind::Shared, mat.ty, 8, 8)?;
+            if let Some(code) = iq_extra_ty_code(mat.ty) {
+                dispatch_gemv_extra(&self.vk, &self.kernels, cmd, set, &mat, code, 0)?;
+            } else {
+                dispatch_gemv(
+                    &self.vk,
+                    &self.kernels,
+                    cmd,
+                    set,
+                    &mat,
+                    self.wbuf(WKind::Shared).tab_word,
+                )?;
+            }
+        }
+        barrier(&self.vk, cmd);
+        self.kernels.moe_reduce_mix_dev.dispatch(
+            &self.vk,
+            cmd,
+            self.moe_reduce_dev_set,
+            &push_u32s(&[hidden as u32, (l * hidden) as u32, meta_off]),
+            [(hidden as u32).div_ceil(256), 1, 1],
+        );
+        Ok(())
+    }
+
+    /// Deferred GPU GDN layer: attn mHC + GDN + ffn mHC + router + GPU-decided
+    /// MoE recorded into one ring command buffer and submitted async; no host
+    /// read (router logits stay on device). Waited by the next host-visible
+    /// sync point (QSA pipe, PLE pipe, finish_head) in queue order.
+    pub fn gdn_layer_gpu(
+        &self,
+        l: usize,
+        mhc_mats: (MatRef, MatRef),
+        comb_moe: bool,
+        eps: f32,
+        ffn_mats: Option<(MatRef, MatRef)>,
+        ff: usize,
+    ) -> Result<(), String> {
+        let (ridx, cmd) = self.ring_acquire();
+        let gm = self.gdn_mats(l).ok_or("gdn_layer_gpu: GDN layer missing")?;
+        let gs = self
+            .gdn_sets
+            .get(l)
+            .and_then(|o| o.as_ref())
+            .ok_or("gdn_layer_gpu: GDN sets missing")?;
+        let off = self.gdn_aux_off[l];
+        if comb_moe {
+            self.dispatch_combine(cmd, self.mhc_combine_moe_set);
+            barrier(&self.vk, cmd);
+        }
+        self.mhc_stage(cmd, mhc_mats, self.mhc_norm_sets[l][0], true)?;
+        barrier(&self.vk, cmd);
+        let qkv_dev = self
+            .gdn_qkv_dev
+            .get(l)
+            .and_then(|o| *o)
+            .ok_or("gdn_layer_gpu: GDN qkv dev set missing")?;
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            cmd,
+            qkv_dev,
+            &gm[0],
+            self.dense.tab_word,
+        )?;
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            cmd,
+            self.gdn_ba_dev_set,
+            &gm[1],
+            self.dense.tab_word,
+        )?;
+        barrier(&self.vk, cmd);
+        self.kernels.q35_conv.dispatch(
+            &self.vk,
+            cmd,
+            self.gdn_conv_set,
+            &push_u32s(&[
+                off[0],
+                l as u32 * self.gdn_conv_stride,
+                self.gdn_conv_ch as u32,
+                self.gdn_convk as u32,
+                1,
+            ]),
+            [(self.gdn_conv_ch as u32).div_ceil(256), 1, 1],
+        );
+        barrier(&self.vk, cmd);
+        self.gdn_delta_gnorm(cmd, l, off, eps)?;
+        barrier(&self.vk, cmd);
+        dispatch_gemv(
+            &self.vk,
+            &self.kernels,
+            cmd,
+            gs.out,
+            &gm[2],
+            self.dense.tab_word,
+        )?;
+        let has_ffn = ffn_mats.is_some();
+        if let Some(ffn_mats) = ffn_mats {
+            let roff = *self
+                .router_off
+                .get(l)
+                .ok_or_else(|| format!("gdn_layer_gpu: layer {l} out of range"))?;
+            barrier(&self.vk, cmd);
+            self.dispatch_combine(cmd, self.mhc_combine_gdn_set);
+            barrier(&self.vk, cmd);
+            self.mhc_stage(cmd, ffn_mats, self.mhc_norm_sets[l][1], true)?;
+            barrier(&self.vk, cmd);
+            self.kernels.gemv_f32.dispatch(
+                &self.vk,
+                cmd,
+                self.mhc_router_logits_set,
+                &push_u32s(&[roff, self.gdn_hidden as u32, self.router_n as u32]),
+                [self.router_n as u32, 1, 1],
+            );
+            barrier(&self.vk, cmd);
+            self.record_moe_gpu(cmd, l, self.gdn_hidden, ff)?;
+        }
+        self.ring_submit(ridx);
+        self.calls
+            .set(self.calls.get() + if has_ffn { 12 } else { 4 });
+        Ok(())
+    }
+
+    /// Deferred QSA FFN+MoE submit: upload the host-computed attention block,
+    /// run wo GEMV + combine + FFN mHC read + router + GPU-decided MoE in one
+    /// ring command buffer, submit async (no router-logit host read).
+    pub fn qsa_ffn_moe_gpu(
+        &self,
+        l: usize,
+        mat: MatRef,
+        attn: &[f32],
+        ff: usize,
+    ) -> Result<(), String> {
+        let hidden = self.gdn_hidden;
+        if attn.len() != mat.in_dim as usize || attn.len() > hidden * 2 {
+            return Err(format!(
+                "qsa_ffn_moe_gpu: wo attn len {} != in_dim {}",
+                attn.len(),
+                mat.in_dim
+            ));
+        }
+        unsafe {
+            let p = self.vk.map_raw(&self.wo_in) as *mut f32;
+            std::ptr::copy_nonoverlapping(attn.as_ptr(), p, attn.len());
+            self.vk.unmap(&self.wo_in);
+        }
+        let roff = *self
+            .router_off
+            .get(l)
+            .ok_or_else(|| format!("qsa_ffn_moe_gpu: layer {l} out of range"))?;
+        let (ridx, cmd) = self.ring_acquire();
+        let set = self.wo_set(mat.ty)?;
+        if let Some(code) = iq_extra_ty_code(mat.ty) {
+            dispatch_gemv_extra(&self.vk, &self.kernels, cmd, set, &mat, code, 0)?;
+        } else {
+            dispatch_gemv(
+                &self.vk,
+                &self.kernels,
+                cmd,
+                set,
+                &mat,
+                self.dense.tab_word,
+            )?;
+        }
+        barrier(&self.vk, cmd);
+        self.dispatch_combine(cmd, self.mhc_combine_wo_set);
+        barrier(&self.vk, cmd);
+        let mats = self.mhc_mats(l, false);
+        self.mhc_stage(cmd, mats, self.mhc_norm_sets[l][1], true)?;
+        barrier(&self.vk, cmd);
+        self.kernels.gemv_f32.dispatch(
+            &self.vk,
+            cmd,
+            self.mhc_router_logits_set,
+            &push_u32s(&[roff, hidden as u32, self.router_n as u32]),
+            [self.router_n as u32, 1, 1],
+        );
+        barrier(&self.vk, cmd);
+        self.record_moe_gpu(cmd, l, hidden, ff)?;
+        self.ring_submit(ridx);
+        self.calls.set(self.calls.get() + 12);
+        Ok(())
+    }
+
     /// Fused attention mHC read + QSA input projections in ONE submit:
     /// optional leading combine(previous MoE, `moe_out_dev`) -> mHC read into
     /// `mhc_mix_dev` -> five GEMVs (`idx_q, idx_k, wq, wk, wv`) into O slots
@@ -2671,7 +3267,7 @@ impl Qwen4Gpu {
         self.mhc_stage(self.cmd, mhc_mats, self.mhc_norm_sets[l][0], true)?;
         barrier(&self.vk, self.cmd);
         for (i, mat) in qsa_mats.iter().take(5).enumerate() {
-            self.dispatch_dev(mat, i)?;
+            self.dispatch_dev(self.cmd, mat, i)?;
         }
         self.poll.finish(&self.vk, self.cmd, self.fence);
         self.calls.set(self.calls.get() + 6);
@@ -3136,6 +3732,334 @@ impl Drop for Qwen4Gpu {
             unsafe {
                 VirtualFree(p as *mut c_void, 0, MEM_RELEASE);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod dev_moe_bench {
+    use super::*;
+    use std::time::Instant;
+
+    fn topk_cpu(logits: &[f32], k: usize, dld: usize) -> (Vec<usize>, Vec<f32>) {
+        let mut order: Vec<usize> = (0..logits.len()).collect();
+        order.sort_by(|&a, &b| {
+            logits[b]
+                .partial_cmp(&logits[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.cmp(&b))
+        });
+        let ids: Vec<usize> = order.into_iter().take(k).collect();
+        let mx = ids.iter().map(|&i| logits[i]).fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = ids.iter().map(|&i| (logits[i] - mx).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        let mut ws: Vec<f32> = exps.into_iter().map(|e| e / sum).collect();
+        let d = dld.min(ids.len());
+        let mut ids = ids;
+        if dld < k {
+            ids.truncate(d);
+            ws.truncate(d);
+            let s: f32 = ws.iter().sum();
+            if s > 0.0 {
+                for w in &mut ws {
+                    *w /= s;
+                }
+            }
+        }
+        (ids, ws)
+    }
+
+    /// Select kernel vs CPU topk/LRU model (ids, ws accuracy, cache state, DLD)
+    /// and device-side cache-copy bandwidth from an imported host arena.
+    #[test]
+    #[ignore]
+    fn qwen4_select_copy_bench() {
+        let vk = Vulkan::new().expect("vk");
+        let kernels = FwdKernels::new(&vk).expect("kernels");
+        let pool = vk.create_command_pool(vk.compute.family);
+        let cmd = vk.allocate_command_buffers(pool, 1)[0];
+        let fence = vk.create_fence();
+
+        // ---- select: 20 token-steps on a fresh cache vs CPU LRU model ----
+        let ne = 256usize;
+        let nslots = 90usize;
+        let router = alloc_f32(&vk, ne as u64, true).expect("router");
+        let meta = alloc_f32(&vk, 64, true).expect("meta");
+        let cids = alloc_f32(&vk, nslots as u64, true).expect("cids");
+        let ctick = alloc_f32(&vk, nslots as u64, true).expect("ctick");
+        unsafe {
+            let p = vk.map_raw(&cids) as *mut u32;
+            for i in 0..nslots {
+                *p.add(i) = u32::MAX;
+            }
+            vk.unmap(&cids);
+            let p = vk.map_raw(&ctick) as *mut u32;
+            for i in 0..nslots {
+                *p.add(i) = 0;
+            }
+            vk.unmap(&ctick);
+        }
+        let sel = mk_set(
+            &vk,
+            &kernels.moe_select,
+            &[(&router, 0), (&meta, 0), (&cids, 0), (&ctick, 0)],
+        );
+        let mut m_ids = vec![u32::MAX; nslots];
+        let mut m_tick = vec![0u32; nslots];
+        let cache_base = 0u32;
+        let stride = 1351680u32;
+        let ag = 450560u32;
+        let au = 450560u32;
+        let mut worst_ws = 0f32;
+        let mut all_ids_eq = true;
+        let mut all_cache_eq = true;
+        let mut exp_bits_eq = true;
+        for step in 0..20u32 {
+            // deterministic pseudo-random router logits with ties occasionally
+            let mut logits = vec![0f32; ne];
+            for i in 0..ne {
+                let h = (i as u32).wrapping_mul(2654435761).wrapping_add(step.wrapping_mul(40503));
+                let h = h ^ (h >> 13);
+                logits[i] = ((h & 0xFFFF) as f32) * 1.5e-5 - 0.5;
+                if i % 37 == 0 && step % 3 == 0 {
+                    logits[i] = logits[i / 2.max(1)] + 0.001; // near-ties
+                }
+            }
+            unsafe {
+                let p = vk.map_raw(&router) as *mut f32;
+                for i in 0..ne {
+                    *p.add(i) = logits[i];
+                }
+                vk.unmap(&router);
+            }
+            vk.reset_cmd(cmd);
+            vk.begin_cmd(cmd);
+            kernels.moe_select.dispatch(
+                &vk,
+                cmd,
+                sel,
+                &push_u32s(&[
+                    0,
+                    0,
+                    nslots as u32,
+                    ne as u32,
+                    cache_base,
+                    stride,
+                    ag,
+                    au,
+                    step + 1,
+                    8,
+                ]),
+                [1, 1, 1],
+            );
+            vk.end_cmd(cmd);
+            vk.submit_wait(vk.compute.handle, cmd, fence);
+            // GPU meta / cache
+            let mv = unsafe {
+                let p = vk.map_raw(&meta) as *const u32;
+                let v: Vec<u32> = (0..64).map(|i| *p.add(i)).collect();
+                vk.unmap(&meta);
+                v
+            };
+            let g_ids: Vec<u32> = mv[16..24].to_vec();
+            let g_ws: Vec<f32> = mv[34..42].iter().map(|&b| f32::from_bits(b)).collect();
+            let g_cids = unsafe {
+                let p = vk.map_raw(&cids) as *const u32;
+                let v: Vec<u32> = (0..nslots).map(|i| *p.add(i)).collect();
+                vk.unmap(&cids);
+                v
+            };
+            let g_tick = unsafe {
+                let p = vk.map_raw(&ctick) as *const u32;
+                let v: Vec<u32> = (0..nslots).map(|i| *p.add(i)).collect();
+                vk.unmap(&ctick);
+                v
+            };
+            // CPU model
+            let (c_ids, c_ws) = topk_cpu(&logits, 8, 8);
+            if g_ids != c_ids.iter().map(|&x| x as u32).collect::<Vec<u32>>() {
+                all_ids_eq = false;
+                println!("step {step}: ids differ gpu={g_ids:?} cpu={c_ids:?}");
+            }
+            for k in 0..8 {
+                let d = (g_ws[k] - c_ws[k]).abs();
+                worst_ws = worst_ws.max(d);
+                if g_ws[k].to_bits() != c_ws[k].to_bits() {
+                    exp_bits_eq = false;
+                }
+            }
+            let mut miss = 0u32;
+            for k in 0..8 {
+                let id = c_ids[k] as u32;
+                match m_ids.iter().position(|&v| v == id) {
+                    Some(s) => {
+                        m_tick[s] = step + 1;
+                        if mv[k] != cache_base + (s as u32) * stride {
+                            all_cache_eq = false;
+                        }
+                    }
+                    None => {
+                        let s = (0..nslots).min_by_key(|&s| m_tick[s]).unwrap();
+                        m_ids[s] = id;
+                        m_tick[s] = step + 1;
+                        miss |= 1 << k;
+                        if mv[k] != cache_base + (s as u32) * stride
+                            || mv[8 + k] != cache_base + (s as u32) * stride + ag + au
+                        {
+                            all_cache_eq = false;
+                        }
+                    }
+                }
+            }
+            if mv[24] != miss || mv[25] != 8 || g_cids != m_ids || g_tick != m_tick {
+                all_cache_eq = false;
+                println!("step {step}: cache/miss mismatch miss gpu={} cpu={miss} meta25={}", mv[24], mv[25]);
+            }
+        }
+        println!(
+            "select 20 steps: ids_eq={all_ids_eq} cache_eq={all_cache_eq} ws_bits_eq={exp_bits_eq} max_ws_diff={worst_ws:e}"
+        );
+        // DLD=6 accuracy check on a fresh instance
+        {
+            let (c_ids, c_ws) = topk_cpu(&{
+                let mut logits = vec![0f32; ne];
+                for i in 0..ne {
+                    let h = (i as u32).wrapping_mul(2654435761);
+                    logits[i] = ((h & 0xFFFF) as f32) * 1.5e-5 - 0.5;
+                }
+                logits
+            }, 8, 6);
+            let mut logits = vec![0f32; ne];
+            for i in 0..ne {
+                let h = (i as u32).wrapping_mul(2654435761);
+                logits[i] = ((h & 0xFFFF) as f32) * 1.5e-5 - 0.5;
+            }
+            unsafe {
+                let p = vk.map_raw(&router) as *mut f32;
+                for i in 0..ne {
+                    *p.add(i) = logits[i];
+                }
+                vk.unmap(&router);
+            }
+            vk.reset_cmd(cmd);
+            vk.begin_cmd(cmd);
+            kernels.moe_select.dispatch(
+                &vk,
+                cmd,
+                sel,
+                &push_u32s(&[0, 0, nslots as u32, ne as u32, 0, stride, ag, au, 99, 6]),
+                [1, 1, 1],
+            );
+            vk.end_cmd(cmd);
+            vk.submit_wait(vk.compute.handle, cmd, fence);
+            let mv = unsafe {
+                let p = vk.map_raw(&meta) as *const u32;
+                let v: Vec<u32> = (0..64).map(|i| *p.add(i)).collect();
+                vk.unmap(&meta);
+                v
+            };
+            let n_used = mv[25];
+            let g_ws: Vec<f32> = mv[34..42].iter().map(|&b| f32::from_bits(b)).collect();
+            let mut maxd = 0f32;
+            for k in 0..6 {
+                maxd = maxd.max((g_ws[k] - c_ws[k]).abs());
+            }
+            println!(
+                "DLD6: n_used={n_used} ids_eq={} ws_tail0={} max_ws_diff={maxd:e}",
+                n_used == 6 && mv[16..22].iter().map(|&x| x as usize).eq(c_ids.iter().copied()),
+                g_ws[6] == 0.0 && g_ws[7] == 0.0
+            );
+        }
+
+        // ---- copy bandwidth: 1 miss vs 8 misses, arena imported host RAM ----
+        let gate_b = 450560usize;
+        let up_b = 450560usize;
+        let down_b = 450560usize;
+        let nexp = 8usize;
+        let cstride = 1351680usize;
+        let alloc_host = |bytes: usize| -> Buffer {
+            let n = (bytes + 4095) & !4095;
+            let p = unsafe {
+                VirtualAlloc(
+                    std::ptr::null_mut(),
+                    n,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE,
+                )
+            };
+            assert!(!p.is_null());
+            unsafe {
+                std::ptr::write_bytes(p as *mut u8, 0x5a, n);
+            }
+            vk.import_host_buffer(
+                p,
+                n as u64,
+                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::STORAGE_BUFFER,
+            )
+            .expect("import arena")
+        };
+        let ag_buf = alloc_host(nexp * gate_b);
+        let au_buf = alloc_host(nexp * up_b);
+        let ad_buf = alloc_host(nexp * down_b);
+        let cache = alloc_bytes(&vk, (nexp * cstride) as u64).expect("cache");
+        let copymeta = alloc_f32(&vk, 64, true).expect("copymeta");
+        let cset = mk_set(
+            &vk,
+            &kernels.moe_cache_copy,
+            &[(&ag_buf, 0), (&au_buf, 0), (&ad_buf, 0), (&cache, 0), (&copymeta, 0)],
+        );
+        let gx = gate_b.max(up_b).max(down_b).div_ceil(4096) as u32;
+        let run_copy = |nmiss: u32, reps: usize| -> f64 {
+            unsafe {
+                let p = vk.map_raw(&copymeta) as *mut u32;
+                for i in 0..64 {
+                    *p.add(i) = 0;
+                }
+                *p.add(25) = 8;
+                *p.add(24) = if nmiss == 8 { 0xFF } else { 1 };
+                for k in 0..8 {
+                    *p.add(16 + k) = k as u32;
+                    *p.add(k) = (k * cstride) as u32;
+                    *p.add(8 + k) = (k * cstride + gate_b + up_b) as u32;
+                }
+                vk.unmap(&copymeta);
+            }
+            let iters = 20usize;
+            let t = Instant::now();
+            for _ in 0..iters {
+                vk.reset_cmd(cmd);
+                vk.begin_cmd(cmd);
+                for _ in 0..reps {
+                    kernels.moe_cache_copy.dispatch(
+                        &vk,
+                        cmd,
+                        cset,
+                        &push_u32s(&[
+                            0,
+                            gate_b as u32,
+                            up_b as u32,
+                            down_b as u32,
+                            gate_b as u32,
+                        ]),
+                        [gx, 1, 24],
+                    );
+                }
+                vk.end_cmd(cmd);
+                vk.submit_wait(vk.compute.handle, cmd, fence);
+            }
+            let secs = t.elapsed().as_secs_f64() / (iters * reps) as f64;
+            let bytes = nmiss as f64 * (gate_b + up_b + down_b) as f64;
+            secs
+        };
+        for (nmiss, reps) in [(1u32, 20usize), (8, 4)] {
+            let per = run_copy(nmiss, reps);
+            let bytes = nmiss as f64 * (gate_b + up_b + down_b) as f64;
+            println!(
+                "copy {nmiss} miss ({} MB): {:.3} ms, {:.2} GB/s",
+                bytes / 1048576.0,
+                per * 1000.0,
+                bytes / per / 1e9
+            );
         }
     }
 }

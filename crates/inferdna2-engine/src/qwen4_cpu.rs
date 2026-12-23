@@ -236,7 +236,7 @@ fn topk_softmax(logits: &[f32], k: usize) -> (Vec<usize>, Vec<f32>) {
 /// Opt-in routed-expert DLD: `INF_QWEN4_DLD=k` (1..=7) keeps the top-k of the
 /// 8 selected experts and renormalizes their gate weights. Lossy (changes
 /// outputs); unset/8 is the exact top-8 path.
-fn dld_k() -> Option<usize> {
+pub(crate) fn dld_k() -> Option<usize> {
     static DLD: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *DLD.get_or_init(|| {
         std::env::var("INF_QWEN4_DLD")
@@ -982,6 +982,8 @@ impl Qwen4Cpu {
         // or the head submit).
         let mut pending_moe = false;
         let mut gpu_router_logits: Option<Vec<f32>> = None;
+        let ff = self.cfg.moe_ffn as usize;
+        let gpu_moe = self.gpu.as_ref().map(|g| g.gpu_moe_on()).unwrap_or(false);
 
         for l in 0..self.layers.len() {
             let t_layer = Instant::now();
@@ -1031,8 +1033,24 @@ impl Qwen4Cpu {
                 match &lw.mixer {
                     MixerW::Gdn(_) => {
                         let tsg = Instant::now();
-                        gpu_router_logits =
-                            gpu.gdn_mix_pipe(l, mhc_mats, comb, eps, Some(gpu.mhc_mats(l, false)))?;
+                        if gpu_moe {
+                            gpu.gdn_layer_gpu(
+                                l,
+                                mhc_mats,
+                                comb,
+                                eps,
+                                Some(gpu.mhc_mats(l, false)),
+                                ff,
+                            )?;
+                        } else {
+                            gpu_router_logits = gpu.gdn_mix_pipe(
+                                l,
+                                mhc_mats,
+                                comb,
+                                eps,
+                                Some(gpu.mhc_mats(l, false)),
+                            )?;
+                        }
                         t_gdn += tsg.elapsed().as_secs_f64();
                         (Vec::new(), Vec::new())
                     }
@@ -1139,22 +1157,39 @@ impl Qwen4Cpu {
             // FFN via mHC read (GPU: fused combine(attn) + read + router).
             let ts = Instant::now();
             let (ffn_mix, router_logits): (HcMix, Option<Vec<f32>>) = if let Some(gpu) = &self.gpu {
-                let logits = match &self.layers[l].mixer {
-                    MixerW::Qsa(_) => {
+                if gpu_moe {
+                    // GPU-decided MoE: the whole ffn+mHC+router+MoE block is
+                    // recorded/deferred on device; GDN layers already did it
+                    // inside gdn_layer_gpu.
+                    if let MixerW::Qsa(_) = &self.layers[l].mixer {
                         let mats = gpu.qsa_mats(l).ok_or("GPU QSA projections missing")?;
-                        gpu.mhc_ffn_pipe(l, Some((mats[5], &block)), false)?
+                        gpu.qsa_ffn_moe_gpu(l, mats[5], &block, ff)?;
                     }
-                    // GDN layer: ffn mHC + router already ran in the fused
-                    // attn+ffn submit (gdn_mix_pipe).
-                    MixerW::Gdn(_) => gpu_router_logits.take().unwrap_or_default(),
-                };
-                (
-                    HcMix {
-                        mixed: Vec::new(),
-                        inject: Vec::new(),
-                    },
-                    Some(logits),
-                )
+                    (
+                        HcMix {
+                            mixed: Vec::new(),
+                            inject: Vec::new(),
+                        },
+                        None,
+                    )
+                } else {
+                    let logits = match &self.layers[l].mixer {
+                        MixerW::Qsa(_) => {
+                            let mats = gpu.qsa_mats(l).ok_or("GPU QSA projections missing")?;
+                            gpu.mhc_ffn_pipe(l, Some((mats[5], &block)), false)?
+                        }
+                        // GDN layer: ffn mHC + router already ran in the fused
+                        // attn+ffn submit (gdn_mix_pipe).
+                        MixerW::Gdn(_) => gpu_router_logits.take().unwrap_or_default(),
+                    };
+                    (
+                        HcMix {
+                            mixed: Vec::new(),
+                            inject: Vec::new(),
+                        },
+                        Some(logits),
+                    )
+                }
             } else {
                 let lw = &self.layers[l];
                 (
@@ -1174,7 +1209,11 @@ impl Qwen4Cpu {
             };
             t_mix_ffn += ts.elapsed().as_secs_f64();
             let ts = Instant::now();
-            let moe_out = self.moe_layer(l, &ffn_mix.mixed, router_logits.as_deref())?;
+            let moe_out = if gpu_moe {
+                Vec::new()
+            } else {
+                self.moe_layer(l, &ffn_mix.mixed, router_logits.as_deref())?
+            };
             t_moe += ts.elapsed().as_secs_f64();
             let ts = Instant::now();
             if self.gpu.is_some() {
@@ -1215,6 +1254,15 @@ impl Qwen4Cpu {
         };
         let t_head = ts_head.elapsed().as_secs_f64();
         t_mix_ffn += t_head;
+        if gpu_moe && std::env::var_os("INF_QWEN4_MOE_STATS").is_some() {
+            if let Some(gpu) = &self.gpu {
+                let m = gpu.read_moe_stats();
+                let nl = m.len() / 64;
+                let miss: u32 = (0..nl).map(|l| m[l * 64 + 42]).sum();
+                let per: Vec<String> = (0..nl).map(|l| m[l * 64 + 42].to_string()).collect();
+                eprintln!("[qwen4-moe] misses={miss} per_layer={}", per.join(","));
+            }
+        }
         if std::env::var_os("INF_QWEN4_PROF").is_some() {
             eprintln!(
                 "[qwen4-prof] pos={pos} token={token} step={:.2}ms ple={:.2} attn={:.2} (gdn={:.2} qsa_proj={:.2} qsa_host={:.2}) ffn_mix={:.2} moe={:.2} comb={:.2} head={:.2}",

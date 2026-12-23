@@ -1,0 +1,139 @@
+#version 460
+// GPU MoE router top-8 + expert-cache LRU selection for Qwen4.
+// Parallel top-8 over the 256 router logits (256 threads, shared-memory
+// reduction, same order as the CPU: logit descending, ties by id ascending);
+// softmax over the top-8 (max = top1), optional DLD top-k renormalization;
+// exact host-LRU-equivalent cache update (hit -> tick = clock; miss -> victim
+// = slot with minimum tick, lowest slot on ties; ids/tick updated; miss bit).
+// Lane 0 does the cache sequentially in expert order (matches the host LRU
+// exactly) and writes per-layer meta (stride 64 words):
+//   [0..8)  gate_off (cache byte offsets)     [8..16) down_off
+//   [16..24) expert ids                       [24] miss_mask (bit k)
+//   [25] n_used                               [26..34) slots
+//   [34..42) ws (f32 bits)                    [42] miss_count
+// Bindings: Router(logits f32[256]), Meta, CacheIds, CacheTick.
+// Push 40 B: meta_off, layer, n_slots, n_experts, cache_base, stride, ag, au,
+//            clock, n_used_req. Grid [1,1,1], local 256.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Router { float logits[]; };
+layout(set = 0, binding = 1) buffer Meta { uint meta[]; };
+layout(set = 0, binding = 2) buffer CacheIds { uint cids[]; };
+layout(set = 0, binding = 3) buffer CacheTick { uint ctick[]; };
+layout(push_constant) uniform PC {
+    uint meta_off;
+    uint layer;
+    uint n_slots;
+    uint n_experts;
+    uint cache_base;
+    uint stride;
+    uint ag;
+    uint au;
+    uint clock;
+    uint n_used_req;
+};
+shared float sv[256];
+shared uint si[256];
+shared uint sused[256];
+shared uint sids[8];
+shared float svals[8];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint n_used = n_used_req;
+    if (n_used < 1u) n_used = 1u;
+    if (n_used > 8u) n_used = 8u;
+    sused[tid] = 0u;
+    barrier();
+    for (uint t = 0u; t < 8u; t++) {
+        float v = (sused[tid] == 0u && tid < n_experts) ? logits[tid] : -3.4028234e38;
+        sv[tid] = v;
+        si[tid] = tid;
+        barrier();
+        for (uint st = 128u; st > 0u; st >>= 1u) {
+            if (tid < st) {
+                float va = sv[tid];
+                float vb = sv[tid + st];
+                uint ia = si[tid];
+                uint ib = si[tid + st];
+                if (vb > va || (vb == va && ib < ia)) {
+                    sv[tid] = vb;
+                    si[tid] = ib;
+                }
+            }
+            barrier();
+        }
+        if (tid == 0u) {
+            uint bid = si[0];
+            sids[t] = bid;
+            svals[t] = sv[0];
+            sused[bid] = 1u;
+        }
+        barrier();
+    }
+    if (tid != 0u) return;
+    uint mo = meta_off;
+    float mx = svals[0];
+    float ex[8];
+    float sum = 0.0;
+    for (uint i = 0u; i < 8u; i++) {
+        ex[i] = exp(svals[i] - mx);
+        sum += ex[i];
+    }
+    float ws[8];
+    for (uint i = 0u; i < 8u; i++) ws[i] = ex[i] / sum;
+    if (n_used < 8u) {
+        float s2 = 0.0;
+        for (uint i = 0u; i < n_used; i++) s2 += ws[i];
+        for (uint i = 0u; i < n_used; i++) ws[i] = ws[i] / s2;
+        for (uint i = n_used; i < 8u; i++) ws[i] = 0.0;
+    }
+    uint cbase = layer * n_slots;
+    uint miss = 0u;
+    uint mcnt = 0u;
+    for (uint k = 0u; k < 8u; k++) {
+        if (k >= n_used) {
+            meta[mo + k] = 0u;
+            meta[mo + 8u + k] = 0u;
+            meta[mo + 16u + k] = 0u;
+            meta[mo + 26u + k] = 0u;
+            meta[mo + 34u + k] = 0u;
+            continue;
+        }
+        uint id = sids[k];
+        uint slot = 0u;
+        bool found = false;
+        for (uint s = 0u; s < n_slots; s++) {
+            if (cids[cbase + s] == id) {
+                slot = s;
+                found = true;
+                break;
+            }
+        }
+        if (found) {
+            ctick[cbase + slot] = clock;
+        } else {
+            uint victim = 0u;
+            uint besttick = 0xFFFFFFFFu;
+            for (uint s = 0u; s < n_slots; s++) {
+                uint tk = ctick[cbase + s];
+                if (tk < besttick) {
+                    besttick = tk;
+                    victim = s;
+                }
+            }
+            slot = victim;
+            cids[cbase + slot] = id;
+            ctick[cbase + slot] = clock;
+            miss |= (1u << k);
+            mcnt += 1u;
+        }
+        uint goff = cache_base + slot * stride;
+        meta[mo + k] = goff;
+        meta[mo + 8u + k] = goff + ag + au;
+        meta[mo + 16u + k] = id;
+        meta[mo + 26u + k] = slot;
+        meta[mo + 34u + k] = floatBitsToUint(ws[k]);
+    }
+    meta[mo + 24u] = miss;
+    meta[mo + 25u] = n_used;
+    meta[mo + 42u] = mcnt;
+}

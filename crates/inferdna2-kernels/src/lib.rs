@@ -39,6 +39,17 @@ pub struct FwdKernels {
     /// Batched routed-IQ down GEMV for small in_dim (<=512): 8 rows/wave,
     /// x slice shared across 4 rows per 16-lane half; 17 u32 push.
     pub gemv_iq_down8: Kernel,
+    /// GPU-decided MoE: router top-8 + expert-cache LRU select -> per-layer
+    /// meta (gate/down offsets, ids, slots, miss mask, ws).
+    pub moe_select: Kernel,
+    /// Device-side cache fill for missed experts (arena -> cache slots).
+    pub moe_cache_copy: Kernel,
+    /// Reduction reading n_used/ws from meta.
+    pub moe_reduce_mix_dev: Kernel,
+    /// Device-decided variants (w_offs/n_used from meta; grid z = 8).
+    pub gemv_iq_gateup_dev: Kernel,
+    pub gemv_iq_down8_dev: Kernel,
+    pub gemv_iq_extra_batch_dev: Kernel,
     /// 4 output rows per wave32 (shared x vec4 loads, 4x fewer waves);
     /// bitwise identical per row to gemv_q4k.
     pub gemv_q4k_r4: Kernel,
@@ -235,6 +246,12 @@ impl FwdKernels {
         gemv_iq_gateup: vk.create_kernel(shaders::GEMV_IQ_GATEUP, Some(32), 3, 64)?,
         gemv_q8_gateup: vk.create_kernel(shaders::GEMV_Q8_GATEUP, Some(32), 3, 16)?,
         gemv_iq_down8: vk.create_kernel(shaders::GEMV_IQ_DOWN8, Some(32), 3, 68)?,
+        moe_select: vk.create_kernel(shaders::MOE_SELECT, None, 4, 40)?,
+        moe_cache_copy: vk.create_kernel(shaders::MOE_CACHE_COPY, None, 5, 20)?,
+        moe_reduce_mix_dev: vk.create_kernel(shaders::MOE_REDUCE_MIX_DEV, None, 5, 12)?,
+        gemv_iq_gateup_dev: vk.create_kernel(shaders::GEMV_IQ_GATEUP_DEV, Some(32), 4, 32)?,
+        gemv_iq_down8_dev: vk.create_kernel(shaders::GEMV_IQ_DOWN8_DEV, Some(32), 4, 36)?,
+        gemv_iq_extra_batch_dev: vk.create_kernel(shaders::GEMV_IQ_EXTRA_BATCH_DEV, Some(32), 5, 36)?,
             gemv_q4k_r4: vk.create_kernel(shaders::GEMV_Q4_K_R4, Some(32), 3, 12)?,
             deq_q4k: vk.create_kernel(shaders::DEQUANT_ROW_Q4K, None, 2, 12)?,
             deq_q6k: vk.create_kernel(shaders::DEQUANT_ROW_Q6K, None, 2, 12)?,

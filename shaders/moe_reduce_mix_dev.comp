@@ -1,0 +1,46 @@
+#version 460
+// MoE output reduction on GPU (device-decided variant): OUT[i] =
+// sum_k ws[k] * D[k][i] + sigmoid(dot(X, GV)) * D[8][i]. `n_used` and `ws[8]`
+// come from the per-layer meta written by moe_select:
+//   meta[meta_off+25] = n_used, meta[meta_off+34..42) = ws f32 bits.
+// Bindings: DB(down O slots), XB(mhc_mix_dev), GB(shexp gate), OB(moe_out_dev),
+// Meta. Push 12 B: hidden, goff, meta_off.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer DB { float d[]; };
+layout(set = 0, binding = 1) readonly buffer XB { float x[]; };
+layout(set = 0, binding = 2) readonly buffer GB { float gv[]; };
+layout(set = 0, binding = 3) writeonly buffer OB { float outv[]; };
+layout(set = 0, binding = 4) readonly buffer Meta { uint meta[]; };
+layout(push_constant) uniform PC {
+    uint hidden;
+    uint goff;
+    uint meta_off;
+};
+shared float sdata[256];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint i = gl_WorkGroupID.x * 256u + tid;
+    uint n_used = meta[meta_off + 25u];
+    float acc = 0.0;
+    for (uint j = tid; j < hidden; j += 256u) {
+        acc += x[j] * gv[goff + j];
+    }
+    sdata[tid] = acc;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            sdata[tid] += sdata[tid + stride];
+        }
+        barrier();
+    }
+    float gate = 1.0 / (1.0 + exp(-sdata[0]));
+    if (i < hidden) {
+        float o = 0.0;
+        for (uint k = 0u; k < n_used; k++) {
+            float w = uintBitsToFloat(meta[meta_off + 34u + k]);
+            o += w * d[k * 12288u + i];
+        }
+        o += gate * d[8u * 12288u + i];
+        outv[i] = o;
+    }
+}

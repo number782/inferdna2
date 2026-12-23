@@ -130,7 +130,7 @@ incl. IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S; QSA selection + sparse attention) plus wiring
 the existing primitives through the shared runtime and a recipe, rather than a
 third vertical engine.
 
-## 4b. Example: muse-glimmer (rounds 70-105, CPU backend + Vulkan layer offload + GPU attention/KV + ring/delta KV sync + SoA IQ3_XXS + Q4_K 256-WG + Qwen4 MoE batch GEMV + GPU submit polling + GDN/gate-up fusions + down8 + deferred MoE)
+## 4b. Example: muse-glimmer (rounds 70-106, CPU backend + Vulkan layer offload + GPU attention/KV + ring/delta KV sync + SoA IQ3_XXS + Q4_K 256-WG + Qwen4 MoE batch GEMV + GPU submit polling + GDN/gate-up fusions + down8 + deferred MoE)
 
 `inferdna2 flow S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf`:
 52 full layers, GQA 32/2x128, no GDN/MoE, vocab 202048; quant formats F32
@@ -438,6 +438,17 @@ Key recipe notes:
   sync 37.7/37.8/38.7 ms 48-gen; prompt 144.7 ms; exact, 24-gen exact,
   poll-off exact). mHC fusion tried/reverted (0.0164 vs 0.0160/0.0151
   ms/stage). `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.109 / `round105_handoff.md`.
+- Round 106 Qwen4 GPU-decided MoE + deferred GDN/QSA-ffn: `moe_select`
+  (256-thread top-8 + lane-0 softmax/DLD/CPU-LRU cache, 64-word meta),
+  `moe_cache_copy` (arena->cache uvec4; 7.0-7.25 GB/s = PCIe ceiling),
+  meta-driven `gemv_iq_gateup_dev`/`gemv_iq_down8_dev`/
+  `gemv_iq_extra_batch_dev`/`moe_reduce_mix_dev` (`gen_dev_moe.py`);
+  `router_dev`, `moe_meta`, device cache state, 8-slot ring; `gdn_layer_gpu`
+  and `qsa_ffn_moe_gpu` deferred; syncs/token ~51 -> ~13. 48-gen 33.7/34.3
+  vs host r105 35.5/35.9 ms; greedy ids exact (8/24/48-gen), logits drift
+  2-3e-6 (GPU exp vs CPU expf; ws <= 1.49e-8); `INF_QWEN4_HOST_MOE=1` keeps
+  bit-exact r105. `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.110 /
+  `round106_handoff.md`.
    - The flow's fast/missing split records the reusable capability pattern and
   the genuine gaps now closed for Muse (`flow`: gaps none). The vertical `muse_cpu.rs` is the
   current per-arch implementation before shared runtime extraction; a future

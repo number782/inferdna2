@@ -2077,3 +2077,37 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
     0.0175-0.0184; down 0.0519-0.0547 vs down8 0.0348-0.0361; shared down
     0.0094-0.0111. Tests: engine 45 + 11 ignored, gguf 7, model 1, serve 6,
     tokenizer 2.
+
+- **ADR-43 — GPU-decided MoE (top-8 + LRU cache + device cache fill) and
+  deferred GDN/QSA-ffn submits (round 106).**
+  - `moe_select.comp`: 256-thread shared-memory top-8 (logit desc, id asc
+    ties); lane 0 computes top-8 softmax (+ optional DLD k renorm) and the
+    exact host-LRU-equivalent cache update; writes per-layer meta (64 u32):
+    gate_off[8], down_off[8], ids[8], miss_mask, n_used, slots[8], ws bits,
+    miss_count. The single-thread version cost 12.1 ms/token; parallel
+    select ~0.2-0.5 ms.
+  - `moe_cache_copy.comp`: uvec4 arena->cache fill for misses (5 bindings,
+    20 B push; grid ceil(max matrix bytes/4096) x 24; 7.09/6.98 GB/s = PCIe
+    ceiling; arena imported `TRANSFER_SRC|STORAGE_BUFFER`).
+  - Dev GEMV variants from `gen_dev_moe.py` (`gemv_iq_gateup_dev`,
+    `gemv_iq_down8_dev`, `gemv_iq_extra_batch_dev`; grid z=8; offsets/n_used
+    from meta) + `moe_reduce_mix_dev` (n_used/ws from meta). Shared fused/down
+    and extra-layer shared path unchanged.
+  - `Qwen4Gpu`: `router_dev`/`mhc_router_logits_set`, `moe_meta`,
+    `cache_ids_dev`/`cache_tick_dev`, select/copy/dev sets, `moe_clock`, an
+    8-slot async ring (`ring_acquire`/`ring_submit`), `record_moe_gpu`,
+    `gdn_layer_gpu` (whole GDN layer deferred), `qsa_ffn_moe_gpu` (deferred
+    after host QSA attention); `gdn_delta_gnorm`/`dispatch_dev` take a cmd.
+  - `qwen4_cpu`: `gpu_moe` default; QSA host attention still syncs (10
+    qsa_mix waits); syncs/token ~51 -> ~13. `INF_QWEN4_HOST_MOE=1` or
+    `INF_QWEN4_GPU_TRACE=1` restore the r105 host top-k/cache path.
+  - 48-gen A/B: GPU **33.7/34.3** vs host r105 35.5/35.9 ms (also 33.9-34.2
+    vs 35.2-36.7; ~1.8-2.5 ms/token); prompt neutral 289-292 ms (copy-bound).
+    Greedy ids exact (8/24/48-gen; 24-gen identical); logits drift 2-3e-6
+    (17.591293/16.203793/16.121712 vs 17.591295/16.203796/16.121712) from
+    GPU exp vs CPU expf in the softmax (ws <= 1.49e-8; CPU-model ids/cache
+    exact over 20 near-tie steps; DLD6 exact ids/tail). `INF_GPU_POLL=0` ids
+    exact; trace old path; `INF_QWEN4_DLD=6` works; `INF_QWEN4_MOE_STATS=1`
+    miss counts (320 cold, then 20-65/token steady on 90 slots).
+  - Tests: engine 45 + 12 ignored (new `qwen4_select_copy_bench`), gguf 7,
+    model 1, serve 6, tokenizer 2.

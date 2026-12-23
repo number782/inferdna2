@@ -1,0 +1,285 @@
+#version 460
+// Fused routed-expert gate+up+SwiGLU for IQ2_S / IQ3_XXS / IQ3_S / IQ4_XS /
+// IQ4_NL (Qwen4 MoE): each wave computes gate row r and up row r of expert e
+// from the [2*ff, hidden] fused cache matrix (up at +gate_b), shares the x
+// slice, applies SiLU(gate)*up and writes X slot e row r directly.
+// Device-decided: grid x = ceil(out_dim(ff)/8), z = 8; w_offs/n_used come
+// from the per-layer meta buffer (bindings W, X, O, M); 256-thread WG. Per-row dot math and reduction order match gemv_iq, so the
+// output is bit-identical to gemv_iq_batch gate/up + silu_mul_multi.
+layout(local_size_x = 256) in;
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(set = 0, binding = 3) readonly buffer M { uint meta[]; };
+layout(push_constant) uniform PC {
+    uint meta_off;
+    uint gate_b;    // byte offset from gate matrix to up matrix (e.ag)
+    uint in_dim;
+    uint out_dim;   // ff: rows per matrix (gate r, up r)
+    uint ty;        // 1 = IQ2_S, 2 = IQ3_XXS, 3 = IQ3_S, 4 = IQ4_XS, 5 = IQ4_NL
+    uint tab;
+    uint o_base;    // X slot 0 offset (float units)
+    uint o_stride;  // X slot stride (float units, X_SLOT)
+};
+shared float sdata[256];
+// IQ3_XXS lookup tables cached in LDS (ksigns 128 B + grid 1 KiB); the
+// global-memory version was lookup-latency bound at ~50-60 GB/s.
+shared uint sks[32];
+shared uint sgrid[256];
+uint w8(uint b) { return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu; }
+uint w16(uint b) { return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu; }
+float wh(uint b) { return unpackHalf2x16(w16(b)).x; }
+uint w32e(uint b) {
+    uint sh = (b & 2u) * 8u;
+    uint wi = b >> 2u;
+    uint v = w[wi] >> sh;
+    if (sh != 0u) v |= w[wi + 1u] << 16u;
+    return v;
+}
+float sgnf(uint mask, uint j) {
+    return ((mask >> j) & 1u) != 0u ? -1.0 : 1.0;
+}
+uint ks(uint idx) {
+    return (w[tab + (idx >> 2)] >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+float byte4(uint v, uint j) {
+    return float((v >> (8u * j)) & 0xFFu);
+}
+float iq_block_dot_x(uint tty, uint base, uint ib, uint blocksz, vec4 xs[8]) {
+    uint b = ib >> 3u;
+    uint sub = ib & 7u;
+    uint boff = tty == 5u ? base + ib * 18u : base + b * blocksz;
+    float acc = 0.0;
+    if (tty == 2u) {
+        // IQ3_XXS
+        float d = wh(boff + 0u);
+        uint qs = boff + 2u;
+        uint ss = boff + 66u;
+        uint aux = w8(ss + 4u * sub) | (w8(ss + 4u * sub + 1u) << 8u)
+                 | (w8(ss + 4u * sub + 2u) << 16u) | (w8(ss + 4u * sub + 3u) << 24u);
+        float db = d * (0.5 + float(aux >> 28u)) * 0.5;
+        for (uint l = 0; l < 4u; l++) {
+            uint sidx = (aux >> (7u * l)) & 127u;
+            uint signs = (sks[sidx >> 2u] >> ((sidx & 3u) * 8u)) & 0xFFu;
+            uint g1 = sgrid[w8(qs + 8u * sub + 2u * l)];
+            uint g2 = sgrid[w8(qs + 8u * sub + 2u * l + 1u)];
+            vec4 x0 = xs[2u * l];
+            vec4 x1 = xs[2u * l + 1u];
+            acc += (db * byte4(g1, 0u) * sgnf(signs, 0u)) * x0.x;
+            acc += (db * byte4(g1, 1u) * sgnf(signs, 1u)) * x0.y;
+            acc += (db * byte4(g1, 2u) * sgnf(signs, 2u)) * x0.z;
+            acc += (db * byte4(g1, 3u) * sgnf(signs, 3u)) * x0.w;
+            acc += (db * byte4(g2, 0u) * sgnf(signs, 4u)) * x1.x;
+            acc += (db * byte4(g2, 1u) * sgnf(signs, 5u)) * x1.y;
+            acc += (db * byte4(g2, 2u) * sgnf(signs, 6u)) * x1.z;
+            acc += (db * byte4(g2, 3u) * sgnf(signs, 7u)) * x1.w;
+        }
+    } else if (tty == 1u) {
+        // IQ2_S
+        float d = wh(boff + 0u);
+        uint sc = w8(boff + 74u + sub);
+        float db0 = d * (0.5 + float(sc & 0x0Fu)) * 0.25;
+        float db1 = d * (0.5 + float(sc >> 4u)) * 0.25;
+        uint qh = w8(boff + 66u + sub);
+        for (uint l = 0; l < 4u; l++) {
+            uint qb = w8(boff + 2u + 4u * sub + l);
+            uint idx = qb | ((qh << (8u - 2u * l)) & 0x300u);
+            uint signs = w8(boff + 2u + 32u + 4u * sub + l);
+            uint gw0 = w[tab + 800u + 2u * idx];
+            uint gw1 = w[tab + 800u + 2u * idx + 1u];
+            float db = l < 2u ? db0 : db1;
+            vec4 x0 = xs[2u * l];
+            vec4 x1 = xs[2u * l + 1u];
+            acc += (db * byte4(gw0, 0u) * sgnf(signs, 0u)) * x0.x;
+            acc += (db * byte4(gw0, 1u) * sgnf(signs, 1u)) * x0.y;
+            acc += (db * byte4(gw0, 2u) * sgnf(signs, 2u)) * x0.z;
+            acc += (db * byte4(gw0, 3u) * sgnf(signs, 3u)) * x0.w;
+            acc += (db * byte4(gw1, 0u) * sgnf(signs, 4u)) * x1.x;
+            acc += (db * byte4(gw1, 1u) * sgnf(signs, 5u)) * x1.y;
+            acc += (db * byte4(gw1, 2u) * sgnf(signs, 6u)) * x1.z;
+            acc += (db * byte4(gw1, 3u) * sgnf(signs, 7u)) * x1.w;
+        }
+    } else if (tty == 3u) {
+        // IQ3_S
+        float d = wh(boff + 0u);
+        uint qh = w8(boff + 66u + sub);
+        uint sc = w8(boff + 106u + (sub >> 1u));
+        float db = ((sub & 1u) == 0u ? d * (1.0 + 2.0 * float(sc & 0x0Fu))
+                                     : d * (1.0 + 2.0 * float(sc >> 4u)));
+        for (uint l = 0; l < 4u; l++) {
+            uint k1 = w8(boff + 2u + 8u * sub + 2u * l);
+            uint k2 = w8(boff + 2u + 8u * sub + 2u * l + 1u);
+            uint i1 = k1 | ((qh << (8u - 2u * l)) & 256u);
+            uint i2 = k2 | ((qh << (7u - 2u * l)) & 256u);
+            uint signs = w8(boff + 74u + 4u * sub + l);
+            uint g1 = w[tab + 288u + i1];
+            uint g2 = w[tab + 288u + i2];
+            vec4 x0 = xs[2u * l];
+            vec4 x1 = xs[2u * l + 1u];
+            acc += (db * byte4(g1, 0u) * sgnf(signs, 0u)) * x0.x;
+            acc += (db * byte4(g1, 1u) * sgnf(signs, 1u)) * x0.y;
+            acc += (db * byte4(g1, 2u) * sgnf(signs, 2u)) * x0.z;
+            acc += (db * byte4(g1, 3u) * sgnf(signs, 3u)) * x0.w;
+            acc += (db * byte4(g2, 0u) * sgnf(signs, 4u)) * x1.x;
+            acc += (db * byte4(g2, 1u) * sgnf(signs, 5u)) * x1.y;
+            acc += (db * byte4(g2, 2u) * sgnf(signs, 6u)) * x1.z;
+            acc += (db * byte4(g2, 3u) * sgnf(signs, 7u)) * x1.w;
+        }
+    } else if (tty == 4u) {
+        // IQ4_XS: d(2) scales_h(2) scales_l[4] qs[128]
+        float d = wh(boff + 0u);
+        uint sh = w16(boff + 2u);
+        uint sl = w8(boff + 4u + (sub >> 1u));
+        uint ls = ((sl >> (4u * (sub & 1u))) & 0x0Fu)
+                | (((sh >> (2u * sub)) & 3u) << 4u);
+        float dl = d * float(int(ls) - 32);
+        uint qbase = (boff + 8u + 16u * sub) >> 2u;
+        uint qw0 = w[qbase], qw1 = w[qbase + 1u], qw2 = w[qbase + 2u], qw3 = w[qbase + 3u];
+        for (uint pass = 0u; pass < 2u; pass++) {
+            for (uint g = 0u; g < 4u; g++) {
+                uint qw = g == 0u ? qw0 : (g == 1u ? qw1 : (g == 2u ? qw2 : qw3));
+                vec4 xv4 = pass == 0u ? xs[g] : xs[4u + g];
+                for (uint k = 0u; k < 4u; k++) {
+                    uint qb = (qw >> (8u * k)) & 0xFFu;
+                    uint nib = pass == 0u ? (qb & 0x0Fu) : (qb >> 4u);
+                    uint wb = w[tab + 2848u + (nib >> 2u)];
+                    uint bt = (wb >> ((nib & 3u) * 8u)) & 0xFFu;
+                    float kv = float(int(bt) - (bt >= 128u ? 256 : 0));
+                    float xk = k == 0u ? xv4.x : (k == 1u ? xv4.y : (k == 2u ? xv4.z : xv4.w));
+                    acc += (dl * kv) * xk;
+                }
+            }
+        }
+    } else {
+        // IQ4_NL: d(2) qs[16] per 32 values; low nibbles then high nibbles.
+        float d = wh(boff + 0u);
+        uint qa = w32e(boff + 2u);
+        uint qb = w32e(boff + 6u);
+        uint qc = w32e(boff + 10u);
+        uint qd = w32e(boff + 14u);
+        for (uint pass = 0u; pass < 2u; pass++) {
+            for (uint g = 0u; g < 4u; g++) {
+                uint qw = g == 0u ? qa : (g == 1u ? qb : (g == 2u ? qc : qd));
+                vec4 xv4 = pass == 0u ? xs[g] : xs[4u + g];
+                for (uint k = 0u; k < 4u; k++) {
+                    uint qbyte = (qw >> (8u * k)) & 0xFFu;
+                    uint nib = pass == 0u ? (qbyte & 0x0Fu) : (qbyte >> 4u);
+                    uint wb = w[tab + 2848u + (nib >> 2u)];
+                    uint bt = (wb >> ((nib & 3u) * 8u)) & 0xFFu;
+                    float kv = float(int(bt) - (bt >= 128u ? 256 : 0));
+                    float xk = k == 0u ? xv4.x : (k == 1u ? xv4.y : (k == 2u ? xv4.z : xv4.w));
+                    acc += (d * kv) * xk;
+                }
+            }
+        }
+    }
+    return acc;
+}
+
+// Two IQ3_XXS rows at once: the activation slice (8 vec4 = 32 floats) is
+// loaded once and reused for both rows, halving the x-side load/L1 work that
+// dominates large in_dim (6656) matrices. (Four rows were tried: register
+// pressure made it slower than two.) Large in_dim only (nblocks > 2).
+vec2 iq3xxs_pair(uint base0, uint base1, uint ib) {
+    uint b = ib >> 3u;
+    uint sub = ib & 7u;
+    uint boff0 = base0 + b * 98u;
+    uint boff1 = base1 + b * 98u;
+    uint xb = ib * 8u;
+    vec4 xs[8];
+    for (uint i = 0u; i < 8u; i++) xs[i] = xv[xb + i];
+    float d0 = wh(boff0);
+    uint qs0 = boff0 + 2u;
+    uint ss0 = boff0 + 66u;
+    uint aux0 = w8(ss0 + 4u * sub) | (w8(ss0 + 4u * sub + 1u) << 8u)
+              | (w8(ss0 + 4u * sub + 2u) << 16u) | (w8(ss0 + 4u * sub + 3u) << 24u);
+    float db0 = d0 * (0.5 + float(aux0 >> 28u)) * 0.5;
+    float d1 = wh(boff1);
+    uint qs1 = boff1 + 2u;
+    uint ss1 = boff1 + 66u;
+    uint aux1 = w8(ss1 + 4u * sub) | (w8(ss1 + 4u * sub + 1u) << 8u)
+              | (w8(ss1 + 4u * sub + 2u) << 16u) | (w8(ss1 + 4u * sub + 3u) << 24u);
+    float db1 = d1 * (0.5 + float(aux1 >> 28u)) * 0.5;
+    float a0 = 0.0;
+    float a1 = 0.0;
+    for (uint l = 0u; l < 4u; l++) {
+        uint sidx0 = (aux0 >> (7u * l)) & 127u;
+        uint signs0 = (sks[sidx0 >> 2u] >> ((sidx0 & 3u) * 8u)) & 0xFFu;
+        uint g10 = sgrid[w8(qs0 + 8u * sub + 2u * l)];
+        uint g20 = sgrid[w8(qs0 + 8u * sub + 2u * l + 1u)];
+        uint sidx1 = (aux1 >> (7u * l)) & 127u;
+        uint signs1 = (sks[sidx1 >> 2u] >> ((sidx1 & 3u) * 8u)) & 0xFFu;
+        uint g11 = sgrid[w8(qs1 + 8u * sub + 2u * l)];
+        uint g21 = sgrid[w8(qs1 + 8u * sub + 2u * l + 1u)];
+        vec4 x0 = xs[2u * l];
+        vec4 x1 = xs[2u * l + 1u];
+        a0 += (db0 * byte4(g10, 0u) * sgnf(signs0, 0u)) * x0.x;
+        a0 += (db0 * byte4(g10, 1u) * sgnf(signs0, 1u)) * x0.y;
+        a0 += (db0 * byte4(g10, 2u) * sgnf(signs0, 2u)) * x0.z;
+        a0 += (db0 * byte4(g10, 3u) * sgnf(signs0, 3u)) * x0.w;
+        a0 += (db0 * byte4(g20, 0u) * sgnf(signs0, 4u)) * x1.x;
+        a0 += (db0 * byte4(g20, 1u) * sgnf(signs0, 5u)) * x1.y;
+        a0 += (db0 * byte4(g20, 2u) * sgnf(signs0, 6u)) * x1.z;
+        a0 += (db0 * byte4(g20, 3u) * sgnf(signs0, 7u)) * x1.w;
+        a1 += (db1 * byte4(g11, 0u) * sgnf(signs1, 0u)) * x0.x;
+        a1 += (db1 * byte4(g11, 1u) * sgnf(signs1, 1u)) * x0.y;
+        a1 += (db1 * byte4(g11, 2u) * sgnf(signs1, 2u)) * x0.z;
+        a1 += (db1 * byte4(g11, 3u) * sgnf(signs1, 3u)) * x0.w;
+        a1 += (db1 * byte4(g21, 0u) * sgnf(signs1, 4u)) * x1.x;
+        a1 += (db1 * byte4(g21, 1u) * sgnf(signs1, 5u)) * x1.y;
+        a1 += (db1 * byte4(g21, 2u) * sgnf(signs1, 6u)) * x1.z;
+        a1 += (db1 * byte4(g21, 3u) * sgnf(signs1, 7u)) * x1.w;
+    }
+    return vec2(a0, a1);
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint sg = gl_SubgroupID;
+    uint waves = gl_NumSubgroups;
+    uint li = gl_LocalInvocationIndex;
+    if (ty == 2u) {
+        for (uint i = li; i < 256u; i += 256u) sgrid[i] = w[tab + 32u + i];
+        for (uint i = li; i < 32u; i += 256u) sks[i] = w[tab + i];
+        barrier();
+    }
+    uint eidx = gl_WorkGroupID.z;
+    uint n_used = meta[meta_off + 25u];
+    if (eidx >= n_used) return;
+    uint nblocks = in_dim >> 8u;
+    uint nib = nblocks * 8u;
+    uint blocksz = ty == 1u ? 82u : (ty == 2u ? 98u : (ty == 3u ? 110u : (ty == 4u ? 136u : 18u)));
+    uint row_bytes = ty == 5u ? (in_dim >> 5u) * 18u : nblocks * blocksz;
+    uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint wave = wg * waves + sg;
+    uint r = wave;
+    if (r >= out_dim) return;
+    uint wbase = meta[meta_off + eidx];
+    uint base_g = wbase + r * row_bytes;
+    uint base_u = wbase + gate_b + r * row_bytes;
+    float a0 = 0.0;
+    float a1 = 0.0;
+    if (ty == 2u) {
+        for (uint ib = lane; ib < nib; ib += 32u) {
+            vec2 d = iq3xxs_pair(base_g, base_u, ib);
+            a0 += d.x;
+            a1 += d.y;
+        }
+    } else {
+        for (uint ib = lane; ib < nib; ib += 32u) {
+            vec4 xs[8];
+            uint xb = ib * 8u;
+            for (uint i = 0u; i < 8u; i++) xs[i] = xv[xb + i];
+            a0 += iq_block_dot_x(ty, base_g, ib, blocksz, xs);
+            a1 += iq_block_dot_x(ty, base_u, ib, blocksz, xs);
+        }
+    }
+    a0 = subgroupAdd(a0);
+    a1 = subgroupAdd(a1);
+    if (lane == 0u) {
+        float s = a0 / (1.0 + exp(-a0));
+        o[o_base + eidx * o_stride + r] = s * a1;
+    }
+}

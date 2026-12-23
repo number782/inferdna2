@@ -996,3 +996,6 @@ only. Remaining:
 
 
 **Round 105 (down8 + shared-Q8 fix + deferred MoE; M6 2.109).** `shaders/gemv_iq_down8.comp` (via `tools/ref/gen_down8.py`), `gemv_q8_gateup.comp` rewrite; `FwdKernels.gemv_iq_down8`; `qwen4_gpu.rs` `moe_down8_iq_set`, `moe_cmd`/`moe_fence`/`moe_pending`, deferred submit + `moe_gate_dispatch(cmd)`; ignored bench `qwen4_moe_kernels_bench` in `muse_gpu.rs`. Exact, ~2.3 ms A/B.
+
+
+**Round 106 (GPU-decided MoE + deferred GDN/QSA-ffn; M6 2.110).** `shaders/moe_select.comp`, `moe_cache_copy.comp`, `moe_reduce_mix_dev.comp`, `gemv_iq_*_dev.comp` (via `tools/ref/gen_dev_moe.py`); `FwdKernels` fields; `qwen4_gpu.rs` `router_dev`/`mhc_router_logits_set`/`moe_meta`/`cache_ids_dev`/`cache_tick_dev`/ring/`record_moe_gpu`/`gdn_layer_gpu`/`qsa_ffn_moe_gpu`; `qwen4_cpu.rs` `gpu_moe` branch; ignored `qwen4_select_copy_bench`. Greedy ids exact; logits drift 2-3e-6 from GPU exp; ~1.8-2.5 ms/token.
