@@ -358,3 +358,16 @@ first; host dense 4,948 → 0 MiB; load ~9.1 s); cache 80 tested no gain → 64.
 - Qwen4-35B-A3B re-verified: ids `[11751,13,561,6511,314,9338,369,11751]`,
   logits 17.591295 / 16.203796 / 16.121712 **exact**; prompt 169.7 ms,
   321.2 ms for 8 gen = 45.9 ms/step.
+
+## Round 102: Qwen4 MoE batched expert GEMV; ids/logits still exact
+- `gemv_iq_batch` / `gemv_iq_extra_batch` (grid z = expert, per-expert W/X/O
+  offsets; bit-identical) batch 8 routed gate/up and 8 routed down into one
+  launch each (19 -> 7 GEMV launches/layer; `INF_QWEN4_NO_MOE_BATCH=1`
+  restores).
+- Qwen4-35B-A3B: ids `[11751,13,561,6511,314,9338,369,11751]`, logits
+  17.591295 / 16.203796 / 16.121712 **exact**; 24-gen ids identical batch vs
+  no-batch (`[...11751,13,271,760,6511,314,9338,369,11751,13]`); 48-gen A/B
+  42.2/42.0 vs 42.4/42.6 ms (~0.4 ms/token).
+- Slot sweep (`INF_QWEN4_CACHE_SLOTS`, 16 gen): 90=44.9, 24=52.4, 8=71.0,
+  1=93.6 ms -> expert DMA ~6.5 GB/s PCIe (~7.6 ms/token at 90 slots); next:
+  split cache >4 GiB u32 cap, fused gate+up+SwiGLU, transfer-queue overlap.

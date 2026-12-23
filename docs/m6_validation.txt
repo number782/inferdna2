@@ -3885,3 +3885,41 @@ Round 101 (Q4_K 256-thread WG + Q5_K 2/4-row negative + Qwen4 GDN transpose + ad
 - Tests: cargo test --release --workspace green: engine 45 passed + 10 ignored,
   gguf 7, model 1, serve 6, tokenizer 2. qwen35 ck/restore updated consistently
   but not live-run (no Qwen35 model locally); Qwen4 exercises q35_delta.
+
+
+Round 102 (Qwen4 MoE batched expert GEMV + DMA findings; M6 2.106)
+- New `gemv_iq_batch.comp` (transformed from gemv_iq: 256-thread WG, 8 waves,
+  pair/non-pair/small paths; grid z=expert; push w0..w7 + in_dim/out_dim/ty/
+  tab/x_base/x_stride/o_base/o_stride/n_exp = 17 u32 = 68 B; 3 bindings) and
+  `gemv_iq_extra_batch.comp` (from gemv_iq_extra; 16 u32 = 64 B; 4 bindings
+  incl. extra table). Per-row math/lane mapping unchanged -> bit-identical.
+- `lib.rs` dispatch_gemv_iq_batch / dispatch_gemv_extra_batch (same per-expert
+  x/y grid rules as single kernels; z = n_exp); `iq_ty_code` pub(crate).
+- `qwen4_gpu.rs`: 4 batch sets at open: gate-iq/extra (W=cache, X=mhc_mix_dev,
+  O=o_buf at 0, +extra_tab), down-iq/extra (W=cache, X=x_buf, O=o_buf,
+  +extra_tab). moe(): 8 routed gate/up -> 1 batch (in=hidden, out=2*ff,
+  x shared, o_stride=O_SLOT); 8 routed down -> 1 batch (in=ff, out=hidden,
+  x_stride=X_SLOT/4, o_stride=O_SLOT); fallback per-expert (ids>8/non-IQ);
+  shared Q8_0 unchanged; `INF_QWEN4_NO_MOE_BATCH=1` restores; trace adds
+  gate_disp/down_disp/miss; calls counter = g_disp+d_disp+5.
+- Correctness: Qwen4 ids [11751,13,561,6511,314,9338,369,11751], logits
+  17.591295/16.203796/16.121712 exact. 24-gen ids identical batch vs nobatch:
+  [11751,13,561,6511,314,9338,369,11751,13,561,6511,314,9338,369,11751,13,271,
+  760,6511,314,9338,369,11751,13].
+- A/B 48-gen (same window): batch 42.2 / 42.0 ms/step vs nobatch 42.4 / 42.6
+  ms/step (~0.4 ms/token, ~1%); 24-gen 43.1 vs 43.4 ms; 8-gen 45.5 ms.
+- Trace misses 8-gen: prompt per-token total misses across 40 layers 320, 202,
+  271, 153, 141 (avg 8.0, 5.05, 6.78, 3.83, 3.53/layer); generated tokens 82,
+  127, 68, 50, 44, 54, 43 (2.05, 3.18, 1.70, 1.25, 1.10, 1.35, 1.08/layer);
+  steady ~1.25 misses/layer.
+- Slot sweep 16-gen (`INF_QWEN4_CACHE_SLOTS`): 90 = 44.9 ms, 24 = 52.4, 8 =
+  71.0, 1 = 93.6 ms -> ~49 ms for ~316 MB -> ~6.5 GB/s PCIe DMA; at 90 slots
+  ~50 MB/token -> ~7.6 ms/token DMA; MoE non-DMA ~14 ms.
+- Bench additions (N=200; includes ~54 us submit_wait): IQ2_S/IQ3_S/IQ3_XXS
+  gate/up 1024x2048 0.070/0.071/0.067 ms; down 2048x512 0.058/0.058/0.059 ms;
+  Q8_0 512x2048 0.065 ms / 17.0 GB/s; Q8_0 2048x512 0.058 ms / 19.1 GB/s.
+- Tests: cargo test --release --workspace green: engine 45 passed + 10 ignored,
+  gguf 7, model 1, serve 6, tokenizer 2.
+- Next: split expert cache into two <4 GiB buffers (~125 slots on 8 GiB),
+  fused gate+up+SwiGLU, transfer-queue down-copy overlap, GDN fusions, opt-in
+  DLD top-6.

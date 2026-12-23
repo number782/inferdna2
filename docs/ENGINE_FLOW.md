@@ -130,7 +130,7 @@ incl. IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S; QSA selection + sparse attention) plus wiring
 the existing primitives through the shared runtime and a recipe, rather than a
 third vertical engine.
 
-## 4b. Example: muse-glimmer (rounds 70-100, CPU backend + Vulkan layer offload + GPU attention/KV + ring/delta KV sync + SoA IQ3_XXS)
+## 4b. Example: muse-glimmer (rounds 70-102, CPU backend + Vulkan layer offload + GPU attention/KV + ring/delta KV sync + SoA IQ3_XXS + Q4_K 256-WG + Qwen4 MoE batch GEMV)
 
 `inferdna2 flow S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf`:
 52 full layers, GQA 32/2x128, no GDN/MoE, vocab 202048; quant formats F32
@@ -405,6 +405,15 @@ Key recipe notes:
   expert cache 90 slots/8 GB (<4 GiB u32 cap) neutral vs 64 -> MoE ~20 ms is
   ~570 GEMV launches/token; batched expert GEMV next. Details
   `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.105 / `round101_handoff.md`.
+- Round 102 Qwen4 MoE batched expert GEMV: `gemv_iq_batch` /
+  `gemv_iq_extra_batch` (grid z = expert, w0..w7 byte offsets, X in vec4
+  units, O in float units; bit-identical); Qwen4 runs 8 routed gate/up and 8
+  routed down in one launch each (19 -> 7 GEMV launches/layer; fallback
+  `INF_QWEN4_NO_MOE_BATCH=1`). Ids/logits exact; 48-gen 42.2/42.0 vs 42.4/
+  42.6 ms (~0.4 ms/token). Slot sweep 90/24/8/1 = 44.9/52.4/71.0/93.6 ms
+  (16 gen) -> expert DMA ~6.5 GB/s PCIe = ~7.6 ms/token at 90 slots; next:
+  split cache >4 GiB u32 cap, fused gate+up+SwiGLU, down-copy overlap.
+  Details `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.106 / `round102_handoff.md`.
    - The flow's fast/missing split records the reusable capability pattern and
   the genuine gaps now closed for Muse (`flow`: gaps none). The vertical `muse_cpu.rs` is the
   current per-arch implementation before shared runtime extraction; a future

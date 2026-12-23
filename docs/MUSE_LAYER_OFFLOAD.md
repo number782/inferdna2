@@ -1,7 +1,7 @@
-# Muse-Glimmer-1.5-30B layer offload (rounds 95-101)
+# Muse-Glimmer-1.5-30B layer offload (rounds 95-102)
 
 Status: **implemented (round 95), tuned (round 96), GPU attention/KV (round 97),
-host path & metric tuning (round 98), ring wrap + delta KV sync (round 99), research IQ3_XXS SoA + 256-thread-WG kernels (round 100), Q4_K 256-thread WG (round 101)**.
+host path & metric tuning (round 98), ring wrap + delta KV sync (round 99), research IQ3_XXS SoA + 256-thread-WG kernels (round 100), Q4_K 256-thread WG (round 101), Qwen4 MoE batched expert GEMV (round 102)**.
 The Muse text decoder runs the first `ngl` decoder layers' projections, FFN and
 (when VRAM allows) the 924 MiB Q5_K LM head on Vulkan; round 97 also runs
 qk-norm/RoPE, causal GQA/SWA attention and the KV cache for those layers in
@@ -15,7 +15,9 @@ and uploads only the accepted draft rows when speculating at long ctx. Round 100
 applies the `llm.asm`-informed IQ3_XXS SoA repack + 256-thread workgroup layout
 (bit-identical; now at the 126 GB/s copy ceiling of this 6600M); round 101 moves
 Q4_K r4 to 256-thread WGs (110.3 -> 121.1 GB/s, bit-identical) and records the
-Q5_K 2/4-row negative results. Details in the round-96..101 sections below.
+Q5_K 2/4-row negative results. Round 102 batches Qwen4 MoE routed experts
+(grid z = expert, bit-identical) and records the expert-DMA findings. Details in
+the round-96..102 sections below.
 
 ## Why
 
@@ -562,6 +564,55 @@ is neutral vs 64 in 48-gen decode (42.5 vs 42.6 ms); MoE (~20 ms) is launch
 overhead of ~570 small GEMVs/token, not expert DMA -> next: batched expert
 GEMV.
 
+## Round 102: batched expert GEMV for Qwen4 MoE (grid z = expert) + DMA findings
+
+**What.** Qwen4 MoE routed 8 experts through 19 small GEMV launches per
+layer (8 fused gate+up, 8 down, 3 shared); a round-101 trace suggested launch
+overhead. Round 102 adds two batch kernels sharing the IQ/extra-IQ math:
+- `gemv_iq_batch.comp` (from `gemv_iq`): grid z = expert; `w0..w7` push array
+  of byte offsets into bound W; `x_base/x_stride` in vec4 units; `o_base/
+  o_stride` in float units; 17 u32 push (68 B), 3 bindings.
+- `gemv_iq_extra_batch.comp` (from `gemv_iq_extra`): same idea for
+  IQ2_XXS/IQ2_XS/IQ1_M; 16 u32 push (64 B), 4 bindings (incl. extra table).
+  Both keep the exact 1-expert row math/lane mapping -> bit-identical.
+- `dispatch_gemv_iq_batch` / `dispatch_gemv_extra_batch` in `lib.rs`;
+  `FwdKernels` fields; `iq_ty_code` pub(crate).
+- Qwen4 `Qwen4Gpu`: 4 prebuilt batch sets (gate/down x iq/extra: W=cache,
+  X=`mhc_mix_dev` (gate) / `x_buf` (down), O=`o_buf` at 0). `moe()` runs the 8
+  routed gate/up in one dispatch (out=2*ff, in=hidden, shared x, O stride
+  `O_SLOT`) and the 8 routed down in one dispatch (out=hidden, in=ff, X stride
+  `X_SLOT/4`, O stride `O_SLOT`), with per-expert fallback for >8 or non-IQ
+  types and for shared Q8_0 experts. `INF_QWEN4_NO_MOE_BATCH=1` restores the
+  old per-expert path; `INF_QWEN4_GPU_TRACE` now reports `gate_disp/down_disp/
+  miss`; `calls` counter is dynamic.
+
+**Results.** Qwen4 ids `[11751,13,561,6511,314,9338,369,11751]` and logits
+17.591295 / 16.203796 / 16.121712 exact; 24-gen ids identical with and
+without batching (`[...11751,13,271,760,6511,314,9338,369,11751,13]`).
+48-gen A/B (same window): **42.2/42.0 ms/step batched vs 42.4/42.6 ms
+unbatched** (~0.4 ms/token, ~1%); 24-gen 43.1 vs 43.4 ms. So batching 19 -> 7
+GEMV launches/layer is a real but small win: launches are only ~1-2 us each.
+
+**Why small / where MoE time really goes.** Cache-slot sweep (16-gen, slots
+forced with `INF_QWEN4_CACHE_SLOTS`): slots 90 = **44.9 ms/step**, 24 = 52.4,
+8 = 71.0, 1 = 93.6. The ~49 ms delta for ~7 extra misses/layer x 1.13 MB x 40
+layers = ~316 MB is **~6.5 GB/s**, i.e. host-arena -> VRAM PCIe DMA. Trace
+misses: prompt tokens 8.0/5.05/6.78/3.83/3.53, steady ~1.1-3.2 per layer
+(avg 1.25/layer) -> ~7.6 ms/token DMA at 90 slots. Remaining MoE ~14 ms/token
+is small-kernel GPU work (8-experts batch, Q8_0 shared, silu, reduce) plus
+per-layer barriers/submit latency. Expert-shape microbench (`muse_gemv_bench`,
+N=200; each point includes the ~54 us submit_wait): gate/up 1024x2048
+IQ2_S/IQ3_S/IQ3_XXS 0.070/0.071/0.067 ms; down 2048x512 0.058-0.059 ms;
+Q8_0 512x2048 0.065 ms / 17.0 GB/s; Q8_0 2048x512 0.058 ms / 19.1 GB/s.
+
+**Next MoE levers (M6 2.106).** (1) split the expert cache into two <4 GiB
+buffers to lift the 90-slot u32 cap to ~120-125 slots on 8 GiB (usage now
+~5.7 GiB of 7.21 budget; steady 1.25 misses/layer -> ~2-3 ms); (2) fused
+gate+up+SwiGLU (write X slot directly, drop O roundtrip + silu + half the
+rows); (3) overlap down-expert DMA on the transfer queue with gate/up compute
+(`submit_async`/`wait_fence`); (4) GDN fusions (fold decay write, delta+gnorm);
+(5) opt-in DLD top-6 (lossy, ~25% of MoE DMA+compute).
+
 ## What is not done / next steps
 
 1. **GPU prompt / spec verify / MTP**: prefill and DFlash verify run on CPU
@@ -592,7 +643,7 @@ GEMV.
    could recover most of that. Pair fusion gives no kernel gain (measured);
    CPU attention now parallel at long ctx. `INF_MUSE_THREADS` default 16: at
    short ctx 16 > 12 > 8 (e.g. CPU-only 389 vs 447/575 ms in the quiet scan).
-6. **Qwen4 / other engines**: round 101: GDN state transposed (coalesced; GDN 25 -> ~13 ms, decode 57.1 -> 45.6 ms, prompt 225 -> 169 ms, ids/logits exact), adaptive expert cache (90 slots/8 GB, neutral vs 64), MoE ~20 ms = ~570 small GEMV launches/token -> batched expert GEMV next (M6 2.105); research reports
+6. **Qwen4 / other engines**: round 101: GDN state transposed (coalesced; GDN 25 -> ~13 ms, decode 57.1 -> 45.6 ms, prompt 225 -> 169 ms, ids/logits exact), adaptive cache 90 slots/8 GB; round 102: routed gate/up + down batched (grid z = expert; bit-identical; 19 -> 7 launches/layer; 42.6 -> 42.2 ms 48-gen; ids/logits exact). Slot sweep 1/8/24/90 = 93.6/71.0/52.4/44.9 ms shows expert DMA ~6.5 GB/s PCIe = ~7.6 ms/token at 90 slots; launches only ~0.4 ms -> next: split cache >4 GiB u32 cap (~125 slots), fused gate+up+SwiGLU, transfer-queue down-copy overlap, GDN fusions, DLD/MTP (M6 2.105-2.106); research reports
    `r99_research_aidevgen.md` (aidevgen-engine is a llama.cpp fork: Vulkan is
    stock, no RDNA2 benchmarks, no stock GSQ-RCO IQ3_XXS release; DLD top-5/6
    expert reduction, FR-Spec 65k draft vocab and BF16 ngram table are the

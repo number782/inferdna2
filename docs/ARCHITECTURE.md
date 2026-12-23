@@ -1973,3 +1973,28 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
   - Tests: engine 45 + 10 ignored, gguf 7, model 1, serve 6, tokenizer 2.
     qwen35 ck/restore updated consistently but not live-run (no Qwen35 model
     locally); Qwen4 exercises q35_delta.
+
+- **ADR-39 — Batched expert GEMV for Qwen4 MoE (grid z = expert) and the
+  expert-DMA bottleneck (round 102).**
+  - `gemv_iq_batch.comp` / `gemv_iq_extra_batch.comp` are direct transforms of
+    `gemv_iq` / `gemv_iq_extra`: grid z = expert; `w0..w7` push byte offsets
+    into the bound W buffer; `x_base/x_stride` in vec4 units; `o_base/
+    o_stride` in float units; per-row math/lane mapping unchanged ->
+    bit-identical. Push 68 B / 64 B; 3 / 4 bindings.
+  - `dispatch_gemv_iq_batch` / `dispatch_gemv_extra_batch` (per-expert x/y
+    rules, z = n_exp); Qwen4 prebuilds 4 batch sets and runs 8 routed gate/up
+    in one launch + 8 routed down in one launch (19 -> 7 GEMV launches/layer;
+    shared Q8_0 experts unchanged; fallback for >8/non-IQ;
+    `INF_QWEN4_NO_MOE_BATCH=1` restores).
+  - Qwen4 ids/logits exact; 24-gen ids identical batch vs no-batch; 48-gen
+    A/B 42.2/42.0 vs 42.4/42.6 ms (~0.4 ms/token, ~1%) -> launches are only
+    ~1-2 us.
+  - Slot sweep (16 gen, `INF_QWEN4_CACHE_SLOTS`): 90/24/8/1 =
+    44.9/52.4/71.0/93.6 ms -> expert DMA ~6.5 GB/s PCIe; steady ~1.25
+    misses/layer = ~50 MB/token = ~7.6 ms/token at 90 slots. MoE non-DMA
+    ~14 ms = small-kernel GPU work + per-layer barriers/submit.
+  - Next: split cache into two <4 GiB buffers (u32 offset cap: 90 -> ~125
+    slots on 8 GiB; usage ~5.7 of 7.21 GiB), fused gate+up+SwiGLU, transfer-
+    queue down-copy overlap (`submit_async`/`wait_fence`), GDN fusions, opt-in
+    DLD top-6. Tests: engine 45 + 10 ignored, gguf 7, model 1, serve 6,
+    tokenizer 2.

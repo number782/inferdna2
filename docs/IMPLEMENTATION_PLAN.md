@@ -984,3 +984,6 @@ only. Remaining:
 
 
 **Round 101 (Q4_K 256-WG + Qwen4 GDN transpose + adaptive cache; M6 2.105).** `shaders/gemv_q4_k_r4.comp` 256-WG + `dispatch_gemv` grid; `shaders/q35_delta.comp`/`q35_delta_ck.comp`/`q35_delta_restore.comp` transposed state; `qwen4exp.rs` GDN state compare test; `qwen4_gpu.rs` adaptive `cache_slots` (VK_EXT_memory_budget, 4 GiB u32 cap, INF_QWEN4_CACHE_SLOTS, alloc fallback, table-only upload); `lib.rs` `upload_bytes_at`; `muse_gpu.rs` bench cases. Bench Q4_K 110.3 -> 121.1 GB/s; Qwen4 57.1 -> 45.6 ms, prompt 225 -> 169 ms, ids/logits exact; Muse short 221.3 ms, 1.85x CPU, ids exact.
+
+
+**Round 102 (Qwen4 MoE batched expert GEMV; M6 2.106).** New `shaders/gemv_iq_batch.comp`, `shaders/gemv_iq_extra_batch.comp`; `FwdKernels.gemv_iq_batch`/`gemv_iq_extra_batch`; `lib.rs` `dispatch_gemv_iq_batch`/`dispatch_gemv_extra_batch`, `iq_ty_code` pub(crate); `qwen4_gpu.rs` 4 batch sets + `moe()` batched gate/up + down with `INF_QWEN4_NO_MOE_BATCH` fallback + trace miss/dips; `muse_gpu.rs` bench cases. Qwen4 exact; 48-gen 42.6 -> 42.2 ms; slot sweep shows expert DMA ~6.5 GB/s PCIe.

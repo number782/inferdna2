@@ -24,7 +24,8 @@ use crate::qwen4exp::f32_to_bf16;
 
 use super::{
     MatRef, alloc_bytes, alloc_f32, barrier, dispatch_gemv, dispatch_gemv_extra,
-    extra_iq_table_bytes, gemv_r4_on, iq_extra_ty_code, mk_set, upload_bytes, upload_bytes_at,
+    dispatch_gemv_extra_batch, dispatch_gemv_iq_batch, extra_iq_table_bytes, gemv_r4_on,
+    iq_extra_ty_code, iq_ty_code, mk_set, upload_bytes, upload_bytes_at,
 };
 
 #[link(name = "kernel32")]
@@ -335,6 +336,12 @@ pub struct Qwen4Gpu {
     /// Gate/up GEMV sets reading X from `mhc_mix_dev` (ffn mixed, device),
     /// keyed (WKind, kernel id, O slot).
     moe_gate_sets: std::cell::RefCell<std::collections::HashMap<(u8, u8, u16), vk::DescriptorSet>>,
+    /// Batched routed-expert GEMV sets (grid z = expert): W = cache, X =
+    /// mhc_mix_dev (gate/up) or x_buf (down), O = o_buf at 0, plus extra_tab.
+    moe_gate_batch_iq: vk::DescriptorSet,
+    moe_gate_batch_extra: vk::DescriptorSet,
+    moe_down_batch_iq: vk::DescriptorSet,
+    moe_down_batch_extra: vk::DescriptorSet,
     // GDN GPU pipeline: f32 aux (conv/dt/a/norm), projections from dense,
     // recurrent state on device, one submit per GDN layer.
     gdn_aux: Buffer,
@@ -1178,6 +1185,36 @@ impl Qwen4Gpu {
         };
         let cache_ids = vec![vec![u32::MAX; slots]; n_layer];
         let cache_tick = vec![vec![0u64; slots]; n_layer];
+        let moe_gate_batch_iq = mk_set(
+            &vk,
+            &kernels.gemv_iq_batch,
+            &[(&cache.buf, 0), (&mhc_mix_dev, 0), (&o_buf, 0)],
+        );
+        let moe_gate_batch_extra = mk_set(
+            &vk,
+            &kernels.gemv_iq_extra_batch,
+            &[
+                (&cache.buf, 0),
+                (&mhc_mix_dev, 0),
+                (&o_buf, 0),
+                (&extra_tab, 0),
+            ],
+        );
+        let moe_down_batch_iq = mk_set(
+            &vk,
+            &kernels.gemv_iq_batch,
+            &[(&cache.buf, 0), (&x_buf, 0), (&o_buf, 0)],
+        );
+        let moe_down_batch_extra = mk_set(
+            &vk,
+            &kernels.gemv_iq_extra_batch,
+            &[
+                (&cache.buf, 0),
+                (&x_buf, 0),
+                (&o_buf, 0),
+                (&extra_tab, 0),
+            ],
+        );
         eprintln!(
             "[qwen4-gpu] ready in {:.1}s: arena {:.2} GiB ({} tensors), scratch {:.1} MiB, cache {:.0} MiB ({} slots/layer), head {} MiB, shared {} MiB, dense {:.0} MiB",
             t0.elapsed().as_secs_f64(),
@@ -1257,6 +1294,10 @@ impl Qwen4Gpu {
             moe_reduce_set,
             moe_silu_set,
             moe_gate_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
+            moe_gate_batch_iq,
+            moe_gate_batch_extra,
+            moe_down_batch_iq,
+            moe_down_batch_extra,
             gdn_aux,
             gdn_aux_off,
             gdn_x,
@@ -2682,6 +2723,7 @@ impl Qwen4Gpu {
             }
         }
         let [sg, su, sd] = self.shared_mats[l];
+        let batch_on = std::env::var_os("INF_QWEN4_NO_MOE_BATCH").is_none();
         let t_copy = t_moe.elapsed().as_secs_f64() * 1000.0;
         let t_build = Instant::now();
         self.vk.reset_cmd(self.cmd);
@@ -2722,28 +2764,77 @@ impl Qwen4Gpu {
                 );
             }
         }
-        // Gate/up for the 8 routed experts: gate and up are the same quant
-        // type and contiguous in the cache slot (gate_b == ag), so one
-        // [2*ff, hidden] GEMV per expert writes [gate|up] into O slot k.
-        for (k, &ex) in ids.iter().enumerate() {
-            let _ = ex;
-            let base = self.cache_base[l] + slots[k] as u64 * e.stride;
-            if e.gate_ty != e.up_ty || e.ag != e.gate_b {
-                return Err(format!(
-                    "moe layer {l}: expert gate/up not contiguous/same type ({} vs {}, {} vs {})",
-                    e.gate_ty.name(),
-                    e.up_ty.name(),
-                    e.gate_b,
-                    e.ag
-                ));
+        // Gate/up for the routed experts: gate and up are the same quant type
+        // and contiguous in the cache slot (gate_b == ag), so one
+        // [2*ff, hidden] matrix per expert writes [gate|up] into O slot k.
+        // With <= 8 experts in an IQ family, all run in ONE batched dispatch
+        // (grid z = expert, per-expert W offset) instead of 8 launches.
+        if e.gate_ty != e.up_ty || e.ag != e.gate_b {
+            return Err(format!(
+                "moe layer {l}: expert gate/up not contiguous/same type ({} vs {}, {} vs {})",
+                e.gate_ty.name(),
+                e.up_ty.name(),
+                e.gate_b,
+                e.ag
+            ));
+        }
+        let mut g_disp = 0u64;
+        let gate_std = iq_ty_code(e.gate_ty);
+        let gate_extra = iq_extra_ty_code(e.gate_ty);
+        if batch_on && ids.len() <= 8 && (gate_std.is_some() || gate_extra.is_some()) {
+            let mut w_offs = [0u32; 8];
+            for (k, &slot) in slots.iter().enumerate() {
+                w_offs[k] = (self.cache_base[l] + slot as u64 * e.stride) as u32;
             }
-            let mat = MatRef {
-                off: base as u32,
-                ty: e.gate_ty,
-                in_dim: hidden as u32,
-                out_dim: (2 * ff) as u32,
-            };
-            self.moe_gate_dispatch(WKind::Cache, &mat, k)?;
+            let n = ids.len() as u32;
+            if let Some(code) = gate_std {
+                dispatch_gemv_iq_batch(
+                    &self.vk,
+                    &self.kernels,
+                    self.cmd,
+                    self.moe_gate_batch_iq,
+                    hidden as u32,
+                    (2 * ff) as u32,
+                    code,
+                    self.cache.tab_word,
+                    &w_offs,
+                    n,
+                    0,
+                    0,
+                    0,
+                    O_SLOT as u32,
+                )?;
+            } else {
+                dispatch_gemv_extra_batch(
+                    &self.vk,
+                    &self.kernels,
+                    self.cmd,
+                    self.moe_gate_batch_extra,
+                    hidden as u32,
+                    (2 * ff) as u32,
+                    gate_extra.unwrap(),
+                    &w_offs,
+                    n,
+                    0,
+                    0,
+                    0,
+                    O_SLOT as u32,
+                )?;
+            }
+            g_disp = 1;
+        } else {
+            for (k, &ex) in ids.iter().enumerate() {
+                let _ = ex;
+                let base = self.cache_base[l] + slots[k] as u64 * e.stride;
+                let mat = MatRef {
+                    off: base as u32,
+                    ty: e.gate_ty,
+                    in_dim: hidden as u32,
+                    out_dim: (2 * ff) as u32,
+                };
+                self.moe_gate_dispatch(WKind::Cache, &mat, k)?;
+                g_disp += 1;
+            }
         }
         // Shared expert gate/up stay separate (O slots 16/17).
         self.moe_gate_dispatch(WKind::Shared, &sg, 16)?;
@@ -2759,27 +2850,78 @@ impl Qwen4Gpu {
         );
         barrier(&self.vk, self.cmd);
         // Down projections read X slot k and write O slot k (shared at 8).
-        for (k, &ex) in ids.iter().enumerate() {
-            let _ = ex;
-            let base = self.cache_base[l] + slots[k] as u64 * e.stride + e.ag + e.au;
-            let mat = MatRef {
-                off: base as u32,
-                ty: e.down_ty,
-                in_dim: ff as u32,
-                out_dim: hidden as u32,
-            };
-            let set = self.batch_set(WKind::Cache, mat.ty, k, k)?;
-            if let Some(code) = iq_extra_ty_code(mat.ty) {
-                dispatch_gemv_extra(&self.vk, &self.kernels, self.cmd, set, &mat, code, 0)?;
-            } else {
-                dispatch_gemv(
+        // Batched across routed experts when the type is in an IQ family:
+        // X stride = one X slot (vec4 units), O stride = one O slot (floats).
+        let mut d_disp = 0u64;
+        let down_std = iq_ty_code(e.down_ty);
+        let down_extra = iq_extra_ty_code(e.down_ty);
+        if batch_on && ids.len() <= 8 && (down_std.is_some() || down_extra.is_some()) {
+            let mut w_offs = [0u32; 8];
+            for (k, &slot) in slots.iter().enumerate() {
+                w_offs[k] =
+                    (self.cache_base[l] + slot as u64 * e.stride + e.ag + e.au) as u32;
+            }
+            let n = ids.len() as u32;
+            let x_stride = (X_SLOT / 4) as u32;
+            if let Some(code) = down_std {
+                dispatch_gemv_iq_batch(
                     &self.vk,
                     &self.kernels,
                     self.cmd,
-                    set,
-                    &mat,
+                    self.moe_down_batch_iq,
+                    ff as u32,
+                    hidden as u32,
+                    code,
                     self.cache.tab_word,
+                    &w_offs,
+                    n,
+                    0,
+                    x_stride,
+                    0,
+                    O_SLOT as u32,
                 )?;
+            } else {
+                dispatch_gemv_extra_batch(
+                    &self.vk,
+                    &self.kernels,
+                    self.cmd,
+                    self.moe_down_batch_extra,
+                    ff as u32,
+                    hidden as u32,
+                    down_extra.unwrap(),
+                    &w_offs,
+                    n,
+                    0,
+                    x_stride,
+                    0,
+                    O_SLOT as u32,
+                )?;
+            }
+            d_disp = 1;
+        } else {
+            for (k, &ex) in ids.iter().enumerate() {
+                let _ = ex;
+                let base = self.cache_base[l] + slots[k] as u64 * e.stride + e.ag + e.au;
+                let mat = MatRef {
+                    off: base as u32,
+                    ty: e.down_ty,
+                    in_dim: ff as u32,
+                    out_dim: hidden as u32,
+                };
+                let set = self.batch_set(WKind::Cache, mat.ty, k, k)?;
+                if let Some(code) = iq_extra_ty_code(mat.ty) {
+                    dispatch_gemv_extra(&self.vk, &self.kernels, self.cmd, set, &mat, code, 0)?;
+                } else {
+                    dispatch_gemv(
+                        &self.vk,
+                        &self.kernels,
+                        self.cmd,
+                        set,
+                        &mat,
+                        self.cache.tab_word,
+                    )?;
+                }
+                d_disp += 1;
             }
         }
         {
@@ -2820,12 +2962,15 @@ impl Qwen4Gpu {
         let t_pre_submit = t_build.elapsed().as_secs_f64() * 1000.0;
         let t_wait0 = Instant::now();
         self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
-        self.calls.set(self.calls.get() + 21);
+        self.calls.set(self.calls.get() + g_disp + d_disp + 5);
         if std::env::var("INF_QWEN4_GPU_TRACE").is_ok() {
             eprintln!(
-                "[qwen4-gpu] moe l={} ids={:?} copy={:.1}ms build={:.1}ms wait={:.1}ms total={:.1}ms",
+                "[qwen4-gpu] moe l={} ids={:?} gate_disp={} down_disp={} miss={} copy={:.1}ms build={:.1}ms wait={:.1}ms total={:.1}ms",
                 l,
                 ids,
+                g_disp,
+                d_disp,
+                gc.len(),
                 t_copy,
                 t_pre_submit,
                 t_wait0.elapsed().as_secs_f64() * 1000.0,

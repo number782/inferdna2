@@ -718,7 +718,7 @@ pub fn gemv_r4_on() -> bool {
 }
 
 /// IQ type code used by the generic IQ kernels (0 = not an IQ type).
-fn iq_ty_code(t: GgmlType) -> Option<u32> {
+pub(crate) fn iq_ty_code(t: GgmlType) -> Option<u32> {
     match t {
         GgmlType::IQ2_S => Some(1),
         GgmlType::IQ3_XXS => Some(2),
@@ -776,6 +776,92 @@ pub fn dispatch_gemv_extra(
         set,
         &push_u32s(&[m.off, m.in_dim, m.out_dim, code]),
         [gx, gy, 1],
+    );
+    Ok(())
+}
+
+/// Batched expert GEMV (`gemv_iq_batch`): `w_offs[k]` is the byte offset of
+/// expert k's matrix in the bound W buffer; grid z = `n_exp` (<= 8). X offsets
+/// are in vec4 units (`x_base + k*x_stride`), O offsets in float units
+/// (`o_base + k*o_stride`). Grid x/y follow `dispatch_gemv`'s per-expert rules
+/// so every row's lane mapping/arithmetic matches the single-expert kernels.
+pub fn dispatch_gemv_iq_batch(
+    vk: &Vulkan,
+    kernels: &FwdKernels,
+    cmd: vk::CommandBuffer,
+    set: vk::DescriptorSet,
+    in_dim: u32,
+    out_dim: u32,
+    code: u32,
+    tab: u32,
+    w_offs: &[u32; 8],
+    n_exp: u32,
+    x_base: u32,
+    x_stride: u32,
+    o_base: u32,
+    o_stride: u32,
+) -> Result<(), String> {
+    let (gx, gy) = if in_dim <= 512 {
+        (out_dim.div_ceil(16).max(1), 1)
+    } else if code == 2 {
+        let total = out_dim.div_ceil(16).max(1);
+        let gx = total.min(2048).max(1);
+        (gx, total.div_ceil(gx))
+    } else {
+        let total = out_dim.div_ceil(8).max(1);
+        let gx = total.min(2048).max(1);
+        (gx, total.div_ceil(gx))
+    };
+    let mut pc = [0u32; 17];
+    pc[..8].copy_from_slice(w_offs);
+    pc[8..].copy_from_slice(&[
+        in_dim, out_dim, code, tab, x_base, x_stride, o_base, o_stride, n_exp,
+    ]);
+    kernels.gemv_iq_batch.dispatch(
+        vk,
+        cmd,
+        set,
+        &push_u32s(&pc),
+        [gx, gy, n_exp.max(1)],
+    );
+    Ok(())
+}
+
+/// Batched expert GEMV for the extra IQ types (`gemv_iq_extra_batch`):
+/// IQ2_XXS/IQ2_XS/IQ1_M with the extra tables in binding 3.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_gemv_extra_batch(
+    vk: &Vulkan,
+    kernels: &FwdKernels,
+    cmd: vk::CommandBuffer,
+    set: vk::DescriptorSet,
+    in_dim: u32,
+    out_dim: u32,
+    code: u32,
+    w_offs: &[u32; 8],
+    n_exp: u32,
+    x_base: u32,
+    x_stride: u32,
+    o_base: u32,
+    o_stride: u32,
+) -> Result<(), String> {
+    let (gx, gy) = if in_dim <= 512 {
+        (out_dim.div_ceil(2).max(1), 1)
+    } else {
+        let gx = out_dim.min(2048).max(1);
+        (gx, out_dim.div_ceil(gx))
+    };
+    let mut pc = [0u32; 16];
+    pc[..8].copy_from_slice(w_offs);
+    pc[8..].copy_from_slice(&[
+        in_dim, out_dim, code, x_base, x_stride, o_base, o_stride, n_exp,
+    ]);
+    kernels.gemv_iq_extra_batch.dispatch(
+        vk,
+        cmd,
+        set,
+        &push_u32s(&pc),
+        [gx, gy, n_exp.max(1)],
     );
     Ok(())
 }
