@@ -79,7 +79,7 @@ RX 6600M 8 GiB / Ryzen 7 5700X, desktop-loaded; ±5–10 % run-to-run noise; num
 ## Limitations / not done
 
 1. **Other IQ recipes** (IQ2_XXS, IQ1_S, Q3_K, IQ3_M) are not implemented; supported quant set is Q4_K/Q5_K/Q6_K/Q8_0, IQ2_S/IQ3_S/IQ3_XXS/IQ4_XS/IQ4_NL + F32/BF16 where a path uses them.
-2. **q4 KV is a simple per-32 symmetric f16-scale format**, not KIVI/per-channel; SealKV/`seal2` remains research ([investigate_kv_compression.md](../../tools/ref/investigate_kv_compression.md) — upstream is CUDA/HIP-only). `q4` is lossy by design.
+2. **q4 KV is a simple per-32 symmetric f16-scale format**, not KIVI/per-channel; SealKV/`seal2` remains research ([investigate_kv_compression.md](../../tools/ref/investigate_kv_compression.md) — upstream seppia is C++20/CUDA; an experimental RDNA 3 HIP fork exists separately; no Vulkan path). `q4` is lossy by design.
 3. **Long-context parity/timing open:** YaRN long-prompt parity, long-position attention cost and batched long-prompt prefill are future work.
 4. **Speculation is greedy-exact but slower** than baseline here (small-m verifier ~2× slower per token): round 24 draft on 30B IQ3_XXS 64-gen 13.8 t/s vs 30.7 baseline; prompt-lookup p2 16-gen 17.3 vs 28.7 t/s; dense 0.6B 92.0 vs 146.2 t/s. No MTP for Qwen3.
 5. **CPU-share is Q4_K/Q6_K-only**; IQ CPU kernels are scalar/absent, so IQ3_XXS and ERNIE auto-disable it. ERNIE's file is not currently on disk and it was not re-validated in recent rounds.

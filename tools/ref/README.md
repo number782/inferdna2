@@ -26,7 +26,7 @@ Rounds 1–23 are covered by `docs/HISTORY/M6_ROUNDS.md` + `M6_VALIDATION.txt`
 | 80–94 | `round80_handoff.md` … `round94_handoff.md` | Muse tiled prompt/parity, Qwen4 bring-up/CPU/GPU |
 | 95–107 | `round95_handoff.md` … `round107_handoff.md` | Muse layer offload + Qwen4 GPU optimisation |
 | 108–112 | `round108_handoff.md` … `round112_handoff.md` | QSA K/V f16/q8, GQA experiment + sparse validation, Qwen4 prefix snapshots, femto-mini phase 1 |
-| 113–115 | `round113_handoff.md` … `round115_handoff.md` | docs restructure (goal 6); flow registry (Qwen4/Qwen35-MoE/femto), Qwen4 real chat template, template tests, long-prefix reuse validation, cross-model smoke |
+| 113–116 | `round113_handoff.md` … `round116_handoff.md` | docs restructure (goal 6); flow registry (Qwen4/Qwen35-MoE/femto), Qwen4 real chat template, template tests, long-prefix reuse validation, cross-model smoke, engine-list prior-art scan |
 
 Each handoff states: what changed, exact commands/results (ids/logits/perf),
 tests, files touched and limits. For rounds 1–79 the detailed record is
@@ -40,6 +40,10 @@ tests, files touched and limits. For rounds 1–79 the detailed record is
 - `femto_upstream/` (local, ignored) — upstream llama.cpp `70138320` source
   dumps, oracle outputs (`oracle_logits_*.f32`, `oracle_chat.txt`,
   `oracle_probe_prompt1.txt`, `golden_ptq1_prism.txt`), `oracle_patch.diff`.
+- `engine_list_scan.md` + `engine_list_source.md` — round-116 scan of the
+  104-item `list_of_llm_inference_engines.md` attachment: coverage table,
+  ~25 new adjacent engines, actionable follow-ups, doc-gap fixes. List claims
+  only (no repo fetches); integrated into `docs/PRIOR_ART.md` §6.
 - `investigate_femto_mini.md` — initial femto-mini audit (817+ lines:
   architecture, quant, prism, tokenizer, template, effort estimate).
 - `investigate_kv_compression.md` — KV-cache compression survey (KIVI,

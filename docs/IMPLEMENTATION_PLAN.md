@@ -19,7 +19,7 @@ current state: [STATUS.md](STATUS.md); round history:
 | **M6** | Optimisation rounds 1–112 + model-family extensions (ERNIE, Qwen35, Muse, Qwen4, femto-mini) + docs restructure (goal 6) | **Ongoing** | [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md), [M6_ROUNDS.md](HISTORY/M6_ROUNDS.md) |
 
 Round highlights by era are in [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md); the
-last five rounds (108–112) are summarised in [STATUS.md](STATUS.md#recent-milestones-rounds-108115).
+last five rounds (108–112) are summarised in [STATUS.md](STATUS.md#recent-milestones-rounds-108116).
 
 ## 2. Current roadmap (ranked)
 
@@ -97,6 +97,41 @@ loader/config/oracle already done.
 - Open: fix stale plain-text old paths inside archive prose (links are fixed;
   mapping in [INDEX.md](INDEX.md)); Qwen4/ERNIE template tool branches are
   unvalidated end-to-end (no server tools API; ERNIE model file absent).
+
+### P7 — Prior-art follow-ups from the Dec-2026 engine-list scan (round 116)
+
+List-only findings (no repo fetches, nothing started yet); citations and
+caveats in [PRIOR_ART.md](PRIOR_ART.md) §6 and
+[tools/ref/engine_list_scan.md](../tools/ref/engine_list_scan.md). Ranked:
+
+1. **Qwen4 QSA prefill / batching** (60.5 s for 2058 tokens; also unblocks
+   MTP/DFlash verify): read PolyStrata "QSA prefill optimizations", Strix "QSA
+   FP32 strip budgets", Talus "Prompt-Split", Citron Vulkan Qwen4; then batched
+   QSA prefill. Read 0.5–1 d; implement 1–2 wk.
+2. **Qwen4 speculation alternatives to `blk.40` MTP:** inspect Aether/Talus
+   Qwen4+DFlash2 draft assets, Radiance DFlash2 kernels, Citron deferred-commit
+   drafting, atomic-engine `--spec-auto`; compare with r94 MTP estimate
+   (1.2–1.35×). Read 0.5–1 d; experiment 1–2 wk.
+3. **Prefetch + auto-tune + flexing KV (Magnitude):** read its per-token expert
+   predictor, per-chip auto-tune and KV-flex; prototype confidence-gated
+   next-layer prefetch (already designed in ARCHITECTURE §6.2) and a kernel-config
+   sweep. Read 0.5–1 d; experiment 1–2 wk.
+4. **Multi-slot / radix prefix cache:** compare llama.cpp shared-prefix slots,
+   SGLang RadixAttention and our single LCP track + Q4SN snapshots; multi-track
+   prefix for coding-agent use, optional RAM/NVMe persistence (LMCache idea).
+   3–5 d.
+5. **femto-mini phase-2 pre-study:** PrismML-Eng fork (`PTQ1_0`/`PQ2_0`/`dspark`;
+   backend coverage unverified), Arcan Inkling-2-Mini kernels, Maya `maya-ik2`,
+   bitnet TL1/TL2 ternary LUTs, AMD Loom; read 1–2 d before writing Vulkan
+   PTQ1_0/MoE kernels.
+6. **Small tuning/serving wins:** wave32 retile/LDS pad/`--ple-io direct` A/Bs
+   (1–3 d each, gfx1032 caveat); `/metrics` + `/slots` cache introspection (~1 d);
+   grammar/JSON-constrained decoding (1–2 wk).
+
+*Skip / clean-room only:* list-derived NVIDIA datacenter, Apple, Intel/NPU,
+desktop wrappers, archived projects; Project Maya `src/qwen4moe/`
+(`LicenseRef-Maya-Attribution-1.0`), seppia (BUSL-1.1), Rabbit/Flash-MoE/Hypura
+(no licence), Halogen/LM Studio (proprietary). No code fetched or copied.
 
 ## 3. Risk register
 

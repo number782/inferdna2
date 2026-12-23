@@ -84,8 +84,11 @@ unimplemented-architecture assessments.
 - **femto-mini:** 5.76 GiB file; PTQ1_0 experts 5.35 GB; 48 cache slots; CPU
   reference keeps full-attention K/V history in host RAM (ctx 4096 default).
 - **KV cache compression research:** see `tools/ref/investigate_kv_compression.md`
-  (SealKV/`seal2` is CUDA/HIP-only upstream; for Qwen4 the practical win is
-  q8/f16 QSA history, already done; Muse/Qwen35 q8 KV only pays at ≥16k).
+  (SealKV/`seal2` upstream is seppia C++20/**CUDA**; an experimental RDNA 3 HIP
+  fork exists separately; no Vulkan path. For Qwen4 the practical win is q8/f16
+  QSA history, already done; Muse/Qwen35 q8 KV only pays at ≥16k). Round-116
+  engine-list scan adds KV tiering/Flex options (Magnitude, buun VBR KV,
+  llamAmpere tiered KV, LMCache persistence) — see [PRIOR_ART.md](PRIOR_ART.md) §6.
 
 ## Correctness summary
 
@@ -148,7 +151,7 @@ unimplemented-architecture assessments.
    `tools/ref/round*_handoff.md`; some historical links point to old paths
    (mapping in [INDEX.md](INDEX.md)).
 
-## Recent milestones (rounds 108–115)
+## Recent milestones (rounds 108–116)
 
 - **108:** QSA K/V history f16 (660→340 MiB @16k, cache 76→83; ids exact,
   logits ~1.3e-4).
@@ -186,7 +189,7 @@ unimplemented-architecture assessments.
   for `reasoning_effort` injection and map-get rewrite. Tests: engine 60 + 13
   ignored, gguf 10, model 3, serve 6, tokenizer 4.
 - **115:** Qwen4 long-prefix reuse with the real template: 72-token user1 /
-  95-token turn-2 → `cached_tokens=77/95`, **989 ms vs fresh 3864 ms**, same
+  95-token turn-2 → `cached_tokens=77/95`, **989 vs fresh 3864 ms**, same
   `"The capital of Italy is **Rome"`; restore 15.2 ms, saves 40.0/38.9 ms
   (67.1 MB snapshots); exercises QSA cells 0..77 + ~19 pooled blocks + GDN/PLE.
   Ignored Qwen4 oracle tests now resolve `INF_QWEN4_MODEL` → current shard
@@ -194,10 +197,24 @@ unimplemented-architecture assessments.
   (tokenizer ids/chat counts, `flow` wiring, raw8 ids);
   `--gen` 32/32 PASS and `--heavy` PASS (Qwen3-30B, Muse, femto raw8 exact).
   Tests unchanged and green.
+- **116:** prior-art scan of the attached 104-item engine list (`list_of_llm_
+  inference_engines.md`; list claims, no repo fetches): C 8 / P 15 / N 81;
+  ~25 new adjacent items, integrated into [PRIOR_ART.md](PRIOR_ART.md) §2/§6 and
+  [engine_list_scan.md](../tools/ref/engine_list_scan.md). Key leads: Magnitude
+  (Vulkan MoE engine with predictive per-token expert prefetch, per-chip
+  auto-tune, flexing KV), Citron (only Vulkan Qwen4 in list: deferred-commit
+  drafting, `--looped`), Qwen4 QSA prefill cluster (PolyStrata/Strix/Talus),
+  Qwen4 DFlash2 alternatives (Aether/Talus/Radiance/BrackWhale), PrismML
+  `PTQ1_0` llama.cpp fork + Arcan Inkling-2-Mini + bitnet ternary LUTs for
+  femto phase 2, llama.cpp `--moe-cache-fit`/shared-prefix slots, `/metrics` +
+  grammar/JSON serving ideas. No experiments run; follow-ups in PLAN P7.
+  Stale wording fixed (ExLlamaV3 RDNA/ROCm, Strata/PolyStrata stacks, Basalt
+  Blackwell-only, seppia CUDA + HIP fork, PTQ1_0 upstream-only wording).
 
 Full round index: [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md). Handoffs for these
-rounds: `tools/ref/round108_handoff.md` … `round114_handoff.md`; details for
-114: `tools/ref/round114_handoff.md`.
+rounds: `tools/ref/round108_handoff.md` … `round116_handoff.md`; details for
+114–116: `tools/ref/round114_handoff.md` … `round116_handoff.md`; research:
+[PRIOR_ART.md](PRIOR_ART.md) §6 + `tools/ref/engine_list_scan.md`.
 
 ## Next steps (ranked; details in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md))
 
@@ -212,3 +229,8 @@ rounds: `tools/ref/round108_handoff.md` … `round114_handoff.md`; details for
 4. **Muse:** GPU prompt/DFlash verify (1–2 weeks) to move DFlash clearly ahead
    of CPU-only; long-context KV q8 only if ≥16k matters.
 5. **Docs/goal 6:** keep active docs current; archive round notes as they land.
+6. **Prior-art follow-ups (round 116 scan; [PRIOR_ART §6](PRIOR_ART.md), PLAN P7):**
+   read Qwen4 QSA-prefill work (PolyStrata/Strix/Talus/Citron) for the 60.5 s
+   prefill; evaluate Qwen4 DFlash2/deferred-commit alternatives to MTP; prototype
+   Magnitude-style confidence-gated expert prefetch + auto-tune; multi-track
+   prefix cache; femto phase-2 pre-study (PrismML fork/Arcan/Maya/bitnet).
