@@ -1426,12 +1426,29 @@ pub fn argmax(v: &[f32]) -> u32 {
 mod tests {
     use super::*;
 
+    /// Model path for the ignored Qwen4 oracle tests: `INF_QWEN4_MODEL` if set,
+    /// else the current `S:\qwen4\qwen4-35b-iq3\...` shard 1, else the old
+    /// `S:\qwen4\...` location.
+    fn qwen4_oracle_model_path() -> String {
+        if let Ok(p) = std::env::var("INF_QWEN4_MODEL") {
+            return p;
+        }
+        let cands = [
+            r"S:\qwen4\qwen4-35b-iq3\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+            r"S:\qwen4\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+        ];
+        for c in cands {
+            if std::path::Path::new(c).exists() {
+                return c.into();
+            }
+        }
+        cands[0].into()
+    }
+
     #[test]
     #[ignore]
     fn qwen4_cpu_oracle_matches_llama() {
-        let path = std::env::var("INF_QWEN4_MODEL").unwrap_or_else(|_| {
-            r"S:\qwen4\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf".into()
-        });
+        let path = qwen4_oracle_model_path();
         let mut e = Qwen4Cpu::open_cpu(&path).expect("open Qwen4 CPU reference");
         let prompt = [760u32, 6511, 314, 9338, 369];
         let mut logits: Vec<f32> = Vec::new();
@@ -1476,9 +1493,7 @@ mod tests {
     #[ignore]
     fn qwen4_gpu_oracle_matches_llama() {
         // GPU offload of routed/shared MoE + Q6_K head; host mHC/GDN/QSA/PLE.
-        let path = std::env::var("INF_QWEN4_MODEL").unwrap_or_else(|_| {
-            r"S:\qwen4\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf".into()
-        });
+        let path = qwen4_oracle_model_path();
         let mut e = Qwen4Cpu::open_gpu(&path).expect("open Qwen4 with GPU offload");
         let prompt = [760u32, 6511, 314, 9338, 369];
         let mut logits: Vec<f32> = Vec::new();

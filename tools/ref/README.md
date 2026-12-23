@@ -26,7 +26,7 @@ Rounds 1–23 are covered by `docs/HISTORY/M6_ROUNDS.md` + `M6_VALIDATION.txt`
 | 80–94 | `round80_handoff.md` … `round94_handoff.md` | Muse tiled prompt/parity, Qwen4 bring-up/CPU/GPU |
 | 95–107 | `round95_handoff.md` … `round107_handoff.md` | Muse layer offload + Qwen4 GPU optimisation |
 | 108–112 | `round108_handoff.md` … `round112_handoff.md` | QSA K/V f16/q8, GQA experiment + sparse validation, Qwen4 prefix snapshots, femto-mini phase 1 |
-| 113–114 | `round113_handoff.md`, `round114_handoff.md` | docs restructure (goal 6); flow registry (Qwen4/Qwen35-MoE/femto), Qwen4 real chat template, template regression tests |
+| 113–115 | `round113_handoff.md` … `round115_handoff.md` | docs restructure (goal 6); flow registry (Qwen4/Qwen35-MoE/femto), Qwen4 real chat template, template tests, long-prefix reuse validation, cross-model smoke |
 
 Each handoff states: what changed, exact commands/results (ids/logits/perf),
 tests, files touched and limits. For rounds 1–79 the detailed record is
@@ -54,8 +54,9 @@ tests, files touched and limits. For rounds 1–79 the detailed record is
 
 ## Helper scripts and scratch
 
-- `*.py` — analysis/comparison scripts used across rounds (`check_links.py`,
-  `dump_chat_template.py`, `compare_logits.py`,
+- `*.py` — analysis/comparison scripts used across rounds (`smoke_models.py`
+  cross-model smoke, `check_links.py`, `dump_chat_template.py`,
+  `compare_logits.py`,
   `probe_diff.py`, `ref_golden.py` under `femto_oracle_work/`; doc-sweep
   scripts `r*_docs.py`; model dumps `dump_meta.py`, etc.). Most are ad hoc;
   read the header for usage.

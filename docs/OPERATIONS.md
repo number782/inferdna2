@@ -142,9 +142,11 @@ Behaviour and limits:
   identical req2 297 ms (`cached_tokens=28`, prompt 0 ms); multi-turn turn 2
   (53-token prompt) restores pos=35 → `cached_tokens=35/53`, 971 ms vs fresh
   2430 ms, same `"The capital of Germany is **Berlin**."`; prefill/end snapshot
-  save ≈ 38–44 ms, restore ≈ 16 ms. Round-111 multi-turn numbers (13/40,
-  64/90) were measured with the built-in ChatML fallback prompt; long-prefix
-  64/90 was not re-run with the real template.
+  save ≈ 38–44 ms, restore ≈ 16 ms. Long-prefix real-template test (round
+  115): 72-token user1 / 95-token turn-2 restores pos=77 →
+  `cached_tokens=77/95`, 989 ms vs fresh 3864 ms, same content; 67.1 MB
+  snapshot, restore 15.2 ms. Round-111 numbers (17/17, 13/40, 64/90) were
+  measured with the built-in ChatML fallback prompt.
 - **Speculation:** greedy (`temperature 0`) requests only; Muse DFlash2
   disables prefix reuse; prompt-lookup reuses; `--spec mtp` qwen35 only.
 - **Vision:** Muse only; `image_url` accepts `data:image/...;base64,`,
@@ -156,7 +158,8 @@ Typical timings on the dev box (loaded desktop): Qwen3-0.6B 17-token chat +
 8 gen ≈ 0.10 s (repeat ≈ 0.096 s, 16/17 cached); Qwen3-30B IQ3 8-gen ≈ 0.4 s
 after prompt; Qwen4 28-token chat + 8 gen ≈ 1.55 s cold / 0.30 s warm (repeat
 identical prompt, `cached_tokens=28`); multi-turn turn-2 (53 tokens) 971 ms
-with `cached_tokens=35/53` vs 2430 ms fresh. Round-111 fallback-prompt
+with `cached_tokens=35/53` vs 2430 ms fresh; long-prefix turn-2 (95 tokens)
+989 ms with `cached_tokens=77/95` vs 3864 ms fresh. Round-111 fallback-prompt
 equivalents: 17-token 1.0 s cold / 0.64 s warm, 90-token turn-2 with 64 cached
 ≈ 1.06 s vs 3.40 s fresh. First Muse request after a cold boot can be
 dominated by mmap/disk reads (~9.6 s prompt).
@@ -180,6 +183,8 @@ The full set is large; the ones worth knowing (defaults in parentheses):
   K/V history (340 MiB @16k, 83 cache slots; 680/75 @32k) instead of q8 (200
   MiB, 87 slots / 400/82). `INF_QWEN4_QSA_GQA=1|auto` — opt-in GQA-shared
   long-context attention (validated, slower on RX 6600M; default 16-WG).
+- `INF_QWEN4_MODEL <path>` — model path for the ignored Qwen4 oracle tests
+  (`cargo test --release -p inferdna2-engine qwen4_ -- --ignored`).
 - `INF_QWEN4_CACHE_SLOTS <n>` — explicit expert-cache slots (overrides the
   format/ctx auto-reserve; too high may make QSA state allocation fail →
   host QSA fallback).
@@ -257,6 +262,7 @@ The full set is large; the ones worth knowing (defaults in parentheses):
 cargo build --release
 cargo test --release --workspace
 python tools/ref/check_links.py --all
+python tools/ref/smoke_models.py --gen        # cross-model tokenizer/flow/raw8 smoke
 .\target\release\inferdna2.exe tok <qwen4> "The capital of France is" --chat   # 28-token real template
 .\target\release\inferdna2.exe flow <model.gguf>                               # Qwen4/Qwen35-MoE/Muse/femto-aware
 .\target\release\inferdna2.exe run <qwen4> --prompt "The capital of France is" --raw --max-new 8 --token-ids --dump-logits

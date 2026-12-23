@@ -19,7 +19,7 @@ current state: [STATUS.md](STATUS.md); round history:
 | **M6** | Optimisation rounds 1–112 + model-family extensions (ERNIE, Qwen35, Muse, Qwen4, femto-mini) + docs restructure (goal 6) | **Ongoing** | [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md), [M6_ROUNDS.md](HISTORY/M6_ROUNDS.md) |
 
 Round highlights by era are in [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md); the
-last five rounds (108–112) are summarised in [STATUS.md](STATUS.md#recent-milestones-rounds-108114).
+last five rounds (108–112) are summarised in [STATUS.md](STATUS.md#recent-milestones-rounds-108115).
 
 ## 2. Current roadmap (ranked)
 
@@ -62,9 +62,10 @@ loader/config/oracle already done.
 ### P3 — Serving usability
 - **Better multi-turn `cached_tokens`:** retain generated token ids/history so
   assistant text re-tokenisation does not stop LCP at the header boundary;
-  validate against identical-prompt + canonical chat cases. (Qwen4 now uses the
-  real GGUF template — round 114 — so re-run the round-111 multi-turn 13/40 and
-  64/90 reuse checks; identical 28-token prompt already passes 28/28.)
+  validate against identical-prompt + canonical chat cases. (Qwen4 real
+  template — round 114–115 — validated: identical 28/28, short turn-2 35/53,
+  long-prefix 77/95 with 989 vs 3864 ms; old 17/17, 13/40, 64/90 were the
+  ChatML-fallback prompt.)
 - **Optional OpenAI API surface:** tools/function-calling messages pass-through,
   JSON mode, logprobs; keep single-flight serving contract documented.
 - **One model per process** stays the design; document model routing absence.
@@ -87,12 +88,15 @@ loader/config/oracle already done.
 - Keep active docs current each round; archive round logs in HISTORY and
   `tools/ref/roundNN_handoff.md`; refresh [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md)
   when new rounds land; run `python tools/ref/check_links.py --all`.
-- **Done round 113–114:** docs restructure (goal 6), `flow` now Qwen4/
+- **Done round 113–115:** docs restructure (goal 6), `flow` now Qwen4/
   Qwen35-MoE/Muse/femto-aware, Qwen4 real chat template, tokenizer
-  `reasoning_effort`/map-get regression tests, Muse template fix.
+  `reasoning_effort`/map-get regression tests, Muse template fix, Qwen4
+  long-prefix real-template reuse validation (77/95), ignored Qwen4 oracle
+  test path resolver, cross-model smoke script
+  (`tools/ref/smoke_models.py`; `--gen` 32/32 PASS).
 - Open: fix stale plain-text old paths inside archive prose (links are fixed;
-  mapping in [INDEX.md](INDEX.md)); optional cross-model smoke-test script
-  (Qwen3-0.6B, Qwen35-4B, Muse short, Qwen4 short, femto short).
+  mapping in [INDEX.md](INDEX.md)); Qwen4/ERNIE template tool branches are
+  unvalidated end-to-end (no server tools API; ERNIE model file absent).
 
 ## 3. Risk register
 

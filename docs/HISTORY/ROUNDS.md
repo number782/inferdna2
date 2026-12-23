@@ -1,4 +1,4 @@
-# Round index — rounds 1–112
+# Round index — rounds 1–112 + follow-ups 113–115
 
 > **Historical index.** Current state lives in [STATUS.md](../STATUS.md) and
 > [MODELS/](../MODELS/); the map of all docs is [INDEX.md](../INDEX.md). This
@@ -298,3 +298,29 @@ startup log no longer says "no prompt-prefix reuse yet".
   Tokenizer tests 2 -> 4.
 - Tests: engine 60 + 13 ignored, gguf 10, model 3, serve 6, tokenizer 4.
 - Handoff: `tools/ref/round114_handoff.md`.
+
+## Round 115 — long-prefix real-template reuse, oracle test path, smoke script
+
+- **Qwen4 long-prefix with the real template (serve, ctx 4096, q8, temp 0):**
+  72-token user1 (six-fact Europe paragraph + system/header), turn-1
+  assistant 6 tokens `"These are all correct! Here"`; turn 2 adds
+  `"The capital of Italy is"` (95-token prompt): restore pos=77,
+  **`cached_tokens=77/95`**, **989 ms** vs fresh full replay **3864 ms**,
+  both `"The capital of Italy is **Rome"`; snapshot 67.1 MB; restore 15.2 ms;
+  saves 40.0/38.9 ms. Exercises QSA cells 0..77 + ~19 pooled blocks + raw
+  ring + GDN/PLE state. Round-111 fallback equivalent was 64/90, 1060 vs
+  3400 ms.
+- **Ignored Qwen4 oracle tests:** `qwen4_cpu.rs` helper resolves
+  `INF_QWEN4_MODEL` → `S:\qwen4\qwen4-35b-iq3\Qwen4-...-00001-of-00002.gguf`
+  → old `S:\qwen4\Qwen4-...`; both ignored tests use it (not re-run; load
+  34.7 GiB).
+- **Cross-model smoke script:** new `tools/ref/smoke_models.py` — default
+  tokenizer ids/chat counts (Qwen3 17, Qwen35 17, Muse 157, Qwen4 28
+  real-template, femto 20 + effort 0.9), `flow` assertions (Qwen4 3 gaps +
+  fast engine/QSA/cache/snapshot; femto loop/prism/shortconv/rel + gaps;
+  Qwen35-MoE grouped fast; Qwen3/Muse gaps none); `--gen` adds raw8 ids for
+  Qwen3-0.6B/Qwen35-4B/Qwen4; `--heavy` adds Qwen3-30B/Muse/femto. `--gen`
+  run: 32/32 PASS.
+- Docs: qwen4/STATUS/OPERATIONS/PLAN/README/tools-ref/ROUNDS updates;
+  `round115_handoff.md`. Tests unchanged (engine 60 + 13 ignored, gguf 10,
+  model 3, serve 6, tokenizer 4); links 0 issues.
