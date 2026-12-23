@@ -130,7 +130,7 @@ incl. IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S; QSA selection + sparse attention) plus wiring
 the existing primitives through the shared runtime and a recipe, rather than a
 third vertical engine.
 
-## 4b. Example: muse-glimmer (rounds 70-102, CPU backend + Vulkan layer offload + GPU attention/KV + ring/delta KV sync + SoA IQ3_XXS + Q4_K 256-WG + Qwen4 MoE batch GEMV)
+## 4b. Example: muse-glimmer (rounds 70-103, CPU backend + Vulkan layer offload + GPU attention/KV + ring/delta KV sync + SoA IQ3_XXS + Q4_K 256-WG + Qwen4 MoE batch GEMV + GPU submit polling)
 
 `inferdna2 flow S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf`:
 52 full layers, GQA 32/2x128, no GDN/MoE, vocab 202048; quant formats F32
@@ -414,6 +414,15 @@ Key recipe notes:
   (16 gen) -> expert DMA ~6.5 GB/s PCIe = ~7.6 ms/token at 90 slots; next:
   split cache >4 GiB u32 cap, fused gate+up+SwiGLU, down-copy overlap.
   Details `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.106 / `round102_handoff.md`.
+- Round 103 Qwen4 GPU submit polling: `PollSync` (barrier + `WRITE_VALUE`
+  marker in device-coherent memory -> `submit_poll_wait` -> fence) for all
+  Qwen4 compute submits; 48-gen 42.0/41.6/42.4/43.2 -> **38.6/39.0/38.9/39.6
+  ms/step** (~3.5 ms/token, 8%), prompt 157.5 ms, ids/logits exact;
+  `INF_GPU_POLL=0` fallback; Muse poll neutral, reverted. Opt-in lossy DLD
+  `INF_QWEN4_DLD=k` (6 -> 37.2 ms but diverges at token 5; default off).
+  `INF_QWEN4_MOE_NODMA` timing-only -> ~6 ms/token DMA; bench burst mode adds
+  true kernel times. Details `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.107 /
+  `round103_handoff.md`.
    - The flow's fast/missing split records the reusable capability pattern and
   the genuine gaps now closed for Muse (`flow`: gaps none). The vertical `muse_cpu.rs` is the
   current per-arch implementation before shared runtime extraction; a future

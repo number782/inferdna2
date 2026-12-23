@@ -371,3 +371,17 @@ first; host dense 4,948 → 0 MiB; load ~9.1 s); cache 80 tested no gain → 64.
 - Slot sweep (`INF_QWEN4_CACHE_SLOTS`, 16 gen): 90=44.9, 24=52.4, 8=71.0,
   1=93.6 ms -> expert DMA ~6.5 GB/s PCIe (~7.6 ms/token at 90 slots); next:
   split cache >4 GiB u32 cap, fused gate+up+SwiGLU, transfer-queue overlap.
+
+## Round 103: Qwen4 submit polling (exact) + opt-in DLD
+- `PollSync`: barrier + `WRITE_VALUE` marker in device-coherent memory ->
+  `submit_poll_wait` -> `wait_fence`; all 11 Qwen4 compute submits use it
+  (`INF_GPU_POLL=0` fallback). 48-gen poll **38.6/39.0/38.9/39.6 ms/step** vs
+  fence 42.0/41.6/42.4/43.2 (~3.5 ms/token, 8%); prompt 157.5 ms; ids
+  `[11751,13,561,6511,314,9338,369,11751]` and logits 17.591295 / 16.203796 /
+  16.121712 **exact**.
+- Muse poll neutral (232/252 vs 229/243) and reverted.
+- `INF_QWEN4_DLD=k` (1..7, default off): lossy top-k of 8 renormalized; DLD6
+  37.2/37.2 vs off 41.2/42.5 ms, but greedy diverges at token 5 and loops
+  (7-token cycle); DLD7 at token 7. Not default.
+- `INF_QWEN4_MOE_NODMA=1` (timing only): 36.7 vs 42.6-43.3 ms fence -> expert
+  DMA ~6 ms/token.

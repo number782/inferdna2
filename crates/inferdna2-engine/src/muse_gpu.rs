@@ -1072,41 +1072,54 @@ mod bench {
             } else {
                 set_for(&vk, &kernels, &gm, &w, &x, &o)
             };
-            let run = |iters: usize| -> f64 {
-                let mut total = 0f64;
-                for i in 0..iters {
-                    vk.reset_cmd(cmd);
-                    vk.begin_cmd(cmd);
-                    if soa {
-                        let total = (out_dim as u32).div_ceil(16).max(1);
-                        let gx = total.min(2048).max(1);
-                        let gy = total.div_ceil(gx);
-                        kernels.gemv_iq3_soa.dispatch(
-                            &vk,
-                            cmd,
-                            set,
-                            &push_u32s(&[0, in_dim as u32, out_dim as u32, tab_word]),
-                            [gx, gy, 1],
-                        );
-                    } else {
-                        dispatch_gemv(&vk, &kernels, cmd, set, &gm.m, gm.tab)
-                            .expect("dispatch");
-                    }
-                    vk.end_cmd(cmd);
-                    let t = Instant::now();
-                    vk.submit_wait(vk.compute.handle, cmd, fence);
-                    if i >= 2 {
-                        total += t.elapsed().as_secs_f64();
-                    }
+            let issue = || {
+                if soa {
+                    let total = (out_dim as u32).div_ceil(16).max(1);
+                    let gx = total.min(2048).max(1);
+                    let gy = total.div_ceil(gx);
+                    kernels.gemv_iq3_soa.dispatch(
+                        &vk,
+                        cmd,
+                        set,
+                        &push_u32s(&[0, in_dim as u32, out_dim as u32, tab_word]),
+                        [gx, gy, 1],
+                    );
+                } else {
+                    dispatch_gemv(&vk, &kernels, cmd, set, &gm.m, gm.tab)
+                        .expect("dispatch");
                 }
-                total
             };
+            // INF_MUSE_GPU_BENCH_BURST=N: issue N dispatches per submit so
+            // small kernels are timed without one submit_wait (~54 us) each.
+            let burst: usize = std::env::var("INF_MUSE_GPU_BENCH_BURST")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1)
+                .max(1);
             let n = std::env::var("INF_MUSE_GPU_BENCH_N")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(if wbytes > 100_000_000 { 12 } else { 40 });
-            let t = run(n);
-            let per = t / (n - 2) as f64;
+            let n = if burst > 1 { n.max(burst * 4) } else { n };
+            let batches = n.div_ceil(burst);
+            let mut total = 0f64;
+            let mut measured = 0usize;
+            for b in 0..batches {
+                let cnt = burst.min(n - b * burst);
+                vk.reset_cmd(cmd);
+                vk.begin_cmd(cmd);
+                for _ in 0..cnt {
+                    issue();
+                }
+                vk.end_cmd(cmd);
+                let t = Instant::now();
+                vk.submit_wait(vk.compute.handle, cmd, fence);
+                if b >= 2 {
+                    total += t.elapsed().as_secs_f64();
+                    measured += cnt;
+                }
+            }
+            let per = total / measured.max(1) as f64;
             println!("{name}: {:.3} ms/gemv, {:.1} GB/s", per * 1000.0, wbytes as f64 / per / 1e9);
         }
     }

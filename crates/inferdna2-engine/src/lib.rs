@@ -625,6 +625,124 @@ fn mk_set(vk: &Vulkan, k: &Kernel, bufs: &[(&Buffer, vk::DeviceSize)]) -> vk::De
     vk.allocate_set(k, &v)
 }
 
+/// Low-latency per-submit sync: after the queued work, append a memory
+/// barrier and a 1-thread `WRITE_VALUE` marker kernel into a device-coherent
+/// host-visible u32, submit, then poll the marker from the CPU (m0: ~26 us
+/// poll vs ~54 us fence round-trip) and still `wait_fence` for API safety
+/// (immediate once the marker is observed). Falls back to the plain fence
+/// path when `VK_AMD_device_coherent_memory` is unavailable, `INF_GPU_POLL=0`,
+/// or the marker allocation/kernel fails. If a marker wait times out once it
+/// permanently falls back to fences for that object.
+pub(crate) struct PollSync {
+    on: std::cell::Cell<bool>,
+    _marker: Option<Buffer>,
+    marker_ptr: *mut u32,
+    kernel: Option<Kernel>,
+    set: vk::DescriptorSet,
+    seq: std::cell::Cell<u32>,
+}
+
+impl PollSync {
+    pub(crate) fn new(vk: &Vulkan) -> Self {
+        let mut p = Self {
+            on: std::cell::Cell::new(false),
+            _marker: None,
+            marker_ptr: std::ptr::null_mut(),
+            kernel: None,
+            set: vk::DescriptorSet::null(),
+            seq: std::cell::Cell::new(0),
+        };
+        let requested = vk.features.device_coherent_memory
+            && std::env::var("INF_GPU_POLL").map(|v| v != "0").unwrap_or(true);
+        if !requested {
+            return p;
+        }
+        let dcm = vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT
+            | vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD;
+        let with_cached = dcm | vk::MemoryPropertyFlags::HOST_CACHED;
+        let flags = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+        let marker = vk
+            .create_buffer(16, flags, with_cached)
+            .or_else(|_| vk.create_buffer(16, flags, dcm));
+        let marker = match marker {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("[gpu-poll] disabled (marker buffer: {e})");
+                return p;
+            }
+        };
+        let kernel = match vk.create_kernel(
+            inferdna2_vulkan::shaders::WRITE_VALUE,
+            None,
+            1,
+            16,
+        ) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("[gpu-poll] disabled (write_value: {e})");
+                return p;
+            }
+        };
+        let ptr = unsafe { vk.map_raw(&marker) as *mut u32 };
+        unsafe {
+            std::ptr::write_volatile(ptr, 0u32);
+        }
+        let set = mk_set(vk, &kernel, &[(&marker, 0)]);
+        p.on.set(true);
+        p._marker = Some(marker);
+        p.marker_ptr = ptr;
+        p.kernel = Some(kernel);
+        p.set = set;
+        p
+    }
+
+    /// End `cmd`, append the marker write (when enabled), submit and wait.
+    pub(crate) fn finish(&self, vk: &Vulkan, cmd: vk::CommandBuffer, fence: vk::Fence) {
+        if self.on.get() {
+            if let Some(k) = &self.kernel {
+                let seq = self.seq.get().wrapping_add(1);
+                self.seq.set(seq);
+                let mb = vk::MemoryBarrier {
+                    src_access_mask: vk::AccessFlags::SHADER_WRITE
+                        | vk::AccessFlags::TRANSFER_WRITE,
+                    dst_access_mask: vk::AccessFlags::SHADER_WRITE
+                        | vk::AccessFlags::HOST_READ,
+                    ..Default::default()
+                };
+                unsafe {
+                    vk.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER
+                            | vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[mb],
+                        &[],
+                        &[],
+                    );
+                }
+                k.dispatch(vk, cmd, self.set, &push_u32s(&[seq]), [1, 1, 1]);
+                vk.end_cmd(cmd);
+                let seen = vk.submit_poll_wait(
+                    vk.compute.handle,
+                    cmd,
+                    fence,
+                    self.marker_ptr,
+                    seq,
+                );
+                if !seen {
+                    self.on.set(false);
+                    eprintln!("[gpu-poll] marker timeout; falling back to fence waits");
+                }
+                return;
+            }
+        }
+        vk.end_cmd(cmd);
+        vk.submit_wait(vk.compute.handle, cmd, fence);
+    }
+}
+
 fn splits_for(seq_len: u32) -> u32 {
     // INF_MAX_SPLITS=1 disables split-K (validation: split-K logits must match the
     // single-split path to fp32 rounding).

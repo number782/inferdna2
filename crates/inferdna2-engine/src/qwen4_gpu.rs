@@ -277,6 +277,7 @@ pub struct Qwen4Gpu {
     cache: WBuf,
     cache_base: Vec<u64>,
     cache_slots: usize,
+    poll: super::PollSync,
     cache_ids: std::cell::RefCell<Vec<Vec<u32>>>,
     cache_tick: std::cell::RefCell<Vec<Vec<u64>>>,
     cache_clock: std::cell::Cell<u64>,
@@ -1215,6 +1216,7 @@ impl Qwen4Gpu {
                 (&extra_tab, 0),
             ],
         );
+        let poll = super::PollSync::new(&vk);
         eprintln!(
             "[qwen4-gpu] ready in {:.1}s: arena {:.2} GiB ({} tensors), scratch {:.1} MiB, cache {:.0} MiB ({} slots/layer), head {} MiB, shared {} MiB, dense {:.0} MiB",
             t0.elapsed().as_secs_f64(),
@@ -1251,6 +1253,7 @@ impl Qwen4Gpu {
             cache,
             cache_base,
             cache_slots: slots,
+            poll,
             cache_ids: std::cell::RefCell::new(cache_ids),
             cache_tick: std::cell::RefCell::new(cache_tick),
             cache_clock: std::cell::Cell::new(0),
@@ -1403,9 +1406,8 @@ impl Qwen4Gpu {
                 .ok_or_else(|| format!("gemv: unsupported type {}", mat.ty.name()))?;
             dispatch_gemv(&self.vk, &self.kernels, self.cmd, set, mat, wb.tab_word)?;
         }
-        self.vk.end_cmd(self.cmd);
         let t_disp = t_start.elapsed().as_secs_f64() * 1000.0;
-        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.poll.finish(&self.vk, self.cmd, self.fence);
         let t_wait = t_start.elapsed().as_secs_f64() * 1000.0;
         if trace {
             eprintln!("[qwen4-gpu] gemv #{} done", self.calls.get());
@@ -1554,8 +1556,7 @@ impl Qwen4Gpu {
                 dispatch_gemv(&self.vk, &self.kernels, self.cmd, set, &mat, wb.tab_word)?;
             }
         }
-        self.vk.end_cmd(self.cmd);
-        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.poll.finish(&self.vk, self.cmd, self.fence);
         let mut outs = Vec::with_capacity(jobs.len());
         unsafe {
             let p = self.vk.map_raw(&self.o_buf) as *const f32;
@@ -1816,8 +1817,7 @@ impl Qwen4Gpu {
             ]),
             [(hc_dim as u32).div_ceil(256), 1, 1],
         );
-        self.vk.end_cmd(self.cmd);
-        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.poll.finish(&self.vk, self.cmd, self.fence);
         self.calls.set(self.calls.get() + 1);
         Ok(())
     }
@@ -1917,8 +1917,7 @@ impl Qwen4Gpu {
             &mats[2],
             self.dense.tab_word,
         )?;
-        self.vk.end_cmd(self.cmd);
-        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.poll.finish(&self.vk, self.cmd, self.fence);
         self.calls.set(self.calls.get() + 1);
         let mut out = vec![0f32; self.gdn_hidden];
         unsafe {
@@ -2067,8 +2066,7 @@ impl Qwen4Gpu {
                 &[],
             );
         }
-        self.vk.end_cmd(self.cmd);
-        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.poll.finish(&self.vk, self.cmd, self.fence);
         self.calls.set(self.calls.get() + 1);
         Ok(())
     }
@@ -2091,8 +2089,7 @@ impl Qwen4Gpu {
                 }],
             );
         }
-        self.vk.end_cmd(self.cmd);
-        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.poll.finish(&self.vk, self.cmd, self.fence);
         self.calls.set(self.calls.get() + 1);
         self.read_host(&self.res_host, dim)
     }
@@ -2160,8 +2157,7 @@ impl Qwen4Gpu {
             &push_u32s(&[roff, hidden as u32, self.router_n as u32]),
             [self.router_n as u32, 1, 1],
         );
-        self.vk.end_cmd(self.cmd);
-        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.poll.finish(&self.vk, self.cmd, self.fence);
         self.calls.set(self.calls.get() + 3);
         Ok(self.read_host(&self.router_out, self.router_n))
     }
@@ -2230,8 +2226,7 @@ impl Qwen4Gpu {
             &self.head_mat,
             self.head.tab_word,
         )?;
-        self.vk.end_cmd(self.cmd);
-        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.poll.finish(&self.vk, self.cmd, self.fence);
         self.calls.set(self.calls.get() + 4);
         Ok(self.read_host(&self.o_buf, vocab))
     }
@@ -2585,8 +2580,7 @@ impl Qwen4Gpu {
                 [self.router_n as u32, 1, 1],
             );
         }
-        self.vk.end_cmd(self.cmd);
-        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.poll.finish(&self.vk, self.cmd, self.fence);
         if ffn_mats.is_some() {
             self.calls.set(self.calls.get() + 7);
             Ok(Some(self.read_host(&self.router_out, self.router_n)))
@@ -2618,8 +2612,7 @@ impl Qwen4Gpu {
         for (i, mat) in qsa_mats.iter().take(5).enumerate() {
             self.dispatch_dev(mat, i)?;
         }
-        self.vk.end_cmd(self.cmd);
-        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.poll.finish(&self.vk, self.cmd, self.fence);
         self.calls.set(self.calls.get() + 6);
         let mut outs = Vec::with_capacity(5);
         unsafe {
@@ -2724,6 +2717,14 @@ impl Qwen4Gpu {
         }
         let [sg, su, sd] = self.shared_mats[l];
         let batch_on = std::env::var_os("INF_QWEN4_NO_MOE_BATCH").is_none();
+        // Timing-only diagnostic: skip expert-cache DMA (cache contents stay
+        // stale -> wrong logits) to measure the non-DMA MoE share.
+        let skip_dma = std::env::var_os("INF_QWEN4_MOE_NODMA").is_some();
+        if skip_dma {
+            gc.clear();
+            uc.clear();
+            dc.clear();
+        }
         let t_copy = t_moe.elapsed().as_secs_f64() * 1000.0;
         let t_build = Instant::now();
         self.vk.reset_cmd(self.cmd);
@@ -2946,7 +2947,7 @@ impl Qwen4Gpu {
         // Weighted sum + shared-expert sigmoid gate -> moe_out_dev.
         let mut pc: Vec<u32> = Vec::with_capacity(11);
         pc.push(hidden as u32);
-        pc.push(8u32);
+        pc.push(ids.len() as u32);
         pc.push((l * hidden) as u32);
         for k in 0..8 {
             pc.push(ws.get(k).copied().unwrap_or(0.0).to_bits());
@@ -2958,10 +2959,9 @@ impl Qwen4Gpu {
             &push_u32s(&pc),
             [(hidden as u32).div_ceil(256), 1, 1],
         );
-        self.vk.end_cmd(self.cmd);
         let t_pre_submit = t_build.elapsed().as_secs_f64() * 1000.0;
         let t_wait0 = Instant::now();
-        self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
+        self.poll.finish(&self.vk, self.cmd, self.fence);
         self.calls.set(self.calls.get() + g_disp + d_disp + 5);
         if std::env::var("INF_QWEN4_GPU_TRACE").is_ok() {
             eprintln!(

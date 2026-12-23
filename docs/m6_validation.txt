@@ -3923,3 +3923,40 @@ Round 102 (Qwen4 MoE batched expert GEMV + DMA findings; M6 2.106)
 - Next: split expert cache into two <4 GiB buffers (~125 slots on 8 GiB),
   fused gate+up+SwiGLU, transfer-queue down-copy overlap, GDN fusions, opt-in
   DLD top-6.
+
+
+Round 103 (Qwen4 GPU submit polling + opt-in DLD; M6 2.107)
+- `PollSync` in engine lib: after queued compute work, memory barrier
+  (SHADER_WRITE|TRANSFER_WRITE -> SHADER_WRITE|HOST_READ; compute|transfer ->
+  compute) + 1-thread `WRITE_VALUE` marker kernel (push seq) writing into 16 B
+  DEVICE_COHERENT|HOST_VISIBLE|HOST_COHERENT (HOST_CACHED preferred) buffer;
+  submit once; `submit_poll_wait` (~26 us vs ~54 us fence round-trip) then
+  `wait_fence` for API safety. Fallback fence if extension/alloc/kernel
+  unavailable or `INF_GPU_POLL=0`; one timeout disables polling on the object.
+- Qwen4: `poll` field; all 11 compute submits use `poll.finish` (GDN/QSA mix,
+  mHC/ffn router, crowded GEMV batch, MoE, head, ...); no `end_cmd+submit_wait`
+  left.
+- Qwen4 48-gen interleaved A/B: poll 38.6/39.0/38.9/39.6 ms vs fence
+  (`INF_GPU_POLL=0`) 42.0/41.6/42.4/43.2 ms (~3.1-3.5 ms/token, ~8%). Prompt
+  157.5 ms (was ~169-174). ids `[11751,13,561,6511,314,9338,369,11751]`,
+  logits 17.591295/16.203796/16.121712 exact.
+- Muse poll wired then reverted: short16 poll 232.4/251.9 vs fence 229.3/243.4
+  under desktop load (chrome/steam) -> no gain; Muse stays on fences.
+- Opt-in DLD: `INF_QWEN4_DLD=k` (1..7) -> `topk_softmax_dld` keeps top-k of 8,
+  renormalizes weights (GPU + CPU moe paths); GPU reduce push `n_used=ids.len()`
+  (shader already generic); route batches follow ids.len(); shared O slot 8
+  unchanged. DLD6 48-gen 37.2/37.2 ms vs off 41.2/42.5 ms (~4-5 ms, ~11%), but
+  greedy diverges at token 5 (`...6511,314,9338,369,11751` ->
+  `...314,9564,369,19241`) and repeats a 7-token cycle; DLD7 diverges at token
+  7 (still prose). Default off; lossy experimental knob only.
+- Diagnostics: `INF_QWEN4_MOE_NODMA=1` skips cache copies (stale cache; timing
+  only): 36.7 vs 42.6-43.3 ms fence -> expert DMA ~6 ms/token. `muse_gemv_bench`
+  burst mode (`INF_MUSE_GPU_BENCH_BURST=N`; N dispatches per submit, warmup
+  2 batches): Q8_0 12288x2048 0.133 ms/201.1 GB/s, Q8_0 4096x2048 0.047/188.9,
+  IQ3_XXS ffn gate/up 0.385/132.2, down 0.403/126.3, IQ3_XXS wq 0.077/135.5,
+  Q4_K ffn 0.495/150.9, Q5_K ffn 0.812/112.5, Q6_K 2048x4096 0.030/225.7,
+  Q8_0 12288x2048 0.133/201.1; expert IQ2_S/IQ3_S/IQ3_XXS gate/up 1024x2048
+  0.013/0.013/0.008 ms; down 2048x512 0.008/0.008/0.009 ms; Q8_0 512x2048
+  0.009 ms/126.6, Q8_0 2048x512 0.010/107.4.
+- Tests: cargo test --release --workspace green: engine 45 passed + 10 ignored,
+  gguf 7, model 1, serve 6, tokenizer 2.

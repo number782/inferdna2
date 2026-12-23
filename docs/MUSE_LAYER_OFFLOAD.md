@@ -1,7 +1,7 @@
-# Muse-Glimmer-1.5-30B layer offload (rounds 95-102)
+# Muse-Glimmer-1.5-30B layer offload (rounds 95-103)
 
 Status: **implemented (round 95), tuned (round 96), GPU attention/KV (round 97),
-host path & metric tuning (round 98), ring wrap + delta KV sync (round 99), research IQ3_XXS SoA + 256-thread-WG kernels (round 100), Q4_K 256-thread WG (round 101), Qwen4 MoE batched expert GEMV (round 102)**.
+host path & metric tuning (round 98), ring wrap + delta KV sync (round 99), research IQ3_XXS SoA + 256-thread-WG kernels (round 100), Q4_K 256-thread WG (round 101), Qwen4 MoE batched expert GEMV (round 102), GPU submit polling + opt-in DLD (round 103)**.
 The Muse text decoder runs the first `ngl` decoder layers' projections, FFN and
 (when VRAM allows) the 924 MiB Q5_K LM head on Vulkan; round 97 also runs
 qk-norm/RoPE, causal GQA/SWA attention and the KV cache for those layers in
@@ -16,8 +16,10 @@ applies the `llm.asm`-informed IQ3_XXS SoA repack + 256-thread workgroup layout
 (bit-identical; now at the 126 GB/s copy ceiling of this 6600M); round 101 moves
 Q4_K r4 to 256-thread WGs (110.3 -> 121.1 GB/s, bit-identical) and records the
 Q5_K 2/4-row negative results. Round 102 batches Qwen4 MoE routed experts
-(grid z = expert, bit-identical) and records the expert-DMA findings. Details in
-the round-96..102 sections below.
+(grid z = expert, bit-identical) and records the expert-DMA findings. Round 103
+replaces Qwen4 GPU fence waits with device-coherent marker polling (48-gen 42 ->
+~39 ms/step, exact) and adds opt-in lossy DLD (37 ms, diverges). Details in the
+round-96..103 sections below.
 
 ## Why
 
@@ -613,6 +615,47 @@ rows); (3) overlap down-expert DMA on the transfer queue with gate/up compute
 (`submit_async`/`wait_fence`); (4) GDN fusions (fold decay write, delta+gnorm);
 (5) opt-in DLD top-6 (lossy, ~25% of MoE DMA+compute).
 
+## Round 103: GPU submit polling for Qwen4 (exact; 42 -> ~39 ms) + opt-in DLD
+
+**What — PollSync.** `PollSync` in `lib.rs` replaces `vk.end_cmd + fence wait`
+for a GPU engine's compute submits: after the queued commands it appends a
+memory barrier (`SHADER_WRITE|TRANSFER_WRITE` -> `SHADER_WRITE|HOST_READ`,
+stages compute|transfer -> compute) and a 1-thread `WRITE_VALUE` marker kernel
+writing a monotonic seq into 16 B of `DEVICE_COHERENT|HOST_VISIBLE|
+HOST_COHERENT` (cached) memory; submits once; polls the u32 from the CPU
+(`submit_poll_wait`, m0: ~26 us vs ~54 us fence round-trip) and still waits the
+fence for API safety. Falls back to the plain fence path if the extension/
+allocation/kernel is unavailable or `INF_GPU_POLL=0`; a single marker timeout
+disables polling for that object. `MuseGpu` was wired first and **reverted**:
+Muse's per-submit GPU work is long enough (and the loaded desktop noise large)
+that the measured short16 poll/fence was 232.4/251.9 vs 229.3/243.4 ms/step —
+no gain, so Muse stays on fences.
+
+**Qwen4.** All 11 compute submits in `Qwen4Gpu` (GDN/QSA mix, mHC/ffn router,
+crowded GEMV batch, MoE, head, ...) use `self.poll.finish`. 48-gen A/B
+(interleaved, same window): **poll 38.6 / 39.0 / 38.9 / 39.6 ms/step vs fence
+(`INF_GPU_POLL=0`) 42.0 / 41.6 / 42.4 / 43.2 ms/step** -> **~3.1-3.5 ms/token
+(~8%)**. Prompt processing **157.5 ms** vs ~169-174 ms. Qwen4 ids
+`[11751,13,561,6511,314,9338,369,11751]` and logits 17.591295/16.203796/
+16.121712 **exact**. Why: Qwen4 issues ~90-110 tiny submits/token (2-3 per
+layer, plus head); the fixed WDDM fence wake latency is a large share of each
+short MoE/GDN submit, and polling cuts it.
+
+**Opt-in DLD (`INF_QWEN4_DLD=k`, 1..7; default off = exact top-8).**
+`topk_softmax_dld` keeps the top-k of the 8 selected experts and renormalizes
+their weights (both GPU and CPU MoE paths); `moe_reduce_mix` already takes
+`n_used`, and the Qwen4 GPU reduce push now sends `ids.len()` instead of 8.
+Route batch sizes follow `ids.len()`; shared experts/slots unchanged. Measured
+48-gen: DLD6 **37.2 / 37.2 ms** vs off 41.2 / 42.5 ms (~4-5 ms, ~11%). But it
+is **lossy**: greedy output diverges at token 5 (`...6511,314,9338,369,11751`
+-> `...314,9564,369,19241`) and settles into a 7-token loop; DLD7 diverges at
+token 7 (still prose). Not a default; experimental speed/quality knob only.
+
+**DMA diagnostic.** `INF_QWEN4_MOE_NODMA=1` skips expert-cache copies (stale
+cache -> wrong logits, timing only): 36.7 ms vs 42.6-43.3 ms at the round-102
+fence baseline -> expert DMA ~6 ms/token; the rest of MoE is tiny-kernel GPU
+work + submit/barrier latency (which polling attacks).
+
 ## What is not done / next steps
 
 1. **GPU prompt / spec verify / MTP**: prefill and DFlash verify run on CPU
@@ -643,7 +686,7 @@ rows); (3) overlap down-expert DMA on the transfer queue with gate/up compute
    could recover most of that. Pair fusion gives no kernel gain (measured);
    CPU attention now parallel at long ctx. `INF_MUSE_THREADS` default 16: at
    short ctx 16 > 12 > 8 (e.g. CPU-only 389 vs 447/575 ms in the quiet scan).
-6. **Qwen4 / other engines**: round 101: GDN state transposed (coalesced; GDN 25 -> ~13 ms, decode 57.1 -> 45.6 ms, prompt 225 -> 169 ms, ids/logits exact), adaptive cache 90 slots/8 GB; round 102: routed gate/up + down batched (grid z = expert; bit-identical; 19 -> 7 launches/layer; 42.6 -> 42.2 ms 48-gen; ids/logits exact). Slot sweep 1/8/24/90 = 93.6/71.0/52.4/44.9 ms shows expert DMA ~6.5 GB/s PCIe = ~7.6 ms/token at 90 slots; launches only ~0.4 ms -> next: split cache >4 GiB u32 cap (~125 slots), fused gate+up+SwiGLU, transfer-queue down-copy overlap, GDN fusions, DLD/MTP (M6 2.105-2.106); research reports
+6. **Qwen4 / other engines**: **round 103: GPU submit polling** (`PollSync`, device-coherent marker + `WRITE_VALUE`, `INF_GPU_POLL=0` fallback) in all Qwen4 submits -> 48-gen **38.6/39.0/38.9/39.6 vs 42.0/41.6/42.4/43.2 ms** (~3.5 ms, 8%), prompt 157.5 ms, ids/logits exact; opt-in lossy DLD (`INF_QWEN4_DLD=6` 37.2 ms, diverges at token 5, default off). Muse poll was neutral (232/252 vs 229/243) and reverted. Round 102: batched expert GEMV (grid z = expert; bit-identical; 19 -> 7 launches/layer; 42.6 -> 42.2 ms); slot sweep 90/24/8/1 = 44.9/52.4/71.0/93.6 ms (16 gen) -> expert DMA ~6.5 GB/s PCIe (~7.6 ms/token at 90 slots); launch count only ~0.4 ms. Remaining exact levers: split cache >4 GiB u32 cap (~125 slots), fused gate+up+SwiGLU, transfer-queue down-copy overlap, GDN fusions; DLD/MTP (M6 2.105-2.107); research reports
    `r99_research_aidevgen.md` (aidevgen-engine is a llama.cpp fork: Vulkan is
    stock, no RDNA2 benchmarks, no stock GSQ-RCO IQ3_XXS release; DLD top-5/6
    expert reduction, FR-Spec 65k draft vocab and BF16 ngram table are the

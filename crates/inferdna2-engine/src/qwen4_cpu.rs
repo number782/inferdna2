@@ -233,6 +233,35 @@ fn topk_softmax(logits: &[f32], k: usize) -> (Vec<usize>, Vec<f32>) {
     (ids, ws)
 }
 
+/// Opt-in routed-expert DLD: `INF_QWEN4_DLD=k` (1..=7) keeps the top-k of the
+/// 8 selected experts and renormalizes their gate weights. Lossy (changes
+/// outputs); unset/8 is the exact top-8 path.
+fn dld_k() -> Option<usize> {
+    static DLD: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *DLD.get_or_init(|| {
+        std::env::var("INF_QWEN4_DLD")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&k| (1..8).contains(&k))
+    })
+}
+
+fn topk_softmax_dld(logits: &[f32], k: usize) -> (Vec<usize>, Vec<f32>) {
+    let (mut ids, mut ws) = topk_softmax(logits, k);
+    if let Some(d) = dld_k() {
+        let d = d.min(ids.len());
+        ids.truncate(d);
+        ws.truncate(d);
+        let s: f32 = ws.iter().sum();
+        if s > 0.0 {
+            for w in &mut ws {
+                *w /= s;
+            }
+        }
+    }
+    (ids, ws)
+}
+
 struct GdnW {
     qkv_gate: Vec<f32>,
     beta_alpha: Vec<f32>,
@@ -813,12 +842,12 @@ impl Qwen4Cpu {
                 Some(v) => v.to_vec(),
                 None => return Err("moe_layer: GPU path requires router logits".into()),
             };
-            let (ids, ws) = topk_softmax(&logits, n_used);
+            let (ids, ws) = topk_softmax_dld(&logits, n_used);
             gpu.moe(l, &ids, &ws, hidden, ff)?;
             return Ok(Vec::new());
         }
         let logits = matvec(&lw.router, n_experts, hidden, x);
-        let (ids, ws) = topk_softmax(&logits, n_used);
+        let (ids, ws) = topk_softmax_dld(&logits, n_used);
         let mut out = vec![0f32; hidden];
         let gname = format!("blk.{l}.ffn_gate_exps.weight");
         let uname = format!("blk.{l}.ffn_up_exps.weight");

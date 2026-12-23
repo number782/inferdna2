@@ -987,3 +987,6 @@ only. Remaining:
 
 
 **Round 102 (Qwen4 MoE batched expert GEMV; M6 2.106).** New `shaders/gemv_iq_batch.comp`, `shaders/gemv_iq_extra_batch.comp`; `FwdKernels.gemv_iq_batch`/`gemv_iq_extra_batch`; `lib.rs` `dispatch_gemv_iq_batch`/`dispatch_gemv_extra_batch`, `iq_ty_code` pub(crate); `qwen4_gpu.rs` 4 batch sets + `moe()` batched gate/up + down with `INF_QWEN4_NO_MOE_BATCH` fallback + trace miss/dips; `muse_gpu.rs` bench cases. Qwen4 exact; 48-gen 42.6 -> 42.2 ms; slot sweep shows expert DMA ~6.5 GB/s PCIe.
+
+
+**Round 103 (Qwen4 GPU submit polling + opt-in DLD; M6 2.107).** `lib.rs` `PollSync` (device-coherent marker + `WRITE_VALUE`, `submit_poll_wait`, fence fallback, `INF_GPU_POLL`); `qwen4_gpu.rs` `poll` field + 11 submits -> `poll.finish`, GPU reduce `n_used=ids.len()`; `qwen4_cpu.rs` `topk_softmax_dld` + `INF_QWEN4_DLD`; `muse_gpu.rs` bench burst mode (`INF_MUSE_GPU_BENCH_BURST`). Qwen4 48-gen 42 -> ~39 ms (exact); DLD6 37.2 ms lossy opt-in.

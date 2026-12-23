@@ -1998,3 +1998,27 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
     queue down-copy overlap (`submit_async`/`wait_fence`), GDN fusions, opt-in
     DLD top-6. Tests: engine 45 + 10 ignored, gguf 7, model 1, serve 6,
     tokenizer 2.
+
+- **ADR-40 — GPU submit polling (`PollSync`) and opt-in DLD (round 103).**
+  - `PollSync` (engine lib): after queued compute work, append a memory barrier
+    (`SHADER_WRITE|TRANSFER_WRITE` -> `SHADER_WRITE|HOST_READ`; compute|transfer
+    -> compute) and a 1-thread `WRITE_VALUE` marker kernel writing a monotonic
+    seq into 16 B of `DEVICE_COHERENT|HOST_VISIBLE|HOST_COHERENT` memory;
+    submit; CPU polls the marker (`submit_poll_wait`, ~26 us vs ~54 us fence
+    round-trip) then calls `wait_fence` for API safety. Fence fallback when
+    unsupported / `INF_GPU_POLL=0`; one timeout disables polling for the object.
+  - Qwen4: all 11 compute submits use it; 48-gen poll 38.6/39.0/38.9/39.6 vs
+    fence 42.0/41.6/42.4/43.2 ms (~3.5 ms/token, 8%); prompt 157.5 ms; exact
+    ids/logits. Muse wired then reverted: short16 poll/fence 232.4/251.9 vs
+    229.3/243.4 ms under load (no gain; Muse's per-submit GPU work hides fence
+    wake latency).
+  - `INF_QWEN4_DLD=k` (1..7, default off): keep top-k of 8 experts, renormalize
+    weights (GPU + CPU paths); reduce push `n_used=ids.len()`; shared slots
+    unchanged. DLD6 48-gen 37.2/37.2 vs off 41.2/42.5 ms but greedy diverges at
+    token 5 and loops; DLD7 diverges at token 7. Lossy experimental knob only.
+  - Diagnostics: `INF_QWEN4_MOE_NODMA=1` (stale cache, timing only) 36.7 vs
+    42.6-43.3 ms fence -> expert DMA ~6 ms/token. `muse_gemv_bench`
+    `INF_MUSE_GPU_BENCH_BURST=N`: true kernel times Q8_0 12288x2048 0.133 ms/
+    201 GB/s, IQ3_XXS ffn 0.385/132, Q4_K ffn 0.495/151; expert gate/up
+    0.008-0.013 ms, down 0.008-0.009, Q8_0 shared 0.009-0.010.
+  - Tests: engine 45 + 10 ignored, gguf 7, model 1, serve 6, tokenizer 2.
