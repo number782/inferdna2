@@ -1,3 +1,5 @@
+> **ARCHIVED milestone report (M0-M5, historical).** Active current state: [STATUS.md](../../STATUS.md), [INDEX.md](../../INDEX.md).
+
 # M1 results — GGUF, tokenizer, dense Qwen3 bring-up
 
 **Status: complete (dense path; the 30B MoE engine is M3).** Validated on 2026-12-17 on
@@ -122,7 +124,7 @@ vehicle; the 30B MoE targets (REQUIREMENTS §8) are measured in M3/M4.
 
 ## Next: M2 (attention + KV cache)
 
-Per [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) M2, with these updates from M1:
+Per [IMPLEMENTATION_PLAN.md](../PLAN_OLD.md) M2, with these updates from M1:
 1. Paged 64-token KV blocks; `f16` first then `q8` (default) / `q4`; fused RoPE +
    quantize + append kernels; HOST_CACHED mapped readback/metadata buffers.
 2. `flash_attn_prefill` (causal, tiled, GQA; 32 KB LDS = 32 KB budget) and split-K

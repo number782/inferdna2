@@ -1,3 +1,5 @@
+> **ARCHIVED milestone report (M0-M5, historical).** Active current state: [STATUS.md](../../STATUS.md), [INDEX.md](../../INDEX.md).
+
 # M2 results — paged KV cache, batched prefill, split-K attention
 
 **Status: complete for the dense bring-up model.** Validated 2026-12-17 on RX 6600M
@@ -103,7 +105,7 @@ because prefill attention is O(T²) with per-(head, token) workgroups.
 
 ## Next: M3 — MoE streaming engine (the core milestone)
 
-Per [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) M3, unchanged in scope:
+Per [IMPLEMENTATION_PLAN.md](../PLAN_OLD.md) M3, unchanged in scope:
 Qwen3-30B-A3B GGUF (start download early, ~18.5 GB; inspect tensor/quant mix, add any
 needed Q5_K/Q8_0/F16 matrix paths), MoE tensor roles + router/top-8, fused MoE decode
 kernel, grouped GEMM prefill, expert slot cache (pinned hot set + LRU, per-layer caps,

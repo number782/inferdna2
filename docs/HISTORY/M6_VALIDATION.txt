@@ -1,3 +1,5 @@
+ARCHIVED historical validation log (rounds 1-112). Active current state: docs/STATUS.md; index: docs/INDEX.md.
+
 M6 optimization pass — round 1 validation evidence (grouped MoE prefill + hot preload)
 =====================================================================================
 Machine: RX 6600M gfx1032, Ryzen 7 5700X, 96 GB RAM, Windows. Models:

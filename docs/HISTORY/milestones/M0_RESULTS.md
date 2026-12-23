@@ -1,3 +1,5 @@
+> **ARCHIVED milestone report (M0-M5, historical).** Active current state: [STATUS.md](../../STATUS.md), [INDEX.md](../../INDEX.md).
+
 # M0 results — hardware spike
 
 Date: 2026-12-17. Machine: Radeon RX 6600M (`gfx1032`, 8 GiB, heap reports 7.98 GiB),

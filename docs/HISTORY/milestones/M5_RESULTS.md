@@ -1,3 +1,5 @@
+> **ARCHIVED milestone report (M0-M5, historical).** Active current state: [STATUS.md](../../STATUS.md), [INDEX.md](../../INDEX.md).
+
 # M5 results — sampling, chat template, CLI (`chat`/`bench`/`calibrate`), OpenAI server
 
 Status: **DONE functionally** (implementation phases M0–M5 complete). All M5 tasks
@@ -144,7 +146,7 @@ unless requested. `Authorization` headers are accepted and ignored.
    experts at startup and protecting them should matter; preloading/prefetch policy and
    a hit-rate sweep vs cache size are deferred to the optimization pass. The M5 exit
    criterion "calibration improves hit rate measurably" is **not met at defaults**.
-   **Update — optimization round 1 ([M6_RESULTS.md](M6_RESULTS.md) §2.2):** hot-expert
+   **Update — optimization round 1 ([M6_RESULTS.md](../M6_ROUNDS.md) §2.2):** hot-expert
    **preload** at Session open is now implemented (top `slots_per_layer` experts per
    layer copied into slots once, 3.5–4 GiB, logged separately). Measured on prompt B
    (32 gen): hit **78.9 %** vs 76.1 % baseline, uploaded **221.5 MB/tok** vs
@@ -159,7 +161,7 @@ unless requested. `Authorization` headers are accepted and ignored.
    discovery), `n>1`, grammar/`response_format`.
 3. **Chat is stateless per turn (M5 state):** KV is reset and the whole rendered
    conversation is re-prefilled each turn (correct with the GGUF template; slow for
-   long 30B chats). **Update — optimization round 2 ([M6_RESULTS.md](M6_RESULTS.md)
+   long 30B chats). **Update — optimization round 2 ([M6_RESULTS.md](../M6_ROUNDS.md)
    §2.3):** the Session now keeps an exact prompt-prefix KV cache; chat/server
    resume from the longest common prefix with the tokens already in KV. For canonical
    chat this reuses everything up to the last assistant header (previous answer +
@@ -177,7 +179,7 @@ unless requested. `Authorization` headers are accepted and ignored.
    model would load (only affects eviction order, not outputs).
 7. **Prefill remains the performance gap** (see M4/M3): token-by-token MoE prefill;
    e.g. 30B chat turn = ~2 s for a 19-token prompt. Optimization pass.
-   **Update — optimization rounds 1 & 3 ([M6_RESULTS.md](M6_RESULTS.md)):** grouped/
+   **Update — optimization rounds 1 & 3 ([M6_RESULTS.md](../M6_ROUNDS.md)):** grouped/
    chunked MoE prefill + hot preload + dense attention-projection GEMM rewrite:
    30B prompt-eval **41–43 / 61 / 84 tok/s** on 55 / 109 / 217-token prompts
    (llama.cpp 11.8 / 20.7 / 37.7 in the same window), identical greedy ids;
@@ -218,8 +220,8 @@ unless requested. `Authorization` headers are accepted and ignored.
 
 ## Next (optimization pass)
 
-See [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) §Immediate next actions and
-[M6_RESULTS.md](M6_RESULTS.md). Done since M5: grouped/chunked MoE prefill + hot
+See [IMPLEMENTATION_PLAN.md](../PLAN_OLD.md) §Immediate next actions and
+[M6_RESULTS.md](../M6_ROUNDS.md). Done since M5: grouped/chunked MoE prefill + hot
 preload (round 1); prompt-prefix KV cache + `cached_tokens` (round 2); dense GEMM
 rewrite + grouped FFN broadcast (rounds 3–4); transfer-queue DMA overlap + decode
 profile (round 5); dense GEMM 2×2 + decode overlap + cache 4608/chunk 512 (round 6);

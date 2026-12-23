@@ -1,3 +1,5 @@
+> **ARCHIVED (historical record, rounds 1-112).** Active current state: [STATUS.md](../STATUS.md), [INDEX.md](../INDEX.md), [MODELS/](../MODELS/). Old-path mapping: [INDEX.md](../INDEX.md). Original text below is preserved; some links may use pre-restructure paths.
+
 # Optimization pass — round 1 results (M4 prefill performance + M6 candidates)
 
 > **Round 29 rename:** the project and CLI binary are now **`inferdna2`**
@@ -98,7 +100,7 @@ llama
 (one-shot CLI behavior, earlier windows) prompt-eval ratios were 4.9–5.3× / 4.4×
 / 3.3× / 2.5× and decode 1.9–2.6×. Dense 0.6B: prefill **~1050–1060 tok/s on
 p2**, decode **228 tok/s** (was 107). All greedy ids unchanged. Raw evidence:
-[m6_validation.txt](m6_validation.txt).
+[M6_VALIDATION.txt](M6_VALIDATION.txt).
 
 > **Measurement caveat:** most of this round ran while Guild Wars 2 (`Gw2-64`) was
 > using the same RX 6600M (≈16% 3D + copy engine, ~1.1 GiB VRAM), which cut PCIe
@@ -112,7 +114,7 @@ p2**, decode **228 tok/s** (was 107). All greedy ids unchanged. Raw evidence:
 
 Checked [gufo-org/gufo](https://github.com/gufo-org/gufo) (MIT; C++/HIP + Rust
 components; AMD Strix Halo `gfx1151`, 128 GiB unified memory, one model per use
-case). Details in [PRIOR_ART.md](PRIOR_ART.md) §2.10. Not runnable on our 8 GiB
+case). Details in [PRIOR_ART.md](../PRIOR_ART.md) §2.10. Not runnable on our 8 GiB
 `gfx1032` Vulkan card, and its speeds (Qwen4-35B-A3B Q4 ~125 tok/s decode, ~3,300
 tok/s prefill) are unified-memory, all-experts-resident numbers — not comparable.
 Ideas adopted/queued:
@@ -7184,7 +7186,7 @@ variants, int8-dot with quantized x would change numerics); cold prompt misses
 **Decision.** MTP speculative decode (`blk.40`) and GPU prompt batching are
 **not implemented**; they are assessed with a concrete tensor list, cost model,
 requirements and a continuation plan in
-[docs/QWEN4_MTP_PREFILL_ASSESSMENT.md](QWEN4_MTP_PREFILL_ASSESSMENT.md). This
+[docs/QWEN4_MTP_PREFILL_ASSESSMENT.md](notes/QWEN4_MTP_PREFILL_ASSESSMENT.md). This
 round added no decode-path code; the engine is identical to round 93
 (`562e4bc`).
 
@@ -7283,11 +7285,11 @@ prompt 397 ms / 52.9 ms per step (in range). Workspace tests green (engine 43 +
 **Still open.** GPU prompt pass (batched GEMM + GPU attention/KV), GPU verify
 for DFlash/spec, faster IQ3_XXS (2 rows/wave, 16-thread block), fused qkv/FFN
 launches, auto-fit from the Vulkan heap budget. Full detail/usage/limits in
-[docs/MUSE_LAYER_OFFLOAD.md](MUSE_LAYER_OFFLOAD.md).
+[docs/MUSE_LAYER_OFFLOAD.md](MUSE_OFFLOAD.md).
 
 ### 2.100 Round 96: Muse hybrid tuning — 2-row IQ3_XXS, greedy VRAM fit, AVX2 attention, Q8_K-aligned GPU inputs
 
-**What.** Follow-up to round 95 ([docs/MUSE_LAYER_OFFLOAD.md](MUSE_LAYER_OFFLOAD.md)).
+**What.** Follow-up to round 95 ([docs/MUSE_LAYER_OFFLOAD.md](MUSE_OFFLOAD.md)).
 - `gemv_iq.comp`: for IQ3_XXS with `in_dim > 512`, two output rows per wave
   share one x load (`iq3xxs_pair`); 4-row was tried and was slower. Microbench:
   gate/up 0.72 -> 0.48 ms (71 -> 106 GB/s), down 0.86 -> 0.51 ms (59 -> 101
@@ -7336,7 +7338,7 @@ decode 53.3 ms. Artifacts + next levers: `tools/ref/round96_handoff.md`.
 
 ### 2.101 Round 97: GPU attention + VRAM KV for Muse offloaded layers, dual-path parity
 
-**What.** Follow-up to rounds 95-96 ([docs/MUSE_LAYER_OFFLOAD.md](MUSE_LAYER_OFFLOAD.md)).
+**What.** Follow-up to rounds 95-96 ([docs/MUSE_LAYER_OFFLOAD.md](MUSE_OFFLOAD.md)).
 - `shaders/muse_qkprep.comp`: per q/kv head (wave32, 4 dims/lane) RMSNorm with the
   layer's q/k-norm weights + eps, NORM-RoPE on SWA layers, K/V write into the
   layer VRAM cache (`[cache_len][n_kv][hd]`; SWA ring slot `pos % cache_len`,
@@ -7385,7 +7387,7 @@ exercised live. Artifacts + next levers: `tools/ref/round97_handoff.md`.
 
 ### 2.102 Round 98: Batched Muse KV sync, parallel host attention/SiLU, per-step metric fix, GPU ceiling probe
 
-**What.** Follow-up to round 97 ([docs/MUSE_LAYER_OFFLOAD.md](MUSE_LAYER_OFFLOAD.md)).
+**What.** Follow-up to round 97 ([docs/MUSE_LAYER_OFFLOAD.md](MUSE_OFFLOAD.md)).
 - `MuseGpu::upload_kv_all` (replaces per-layer `upload_kv`): one HOST_CACHED
   staging buffer for all offloaded layers' active K then V tokens (filled
   through the mapping) and one transfer submit with batched `cmd_copy_buffer`
@@ -7443,7 +7445,7 @@ serve 6, tokenizer 2. Qwen4 re-verified: ids `[11751,13,561,6511,314,9338,369,
 
 ### 2.103 Round 99: SWA ring wrap live-verified (>2048 tokens) + incremental KV sync for long-context speculation
 
-**What.** Follow-up to round 98 ([docs/MUSE_LAYER_OFFLOAD.md](MUSE_LAYER_OFFLOAD.md)).
+**What.** Follow-up to round 98 ([docs/MUSE_LAYER_OFFLOAD.md](MUSE_OFFLOAD.md)).
 - Ring-wrap test: p2 x40 prompt (~2160 tokens, `--ctx 4096`) on hybrid default
   and CPU-only; exercises SWA `cache_len` 2048 wrap (`start = pos+1-2048`,
   `pos % 2048` slot, 2-range ring upload, `muse_attn` ring scan).
@@ -8622,7 +8624,7 @@ work.
 - `crates/inf-cli/src/main.rs`: `--moe-chunk` (round-1 default 256; round-6 default 512), help; `(X cached, Y
   new)` logs; bench/calibrate reset the prefix cache between runs; bench JSON
   `cached_tokens`/`prefill_tokens`.
-- `docs/`: this file, `m6_validation.txt`, `PRIOR_ART.md` §2.10, README,
+- `docs/`: this file, `M6_VALIDATION.txt`, `PRIOR_ART.md` §2.10, README,
   ARCHITECTURE, REQUIREMENTS, IMPLEMENTATION_PLAN, M4_RESULTS/M5_RESULTS notes,
   NOTICE/THIRD_PARTY_LICENSES (Gufo attribution).
 

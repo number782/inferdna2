@@ -704,15 +704,28 @@ impl Tokenizer {
         let tpl = env
             .get_template("chat")
             .map_err(|e| format!("chat template lookup error: {e}"))?;
-        let ctx = minijinja::context! {
-            messages => msgs,
-            add_generation_prompt => true,
-            enable_thinking => enable_thinking,
-            // Inkling-2 template default; no CLI flag maps to it yet.
-            reasoning_effort => 0.9f64,
-            tools => Vec::<String>::new(),
-            bos_token => "",
-            eos_token => "",
+        // `reasoning_effort` is an Inkling-2 template variable (numeric effort
+        // 0.9); other families validate it against their own string enums or
+        // default it themselves, so only inject it for `pre == "inkling2"`.
+        let ctx = if self.pre == "inkling2" {
+            minijinja::context! {
+                messages => msgs,
+                add_generation_prompt => true,
+                enable_thinking => enable_thinking,
+                reasoning_effort => 0.9f64,
+                tools => Vec::<String>::new(),
+                bos_token => "",
+                eos_token => "",
+            }
+        } else {
+            minijinja::context! {
+                messages => msgs,
+                add_generation_prompt => true,
+                enable_thinking => enable_thinking,
+                tools => Vec::<String>::new(),
+                bos_token => "",
+                eos_token => "",
+            }
         };
         match tpl.render(ctx) {
             Ok(s) => Ok(s),

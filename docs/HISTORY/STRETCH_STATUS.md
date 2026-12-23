@@ -1,3 +1,5 @@
+> **ARCHIVED (historical record, rounds 1-112).** Active current state: [STATUS.md](../STATUS.md), [INDEX.md](../INDEX.md), [MODELS/](../MODELS/). Old-path mapping: [INDEX.md](../INDEX.md). Original text below is preserved; some links may use pre-restructure paths.
+
 # Stretch objective status (rounds 1-112)
 
 Scope: MTP speculative drafting (dense qwen35 `blk.32` + qwen35moe `blk.40`),

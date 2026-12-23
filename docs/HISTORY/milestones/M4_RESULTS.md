@@ -1,3 +1,5 @@
+> **ARCHIVED milestone report (M0-M5, historical).** Active current state: [STATUS.md](../../STATUS.md), [INDEX.md](../../INDEX.md).
+
 # M4 results — long context (`q4` KV, YaRN) and 128K path
 
 Status: **functional long-context implementation complete** (q4 KV format in all
@@ -86,7 +88,7 @@ Raw evidence: [m4_validation.txt](m4_validation.txt).
 
 ## Deferred to the optimization pass (recorded, not done here)
 
-> **Update — optimization round 1 ([M6_RESULTS.md](M6_RESULTS.md)):** item 1
+> **Update — optimization round 1 ([M6_RESULTS.md](../M6_ROUNDS.md)):** item 1
 > (grouped/chunked MoE prefill, host grouping, grouped GEMM, scatter-add) is now
 > implemented, along with hot-expert preload: prefill 55/109/217-token prompts
 > 29.9/40.5/53.4 tok/s vs llama.cpp 11.1/19.4/35.5 (old token path 9.4–9.6),

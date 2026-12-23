@@ -458,7 +458,7 @@ impl Session {
         let mut eng = Qwen4Cpu::open_with_ctx(model, ctx as usize)?;
         eng.set_max_ctx(ctx as usize);
         eprintln!(
-            "[inferdna2] qwen4exp {} backend; ctx={} (stateful GDN/QSA: no prompt-prefix reuse yet)",
+            "[inferdna2] qwen4exp {} backend; ctx={} (stateful GDN/QSA; prefix snapshots when GPU MoE+QSA active, else full replay)",
             if eng.gpu_enabled() {
                 "GPU dense+MoE+head"
             } else {

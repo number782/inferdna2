@@ -1,3 +1,5 @@
+> **ARCHIVED note (historical).** Active current state: [STATUS.md](../../STATUS.md), [INDEX.md](../../INDEX.md).
+
 # Qwen3.8-Flash-Next assessment (Qwen Flash Next 3.8)
 
 Status: **not supported/loaded yet; no GGUF on this machine.** This note records

@@ -1,3 +1,5 @@
+> **ARCHIVED note (historical).** Active current state: [STATUS.md](../../STATUS.md), [INDEX.md](../../INDEX.md).
+
 # Qwen4-35B-A3B (`qwen4exp`) bring-up plan (after round 81 scout)
 
 Status: **no forward engine yet** — `inferdna2` can load/plan/tokenize the

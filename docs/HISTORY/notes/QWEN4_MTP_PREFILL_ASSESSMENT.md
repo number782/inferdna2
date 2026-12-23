@@ -1,3 +1,5 @@
+> **ARCHIVED note (historical).** Active current state: [STATUS.md](../../STATUS.md), [INDEX.md](../../INDEX.md).
+
 # Qwen4 GPU prompt batching and MTP speculative decode — feasibility assessment
 
 Status (round 94): **assessed, not implemented.** Both features need a batched

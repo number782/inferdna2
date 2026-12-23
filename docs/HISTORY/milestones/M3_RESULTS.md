@@ -1,3 +1,5 @@
+> **ARCHIVED milestone report (M0-M5, historical).** Active current state: [STATUS.md](../../STATUS.md), [INDEX.md](../../INDEX.md).
+
 # M3 results — Qwen3-30B-A3B MoE expert streaming
 
 Status: **functional engine complete, parity exact on greedy output vs llama.cpp, decode

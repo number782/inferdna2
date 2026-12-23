@@ -1,3 +1,5 @@
+> **ARCHIVED (historical record, rounds 1-112).** Active current state: [STATUS.md](../STATUS.md), [INDEX.md](../INDEX.md), [MODELS/](../MODELS/). Old-path mapping: [INDEX.md](../INDEX.md). Original text below is preserved; some links may use pre-restructure paths.
+
 # Muse-Glimmer-1.5-30B layer offload (rounds 95-111)
 
 Status: **implemented (round 95), tuned (round 96), GPU attention/KV (round 97),

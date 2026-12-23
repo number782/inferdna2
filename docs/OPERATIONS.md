@@ -1,0 +1,257 @@
+# Operations: build, CLI, server, environment
+
+This is the practical reference for building and operating inferdna2. For
+model-specific architecture/numbers see [MODELS/](MODELS/); for current
+status see [STATUS.md](STATUS.md). `inferdna2 --help` is authoritative for the
+exact flag list.
+
+## Build and prerequisites
+
+- Windows 10/11 + AMD Adrenalin (Vulkan 1.4), Rust stable (edition 2024),
+  `ash` raw Vulkan bindings, no Vulkan SDK required.
+- GLSL compiler: vendored `tools/glslang/bin/glslang.exe` (or set
+  `INF_GLSLANG` / put `glslang`/`glslangValidator`/`glslc` on `PATH`). The
+  build script compiles every `shaders/*.comp` to SPIR-V (`--target-env
+  vulkan1.3`); an invalid shader fails `cargo build`.
+- `cargo build --release` → `target\release\inferdna2.exe`. Tests:
+  `cargo test --release --workspace`. `inferdna2-qwen35-ref.exe` is a CPU
+  reference tool for the Qwen35 hybrid math; `m0` runs hardware microbenchmarks.
+
+## Model paths used on the dev machine
+
+| Model | Path |
+|---|---|
+| Qwen3-0.6B | `models\Qwen3-0.6B-Q4_K_M.gguf` (0.37 GB), `models\Qwen3-0.6B-IQ3_XXS.gguf` |
+| Qwen3-30B-A3B | `models\Qwen3-30B-A3B-IQ3_XXS.gguf` (11.38 GB; profile `models\Qwen3-30B-A3B-IQ3_XXS.gguf.profile.json` auto-loads), `models\Qwen3-30B-A3B-Q4_K_M.gguf` (17.28 GB) |
+| ERNIE-4.5-21B-A3B | `S:\qwen4\ERNIE-4.5-21B-A3B-Thinking-UD-IQ3_XXS.gguf` (not currently on disk) |
+| Qwen35-4B | `S:\qwen4\Qwen3.5-4B-UD-Q5_K_XL.gguf`; `S:\qwen4\Ornith-1.5-9B-uncensored.Q4_K_M.gguf` |
+| Qwen35-MoE 35B-A3B | `S:\qwen4\Cyber-Tiel-Coder-35B-A3B-MTP-UD-IQ3_XXS.gguf` |
+| Muse-Glimmer-1.5-30B | `S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf`; draft `S:\qwen4\dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`; vision `S:\qwen4\mmproj-muse-glimmer-1.5-30b-f16.gguf` |
+| Qwen4-35B-A3B | `S:\qwen4\qwen4-35b-iq3\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (pass the first shard; shard 2 resolves automatically) |
+| femto-mini-1.0_26B | `S:\qwen4\femto-mini-1.0_26B.gguf`; vision `S:\qwen4\mmproj-femto-mini-1.0_26B-Q8_0.gguf` (not wired yet) |
+
+Other GGUFs under `S:\qwen4` (e.g. `deepseek2`, `gemma4`, `llama`, `lfm3`,
+`minicpm5_moe`, `laguna`, `nemochonk`, older ternary files) are **not
+supported** — see [STATUS.md](STATUS.md#models).
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `inferdna2 info` | Device, queues, features, memory heaps, subgroup info |
+| `inferdna2 m0` | Hardware microbenchmarks (PCIe, sync, ALU) |
+| `inferdna2 gguf <model.gguf>` | GGUF/split-set metadata + tensor inventory |
+| `inferdna2 q4 <model.gguf>` | qwen4exp plan: config, mHC/PLE/QSA/MoE roles, quant gaps |
+| `inferdna2 flow <model.gguf>` | feature → capability → reusable module flow + gaps (generic; not femto-aware) |
+| `inferdna2 tok <model.gguf> <text…>` | Tokenizer round-trip/piece dump (`--chat`, `--think`) |
+| `inferdna2 run <model.gguf> [opts]` | One-shot generation (`--raw`, `--max-new`, `--prompt`, `--prompt-ids`, `--ids-file`, `--dump-logits`, `--token-ids`) |
+| `inferdna2 chat <model.gguf> [opts]` | Interactive multi-turn chat, streams tokens; `/exit /quit /clear /think` |
+| `inferdna2 bench <model.gguf> [opts]` | Prefill/decode benchmark table (`--runs`, `--json`, `--prompt`, `--max-new`, spec stats) |
+| `inferdna2 calibrate <model.gguf> [opts]` | MoE routing histogram → `<model>.profile.json` (`--out`, `--prompts-file`, `--max-new`) |
+| `inferdna2 serve <model.gguf> [opts]` | OpenAI-compatible HTTP server (`--host`, `--port`, `--model-id`, `--max-tokens`, `--think`, `--quiet`, `--mmproj`) |
+
+### Quick examples
+
+```powershell
+# Qwen3 / Qwen3-MoE
+.\target\release\inferdna2.exe run models\Qwen3-0.6B-Q4_K_M.gguf --prompt "What is 2+2?" --max-new 32
+.\target\release\inferdna2.exe run models\Qwen3-30B-A3B-IQ3_XXS.gguf --prompt "The capital of France is" --raw --max-new 16 --token-ids
+.\target\release\inferdna2.exe chat models\Qwen3-30B-A3B-Q4_K_M.gguf --think --max-new 256
+.\target\release\inferdna2.exe bench models\Qwen3-30B-A3B-IQ3_XXS.gguf --runs 1 --max-new 8 --json
+.\target\release\inferdna2.exe calibrate models\Qwen3-30B-A3B-Q4_K_M.gguf --max-new 8
+
+# Qwen35 / Qwen35-MoE
+.\target\release\inferdna2.exe run S:\qwen4\Qwen3.5-4B-UD-Q5_K_XL.gguf --prompt "The capital of France is" --raw --max-new 8
+.\target\release\inferdna2.exe run S:\qwen4\Cyber-Tiel-Coder-35B-A3B-MTP-UD-IQ3_XXS.gguf --prompt "The capital of France is" --raw --max-new 8 --ctx 4096
+
+# Muse (CPU + Vulkan offload; DFlash2; vision)
+.\target\release\inferdna2.exe run S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf --prompt "The capital of France is" --raw --max-new 8
+.\target\release\inferdna2.exe run <muse> --prompt "The capital of France is" --max-new 32 --spec draft --draft S:\qwen4\dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --spec-k 14
+.\target\release\inferdna2.exe run <muse> --prompt "Describe this image." --mmproj S:\qwen4\mmproj-muse-glimmer-1.5-30b-f16.gguf --image shot.png --max-new 64
+
+# Qwen4 (GPU path; default q8 QSA history; f16 near-lossless; host references)
+.\target\release\inferdna2.exe run S:\qwen4\qwen4-35b-iq3\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --prompt "The capital of France is" --raw --max-new 8 --token-ids --dump-logits
+$env:INF_QWEN4_QSA_KV='f16'; .\target\release\inferdna2.exe run <qwen4> --prompt "The capital of France is" --raw --max-new 8
+$env:INF_SNAP_DEBUG='1'; .\target\release\inferdna2.exe serve <qwen4> --ctx 4096 --port 8080
+$env:INF_QWEN4_HOST_QSA='1'; .\target\release\inferdna2.exe run <qwen4> --prompt "…" --raw --max-new 8   # reference attention
+
+# femto-mini (CPU reference; slow)
+.\target\release\inferdna2.exe gguf S:\qwen4\femto-mini-1.0_26B.gguf
+.\target\release\inferdna2.exe tok  S:\qwen4\femto-mini-1.0_26B.gguf "The capital of France is"
+.\target\release\inferdna2.exe run  S:\qwen4\femto-mini-1.0_26B.gguf --raw --prompt "The capital of France is" --max-new 8 --token-ids
+```
+
+### Common model flags
+
+- `--ctx <n>` — KV/context length (default 16384 MoE/Qwen4, 4096 dense/Muse;
+  Qwen4 GPU QSA supports up to 32768, above → host QSA fallback).
+- `--kv <q8|f16|q4>` — KV format (default q8; q4 for 128K Qwen3 path).
+- `--chunk <n>` / `--moe-chunk <n>` — dense / grouped MoE prefill chunk sizes
+  (defaults 128 / 512; 0 = token-by-token for MoE).
+- `--expert-cache-mib <n>` — Qwen3-family MoE VRAM expert-cache budget
+  (default 5632, auto-capped to fit; qwen35moe uses `INF_Q35MOE_CACHE_MB`,
+  default 4096).
+- `--yarn-factor`, `--yarn-orig-max`, `--yarn-beta-fast/slow`, `--yarn-mscale`,
+  `--yarn-low/high/attn-factor`, `--no-yarn` — YaRN RoPE scaling (auto when
+  `--ctx` > native; dense/Qwen3/Qwen35 only).
+- `--profile <path>` — MoE expert profile JSON (auto `<model>.profile.json`;
+  `""` disables).
+- `--cpu-share <n>` — CPU-compute n threads of missed MoE experts (Q4_K/Q6_K;
+  default off).
+- `--spec <off|prompt|draft|auto|mtp>`, `--draft <gguf>`, `--spec-k <n>`,
+  `--spec-ngram <n>` — speculative decoding; see [STATUS.md](STATUS.md).
+- `--ngl <n>` — Muse layer offload count (default 31 + GPU head; 0 CPU-only).
+- `--mmproj`, `--image`, `--image-max-tokens` — Muse vision (`run`/`chat`;
+  requires chat template, i.e. no `--raw`).
+- Sampling: `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`,
+  `--presence-penalty`, `--frequency-penalty`, `--seed`, `--stop`, `--stop-id`.
+- Qwen4 has no extra CLI flag for its K/V format; use `INF_QWEN4_QSA_KV=f16`.
+
+## Serving
+
+`inferdna2 serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--model-id id]
+[--max-tokens 256] [--ctx N] [--mmproj <clip.gguf>] [--spec …] [--draft …]
+[--think] [--quiet]`
+
+Endpoints:
+
+- `GET /health` → `{"status":"ok","model":"<id>","backend":"inferdna2"}`
+- `GET /v1/models` → loaded model `id`; **also lists sibling GGUFs in the same
+  directory** (including shards/mmproj) even though only the loaded model is
+  served; the request `model` field is echoed but not used for routing.
+- `POST /v1/chat/completions` — `messages` (OpenAI roles; Muse `image_url`
+  content parts when `--mmproj`), `max_tokens`, sampling fields, `stop`,
+  `stop_token_ids`, `stream`, `enable_thinking` / `chat_template_kwargs`.
+- `POST /v1/completions` — `prompt`, same sampling/stop/stream fields.
+- SSE (`stream: true`): `data: {chunk}` events, ends with `data: [DONE]`.
+- `usage` includes `prompt_tokens`, `completion_tokens`, `total_tokens`,
+  `prompt_tokens_details.cached_tokens`; `finish_reason` is `stop` or `length`.
+- Error responses: JSON `{"error":{"code":400,"message":"…","type":"invalid_request_error"}}`.
+
+Behaviour and limits:
+
+- **Single-flight worker:** one generation at a time; concurrent requests
+  queue FIFO. One model per process, no hot-swap, no auth, no batching.
+- **Prefix/KV reuse:** Qwen3/30B/Qwen35/Muse use KV rollback/snapshots; Qwen4
+  uses `Q4SN` full-state snapshots (identical prompt ≈ full reuse; multi-turn
+  reuse to the assistant-header boundary; `INF_SNAP_DEBUG=1` logs save/restore
+  positions, bytes, ms). Host fallbacks for Qwen4 disable snapshots.
+- **Speculation:** greedy (`temperature 0`) requests only; Muse DFlash2
+  disables prefix reuse; prompt-lookup reuses; `--spec mtp` qwen35 only.
+- **Vision:** Muse only; `image_url` accepts `data:image/...;base64,`,
+  `file://`, or a local path; **no HTTP fetch** server-side.
+- **Not implemented:** tools/function-calling API (`tools`/`tool_calls`),
+  `response_format`/JSON mode, logprobs, multi-user auth/rate limiting.
+
+Typical timings on the dev box (loaded desktop): Qwen3-0.6B 17-token chat +
+8 gen ≈ 0.10 s (repeat ≈ 0.096 s, 16/17 cached); Qwen3-30B IQ3 8-gen ≈ 0.4 s
+after prompt; Qwen4 17-token chat + 8 gen ≈ 1.0 s cold / 0.64 s warm; repeat
+identical prompt ≈ 0.32 s (`cached_tokens=17`); Qwen4 90-token turn-2 with
+64 cached ≈ 1.06 s vs 3.40 s fresh. First Muse request after a cold boot can
+be dominated by mmap/disk reads (~9.6 s prompt).
+
+## Environment variables
+
+The full set is large; the ones worth knowing (defaults in parentheses):
+
+**Build/runtime**
+- `INF_GLSLANG` — path to glslang compiler.
+- `INF_GPU_POLL=0` — disable device-coherent submit polling (falls back to
+  fences; Qwen4 uses `PollSync` by default).
+
+**Context / KV / snapshots**
+- `INF_SNAP_STRIDE` (16; 0 = off), `INF_SNAP_KEEP` (8, 1–16),
+  `INF_SNAP_DEBUG=1` — hybrid/Qwen4/Qwen35/Muse prefix snapshots.
+- `INF_SPEC_DEBUG=1` — per-step speculative diagnostics.
+
+**Qwen4**
+- `INF_QWEN4_QSA_KV=f16` (or `INF_QWEN4_QSA_F16=1`) — near-lossless f16 QSA
+  K/V history (340 MiB @16k, 83 cache slots; 680/75 @32k) instead of q8 (200
+  MiB, 87 slots / 400/82). `INF_QWEN4_QSA_GQA=1|auto` — opt-in GQA-shared
+  long-context attention (validated, slower on RX 6600M; default 16-WG).
+- `INF_QWEN4_CACHE_SLOTS <n>` — explicit expert-cache slots (overrides the
+  format/ctx auto-reserve; too high may make QSA state allocation fail →
+  host QSA fallback).
+- `INF_QWEN4_HOST_QSA=1` — reference host QSA attention (+ GPU MoE; no
+  snapshots); `INF_QWEN4_HOST_MOE=1` — r105 host top-k/cache path
+  (bit-exact reference; no GPU QSA); `INF_QWEN4_GPU_TRACE=1` — old host path
+  with trace; `INF_QWEN4_GPU=0` — pure CPU reference.
+- `INF_QWEN4_PROF=1` — per-token stage timings; `INF_QWEN4_MOE_STATS=1` —
+  cache miss stats; `INF_QWEN4_DLD=6` — DLD option; `INF_QWEN4_THREADS`.
+  Additional tuning toggles (`INF_QWEN4_MOE_DEFER`, `INF_QWEN4_MOE_NODMA`,
+  `INF_QWEN4_NO_DOWN8`, `INF_QWEN4_NO_GATEUP_FUSE`, `INF_QWEN4_NO_MOE_BATCH`,
+  `INF_QWEN4_GDN_OLD`) are for A/B diagnostics; see round handoffs.
+- `INF_LOGITS_OUT=<path>` (with `--dump-logits`) — writes the full
+  post-softcap logit vector (f32 LE) for oracle comparison.
+
+**Qwen3 / MoE**
+- `INF_MOE_POLL=0`, `INF_MOE_PREFILL`, `INF_MOE_OVERLAP`, `INF_MOE_PROTECT`,
+  `INF_MOE_GROUP16_MIN`, `INF_MOE_GROUP16_Q6K`, `INF_MOE_ATTN_GQA=0`,
+  `INF_MOE_GROUP_N64`, `INF_MOE_DECODE_OV`, `INF_MOE_PROF=1`,
+  `INF_MOE_PROF_ATTN`, `INF_MOE_PROF_DECODE`, `INF_GEMM64`, `INF_GEMV_R4`.
+- `INF_CPU_SHARE_MIN` / `INF_CPU_SHARE_MAX` / `INF_CPU_SHARE_DEBUG=1` —
+  CPU-share limits/timings.
+
+**Qwen35 / Qwen35-MoE**
+- `INF_QWEN35_CPU=1`, `INF_Q35_BATCH` (default 16; 0 token-by-token),
+  `INF_Q35MOE_BATCH=0`, `INF_Q35MOE_CACHE_MB` (default 4096, max 4096),
+  `INF_Q35MOE_GROUP=0` (disable grouped routed MoE).
+
+**Muse**
+- `INF_MUSE_THREADS` (default all logical CPUs, max 16), `INF_MUSE_BATCH`
+  (16), `INF_MUSE_PROF=1`, `INF_MUSE_TILED=0`, `INF_MUSE_TILE_R`,
+  `INF_MUSE_ECOQOS=1`, `INF_MUSE_Q8K=0`, `INF_MUSE_GPU_ATTN=0`,
+  `INF_MUSE_GPU_ATTN_MIN` (64), `INF_MUSE_GPU_HEAD=0`, `INF_MUSE_ATTN_PAR=0`,
+  `INF_MUSE_SILU_PAR=0`.
+- DFlash2: `INF_DFLASH_THREADS`, `INF_DFLASH_PROGRESS=1`,
+  `INF_DFLASH_DEBUG=1`.
+
+**Muse vision**
+- `INF_VISION_THREADS`, `INF_VISION_PROGRESS=1`, `INF_VISION_ONLY=1`,
+  `INF_VISION_DUMP=<dir>`.
+
+**femto-mini**
+- `INF_FEMTO_THREADS` (default available logical CPUs, cap 16),
+  `INF_FEMTO_TRACE=1` (per-layer timings), `INF_LOGITS_OUT` as above.
+
+## Troubleshooting
+
+- **`ready in … cache N MiB (M slots/layer)`**: expert-cache auto-fit. Fewer
+  slots than expected means VRAM is tight (desktop, QSA state, snapshots or
+  other models). Qwen4's auto-reserve shrinks slots for the QSA state; see
+  the log line `QSA GPU attention: ctx=… MiB K/V+pool state (q8_0|f16)`.
+- **Qwen4 fell back to host QSA** (`ctx 1048576 > 32768; using host QSA
+  attention` at startup, or `QSA GPU attention: state alloc failed`): the
+  model was opened before `--ctx` was known (CLI passes it now), or VRAM was
+  too tight; `INF_QWEN4_CACHE_SLOTS` lower (e.g. 70) or close VRAM consumers.
+  Host QSA is slower but valid.
+- **Qwen4 snapshot failures**: log `[snapshot] save failed` / `restore`; check
+  `INF_SNAP_DEBUG=1`, free VRAM for the staging buffer, and that the engine is
+  on the GPU QSA path (host fallbacks disable snapshots). Snapshot store is in
+  host RAM (~67 MiB short prefix, ~270 MiB full 16k).
+- **Muse first request slow**: cold mmap/disk read of 10 GiB; warm runs are
+  much faster. `--ngl` may drop under VRAM pressure; `INF_MUSE_GPU_ATTN=0`
+  isolates host attention.
+- **femto**: first prefill reads 5.76 GiB from disk (~125 s); warm decode
+  ~4.25 s/token. Set `INF_FEMTO_THREADS` to control threads.
+- **PowerShell stderr noise**: PowerShell wraps native stderr lines as
+  `NativeCommandError` even when the process exits 0; check `$LASTEXITCODE`
+  and the output/logs rather than the red banner.
+- **Qwen4 long-context near-ties**: use `INF_QWEN4_QSA_KV=f16` (near-lossless
+  K/V) or `INF_QWEN4_HOST_QSA=1`; q8 K/V drift grows over long prefills.
+
+## Verification commands used for the latest rounds
+
+```powershell
+cargo build --release
+cargo test --release --workspace
+.\target\release\inferdna2.exe run <qwen4> --prompt "The capital of France is" --raw --max-new 8 --token-ids --dump-logits
+$env:INF_QWEN4_QSA_KV='f16'; .\target\release\inferdna2.exe run <qwen4> --prompt "The capital of France is" --raw --max-new 8 --token-ids
+.\target\release\inferdna2.exe run S:\qwen4\femto-mini-1.0_26B.gguf --raw --prompt "The capital of France is" --max-new 8 --token-ids
+.\target\release\inferdna2.exe serve <qwen4> --ctx 4096 --port 8080   # with INF_SNAP_DEBUG=1 for reuse logs
+```
+
+`cargo test --release --workspace` at round 112: engine 58 passed + 13 ignored
+(GPU/microbench `#[ignore]`s), gguf 10, model 3, serve 6, tokenizer 2; all
+other crates 0. See `tools/ref/round108_handoff.md` … `round112_handoff.md` and
+`docs/HISTORY/M6_VALIDATION.txt` for the validation trail.

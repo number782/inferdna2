@@ -1,0 +1,185 @@
+# Current status
+
+**As of round 112 (2026-12-24).** This is the canonical "what works today"
+page. Architecture details per model: [MODELS/](MODELS/); usage:
+[OPERATIONS.md](OPERATIONS.md); history: [HISTORY/](HISTORY/).
+
+Machine: Ryzen 7 5700X (8C/16T, AVX2/FMA/F16C, no AVX-512/VNNI), 96 GB RAM,
+RX 6600M 8 GiB (`gfx1032`/RDNA2, 7.98 GiB heap, ~6.6 GiB usable device-local
+budget, documented desktop-loaded), Windows 11/Adrenalin 26.11.2. All decode
+numbers below are single-stream, greedy unless noted, on that machine; treat
+±5–10 % as run-to-run noise (desktop/VRAM load).
+
+## Models
+
+| Family / arch | Local model | Backend | Default ctx / QSA state | Status | Decode (measured) |
+|---|---|---|---|---|---|
+| Qwen3 dense (`qwen3`) | `models\Qwen3-0.6B-Q4_K_M.gguf` (0.37 GiB), `-IQ3_XXS` | Vulkan dense | 4096 | Mature; exact vs numpy/llama | ~210–240 tok/s; serve 17 tok+8 gen ≈ 0.1 s |
+| Qwen3-30B-A3B (`qwen3moe`) | `models\Qwen3-30B-A3B-IQ3_XXS.gguf` (11.38 GiB; profile auto) / `-Q4_K_M` (17.28 GiB) | Vulkan MoE streaming + expert cache | 16384 | Mature; greedy ids exact vs llama on validation prompts | ~33 ms/step (30 tok/s 8-gen; 26–28 tok/s 64-gen) |
+| ERNIE-4.5-21B-A3B (`ernie4_5-moe`) | `S:\qwen4\ERNIE-4.5-21B-A3B-Thinking-UD-IQ3_XXS.gguf` (not currently on disk) | Vulkan MoE streaming | 16384 | Supported/tested round 23; tokenizer/chat templates exact | ~18.7 tok/s |
+| Qwen35 dense (`qwen35`) | `S:\qwen4\Qwen3.5-4B-UD-Q5_K_XL.gguf` (3.08 GiB); `Ornith-1.5-9B` same arch | Vulkan hybrid (GDN+full attn), CPU fallback `INF_QWEN35_CPU=1` | 4096 | Mature; snapshots/prefix reuse; MTP when block present | ~24.5 ms/step (40.8 tok/s); prompt ~115 ms |
+| Qwen35-MoE (`qwen35moe`) | `S:\qwen4\Cyber-Tiel-Coder-35B-A3B-MTP-UD-IQ3_XXS.gguf` (12.67 GiB) | Vulkan hybrid MoE + host arena | 16384 (tested 4096) | Mature; grouped prefill, snapshots, MTP wired | ~39.0 ms/step (25.7 tok/s); prompt ~304 ms short |
+| Muse-Glimmer-1.5-30B (`muse-glimmer`) | `S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf` (10.42 GiB) + `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (1.75 GiB) + `mmproj-muse-glimmer-1.5-30b-f16.gguf` (3.58 GiB) | CPU AVX2 + Vulkan layer offload (`--ngl`, default 31/52 + GPU head) | 4096 default; 2048/4096 tested for offload | Mature; DFlash2/prompt-lookup, vision, serve, snapshots | 230–250 ms/step (measured 233.7 ms short 8-gen); DFlash2 k14 14/14, ~2.0–2.4 s/16 gen after prompt |
+| Qwen4-35B-A3B (`qwen4exp`) | `S:\qwen4\qwen4-35b-iq3\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (+ shard 2; 34.7 GB total) | Vulkan dense+MoE+head, GPU QSA/GDN/PLE/mHC; one host wait/token | 16384; QSA GPU up to 32768 | Mature; prefix snapshots, q8/f16 QSA K/V, host fallbacks | **32.5–33 ms/step** 48-gen (q8; f16 32.8–32.9); prompt ~284 ms |
+| femto-mini-1.0_26B (`inkling2_loop`) | `S:\qwen4\femto-mini-1.0_26B.gguf` (5.76 GiB) | CPU reference only (`FemtoCpu`) | 4096 default | Phase 1: gguf/tok/run/chat-raw; greedy ids match oracle | ~4.25 s/token warm (16 threads); cold first prefill ~125 s |
+
+Unsupported local GGUFs (arch/quant not implemented): `deepseek2` (MLA),
+`llama`/Devstral, `gemma4`/Nemotron-Bolt, `laguna`, `lfm3`, `minicpm5_moe`,
+`nemochonk`, `Ternary-Bonsai*`, `Qwen3.5-4B-DFlash` (draft not wired for
+qwen35 targets), `femto` vision mmproj (`inkling2v`) out of scope for phase 1.
+See [HISTORY/notes/](HISTORY/notes/) and `tools/ref/investigate_*.md` for the
+unimplemented-architecture assessments.
+
+## Capabilities
+
+| Capability | Status |
+|---|---|
+| `info`, `m0`, `gguf`, `tok`, `q4`, `flow`, `run`, `chat`, `bench`/`profile`, `calibrate`, `serve` | Implemented; per-arch availability below |
+| OpenAI-compatible serve: `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, SSE streaming, sampling, `usage.cached_tokens`, stop strings/ids | Yes; single-flight worker, no auth, no tools/JSON-mode/logprobs, one model per process |
+| Chat templates | GGUF Jinja (Qwen3/Qwen35/ERNIE/Muse/Qwen4) + Inkling template (plain text; tool branches approximate); fallback Qwen3 template |
+| Speculative decoding | `--spec prompt` (n-gram lookup: Muse, dense/Qwen3), `--spec draft` (dense draft; Muse DFlash2 `dflash` GGUF), `--spec mtp` (qwen35 dense + qwen35moe where block present; greedy; snapshots disabled; qwen35moe verify sequential = exact but no speedup yet). Not supported for Qwen4. |
+| Prefix reuse / snapshots | Legacy KV rollback for Qwen3/30B; full-state snapshots for Qwen35/Qwen35-MoE/Muse; **Qwen4** `Q4SN` snapshots (GDN conv/delta, PLE hist, QSA K/V+pool, tokens; save ~40 ms, restore ~15 ms). Identical prompts: full reuse; multi-turn: LCP/assistant-header boundary. |
+| KV formats | `q8` default (16K / Muse), `f16`, `q4` (128K path for Qwen3-30B); Qwen4 uses its own QSA history (q8 default, f16 via `INF_QWEN4_QSA_KV=f16`); YaRN auto when `--ctx` > native (Qwen3/Qwen35/dense; not wired for Qwen4/Muse). |
+| MoE | Expert streaming from host arena, per-layer LRU VRAM cache, calibration hot-expert profile, CPU-share of missed experts (`--cpu-share`), grouped/chunked prefill, Qwen4 GPU-decided top-8/LRU/cache-fill + deferred GDN/QSA/ffn ring. |
+| Vision | Muse-Glimmer only: CLIP tower + injection via `--mmproj`/`--image`/serve `image_url` (data/file/local; no HTTP fetch). |
+| Qwen4 | GPU QSA attention (prep/RoPE/pool/select/attend), GDN/mHC/PLE/head on GPU, one host wait per token, prompt-prefix snapshots, q8/f16 QSA K/V, host fallbacks (`INF_QWEN4_HOST_QSA=1`, `INF_QWEN4_HOST_MOE=1`). |
+| femto-mini | Phase 1 CPU reference: PTQ1_0 (type 143) loader/dequant, Inkling2/Prism config, tokenizer `inkling2`+`ignore_merges`, Hadamard folding, full f32 forward, snapshots ≤256 positions. No Vulkan/serve/bench/vision/--spec. |
+| `flow` capability table | Generic/not femto-aware; does not yet reflect femto capabilities. |
+
+## Performance detail (selected)
+
+- **Qwen4:** 48-gen `run` (prompt "The capital of France is"): q8 K/V
+  32.5–33.2 ms/step, prompt 284–289 ms; f16 K/V 32.8–32.9 ms; host-QSA
+  reference 34.2–34.5 ms. 2058-token prompt (ctx 4096): GPU q8 prefill 60.5 s
+  / 35.5 ms/step; f16 62.6 s / 37.4 ms; host f32 QSA 127.3 s / 96.5 ms. Cold
+  serve request (17-token chat + 8 gen) ≈ 1.0 s; repeat identical prompt
+  (snapshot reuse) ≈ 0.32 s.
+- **Qwen3-30B-A3B IQ3_XXS:** 8-gen 29.9 tok/s (33.4 ms/step) with profile;
+  64-gen 26–28 tok/s; p2 prefill 70–160 tok/s; decode is expert-miss/PCIe
+  bound on 8 GB.
+- **Muse:** short 8-gen 233.7 ms/step; p2 16-gen DFlash2 k14 14/14 accepted
+  ≈ 2.0–2.4 s generation after ~3.4 s prompt (CPU-only DFlash verify); base
+  greedy 16-gen ≈ 6.9 s after prompt.
+- **Qwen35-MoE 35B-A3B:** p2 16-gen prompt 1.92–1.97 s + gen 0.66 s = 2.63 s
+  vs llama b13413 4.71 s (round 81 window); decode ~39 ms/step.
+- **femto-mini:** prompt1 5 tokens ~14.5 s warm / ~125 s cold; decode
+  ~4.25 s/token (16 threads); oracle patched llama.cpp ~0.56 s/token.
+
+## Memory / capacity notes
+
+- **Qwen4 (8 GB card):** QSA history state q8 200 MiB @16k (cache auto **87
+  slots**) / 400 MiB @32k (82 slots); f16 340/83 and 680/75; f32 history was
+  660/76 and 1320/59. Expert-cache auto-reserve tracks the QSA format and
+  `--ctx`; `INF_QWEN4_CACHE_SLOTS` overrides (may force host fallback if QSA
+  state no longer fits). Host: 34.7 GB split model, ~11.3 GB expert arena,
+  PLE table mmap, 96 GB RAM box; load ~8–9 s. Snapshots: ~67 MiB at short
+  prefix (~270 MiB at full 16k); Session keeps prefill+end+≤8 boundary
+  snapshots in host RAM.
+- **Qwen3-30B:** expert cache auto-fits free VRAM (~4–5.6 GiB; profile-loaded
+  hot experts preloaded; 36–48+ slots/layer depending on budget) — decode is
+  dominated by expert-miss PCIe copy (~6.9 GB/s measured).
+- **Muse:** CPU AVX2 + layer offload; `--ngl` default 31/52 + GPU head; VRAM
+  pressure can lower it; long context (>~4k) drops to CPU-only layers; host KV
+  is f32 (260 MiB @4k / ~572 @16k plus VRAM copy for offloaded layers).
+- **femto-mini:** 5.76 GiB file; PTQ1_0 experts 5.35 GB; 48 cache slots; CPU
+  reference keeps full-attention K/V history in host RAM (ctx 4096 default).
+- **KV cache compression research:** see `tools/ref/investigate_kv_compression.md`
+  (SealKV/`seal2` is CUDA/HIP-only upstream; for Qwen4 the practical win is
+  q8/f16 QSA history, already done; Muse/Qwen35 q8 KV only pays at ≥16k).
+
+## Correctness summary
+
+- **Greedy ids exact** on validation prompts for Qwen3/Qwen3-MoE/ERNIE/
+  Qwen35/Qwen35-MoE/Muse (vs llama.cpp or CPU reference) and Qwen4 (8/24/48-gen
+  and 30-token prompt vs host-QSA; `gpu==host` 48 ids).
+- **Qwen4 logits drift:** q8 K/V ~0.02–0.03 short context; f16 ~1.3e-4; f32
+  GPU ~4e-6; host fallback bit-exact. At a 2058-token prefill, raw logits
+  differ ~0.1–0.5 across host f32/f16/q8/GQA (recurrent + MoE near-tie
+  amplification) while greedy ids agree on the tested prompt; use
+  `INF_QWEN4_QSA_KV=f16` or host fallback for long-context near-tie checks.
+- **Qwen4 prefix reuse:** restored state + suffix gives content identical to a
+  fresh full replay in serve tests (identical prompt, 13/40 turn, 64/90
+  long-prefix turn).
+- **Muse:** greedy parity on validation prompts; tiled numeric drift
+  documented; DFlash2/prompt-lookup accepted prefixes exact.
+- **femto-mini:** prompt1 8/8 and "Hello" 16/16 greedy ids exact vs a locally
+  patched llama.cpp master 70138320 oracle; first-step logits r=0.999970,
+  mean|diff| 0.028, top-20 20/20 (residual = oracle q8_0 expert-activation
+  quantisation vs our f32); tokenizer probes match.
+- `cargo test --release --workspace` green at round 112: engine 58 passed +
+  13 ignored (pre-existing GPU/microbench `#[ignore]`s), gguf 10, model 3,
+  serve 6, tokenizer 2.
+
+## Known limitations / issues
+
+1. **Serve is single-user:** one model per process, one generation at a time
+   (FIFO queue), no auth, no continuous batching, no tool-calling/JSON-mode/
+   logprobs API, no model hot-swap; `/v1/models` lists sibling GGUFs; the
+   `model` field is ignored.
+2. **Qwen4 long context:** quality is sensitive to numeric path at >2k tokens
+   (see above); 1M native context is impractical on 8 GB (QSA state scaling);
+   QSA GPU is validated up to 32k; MTP (`blk.40`) and prompt batching are
+   assessed but not implemented; MoE cache-miss copy ~6–8 ms/token remains;
+   long-context GQA-shared attention is slower here (env opt-in only).
+3. **Qwen4 host fallbacks** (`INF_QWEN4_HOST_QSA=1`, `INF_QWEN4_HOST_MOE=1`,
+   `INF_QWEN4_GPU_TRACE=1`, `INF_QWEN4_GPU=0`) disable snapshot reuse and are
+   slower; they are the reference/bit-exact modes.
+4. **Qwen4 snapshots:** multi-turn `cached_tokens` stops at the assistant
+   header when re-tokenized assistant text differs from generated ids;
+   GDN state dominates snapshot size/time (~63 MiB, ~40 ms save).
+5. **Muse:** decode is CPU-bound (230–250 ms/step); DFlash verify is CPU and
+   slower than CPU-only on short p2 (MTP not available); long context is
+   CPU-only above the offload fit.
+6. **Qwen35-MoE:** MTP verify is exact but sequential (no speedup yet);
+   draft-model speculation rejected for qwen35; tested ctx 4096.
+7. **femto-mini:** CPU reference only (~4.25 s/token); no Vulkan kernels/MoE
+   cache/serve/bench/vision/tool parser; snapshots ≤256 positions; EOS stop
+   not exercised; SWA/`dist≥1024` implemented but not e2e in inferdna2.
+8. **Model files:** ERNIE-4.5-MoE, Qwen35-MoE 30B reference, Qwen3-30B Q4_K_M
+   and several other local GGUFs are not all present on disk; see model pages
+   for paths and the unsupported list above.
+9. **Docs/history:** round logs are preserved in `docs/HISTORY/` and
+   `tools/ref/round*_handoff.md`; some historical links point to old paths
+   (mapping in [INDEX.md](INDEX.md)).
+
+## Recent milestones (rounds 108–113)
+
+- **108:** QSA K/V history f16 (660→340 MiB @16k, cache 76→83; ids exact,
+  logits ~1.3e-4).
+- **109:** QSA K/V history q8_0 default (200 MiB @16k, cache 87; 400 @32k,
+  cache 82; `INF_QWEN4_QSA_KV=f16` near-lossless mode); ids exact, q8 logits
+  drift ~0.02–0.03 short.
+- **110:** GQA-shared long-context attention kernel validated (≤3.7e-7) but
+  slower on RX 6600M → env opt-in; sparse >2051 path validated end-to-end on a
+  2058-token prompt (host f32 / f16 / q8 / GQA identical greedy ids; GPU q8
+  35.5 ms/step vs host 96.5 ms; prefill 60.5 s vs 127.3 s).
+- **111:** Qwen4 `Q4SN` full-state snapshots + Session prefix reuse (identical
+  prompt 17/17 cached, 315 vs 1199 ms; turn2 13/40, 1264 vs 2057 ms;
+  long-prefix 64/90, 1060 vs 3400 ms; content identical to fresh replay).
+- **112:** femto-mini-1.0_26B (`inkling2_loop`) phase 1 CPU reference:
+  PTQ1_0, Inkling2/Prism config, tokenizer, Hadamard folding, full f32
+  forward; validated vs locally patched llama.cpp oracle (prompt1 8/8, Hello
+  16/16 ids exact; logits r=0.99997).
+- **113 (goal 6):** docs restructured: README 1433→~130 lines, active docs vs
+  `docs/HISTORY/` archive, canonical STATUS/INDEX/OPERATIONS, per-model pages,
+  compact ADR table, round index; all active/archive links checked. Also fixed
+  a round-112 chat-template regression: `reasoning_effort => 0.9` is now
+  injected only for `inkling2`, so Muse chat/serve/vision templates render
+  again (verified `tok --chat`); Qwen4 startup log no longer claims no
+  prefix reuse. Build/tests green.
+
+Full round index: [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md). Handoffs for these
+rounds: `tools/ref/round108_handoff.md` … `round112_handoff.md`.
+
+## Next steps (ranked; details in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md))
+
+1. **femto-mini phase 2:** Vulkan PTQ1_0 GEMV + expert cache, serve/bench,
+   long-context SWA validation, Inkling chat/tool parser, vision (`inkling2v`).
+2. **Qwen4 long-context quality/perf:** decide f16 default for >1k contexts or
+   hot f32/f16 ring; sparse-path near-tie validation; MTP + batched verify
+   (assessed, ~2–4 weeks) and/or prompt batching.
+3. **Qwen4 serving usability:** token-id history for better multi-turn
+   `cached_tokens`; trim GDN snapshot cost; optional OpenAI tools/JSON mode.
+4. **Muse:** GPU prompt/DFlash verify (1–2 weeks) to move DFlash clearly ahead
+   of CPU-only; long-context KV q8 only if ≥16k matters.
+5. **Docs/goal 6:** keep active docs current; archive round notes as they land.
