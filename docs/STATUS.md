@@ -191,8 +191,9 @@ unimplemented-architecture assessments.
   (67.1 MB snapshots); exercises QSA cells 0..77 + ~19 pooled blocks + GDN/PLE.
   Ignored Qwen4 oracle tests now resolve `INF_QWEN4_MODEL` → current shard
   path → old path. New `tools/ref/smoke_models.py` cross-model smoke
-  (tokenizer ids/chat counts, `flow` wiring, optional raw8 ids);
-  `--gen` = 32/32 PASS. Tests unchanged and green.
+  (tokenizer ids/chat counts, `flow` wiring, raw8 ids);
+  `--gen` 32/32 PASS and `--heavy` PASS (Qwen3-30B, Muse, femto raw8 exact).
+  Tests unchanged and green.
 
 Full round index: [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md). Handoffs for these
 rounds: `tools/ref/round108_handoff.md` … `round114_handoff.md`; details for

@@ -263,6 +263,7 @@ cargo build --release
 cargo test --release --workspace
 python tools/ref/check_links.py --all
 python tools/ref/smoke_models.py --gen        # cross-model tokenizer/flow/raw8 smoke
+python tools/ref/smoke_models.py --heavy      # + Qwen3-30B, Muse, femto raw8 (slow)
 .\target\release\inferdna2.exe tok <qwen4> "The capital of France is" --chat   # 28-token real template
 .\target\release\inferdna2.exe flow <model.gguf>                               # Qwen4/Qwen35-MoE/Muse/femto-aware
 .\target\release\inferdna2.exe run <qwen4> --prompt "The capital of France is" --raw --max-new 8 --token-ids --dump-logits

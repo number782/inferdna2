@@ -320,7 +320,7 @@ startup log no longer says "no prompt-prefix reuse yet".
   fast engine/QSA/cache/snapshot; femto loop/prism/shortconv/rel + gaps;
   Qwen35-MoE grouped fast; Qwen3/Muse gaps none); `--gen` adds raw8 ids for
   Qwen3-0.6B/Qwen35-4B/Qwen4; `--heavy` adds Qwen3-30B/Muse/femto. `--gen`
-  run: 32/32 PASS.
+  run: 32/32 PASS; `--heavy` also PASS (raw8 Qwen3-30B/Muse/femto exact).
 - Docs: qwen4/STATUS/OPERATIONS/PLAN/README/tools-ref/ROUNDS updates;
   `round115_handoff.md`. Tests unchanged (engine 60 + 13 ignored, gguf 10,
   model 3, serve 6, tokenizer 4); links 0 issues.
