@@ -1,4 +1,4 @@
-# Round index — rounds 1–112 + follow-ups 113–117
+# Round index — rounds 1–112 + follow-ups 113–118
 
 > **Historical index.** Current state lives in [STATUS.md](../STATUS.md) and
 > [MODELS/](../MODELS/); the map of all docs is [INDEX.md](../INDEX.md). This
@@ -405,3 +405,33 @@ startup log no longer says "no prompt-prefix reuse yet".
 - Docs: `PRIOR_ART.md` §6 rewritten verified; qwen4/femto/STATUS/OPERATIONS/
   PLAN P1/P2/P7; `engine_list_scan.md` banner; `femto_oracle.md`; README rounds
   1–117; tools/ref README; handoff `round117_handoff.md`; links 0 issues.
+
+## Round 118 — multi-track prefix cache (Session snapshots across tracks)
+
+- **Code (`crates/inferdna2-serve/src/session.rs`):** `StateSnapshot` now stores
+  `tokens` (prefix `0..pos`), `kind` (End/Prefill/Boundary) and an LRU stamp.
+  Replaced the single-track `prefill_snapshot`/`end_snapshot`/`boundary_snapshots`
+  fields with one self-keyed `snapshots` pool (+ `snap_clock`). On each request
+  `snapshot_candidates` lists matching snapshots from any retained track
+  (longest prefix; ties End > Prefill > Boundary, newer first; pos==prompt.len
+  requires logits; draft-attached sessions only along the live KV); restore
+  keeps the pool intact and touches LRU. New prefill/end/boundary snapshots are
+  deduped by `(kind, tokens)` and LRU-pruned by `INF_SNAP_CACHE_MIB` (default
+  2048) and `INF_SNAP_MAX` (default 48), keeping ≥1 entry. `reset()`/
+  `reset_state()` still clear the cache. Unit tests for candidate ordering
+  (prefix/match/kind/draft filter, boundary-no-logits at prompt length) and LRU
+  prune (entry cap, byte cap, tiny-budget keep-one): serve tests 6→8.
+- **Live Qwen4 serve** (ctx 1024, q8, real template, `INF_SNAP_DEBUG=1`):
+  A `"The capital of France is"` cold 28/0 1477 ms, `"The capital of France is
+  **Paris**."`; B `"The capital of Italy is"` 28 prompt **16 cached** 704 ms
+  (restored A's periodic pos-16 checkpoint on the shared prefix; new content
+  `"**Rome** (Roma).\n\n"`); A again **28/28 298 ms** (same Paris); A turn-2
+  **35/53 873 ms** (`"The capital of Germany is **Berlin**."`); B again
+  **28/28 298 ms** (same Rome); B turn-2 **35/52 715 ms**. Pool: 15 entries /
+  ~954 MiB after 7 requests; nothing evicted under 2 GiB. Snapshot saves ~40 ms,
+  restores ~15 ms (unchanged).
+- **Docs:** qwen4 (multi-track behavior, env, live numbers, limits), STATUS
+  (milestone 118, reuse row, performance, next steps), OPERATIONS (env + timings),
+  PLAN P3/P7 #4 done, README rounds 1–118, tools/ref README, handoff
+  `round118_handoff.md`. Tests: engine 60+13 ignored, gguf 10, model 3, serve 8,
+  tokenizer 4; links 0.

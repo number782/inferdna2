@@ -388,10 +388,98 @@ pub fn prompt_lookup_draft(history: &[u32], ngram: usize, k: usize) -> Vec<u32> 
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapKind {
+    /// Snapshot after generation: `tokens = kv_tokens`, `logits` = next-token
+    /// distribution after the last KV token.
+    End = 0,
+    /// Snapshot right after prefill: `tokens = prompt`, `logits` = prompt logits.
+    Prefill = 1,
+    /// Assistant-header / periodic checkpoint: `tokens = prompt[..pos]`, no logits.
+    Boundary = 2,
+}
+
 struct StateSnapshot {
     pos: u32,
     data: Vec<u8>,
     logits: Vec<f32>,
+    /// Token prefix `0..pos` this snapshot restores. Self-keyed so snapshots
+    /// from different conversation tracks can be matched against a new prompt
+    /// and retained side by side.
+    tokens: Vec<u32>,
+    kind: SnapKind,
+    /// Monotonic LRU stamp (higher = more recently used/saved).
+    last_used: u64,
+}
+
+fn snap_budget_bytes() -> usize {
+    env_usize("INF_SNAP_CACHE_MIB", 2048).max(1).saturating_mul(1024 * 1024)
+}
+
+fn snap_max_entries() -> usize {
+    env_usize("INF_SNAP_MAX", 48).clamp(2, 1024)
+}
+
+/// Candidate snapshots for `prompt`, best first: longest matching token prefix,
+/// ties prefer End > Prefill > Boundary and newer use. Snapshots at
+/// `prompt.len()` must carry logits (prefill/end do; boundary ones do not).
+/// When `draft_prefix` is set (a draft model is attached), only snapshots that
+/// are prefixes of the live KV sequence are eligible so the draft KV can be
+/// rewound with `set_pos(reuse)`.
+fn snapshot_candidates(
+    snaps: &[StateSnapshot],
+    prompt: &[u32],
+    draft_prefix: Option<&[u32]>,
+) -> Vec<usize> {
+    let mut v: Vec<usize> = snaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            let p = s.pos as usize;
+            if p == 0 || p > prompt.len() || s.tokens.len() != p {
+                return None;
+            }
+            if !prompt.starts_with(&s.tokens) {
+                return None;
+            }
+            if let Some(cur) = draft_prefix {
+                if p > cur.len() || cur[..p] != s.tokens[..] {
+                    return None;
+                }
+            }
+            if p == prompt.len() && s.logits.is_empty() {
+                return None;
+            }
+            Some(i)
+        })
+        .collect();
+    v.sort_by_key(|&i| {
+        let s = &snaps[i];
+        (std::cmp::Reverse(s.pos), s.kind as u8, std::cmp::Reverse(s.last_used))
+    });
+    v
+}
+
+/// Drop least-recently-used snapshots until the pool fits the entry and byte
+/// budgets; always keep at least one snapshot even if it alone exceeds budget.
+fn prune_snapshots(snaps: &mut Vec<StateSnapshot>, max_entries: usize, budget_bytes: usize) {
+    loop {
+        let total: usize = snaps.iter().map(|s| s.data.len()).sum();
+        if snaps.len() <= max_entries && (total <= budget_bytes || snaps.len() <= 1) {
+            break;
+        }
+        let victim = snaps
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| (s.last_used, s.kind as u8, s.pos))
+            .map(|(i, _)| i);
+        match victim {
+            Some(i) => {
+                snaps.remove(i);
+            }
+            None => break,
+        }
+    }
 }
 
 pub struct Session {
@@ -407,16 +495,15 @@ pub struct Session {
     /// `0..kv_tokens.len()`). Used for prompt-prefix reuse across calls: a new
     /// prompt resumes from its longest common prefix with this sequence.
     kv_tokens: Vec<u32>,
-    /// Full state snapshots for hybrid engines (qwen35 / qwen35moe): one saved
-    /// right after prefill (position = prompt length, used for identical/short
-    /// prompt reuse) and one at the end of generate() (position = KV length,
-    /// used for chat/extended prompts). Restored when the snapshot position
-    /// matches the next prompt's longest common prefix with `kv_tokens`.
-    prefill_snapshot: Option<StateSnapshot>,
-    end_snapshot: Option<StateSnapshot>,
-    /// Snapshots taken at assistant-header boundaries during the previous
-    /// prefill (most recent last, at most 4) for multi-turn chat reuse.
-    boundary_snapshots: Vec<StateSnapshot>,
+    /// Multi-track full-state snapshot cache for hybrid / snapshot-capable
+    /// engines (qwen4 / qwen35 / qwen35moe / femto). Each entry is self-keyed by
+    /// its token prefix, so snapshots from several conversations/workspaces can
+    /// coexist: a new prompt restores the longest matching snapshot from any
+    /// track, and previously seen tracks stay warm for a switch back. Bounded
+    /// by `INF_SNAP_CACHE_MIB` (default 2048) and `INF_SNAP_MAX` (default 48)
+    /// with LRU eviction.
+    snapshots: Vec<StateSnapshot>,
+    snap_clock: u64,
     /// Optional dense draft model for speculative decoding (kept KV-synced with
     /// the target in every generate call).
     draft: Option<Runner<'static>>,
@@ -477,9 +564,8 @@ impl Session {
             yarn: RopeScale::default(),
             profile_loaded: None,
             kv_tokens: Vec::new(),
-            prefill_snapshot: None,
-            end_snapshot: None,
-            boundary_snapshots: Vec::new(),
+            snapshots: Vec::new(),
+            snap_clock: 0,
             draft: None,
             muse_draft: None,
             spec_mode: SpecMode::Off,
@@ -524,9 +610,8 @@ impl Session {
             yarn: RopeScale::default(),
             profile_loaded: None,
             kv_tokens: Vec::new(),
-            prefill_snapshot: None,
-            end_snapshot: None,
-            boundary_snapshots: Vec::new(),
+            snapshots: Vec::new(),
+            snap_clock: 0,
             draft: None,
             muse_draft: None,
             spec_mode: SpecMode::Off,
@@ -830,9 +915,8 @@ impl Session {
             yarn,
             profile_loaded,
             kv_tokens: Vec::new(),
-            prefill_snapshot: None,
-            end_snapshot: None,
-            boundary_snapshots: Vec::new(),
+            snapshots: Vec::new(),
+            snap_clock: 0,
             draft,
             muse_draft,
             spec_mode,
@@ -866,9 +950,8 @@ impl Session {
     pub fn reset(&mut self) {
         self.runner.reset();
         self.kv_tokens.clear();
-        self.prefill_snapshot = None;
-        self.end_snapshot = None;
-        self.boundary_snapshots.clear();
+        self.snapshots.clear();
+        self.snap_clock = 0;
     }
 
     /// Tokens currently valid in the KV prompt-prefix cache (for diagnostics).
@@ -885,11 +968,40 @@ impl Session {
     fn reset_state(&mut self) {
         self.runner.reset();
         self.kv_tokens.clear();
-        self.prefill_snapshot = None;
-        self.end_snapshot = None;
-        self.boundary_snapshots.clear();
+        self.snapshots.clear();
+        self.snap_clock = 0;
         if let Some(d) = self.draft.as_mut() {
             d.reset();
+        }
+    }
+
+    fn next_snap_clock(&mut self) -> u64 {
+        self.snap_clock = self.snap_clock.wrapping_add(1).max(1);
+        self.snap_clock
+    }
+
+    /// Insert/replace one retained snapshot and enforce the LRU byte/entry cap.
+    fn store_snapshot(&mut self, mut snap: StateSnapshot) {
+        snap.last_used = self.next_snap_clock();
+        if let Some(existing) = self
+            .snapshots
+            .iter_mut()
+            .find(|e| e.kind == snap.kind && e.tokens == snap.tokens)
+        {
+            *existing = snap;
+        } else {
+            self.snapshots.push(snap);
+        }
+        prune_snapshots(&mut self.snapshots, snap_max_entries(), snap_budget_bytes());
+        if std::env::var("INF_SNAP_DEBUG").is_ok() {
+            let bytes: usize = self.snapshots.iter().map(|s| s.data.len()).sum();
+            eprintln!(
+                "[snap] cache entries={} bytes={} (max {} / {} MiB)",
+                self.snapshots.len(),
+                bytes,
+                snap_max_entries(),
+                snap_budget_bytes() / (1024 * 1024)
+            );
         }
     }
 
@@ -955,78 +1067,42 @@ impl Session {
         let snap_keep = env_usize("INF_SNAP_KEEP", 8).clamp(1, 16);
         let mut restored = false;
         let mut restored_logits: Option<Vec<f32>> = None;
-        let mut kept_boundary: Vec<StateSnapshot> = Vec::new();
-        if hybrid && lcp > 0 && self.runner.supports_state_snapshot() {
-            // Restore the snapshot with the greatest position <= the common prefix.
-            // A snapshot at the exact lcp is preferred; a snapshot earlier than lcp
-            // is still valid (the shared remainder plus the suffix is prefilled).
-            // Ties prefer end-of-generation, then post-prefill, then boundary
-            // snapshots (the order they were pushed).
-            let mut cands: Vec<StateSnapshot> = Vec::new();
-            if let Some(s) = self.end_snapshot.take() {
-                cands.push(s);
-            }
-            if let Some(s) = self.prefill_snapshot.take() {
-                cands.push(s);
-            }
-            cands.extend(self.boundary_snapshots.drain(..));
-            let mut order: Vec<usize> = (0..cands.len()).collect();
-            order.sort_by_key(|&i| std::cmp::Reverse(cands[i].pos));
-            let mut sel: Option<usize> = None;
-            for idx in order {
-                let c = &cands[idx];
+        if hybrid && self.runner.supports_state_snapshot() {
+            // Multi-track: restore the longest retained full-state snapshot
+            // whose token prefix matches the new prompt (any conversation
+            // track). With a draft model attached, only snapshots along the
+            // live KV sequence are eligible (draft KV is rewound with set_pos).
+            let draft_prefix = self.draft.as_ref().map(|_| self.kv_tokens.clone());
+            for idx in snapshot_candidates(&self.snapshots, prompt, draft_prefix.as_deref()) {
+                let c = &self.snapshots[idx];
                 let p = c.pos as usize;
-                if p == 0 || p > lcp || p > prompt.len() {
-                    continue;
-                }
-                // A snapshot at prompt.len() must carry logits for the last
-                // prompt token (prefill/end snapshots do; boundary ones don't).
-                if p == prompt.len() && c.logits.is_empty() {
-                    continue;
-                }
+                let lg = if p == prompt.len() {
+                    c.logits.clone()
+                } else {
+                    Vec::new()
+                };
                 let ts = Instant::now();
                 if self.runner.restore_state(&c.data).is_ok() {
                     if std::env::var("INF_SNAP_DEBUG").is_ok() {
                         eprintln!(
-                            "[snap] restore pos={} {:.1} ms ({} bytes)",
+                            "[snap] restore pos={} {:.1} ms ({} bytes; {} tracked)",
                             c.pos,
                             ts.elapsed().as_secs_f64() * 1000.0,
-                            c.data.len()
+                            c.data.len(),
+                            self.snapshots.len()
                         );
                     }
-                    sel = Some(idx);
+                    reuse = p;
+                    restored = true;
+                    if reuse == prompt.len() {
+                        restored_logits = Some(lg);
+                    }
+                    let clk = self.next_snap_clock();
+                    self.snapshots[idx].last_used = clk;
                     break;
                 }
             }
-            if let Some(idx) = sel {
-                let pos = cands[idx].pos as usize;
-                reuse = pos;
-                restored = true;
-                if reuse == prompt.len() {
-                    restored_logits = Some(cands[idx].logits.clone());
-                }
-                // Keep prefix snapshots at or before the restored prefix: they
-                // remain valid prefix history for this prompt and for future
-                // branches. An identical full-reuse request must not discard the
-                // turn's boundary/periodic snapshots, or a following chat turn
-                // would find no matching snapshot and reset to position 0.
-                kept_boundary = cands
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(j, c)| {
-                        let _ = j;
-                        if c.logits.is_empty() && (c.pos as usize) <= reuse {
-                            Some(c)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-            }
         }
-        self.end_snapshot = None;
-        self.prefill_snapshot = None;
-        self.boundary_snapshots = kept_boundary;
         if hybrid && !restored {
             reuse = 0;
         }
@@ -1040,7 +1116,8 @@ impl Session {
             if !restored {
                 self.runner.set_pos(reuse as u32);
             }
-            self.kv_tokens.truncate(reuse);
+            self.kv_tokens.clear();
+            self.kv_tokens.extend_from_slice(&prompt[..reuse]);
             if let Some(d) = self.draft.as_mut() {
                 d.set_pos(reuse as u32);
             }
@@ -1078,6 +1155,9 @@ impl Session {
                             pos,
                             data,
                             logits: Vec::new(),
+                            tokens: prompt[..pos as usize].to_vec(),
+                            kind: SnapKind::Boundary,
+                            last_used: 0,
                         });
                     }
                 }
@@ -1115,16 +1195,11 @@ impl Session {
                 }
             }
         }
-        // Merge newly captured suffix headers with preserved prefix headers
-        // (dedup by position, keep the most recent 4).
-        let mut merged = std::mem::take(&mut self.boundary_snapshots);
-        merged.extend(boundary_snaps);
-        merged.sort_by_key(|s| s.pos);
-        merged.dedup_by_key(|s| s.pos);
-        if merged.len() > snap_keep {
-            merged = merged.split_off(merged.len() - snap_keep);
+        // Retain the new boundary/periodic checkpoints in the multi-track pool
+        // (dedup same token prefix + kind inside store_snapshot; LRU cap).
+        for s in boundary_snaps {
+            self.store_snapshot(s);
         }
-        self.boundary_snapshots = merged;
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let mut logits = match restored_logits {
             Some(lg) => lg,
@@ -1143,11 +1218,14 @@ impl Session {
                             data.len()
                         );
                     }
-                    self.prefill_snapshot = Some(StateSnapshot {
+                    self.store_snapshot(StateSnapshot {
                         pos: self.runner.pos(),
                         data,
                         logits: logits.clone(),
-                    })
+                        tokens: prompt[..self.runner.pos() as usize].to_vec(),
+                        kind: SnapKind::Prefill,
+                        last_used: 0,
+                    });
                 }
                 Err(e) => eprintln!("[snapshot] prefill save failed: {e}"),
             }
@@ -1768,10 +1846,15 @@ impl Session {
                     // runner.last_logits, which can be stale after partial
                     // acceptance / a stop token inside the draft block.
                     let logits_snap = logits.clone();
-                    self.end_snapshot = Some(StateSnapshot {
+                    let mut end_tokens = self.kv_tokens.clone();
+                    end_tokens.truncate(pos as usize);
+                    self.store_snapshot(StateSnapshot {
                         pos,
                         data,
                         logits: logits_snap,
+                        tokens: end_tokens,
+                        kind: SnapKind::End,
+                        last_used: 0,
                     });
                 }
                 Err(e) => eprintln!("[snapshot] save failed: {e}"),
@@ -1879,7 +1962,24 @@ pub fn profile_to_json(
 
 #[cfg(test)]
 mod spec_tests {
-use super::{pick_spread, prompt_lookup_draft, select_snapshot_points, SpecMode};
+use super::{
+    pick_spread, prompt_lookup_draft, prune_snapshots, select_snapshot_points, snapshot_candidates,
+    SnapKind, SpecMode, StateSnapshot,
+};
+
+fn snap_entry(pos: usize, tokens: &[u32], kind: SnapKind, last_used: u64, bytes: usize) -> StateSnapshot {
+    StateSnapshot {
+        pos: pos as u32,
+        data: vec![0u8; bytes],
+        logits: match kind {
+            SnapKind::Boundary => Vec::new(),
+            _ => vec![1.0],
+        },
+        tokens: tokens.to_vec(),
+        kind,
+        last_used,
+    }
+}
 
     #[test]
     fn lookup_copies_continuation_of_last_ngram() {
@@ -1936,5 +2036,84 @@ use super::{pick_spread, prompt_lookup_draft, select_snapshot_points, SpecMode};
         assert_eq!(SpecMode::parse("NEXTN").unwrap(), SpecMode::Mtp);
         assert_eq!(SpecMode::parse("native").unwrap(), SpecMode::Mtp);
         assert!(SpecMode::parse("bogus").is_err());
+    }
+
+    #[test]
+    fn snapshot_candidates_prefer_longest_then_end_prefill_boundary() {
+        // Track A: shared prefix [1,2,3,4,5] at pos 5 (prefill), extended to
+        // [1,2,3,4,5,6,7] at pos 7 (end); periodic boundary at pos 3.
+        // Track B: [1,2,9,9] (different branch at token 3).
+        let mut snaps = vec![
+            snap_entry(5, &[1, 2, 3, 4, 5], SnapKind::Prefill, 1, 10),
+            snap_entry(7, &[1, 2, 3, 4, 5, 6, 7], SnapKind::End, 2, 10),
+            snap_entry(3, &[1, 2, 3], SnapKind::Boundary, 3, 10),
+            snap_entry(4, &[1, 2, 9, 9], SnapKind::Prefill, 4, 10),
+            // A boundary at prompt length without logits must be skipped.
+            snap_entry(5, &[1, 2, 3, 4, 5], SnapKind::Boundary, 5, 10),
+        ];
+        // Prompt branches to [1,2,3,4,5,9,9]: best is pos 5 prefill, then pos 3
+        // boundary candidates (pos-5 boundary has no logits but is valid for a
+        // longer prompt); track B does not match.
+        let prompt = [1u32, 2, 3, 4, 5, 9, 9];
+        let c = snapshot_candidates(&snaps, &prompt, None);
+        assert_eq!(c[0], 0);
+        assert_eq!(c[1], 4);
+        assert_eq!(c[2], 2);
+        assert!(!c.contains(&3));
+        // Exact track-A prefix [1..5]: prefill pos 5 wins (boundary at 5 skipped).
+        let p5 = [1u32, 2, 3, 4, 5];
+        let c = snapshot_candidates(&snaps, &p5, None);
+        assert_eq!(c[0], 0);
+        assert!(!c.contains(&4));
+        // Exact end-of-track prefix [1..7]: End wins over Prefill (same pos rule
+        // aside; pos 7 > pos 5); boundary pos 3 follows.
+        let p7 = [1u32, 2, 3, 4, 5, 6, 7];
+        let c = snapshot_candidates(&snaps, &p7, None);
+        assert_eq!(c[0], 1);
+        assert_eq!(c[1], 0);
+        assert_eq!(c[2], 4);
+        assert_eq!(c[3], 2);
+        // Draft-attached session: only snapshots along the live KV sequence.
+        let cur = [1u32, 2, 3, 4, 5, 6];
+        let c = snapshot_candidates(&snaps, &[1, 2, 3, 4, 5, 9], Some(&cur));
+        assert!(c.contains(&0));
+        assert!(!c.contains(&3)); // [1,2,9,9] is not on the live sequence
+        // Longer snapshot on the branch is not live: pos 7 > cur.len().
+        assert!(!c.contains(&1));
+        // Tie at the same pos: End > Prefill > Boundary (newer first among same kind).
+        snaps.push(snap_entry(5, &[1, 2, 3, 4, 5], SnapKind::End, 9, 10));
+        let c = snapshot_candidates(&snaps, &p5, None);
+        assert_eq!(c[0], 5);
+        assert_eq!(c[1], 0);
+    }
+
+    #[test]
+    fn prune_snapshots_enforces_lru_and_keeps_newest() {
+        let mk = || {
+            vec![
+                snap_entry(1, &[1], SnapKind::Boundary, 1, 10),
+                snap_entry(2, &[1, 2], SnapKind::Boundary, 2, 20),
+                snap_entry(3, &[1, 2, 3], SnapKind::Prefill, 3, 30),
+                snap_entry(4, &[1, 2, 3, 4], SnapKind::End, 4, 40),
+            ]
+        };
+        // Entry cap keeps the two most recently used (last_used 3,4).
+        let mut s = mk();
+        prune_snapshots(&mut s, 2, usize::MAX);
+        assert_eq!(s.iter().map(|x| x.last_used).collect::<Vec<_>>(), vec![3, 4]);
+        // Byte cap 65: evict 10 (total 90), 20 (70), 30 (40) -> keep End(4).
+        let mut s = mk();
+        prune_snapshots(&mut s, 10, 65);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].last_used, 4);
+        // Tiny budget still keeps the newest single snapshot.
+        let mut s = mk();
+        prune_snapshots(&mut s, 10, 5);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].last_used, 4);
+        // Within both limits nothing is evicted.
+        let mut s = mk();
+        prune_snapshots(&mut s, 4, 100);
+        assert_eq!(s.len(), 4);
     }
 }

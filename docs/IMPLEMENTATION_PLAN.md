@@ -19,7 +19,7 @@ current state: [STATUS.md](STATUS.md); round history:
 | **M6** | Optimisation rounds 1–112 + model-family extensions (ERNIE, Qwen35, Muse, Qwen4, femto-mini) + docs restructure (goal 6) | **Ongoing** | [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md), [M6_ROUNDS.md](HISTORY/M6_ROUNDS.md) |
 
 Round highlights by era are in [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md); the
-recent rounds (108–117) are summarised in [STATUS.md](STATUS.md#recent-milestones-rounds-108117).
+recent rounds (108–118) are summarised in [STATUS.md](STATUS.md#recent-milestones-rounds-108118).
 
 ## 2. Current roadmap (ranked)
 
@@ -86,6 +86,13 @@ loader/config/oracle already done.
   template — round 114–115 — validated: identical 28/28, short turn-2 35/53,
   long-prefix 77/95 with 989 vs 3864 ms; old 17/17, 13/40, 64/90 were the
   ChatML-fallback prompt.)
+- **Multi-track prefix cache (done round 118):** `Session` retains full-state
+  snapshots self-keyed by token prefix in one LRU pool
+  (`INF_SNAP_CACHE_MIB` 2048 / `INF_SNAP_MAX` 48), so several conversation
+  tracks coexist and switching back restores them (A 28/28 298 ms, B 16/28
+  704 ms, A turn-2 35/53 873 ms, B turn-2 35/52 715 ms). Next: `/slots` +
+  `/metrics` introspection, optional disk persistence, token-id history for
+  assistant-boundary matches; donor-slot sharing remains prior art only.
 - **Optional OpenAI API surface:** tools/function-calling messages pass-through,
   JSON mode, logprobs; keep single-flight serving contract documented.
 - **One model per process** stays the design; document model routing absence.
@@ -149,12 +156,14 @@ headless prefill started. Ranked status:
    Qwen4 route traces → precision/recall + economic gate (2–4 d), then wire
    next-layer prefetch (1–2 wk); read auto-fit formula; Vulkan real but not
    gfx1032-tested.
-4. **Multi-track prefix cache** (P3): llama.cpp PR #32358 shared-prefix slots
-   (`copy_prefix_to`, donor sharing, wait only if ≥256 tokens saved) + global
-   `server_prompt_cache`; Magnitude path-keyed tree with shared rows,
-   2048-token checkpoints, worth `saved_tokens·(hits+1)/(lookups+2)`; Q4SN
-   snapshots stay. 3–5 d experiment; watch Qwen4 QSA checkpoint/cell-order
-   drift and logits-change warning on shared cell frees.
+4. **Multi-track prefix cache** (P3): **done round 118** — self-keyed snapshot
+   pool across tracks + LRU caps (`INF_SNAP_CACHE_MIB`/`INF_SNAP_MAX`); live
+   serve: A/B switch-back restored 28/28 298 ms, B 16/28 704 ms, A turn-2 35/53
+   873 ms, B turn-2 35/52 715 ms. Still open: `/slots` + `/metrics` introspection,
+   optional RAM/NVMe persistence, and (only if snapshot copy cost matters) donor
+   slot sharing as in llama.cpp PR #32358 / Magnitude worth formula. Watch Qwen4
+   QSA checkpoint/cell-order drift and the logits-change warning on shared cell
+   frees if sharing lands.
 5. **femto phase 2** (P1): PrismML Vulkan PTQ1_0 shader pair exists (f32/f16 +
    q8_1 integer-dot variant; q8_1 only for k≥2048 on AMD; gfx1032 unmeasured)
    but fork has no Inkling/no weight blocks/no 32-wide FWHT → port format/

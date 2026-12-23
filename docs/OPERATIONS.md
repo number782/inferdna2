@@ -146,7 +146,15 @@ Behaviour and limits:
   115): 72-token user1 / 95-token turn-2 restores pos=77 →
   `cached_tokens=77/95`, 989 ms vs fresh 3864 ms, same content; 67.1 MB
   snapshot, restore 15.2 ms. Round-111 numbers (17/17, 13/40, 64/90) were
-  measured with the built-in ChatML fallback prompt.
+  measured with the built-in ChatML fallback prompt. **Round 118 multi-track:**
+  snapshots are keyed by token prefix in one LRU pool
+  (`INF_SNAP_CACHE_MIB`/`INF_SNAP_MAX`); several conversation tracks stay warm
+  and switching back restores them. Live run (ctx 1024): A cold 28/0 1477 ms;
+  B 16/28 704 ms; A again 28/28 298 ms; A turn-2 35/53 873 ms; B again 28/28
+  298 ms; B turn-2 35/52 715 ms. Draft-attached sessions only restore snapshots
+  along the live KV sequence. `INF_SNAP_DEBUG=1` logs `restore pos=… (N tracked)`
+  and `cache entries=… bytes=…` (with `INF_SNAP_DEBUG=1` it adds one line per
+  stored snapshot).
 - **Speculation:** greedy (`temperature 0`) requests only; Muse DFlash2
   disables prefix reuse; prompt-lookup reuses; `--spec mtp` qwen35 only.
 - **Vision:** Muse only; `image_url` accepts `data:image/...;base64,`,
@@ -159,7 +167,7 @@ Typical timings on the dev box (loaded desktop): Qwen3-0.6B 17-token chat +
 after prompt; Qwen4 28-token chat + 8 gen ≈ 1.55 s cold / 0.30 s warm (repeat
 identical prompt, `cached_tokens=28`); multi-turn turn-2 (53 tokens) 971 ms
 with `cached_tokens=35/53` vs 2430 ms fresh; long-prefix turn-2 (95 tokens)
-989 ms with `cached_tokens=77/95` vs 3864 ms fresh. Round-117 headless Qwen4
+989 ms with `cached_tokens=77/95` vs 3864 ms fresh. Round-118 multi-track: A cold 1477 ms; B 16/28 704 ms; A again 28/28 298 ms; A turn-2 35/53 873 ms; B again 28/28 298 ms; B turn-2 35/52 715 ms (ctx 1024). Round-117 headless Qwen4
 prefill (non-final tokens skip head/readback): 2058 prompt tokens 57.2 s (62.36 s
 before; decode 35.5 ms/step), 512 tokens 13.54 s (14.79 s), 8-gen output identical;
 serve snapshot reuse revalidated (repeat 28/28 294 ms, turn-2 35/53 893 ms).
@@ -178,7 +186,11 @@ The full set is large; the ones worth knowing (defaults in parentheses):
 
 **Context / KV / snapshots**
 - `INF_SNAP_STRIDE` (16; 0 = off), `INF_SNAP_KEEP` (8, 1–16),
-  `INF_SNAP_DEBUG=1` — hybrid/Qwen4/Qwen35/Muse prefix snapshots.
+  `INF_SNAP_DEBUG=1` — hybrid/Qwen4/Qwen35/Muse prefix snapshots (logs
+  save/restore and multi-track cache entries/bytes). `INF_SNAP_CACHE_MIB`
+  (default 2048) and `INF_SNAP_MAX` (default 48) bound the multi-track
+  snapshot pool; least-recently-used entries are evicted (at least one is
+  kept, even if it alone exceeds the byte budget).
 - `INF_SPEC_DEBUG=1` — per-step speculative diagnostics.
 
 **Qwen4**
