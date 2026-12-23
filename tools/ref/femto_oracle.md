@@ -35,8 +35,11 @@ to `tools/ref/femto_upstream/<path>`; `patched:` = `tools/ref/femto_oracle_work/
    tokenizer ids, golden PTQ1_0/prism vectors, patch diff. `ORACLE_STATUS.md`
    is the index.
 4. **PTQ1_0 has no GPU/Vulkan/CUDA kernel in upstream llama.cpp** (CPU + SYCL
-   only; a round-116 engine-list scan notes a maintained `PrismML-Eng/llama.cpp`
-   fork for `PTQ1_0`/`PQ2_0`/`dspark` Bonsai models — backend coverage unverified). The
+   only). A maintained `PrismML-Eng/llama.cpp` fork exists for `PTQ1_0`/`PQ2_0`/
+   `dspark` Bonsai models and **does** have Vulkan PTQ1_0 GEMV shaders (f32/f16
+   dequant + q8_1 integer dot; also CPU/CUDA/Metal/SYCL/HIP-generic), but **no
+   Inkling arch, no prism per-weight blocks, no 32-wide FWHT** — it cannot load
+   femto (round-117 scan `scan_femto_prior.md`). The
    oracle's CPU `ggml_vec_dot_ptq1_0_q8_0` uses **q8_0-quantized activations**
    (weights exact) → oracle logits differ from a pure f32 reference by a small
    amount (expect ~0.01–0.2); compare logit vectors/top-k, not tight-margin ids.
@@ -121,8 +124,9 @@ Golden blocks (hex = `qs|qh|d`) in `golden_ptq1_prism.txt`: e.g. all-zero →
 
 Used for `ffn_gate_up_exps.weight` `[2304,2304,128]` and
 `ffn_down_exps.weight` `[1152,2304,128]`, all 24 layers; expert = `ne2` slice;
-blocks along input. No Vulkan/CUDA PTQ1_0 kernel in upstream llama.cpp (the
-maintained PrismML fork exists; backends unverified — round 116 scan).
+blocks along input. No Vulkan/CUDA PTQ1_0 kernel in upstream llama.cpp; the
+PrismML fork's Vulkan PTQ1_0 shaders exist (no Inkling/32-wide FWHT) — see
+`scan_femto_prior.md` (round 117).
 
 ---
 

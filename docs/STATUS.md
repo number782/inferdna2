@@ -42,7 +42,7 @@ unimplemented-architecture assessments.
 | KV formats | `q8` default (16K / Muse), `f16`, `q4` (128K path for Qwen3-30B); Qwen35/Muse use f32 KV only (`--kv` not wired); Qwen4 uses its own QSA history (q8 default, f16 via `INF_QWEN4_QSA_KV=f16`); YaRN auto when `--ctx` > native for Qwen3 dense/MoE only (not wired for Qwen35/Qwen4/Muse). |
 | MoE | Expert streaming from host arena, per-layer LRU VRAM cache, calibration hot-expert profile, CPU-share of missed experts (`--cpu-share`), grouped/chunked prefill, Qwen4 GPU-decided top-8/LRU/cache-fill + deferred GDN/QSA/ffn ring. |
 | Vision | Muse-Glimmer only: CLIP tower + injection via `--mmproj`/`--image`/serve `image_url` (data/file/local; no HTTP fetch). |
-| Qwen4 | GPU QSA attention (prep/RoPE/pool/select/attend), GDN/mHC/PLE/head on GPU, one host wait per token, prompt-prefix snapshots, q8/f16 QSA K/V, host fallbacks (`INF_QWEN4_HOST_QSA=1`, `INF_QWEN4_HOST_MOE=1`). |
+| Qwen4 | GPU QSA attention (prep/RoPE/pool/select/attend), GDN/mHC/PLE/head on GPU, prompt-prefix snapshots, q8/f16 QSA K/V, host fallbacks (`INF_QWEN4_HOST_QSA=1`, `INF_QWEN4_HOST_MOE=1`). Prompt non-final tokens skip the head/readback (headless prefill, round 117); decode keeps one host wait per token. |
 | femto-mini | Phase 1 CPU reference: PTQ1_0 (type 143) loader/dequant, Inkling2/Prism config, tokenizer `inkling2`+`ignore_merges`, Hadamard folding, full f32 forward, snapshots ≤256 positions. No Vulkan/serve/bench/vision/--spec. |
 | `flow` capability table | Updated round 114: Qwen4 GPU paths (engine/QSA/GDN/PLE/MoE/snapshots fast; gaps = grouped/batched prefill + MTP), Qwen35-MoE grouped fast (only MTP-generic), femto CPU reference (loop/shortconv/prism/rel-bias features; generic CPU pieces + phase-2 gaps), Muse unchanged. `Generic`/`Partial`/`Missing` rows appear under `gaps`; still a wiring diagnostic, not a speed report (e.g. femto CPU reference is `generic`). |
 
@@ -50,10 +50,11 @@ unimplemented-architecture assessments.
 
 - **Qwen4:** 48-gen `run` (prompt "The capital of France is"): q8 K/V
   32.5–33.2 ms/step, prompt 284–289 ms; f16 K/V 32.8–32.9 ms; host-QSA
-  reference 34.2–34.5 ms. 2058-token prompt (ctx 4096): GPU q8 prefill 60.5 s
-  / 35.5 ms/step; f16 62.6 s / 37.4 ms; host f32 QSA 127.3 s / 96.5 ms. Cold
-  serve request (17-token chat + 8 gen) ≈ 1.0 s; repeat identical prompt
-  (snapshot reuse) ≈ 0.32 s.
+  reference 34.2–34.5 ms. 2058-token prompt (ctx 4096): GPU q8 prefill **57.2 s**
+  (round-117 headless non-final tokens; 60.5 s before) / 35.5 ms/step; 512-token
+  prompt 13.54 s (14.79 s before); f16 62.6 s / 37.4 ms; host f32 QSA 127.3 s /
+  96.5 ms. Cold serve request (17-token chat + 8 gen) ≈ 1.0 s; repeat identical
+  prompt (snapshot reuse) ≈ 0.3 s.
 - **Qwen3-30B-A3B IQ3_XXS:** 8-gen 29.9 tok/s (33.4 ms/step) with profile;
   64-gen 26–28 tok/s; p2 prefill 70–160 tok/s; decode is expert-miss/PCIe
   bound on 8 GB.
@@ -88,7 +89,7 @@ unimplemented-architecture assessments.
   fork exists separately; no Vulkan path. For Qwen4 the practical win is q8/f16
   QSA history, already done; Muse/Qwen35 q8 KV only pays at ≥16k). Round-116
   engine-list scan adds KV tiering/Flex options (Magnitude, buun VBR KV,
-  llamAmpere tiered KV, LMCache persistence) — see [PRIOR_ART.md](PRIOR_ART.md) §6.
+  llamAmpere tiered KV, LMCache persistence) — see [PRIOR_ART.md](PRIOR_ART.md) §6 + round-117 `tools/ref/scan_*.md`.
 
 ## Correctness summary
 
@@ -151,7 +152,7 @@ unimplemented-architecture assessments.
    `tools/ref/round*_handoff.md`; some historical links point to old paths
    (mapping in [INDEX.md](INDEX.md)).
 
-## Recent milestones (rounds 108–116)
+## Recent milestones (rounds 108–117)
 
 - **108:** QSA K/V history f16 (660→340 MiB @16k, cache 76→83; ids exact,
   logits ~1.3e-4).
@@ -210,11 +211,32 @@ unimplemented-architecture assessments.
   grammar/JSON serving ideas. No experiments run; follow-ups in PLAN P7.
   Stale wording fixed (ExLlamaV3 RDNA/ROCm, Strata/PolyStrata stacks, Basalt
   Blackwell-only, seppia CUDA + HIP fork, PTQ1_0 upstream-only wording).
+- **117:** (1) **Qwen4 headless prefill** — non-final prompt tokens skip the
+  248,320-logit mHC/head + readback + per-token wait; deferred queue drained
+  before next host upload. A/B: 512 tokens **14.79→13.54 s**; 2058 tokens
+  **62.36→57.20 s** (−8.3 %); 8-gen continuation identical; decode unchanged;
+  serve snapshot reuse revalidated (repeat 28/28 294 ms, turn-2 35/53 893 ms).
+  (2) **P7 prior art verified by deep reads** (`scan_qwen4_prefill_spec.md`,
+  `scan_magnitude_llama.md`, `scan_femto_prior.md`): Citron is now Citri with
+  DFlash2 default-on (deferred-commit = verifier prefix-restore fold, not
+  draftless; Q8 drafter 272 MiB + 242.5 MiB selector tables → 8 GB fit risk,
+  MTP first unless ≥0.3 GiB free); PolyStrata tiled FP32 QSA scorer + radix
+  top-k verified (+27.4 % prompt on RDNA1 at 157k; gfx103x tiling +15 % at 128K
+  on RX 6900 XT); Looped Qwen4/Prompt-Split/Strix reframed; Magnitude prefetch
+  is a measured interest ledger with economic gate `p ≥ w_net/s_demand`, 60 s
+  pre-load auto-tune and elastic KV/prefix cache (Vulkan real; not gfx1032-
+  tested); llama.cpp delta only 20 commits/0 behind — list features already in
+  pinned `70138320` (HRX default off, `--moe-cache-fit` CUDA-internal, shared-
+  prefix slots PR #32358); PrismML fork has Vulkan PTQ1_0 shaders but no
+  Inkling/weight blocks/32-wide FWHT; Arcan/Maya confirm Inkling-2-Mini
+  semantics but no PTQ1_0/prism. Docs: PRIOR_ART §6 + qwen4/femto/STATUS/PLAN
+  P7; tests unchanged/green (60+13, 10, 3, 6, 4).
 
 Full round index: [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md). Handoffs for these
-rounds: `tools/ref/round108_handoff.md` … `round116_handoff.md`; details for
-114–116: `tools/ref/round114_handoff.md` … `round116_handoff.md`; research:
-[PRIOR_ART.md](PRIOR_ART.md) §6 + `tools/ref/engine_list_scan.md`.
+rounds: `tools/ref/round108_handoff.md` … `round117_handoff.md`; details for
+114–117: `tools/ref/round114_handoff.md` … `round117_handoff.md`; research:
+[PRIOR_ART.md](PRIOR_ART.md) §6 + `tools/ref/engine_list_scan.md` + round-117
+verified deep reads `tools/ref/scan_{qwen4_prefill_spec,magnitude_llama,femto_prior}.md`.
 
 ## Next steps (ranked; details in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md))
 
@@ -222,15 +244,19 @@ rounds: `tools/ref/round108_handoff.md` … `round116_handoff.md`; details for
    long-context SWA validation, Inkling chat/tool parser, vision (`inkling2v`);
    `flow femto` already names these as phase-2 gaps.
 2. **Qwen4 long-context quality/perf:** decide f16 default for >1k contexts or
-   hot f32/f16 ring; sparse-path near-tie validation; MTP + batched verify
-   (assessed, ~2–4 weeks) and/or prompt batching.
+   hot f32/f16 ring; sparse-path near-tie validation; **batched Qwen4 prefill**
+   (B=8..32 on existing 16-token GEMMs + grouped expert loads; headless prefill
+   landed round 117: 57.2 s), row-oriented QSA attention; then MTP/DFlash2
+   batched verify (MTP first unless ≥0.3 GiB VRAM free; DFlash2 needs ~272+
+   242.5 MiB resident).
 3. **Qwen4 serving usability:** token-id history for better multi-turn
    `cached_tokens`; trim GDN snapshot cost; optional OpenAI tools/JSON mode.
 4. **Muse:** GPU prompt/DFlash verify (1–2 weeks) to move DFlash clearly ahead
    of CPU-only; long-context KV q8 only if ≥16k matters.
 5. **Docs/goal 6:** keep active docs current; archive round notes as they land.
-6. **Prior-art follow-ups (round 116 scan; [PRIOR_ART §6](PRIOR_ART.md), PLAN P7):**
-   read Qwen4 QSA-prefill work (PolyStrata/Strix/Talus/Citron) for the 60.5 s
-   prefill; evaluate Qwen4 DFlash2/deferred-commit alternatives to MTP; prototype
-   Magnitude-style confidence-gated expert prefetch + auto-tune; multi-track
-   prefix cache; femto phase-2 pre-study (PrismML fork/Arcan/Maya/bitnet).
+6. **Prior-art follow-ups (round 116 scan, verified round 117; [PRIOR_ART §6](PRIOR_ART.md), PLAN P7):**
+   Qwen4 prefill: headless done (57.2 s), next batched prefill + row-oriented QSA
+   attention / tiled-radix select; Qwen4 speculation: DFlash2 assets real but
+   8 GB fit is the blocker → MTP first; Magnitude economic prefetch gate → offline
+   replay then wire; multi-track prefix (llama #32358 donor sharing); femto
+   phase 2: PrismML Vulkan PTQ1_0 shader pair + 32-wide FWHT; small serving wins.

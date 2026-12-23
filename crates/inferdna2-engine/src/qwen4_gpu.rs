@@ -2746,6 +2746,20 @@ impl Qwen4Gpu {
         Ok(self.read_host(&self.router_out, self.router_n))
     }
 
+    /// Wait until all deferred ring/MoE work has completed. Used between
+    /// prefill tokens when the final head is skipped: the next token uploads
+    /// its embedding/residual into host-mapped staging buffers (`res_host`,
+    /// `ple.emb`) and snapshots read device state, both of which require the
+    /// previous token's submits to be finished first.
+    pub fn wait_deferred(&self) -> Result<(), String> {
+        unsafe {
+            self.vk
+                .device
+                .device_wait_idle()
+                .map_err(|e| format!("Qwen4 wait_deferred: {e}"))
+        }
+    }
+
     /// Finish a token in one submit: combine the last MoE output
     /// (`moe_out_dev`, `mhc_inj`) into the device residual -> head mHC read
     /// (cached norm, head down -> `mhc_lo` -> head up -> `mhc_mixed`) ->

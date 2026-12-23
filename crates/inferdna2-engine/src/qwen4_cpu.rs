@@ -337,6 +337,10 @@ pub struct Qwen4Cpu {
     gdn: Vec<Option<GdnState>>,
     qsa: Vec<Option<QsaState>>,
     gpu: Option<Qwen4Gpu>,
+    /// Set when a prompt token ran without the final head/MoE combine; the
+    /// next step (or snapshot/restore) waits for the deferred queue before
+    /// touching host-mapped staging buffers again.
+    gpu_dirty: bool,
     last_logits: Vec<f32>,
     max_ctx: usize,
     pub trace: bool,
@@ -719,6 +723,7 @@ impl Qwen4Cpu {
             gdn,
             qsa,
             gpu,
+            gpu_dirty: false,
             last_logits: Vec::new(),
             max_ctx: default_max_ctx,
             trace: std::env::var("INF_QWEN4_CPU_TRACE").is_ok(),
@@ -747,9 +752,15 @@ impl Qwen4Cpu {
     }
 
     /// Prefill a prompt token sequence; leaves logits for the last token.
+    /// Non-final prompt tokens skip the 248k-vocab head + device->host readback
+    /// (and the MoE/head combine that only feeds it); the deferred queue is
+    /// drained before the next token's host uploads.
     pub fn prefill(&mut self, ids: &[u32]) -> Result<(), String> {
-        for &t in ids {
-            self.step(t)?;
+        if let Some((last, rest)) = ids.split_last() {
+            for &t in rest {
+                self.step_inner(t, false)?;
+            }
+            self.step_inner(*last, true)?;
         }
         Ok(())
     }
@@ -775,6 +786,7 @@ impl Qwen4Cpu {
     /// Capture the full sequence state at `self.tokens.len()` (GDN conv/delta,
     /// PLE conv history, QSA K/V history + pool, token sequence).
     pub fn snapshot_state(&mut self) -> Result<Vec<u8>, String> {
+        self.sync_gpu_before_host()?;
         let tokens = self.tokens.clone();
         let gpu = self
             .gpu
@@ -786,6 +798,7 @@ impl Qwen4Cpu {
     /// Restore a snapshot produced by `snapshot_state`; resets the host token
     /// sequence and logits to the snapshot position.
     pub fn restore_state(&mut self, data: &[u8]) -> Result<(), String> {
+        self.sync_gpu_before_host()?;
         let gpu = self
             .gpu
             .as_mut()
@@ -793,6 +806,7 @@ impl Qwen4Cpu {
         let tokens = gpu.restore_state(data)?;
         self.tokens = tokens;
         self.last_logits.clear();
+        self.gpu_dirty = false;
         Ok(())
     }
 
@@ -810,10 +824,12 @@ impl Qwen4Cpu {
         let base = self.tokens.len();
         let mut out = Vec::new();
         let mut si = 0usize;
+        let last_i = ids.len().saturating_sub(1);
         for (i, &t) in ids.iter().enumerate() {
-            self.step(t)?;
+            self.step_inner(t, i == last_i)?;
             let done = i + 1;
             while si < snap_after.len() && snap_after[si] == done {
+                self.sync_gpu_before_host()?;
                 let data = self.snapshot_state()?;
                 out.push(((base + done) as u32, data));
                 si += 1;
@@ -1006,8 +1022,28 @@ impl Qwen4Cpu {
         Ok(out)
     }
 
+    /// Wait for deferred GPU work before the next host upload/readback.
+    fn sync_gpu_before_host(&mut self) -> Result<(), String> {
+        if self.gpu_dirty {
+            if let Some(gpu) = &self.gpu {
+                gpu.wait_deferred()?;
+            }
+            self.gpu_dirty = false;
+        }
+        Ok(())
+    }
+
     /// One token step; returns full logits `[vocab]` and updates state.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, String> {
+        self.step_inner(token, true)
+    }
+
+    /// Internal step. `need_head=false` skips the final mHC/lm_head combine and
+    /// logits readback; the caller must use the returned empty vec only to
+    /// advance state and must drain (`sync_gpu_before_host`) before the next
+    /// host-mapped write or snapshot.
+    fn step_inner(&mut self, token: u32, need_head: bool) -> Result<Vec<f32>, String> {
+        self.sync_gpu_before_host()?;
         let t0 = Instant::now();
         let hc = self.q4.hc_count as usize;
         let hidden = self.cfg.hidden as usize;
@@ -1345,7 +1381,9 @@ impl Qwen4Cpu {
             }
         }
         let ts_head = Instant::now();
-        let logits = if let Some(gpu) = &self.gpu {
+        let logits = if !need_head {
+            Vec::new()
+        } else if let Some(gpu) = &self.gpu {
             gpu.finish_head()?
         } else {
             let hvec = mhc_head_mix_par(
@@ -1393,7 +1431,7 @@ impl Qwen4Cpu {
                 t_head * 1000.0
             );
         }
-        if self.trace {
+        if self.trace && need_head {
             eprintln!(
                 "[qwen4-cpu] pos={pos} token={token} step={:.2}s (best={}) ple={:.2} attn={:.2} ffn_mix={:.2} moe={:.2} comb={:.2}",
                 t0.elapsed().as_secs_f64(),
@@ -1405,7 +1443,11 @@ impl Qwen4Cpu {
                 t_comb
             );
         }
-        self.last_logits = logits.clone();
+        if need_head {
+            self.last_logits = logits.clone();
+        } else if self.gpu.is_some() {
+            self.gpu_dirty = true;
+        }
         Ok(logits)
     }
 }

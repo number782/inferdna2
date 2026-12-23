@@ -19,7 +19,7 @@ current state: [STATUS.md](STATUS.md); round history:
 | **M6** | Optimisation rounds 1–112 + model-family extensions (ERNIE, Qwen35, Muse, Qwen4, femto-mini) + docs restructure (goal 6) | **Ongoing** | [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md), [M6_ROUNDS.md](HISTORY/M6_ROUNDS.md) |
 
 Round highlights by era are in [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md); the
-last five rounds (108–112) are summarised in [STATUS.md](STATUS.md#recent-milestones-rounds-108116).
+recent rounds (108–117) are summarised in [STATUS.md](STATUS.md#recent-milestones-rounds-108117).
 
 ## 2. Current roadmap (ranked)
 
@@ -27,13 +27,23 @@ last five rounds (108–112) are summarised in [STATUS.md](STATUS.md#recent-mile
 Phase 1 landed a validated CPU reference (round 112). Next:
 1. **Vulkan PTQ1_0 GEMV/dequant kernels** + F32/BF16/Q3_K matvecs for
    embeddings/heads (MTV/ternary); the 48-slot K/V + shortconv state and
-   per-slot loop must stay GPU-resident.
+   per-slot loop must stay GPU-resident. Round-117 verified reference:
+   PrismML fork's Vulkan PTQ1_0 shader pair (`mul_mat_vec_ptq1_0` f32/f16;
+   `mul_mat_vecq_ptq1_0` q8_1 integer dot when `VK_KHR_shader_integer_dot_product`;
+   on AMD `k<2048` stays f32 → gate_up 2304 eligible, down 1152 f32; gfx1032
+   unmeasured) — implement our own, add **32-wide FWHT** (`ffn_down` block 32;
+   no existing backend covers width 32), validate golden blocks vs `femto_cpu`;
+   see [scan_femto_prior.md](../tools/ref/scan_femto_prior.md).
 2. **MoE expert cache** (PTQ1_0 experts: 5.35 GB total; top-8 on-demand;
    reuse the existing LRU/arena infrastructure where possible) and a
    token/tuple cache for loop passes.
 3. **Serve/bench/chat**: `Session::open_femto` currently has no snapshot
    reuse beyond ≤256 positions and no bench path; add proper snapshot
-   serialisation + `bench`/`serve` support.
+   serialisation + `bench`/`serve` support. Arcan/Maya confirm Inkling-2-Mini
+   semantics but neither has PTQ1_0/prism (un-folded GGUFs only); borrow
+   concepts only: 2-stage Q2→Q8 LM head (bit-exact in Arcan, 0.633→0.207 ms),
+   40 sliding + 8 global visit KV layout, per-visit fusion; estimate ~1.8 GB/
+   token uncached traffic (loop re-reads core 3×) → fusion/bandwidth first.
 4. **Long-context SWA validation** (`dist ≥ 1024` zero-bias row, SWA 1024,
    full layers 5/11/17/23) against the captured oracle longctx reference.
 5. **Inkling chat/tool parser** (`<|content_thinking|>` blocks, tool-call
@@ -54,7 +64,17 @@ loader/config/oracle already done.
   otherwise.
 - **MTP (`blk.40`) + prompt batching:** assessed at ~2–4 weeks (needs batched
   k=3–4 verify + GDN/QSA state rollback; potential 1.2–1.35× decode). DLD
-  stays opt-in diagnostic.
+  stays opt-in diagnostic. Round 117: **headless prefill done** (non-final
+  prompt tokens skip head/readback; 2058 tokens 62.36→57.20 s, 512 tokens
+  14.79→13.54 s, ids identical). Next: batch B=8..32 on existing 16-token GEMMs
+  (only BF16 GEMM missing) + grouped token-expert loads (estimate ~12–20 s);
+  row-oriented QSA attention (8 query heads/KV head, 16 cells × 16 residues,
+  ~8 KiB LDS, split-K) to attack decode 35.5 ms and verify; tiled FP32 +
+  radix top-k `qsa_select` for ≥4k (PolyStrata: +27.4 % prompt on RDNA1 8 GB at
+  157k). Speculation: DFlash2-for-Qwen4 is real (RadixArk 0.8 GB) but needs
+  ~272 MiB drafter + 242.5 MiB selector tables resident → **MTP first unless
+  ≥0.3 GiB VRAM free at ctx 4096; DFlash2 second**; deferred prefix-restore
+  scheduling is a 1–3 d verifier trick.
 - **Snapshot cost:** GDN delta (60 MiB) dominates save (~40 ms) and size
   (~270 MiB at 16k); consider compression or boundary-only snapshots, and
   keep prefill+end snapshots (already the largest win).
@@ -98,40 +118,58 @@ loader/config/oracle already done.
   mapping in [INDEX.md](INDEX.md)); Qwen4/ERNIE template tool branches are
   unvalidated end-to-end (no server tools API; ERNIE model file absent).
 
-### P7 — Prior-art follow-ups from the Dec-2026 engine-list scan (round 116)
+### P7 — Prior-art follow-ups from the Dec-2026 engine-list scan (round 117 verified)
 
-List-only findings (no repo fetches, nothing started yet); citations and
-caveats in [PRIOR_ART.md](PRIOR_ART.md) §6 and
-[tools/ref/engine_list_scan.md](../tools/ref/engine_list_scan.md). Ranked:
+The three high-value clusters were deep-read against the repos (pins, file refs,
+short quotes in [scan_qwen4_prefill_spec.md](../tools/ref/scan_qwen4_prefill_spec.md),
+[scan_magnitude_llama.md](../tools/ref/scan_magnitude_llama.md),
+[scan_femto_prior.md](../tools/ref/scan_femto_prior.md); summary in
+[PRIOR_ART.md](PRIOR_ART.md) §6). No external code copied; nothing beyond
+headless prefill started. Ranked status:
 
-1. **Qwen4 QSA prefill / batching** (60.5 s for 2058 tokens; also unblocks
-   MTP/DFlash verify): read PolyStrata "QSA prefill optimizations", Strix "QSA
-   FP32 strip budgets", Talus "Prompt-Split", Citron Vulkan Qwen4; then batched
-   QSA prefill. Read 0.5–1 d; implement 1–2 wk.
-2. **Qwen4 speculation alternatives to `blk.40` MTP:** inspect Aether/Talus
-   Qwen4+DFlash2 draft assets, Radiance DFlash2 kernels, Citron deferred-commit
-   drafting, atomic-engine `--spec-auto`; compare with r94 MTP estimate
-   (1.2–1.35×). Read 0.5–1 d; experiment 1–2 wk.
-3. **Prefetch + auto-tune + flexing KV (Magnitude):** read its per-token expert
-   predictor, per-chip auto-tune and KV-flex; prototype confidence-gated
-   next-layer prefetch (already designed in ARCHITECTURE §6.2) and a kernel-config
-   sweep. Read 0.5–1 d; experiment 1–2 wk.
-4. **Multi-slot / radix prefix cache:** compare llama.cpp shared-prefix slots,
-   SGLang RadixAttention and our single LCP track + Q4SN snapshots; multi-track
-   prefix for coding-agent use, optional RAM/NVMe persistence (LMCache idea).
-   3–5 d.
-5. **femto-mini phase-2 pre-study:** PrismML-Eng fork (`PTQ1_0`/`PQ2_0`/`dspark`;
-   backend coverage unverified), Arcan Inkling-2-Mini kernels, Maya `maya-ik2`,
-   bitnet TL1/TL2 ternary LUTs, AMD Loom; read 1–2 d before writing Vulkan
-   PTQ1_0/MoE kernels.
+1. **Qwen4 prefill/attention** (P2): headless prefill **done round 117**
+   (57.2 s for 2058 tokens; 13.54 s for 512). Next: batched prefill B=8..32 on
+   existing 16-token GEMMs (only BF16 GEMM missing) + grouped expert loads
+   (estimate ~12–20 s); row-oriented QSA attention (Citron non-matrix geometry,
+   8 query heads/KV head, 8 KiB LDS, split-K; attack decode 35.5 ms + verify
+   rows); tiled FP32 scorer + radix top-k `qsa_select` for ≥4k (PolyStrata
+   +27.4 % on RDNA1 at 157k; gfx103x tiling +15 % at 128K on RX 6900 XT).
+2. **Qwen4 speculation** (P2): DFlash2 assets verified (RadixArk 0.8 GB,
+   Apache-2.0; Talus/Citri run it) but 8 GB fit is the blocker (272 MiB Q8
+   drafter + 242.5 MiB host selector tables; streaming ≈42 ms/round not
+   viable) vs `blk.40` MTP (~15 MB/draft host stream, VRAM≈0, 1.2–1.35× once
+   verify batched). Decision: **MTP first unless ≥0.3 GiB VRAM free at ctx
+   4096; DFlash2 second**; deferred-restore scheduling 1–3 d; MTP acceptance
+   on the GSQ-RCO file still unmeasured.
+3. **Magnitude prefetch/auto-tune/KV flex** (P2): verified economic gate
+   `saving = p·s_demand − w_net` (admit iff `p ≥ w_net/s_demand`; `None` rejects
+   even p=1.0), interest-ledger predictors (front-ring ahead rows, token/
+   bigram/span history, cross-layer co-activation), 60 s pre-load auto-tune,
+   elastic KV + shared-granule prefix cache. Next: offline replay on Qwen3-30B/
+   Qwen4 route traces → precision/recall + economic gate (2–4 d), then wire
+   next-layer prefetch (1–2 wk); read auto-fit formula; Vulkan real but not
+   gfx1032-tested.
+4. **Multi-track prefix cache** (P3): llama.cpp PR #32358 shared-prefix slots
+   (`copy_prefix_to`, donor sharing, wait only if ≥256 tokens saved) + global
+   `server_prompt_cache`; Magnitude path-keyed tree with shared rows,
+   2048-token checkpoints, worth `saved_tokens·(hits+1)/(lookups+2)`; Q4SN
+   snapshots stay. 3–5 d experiment; watch Qwen4 QSA checkpoint/cell-order
+   drift and logits-change warning on shared cell frees.
+5. **femto phase 2** (P1): PrismML Vulkan PTQ1_0 shader pair exists (f32/f16 +
+   q8_1 integer-dot variant; q8_1 only for k≥2048 on AMD; gfx1032 unmeasured)
+   but fork has no Inkling/no weight blocks/no 32-wide FWHT → port format/
+   shader design into our own Vulkan kernels + add 32-wide FWHT; Arcan 2-stage
+   LM head + 40/8 KV layout + per-visit fusion; Maya/Arcan semantics cross-check;
+   bitnet LUT low relevance.
 6. **Small tuning/serving wins:** wave32 retile/LDS pad/`--ple-io direct` A/Bs
-   (1–3 d each, gfx1032 caveat); `/metrics` + `/slots` cache introspection (~1 d);
-   grammar/JSON-constrained decoding (1–2 wk).
+   (1–3 d each; gfx1032 unproven; Radiance `libr2d` confirms gfx1032 constraints:
+   no bf16, 64 KiB LDS (ours 32 KiB), no async global→LDS); `/metrics` +
+   `/slots` + prefix introspection (~1 d); grammar/JSON decoding (1–2 wk).
 
 *Skip / clean-room only:* list-derived NVIDIA datacenter, Apple, Intel/NPU,
 desktop wrappers, archived projects; Project Maya `src/qwen4moe/`
 (`LicenseRef-Maya-Attribution-1.0`), seppia (BUSL-1.1), Rabbit/Flash-MoE/Hypura
-(no licence), Halogen/LM Studio (proprietary). No code fetched or copied.
+(no licence), Halogen/LM Studio (proprietary). No source copied.
 
 ## 3. Risk register
 

@@ -3,6 +3,12 @@
 Scanned: attachment `list_of_llm_inference_engines.md` (26 KB, "NON-EXHAUSTIVE, AI
 GENERATED", veracity audit 2026-12-23; local copy `tools/ref/engine_list_source.md`).
 
+> **Round-117 update:** the top three clusters were deep-read against the real
+> repos and several list claims were reframed/verified — see
+> `scan_qwen4_prefill_spec.md`, `scan_magnitude_llama.md`, `scan_femto_prior.md`
+> and `docs/PRIOR_ART.md` §6. Treat this file as the round-116 list-level map,
+> and those reports as the verified source.
+
 ## Scope and method
 
 - **Inventory:** 104 items across the list's 8 sections — S1 12, S2 19, S3 6, S4 22,

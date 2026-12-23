@@ -26,7 +26,7 @@ Rounds 1–23 are covered by `docs/HISTORY/M6_ROUNDS.md` + `M6_VALIDATION.txt`
 | 80–94 | `round80_handoff.md` … `round94_handoff.md` | Muse tiled prompt/parity, Qwen4 bring-up/CPU/GPU |
 | 95–107 | `round95_handoff.md` … `round107_handoff.md` | Muse layer offload + Qwen4 GPU optimisation |
 | 108–112 | `round108_handoff.md` … `round112_handoff.md` | QSA K/V f16/q8, GQA experiment + sparse validation, Qwen4 prefix snapshots, femto-mini phase 1 |
-| 113–116 | `round113_handoff.md` … `round116_handoff.md` | docs restructure (goal 6); flow registry (Qwen4/Qwen35-MoE/femto), Qwen4 real chat template, template tests, long-prefix reuse validation, cross-model smoke, engine-list prior-art scan |
+| 113–117 | `round113_handoff.md` … `round117_handoff.md` | docs restructure (goal 6); flow registry (Qwen4/Qwen35-MoE/femto), Qwen4 real chat template, template tests, long-prefix reuse validation, cross-model smoke, engine-list prior-art scan, verified deep reads + Qwen4 headless prefill |
 
 Each handoff states: what changed, exact commands/results (ids/logits/perf),
 tests, files touched and limits. For rounds 1–79 the detailed record is
@@ -44,6 +44,10 @@ tests, files touched and limits. For rounds 1–79 the detailed record is
   104-item `list_of_llm_inference_engines.md` attachment: coverage table,
   ~25 new adjacent engines, actionable follow-ups, doc-gap fixes. List claims
   only (no repo fetches); integrated into `docs/PRIOR_ART.md` §6.
+- `scan_qwen4_prefill_spec.md`, `scan_magnitude_llama.md`, `scan_femto_prior.md`
+  — round-117 verified deep reads of the top P7 clusters (pinned commits, file
+  refs, quote-level evidence; reframes the list claims; clones in local
+  `scan_work/`). Read together with `PRIOR_ART.md` §6.
 - `investigate_femto_mini.md` — initial femto-mini audit (817+ lines:
   architecture, quant, prism, tokenizer, template, effort estimate).
 - `investigate_kv_compression.md` — KV-cache compression survey (KIVI,

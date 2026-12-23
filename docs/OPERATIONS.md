@@ -159,9 +159,12 @@ Typical timings on the dev box (loaded desktop): Qwen3-0.6B 17-token chat +
 after prompt; Qwen4 28-token chat + 8 gen ≈ 1.55 s cold / 0.30 s warm (repeat
 identical prompt, `cached_tokens=28`); multi-turn turn-2 (53 tokens) 971 ms
 with `cached_tokens=35/53` vs 2430 ms fresh; long-prefix turn-2 (95 tokens)
-989 ms with `cached_tokens=77/95` vs 3864 ms fresh. Round-111 fallback-prompt
-equivalents: 17-token 1.0 s cold / 0.64 s warm, 90-token turn-2 with 64 cached
-≈ 1.06 s vs 3.40 s fresh. First Muse request after a cold boot can be
+989 ms with `cached_tokens=77/95` vs 3864 ms fresh. Round-117 headless Qwen4
+prefill (non-final tokens skip head/readback): 2058 prompt tokens 57.2 s (62.36 s
+before; decode 35.5 ms/step), 512 tokens 13.54 s (14.79 s), 8-gen output identical;
+serve snapshot reuse revalidated (repeat 28/28 294 ms, turn-2 35/53 893 ms).
+Round-111 fallback-prompt equivalents: 17-token 1.0 s cold / 0.64 s warm, 90-token
+turn-2 with 64 cached ≈ 1.06 s vs 3.40 s fresh. First Muse request after a cold boot can be
 dominated by mmap/disk reads (~9.6 s prompt).
 
 ## Environment variables
