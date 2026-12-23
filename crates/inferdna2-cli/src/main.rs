@@ -77,7 +77,7 @@ fn print_help() {
     println!("  inferdna2 q4 <model.gguf>              qwen4exp inference plan: config, mHC/PLE/QSA/MoE roles, quant gaps");
     println!("  inferdna2 flow <model.gguf>            feature -> capability -> reusable module flow + gaps (alias: plan)");
     println!("  inferdna2 tok <model.gguf> <text...>   tokenizer round-trip / piece dump (--chat, --think)");
-    println!("  inferdna2 run <model.gguf> [opts]      generate (qwen3/qwen3moe/ernie4_5-moe/qwen35/qwen35moe/muse-glimmer)");
+    println!("  inferdna2 run <model.gguf> [opts]      generate (qwen3/qwen3moe/ernie4_5-moe/qwen35/qwen35moe/muse-glimmer/qwen4exp/inkling2_loop)");
     println!("  inferdna2 chat <model.gguf> [opts]     interactive multi-turn chat (streams tokens; prompt cache)");
     println!("  inferdna2 bench <model.gguf> [opts]    prefill/decode benchmark table (alias: profile; reports spec stats)");
     println!("  inferdna2 calibrate <model.gguf>       collect MoE routing histogram -> <model>.profile.json");
@@ -776,6 +776,19 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 j,
                 logits[j],
                 sess.tok.id_to_token(j as u32).unwrap_or("?")
+            );
+        }
+        // Optional full post-softcap logit vector (f32 LE) for oracle comparison.
+        if let Ok(path) = std::env::var("INF_LOGITS_OUT") {
+            let mut bytes = Vec::with_capacity(logits.len() * 4);
+            for v in &logits {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(&path, &bytes)
+                .map_err(|e| format!("write --dump-logits output '{path}': {e}"))?;
+            eprintln!(
+                "[inferdna2] wrote {} logits (f32 LE) to {path}",
+                logits.len()
             );
         }
     }

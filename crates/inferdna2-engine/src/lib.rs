@@ -27,6 +27,8 @@ mod qwen35moe;
 mod qwen4exp;
 mod qwen4_cpu;
 mod qwen4_gpu;
+mod femto_prism;
+mod femto_cpu;
 mod runner;
 mod sampling;
 pub use moe::{MoeEngine, MoeOpts, MoeStats};
@@ -50,6 +52,8 @@ pub use qwen4exp::{
     MoeShape, MoeWeights, PleShape, PleWeights, QsaAttnShape, QsaAttnWeights, QsaKeyPool,
 };
 pub use qwen4_cpu::Qwen4Cpu;
+pub use femto_cpu::FemtoCpu;
+pub use femto_prism::{fwht_in_place, hadamard_matrix, HadamardFold};
 pub use runner::{MoeProfile, Runner};
 pub use sampling::{Sampler, SamplingParams, build_dist, prob_of, residual_dist};
 

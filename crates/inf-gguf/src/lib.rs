@@ -176,6 +176,8 @@ impl GgmlType {
             Self::IQ3_S => (256, 110),
             Self::IQ4_XS => (256, 136),
             Self::IQ4_NL => (32, 18),
+            // ternary, group 128: qs[24] + qh[2] + d(f16) = 28 bytes
+            Self::PTQ1_0 => (128, 28),
             _ => return None,
         })
     }
@@ -1047,6 +1049,7 @@ pub fn dequantize_row(ty: GgmlType, data: &[u8], out: &mut [f32]) -> Result<(), 
         GgmlType::IQ3_S => return dequant_iq3_s(data, out),
         GgmlType::IQ4_XS => return dequant_iq4_xs(data, out),
         GgmlType::IQ4_NL => return dequant_iq4_nl(data, out),
+        GgmlType::PTQ1_0 => return dequant_ptq1_0(data, out),
         other => return Err(format!("dequantize_row: unsupported type {}", other.name())),
     }
     Ok(())
@@ -1109,6 +1112,59 @@ fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
             (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
         )
     }
+}
+
+/// PTQ1_0 (ggml type 143): ternary {-1,0,+1} * d, 128 weights per 28-byte
+/// block (`qs[24]`, `qh[2]`, `d` f16). Packing mirrors `quantize_row_ptq1_0_ref`
+/// and `dequantize_row_ptq1_0` in ggml-quants.c: 5 trits/byte over 16 streams
+/// (elements 0..79), then over 8 streams (80..119), then 4 trits/byte over 2
+/// streams (120..127). The byte products truncate to u8 exactly like the C code.
+pub fn dequant_ptq1_0(data: &[u8], out: &mut [f32]) -> Result<(), String> {
+    let n = out.len();
+    if n % 128 != 0 {
+        return Err(format!("PTQ1_0 row length {n} is not a multiple of 128"));
+    }
+    let nb = n / 128;
+    if data.len() < nb * 28 {
+        return Err("PTQ1_0 row too short".into());
+    }
+    const POW3: [u16; 5] = [1, 3, 9, 27, 81];
+    for i in 0..nb {
+        let b = &data[i * 28..i * 28 + 28];
+        let qs = &b[0..24];
+        let qh = &b[24..26];
+        let d = f16_to_f32(u16::from_le_bytes([b[26], b[27]]));
+        let dst = &mut out[i * 128..i * 128 + 128];
+        let mut y = 0usize;
+        let emit = |byte: u8, p: u16| -> f32 {
+            // u8 truncation of byte * 3^n, then ((q*3) >> 8) in 0..=2
+            let q = (byte as u16 * p) as u8;
+            let xi = ((q as u16 * 3) >> 8) as i32;
+            (xi - 1) as f32 * d
+        };
+        // 16 streams: qs[0..16], 5 trits each (elements 0..79)
+        for n in 0..5 {
+            for m in 0..16 {
+                dst[y] = emit(qs[m], POW3[n]);
+                y += 1;
+            }
+        }
+        // 8 streams: qs[16..24], 5 trits each (elements 80..119)
+        for n in 0..5 {
+            for m in 0..8 {
+                dst[y] = emit(qs[16 + m], POW3[n]);
+                y += 1;
+            }
+        }
+        // 2 streams: qh[0..2], 4 trits each (elements 120..127)
+        for n in 0..4 {
+            for h in 0..2 {
+                dst[y] = emit(qh[h], POW3[n]);
+                y += 1;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn dequant_q4_0(data: &[u8], out: &mut [f32]) -> Result<(), String> {
@@ -1591,6 +1647,105 @@ mod tests {
         dequantize_row(GgmlType::Q6_K, &b, &mut out).unwrap();
         assert!(out[..128].iter().all(|&v| v == -32.0), "first half");
         assert!(out[128..].iter().all(|&v| v == -64.0), "second half");
+    }
+
+    /// Reference PTQ1_0 packer mirroring `quantize_row_ptq1_0_ref` in
+    /// ggml-quants.c (used to build known blocks in tests). `trits` are
+    /// -1/0/+1 and `d` is the group amax.
+    fn pack_ptq1_0(trits: &[i8; 128], d: f32) -> Vec<u8> {
+        let mut b = vec![0u8; 28];
+        let d_h = f32_to_f16(d);
+        b[26..28].copy_from_slice(&d_h.to_le_bytes());
+        let q = |vals: &[i8]| -> u8 {
+            let mut acc = 0u32;
+            for &v in vals {
+                acc = acc * 3 + (v as i32 + 1) as u32;
+            }
+            ((acc * 256 + 242) / 243) as u8
+        };
+        // stage 0 (c=32) cannot fit in qs, skipped; stage c=16: qs[0..16]
+        for m in 0..16 {
+            let vals: Vec<i8> = (0..5).map(|n| trits[m + n * 16]).collect();
+            b[m] = q(&vals);
+        }
+        // stage c=8: qs[16..24] covers elements 80..119
+        for m in 0..8 {
+            let vals: Vec<i8> = (0..5).map(|n| trits[80 + m + n * 8]).collect();
+            b[16 + m] = q(&vals);
+        }
+        // qh: 4 trits per byte, two streams over elements 120..127; the
+        // first trit is shifted to the most significant position
+        for h in 0..2 {
+            let mut acc = 0u32;
+            for m in 0..4 {
+                acc = acc * 3 + (trits[120 + h + 2 * m] as i32 + 1) as u32;
+            }
+            acc *= 3;
+            b[24 + h] = ((acc * 256 + 242) / 243) as u8;
+        }
+        b
+    }
+
+    #[test]
+    fn ptq1_0_layout_and_all_zero_trits() {
+        assert_eq!(GgmlType::PTQ1_0.block_layout(), Some((128, 28)));
+        // All-zero trits: qs bytes 128 (xi=1 packs to Q=121 or 40), qh 127.
+        let trits = [0i8; 128];
+        let blk = pack_ptq1_0(&trits, 1.0);
+        assert_eq!(&blk[0..16], &[128u8; 16], "qs 16-stream bytes");
+        assert_eq!(&blk[16..24], &[128u8; 8], "qs 8-stream bytes");
+        assert_eq!(&blk[24..26], &[127u8; 2], "qh bytes");
+        assert_eq!(&blk[26..28], &[0x00, 0x3c], "d=1.0 f16");
+        let mut out = vec![9.0f32; 128];
+        dequantize_row(GgmlType::PTQ1_0, &blk, &mut out).unwrap();
+        assert!(out.iter().all(|&v| v == 0.0), "{out:?}");
+    }
+
+    #[test]
+    fn ptq1_0_roundtrip_ternary_all_positions() {
+        // Deterministic ternary pattern that exercises every stream/offset:
+        // trit(i) = ((i*7 + 1) % 3) - 1, d = 2.0 (exact in f16).
+        let mut trits = [0i8; 128];
+        for (i, t) in trits.iter_mut().enumerate() {
+            *t = (((i * 7 + 1) % 3) as i8) - 1;
+        }
+        let d = 2.0f32;
+        let blk = pack_ptq1_0(&trits, d);
+        let mut out = vec![0f32; 128];
+        dequantize_row(GgmlType::PTQ1_0, &blk, &mut out).unwrap();
+        for i in 0..128 {
+            assert_eq!(out[i], trits[i] as f32 * d, "index {i}");
+        }
+        // A lone +1 at element 0 packs qs[0] = 213, rest all-zero trits.
+        let mut one = [0i8; 128];
+        one[0] = 1;
+        let blk1 = pack_ptq1_0(&one, 1.0);
+        assert_eq!(blk1[0], 213);
+        assert_eq!(&blk1[1..24], &[128u8; 23]);
+        dequantize_row(GgmlType::PTQ1_0, &blk1, &mut out).unwrap();
+        assert_eq!(out[0], 1.0);
+        assert!(out[1..].iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn ptq1_0_roundtrip_multiblock_and_errors() {
+        // Two blocks with different scales; d=0.5 is exact in f16.
+        let mut trits = [0i8; 128];
+        for (i, t) in trits.iter_mut().enumerate() {
+            *t = ((i % 3) as i8) - 1;
+        }
+        let mut data = pack_ptq1_0(&trits, 0.5);
+        data.extend_from_slice(&pack_ptq1_0(&trits, 4.0));
+        let mut out = vec![0f32; 256];
+        dequantize_row(GgmlType::PTQ1_0, &data, &mut out).unwrap();
+        for i in 0..128 {
+            assert_eq!(out[i], trits[i] as f32 * 0.5);
+            assert_eq!(out[128 + i], trits[i] as f32 * 4.0);
+        }
+        let mut short = vec![0f32; 128];
+        assert!(dequantize_row(GgmlType::PTQ1_0, &data[..27], &mut short).is_err());
+        let mut bad = vec![0f32; 100];
+        assert!(dequantize_row(GgmlType::PTQ1_0, &data, &mut bad).is_err());
     }
 }
 

@@ -77,6 +77,9 @@ pub struct Tokenizer {
     re: Regex,
     /// SPM (`tokenizer.ggml.model = "llama"`, ERNIE-4.5) mode.
     spm: bool,
+    /// `inkling2` pre-tokenizer: if a pre-tokenized word is exactly one vocab
+    /// token, emit it without running BPE merges (llama.cpp `ignore_merges`).
+    ignore_merges: bool,
     spm_scores: Vec<f32>,
     byte_tokens: [u32; 256],
     spm_add_bos: bool,
@@ -113,11 +116,13 @@ impl Tokenizer {
             && pre != "qwen35"
             && pre != "qwen4"
             && pre != "llama4"
+            && pre != "inkling2"
         {
             return Err(format!(
-                "unsupported tokenizer.ggml.pre '{pre}' (expected qwen2, qwen3, qwen35, qwen4 or llama4)"
+                "unsupported tokenizer.ggml.pre '{pre}' (expected qwen2, qwen3, qwen35, qwen4, llama4 or inkling2)"
             ));
         }
+        let ignore_merges = pre == "inkling2";
 
         let tokens = g
             .get_string_array("tokenizer.ggml.tokens")
@@ -229,7 +234,7 @@ impl Tokenizer {
         if spm && bos_id.is_none() {
             bos_id = Some(tokens.iter().position(|s| s == "<s>").unwrap_or(1) as u32);
         }
-        let add_bos = if spm {
+        let add_bos = if spm || ignore_merges {
             false
         } else {
             g.metadata
@@ -240,7 +245,7 @@ impl Tokenizer {
         let pad_id = g.get_u32("tokenizer.ggml.padding_token_id");
         let re = Regex::new(if pre == "qwen35" || pre == "qwen4" {
             QWEN35_PRETOKENIZER
-        } else if pre == "llama4" {
+        } else if pre == "llama4" || pre == "inkling2" {
             LLAMA4_PRETOKENIZER
         } else {
             QWEN2_PRETOKENIZER
@@ -284,6 +289,7 @@ impl Tokenizer {
             byte_decoder,
             re,
             spm,
+            ignore_merges,
             spm_scores,
             byte_tokens,
             spm_add_bos,
@@ -363,6 +369,12 @@ impl Tokenizer {
                 .bytes()
                 .map(|b| self.byte_encoder[b as usize])
                 .collect();
+            if self.ignore_merges {
+                if let Some(&id) = self.tok_to_id.get(&mapped) {
+                    out.push(id);
+                    continue;
+                }
+            }
             out.extend(self.bpe(&mapped));
         }
     }
@@ -675,7 +687,18 @@ impl Tokenizer {
             .replace(
                 "content.endswith('</tool_response>')",
                 "endswith(content, '</tool_response>')",
-            );
+            )
+            // Inkling-2 templates render JSON with Python-Jinja kwargs
+            // minijinja's `tojson` does not accept (only `indent` is
+            // supported); strip them. `sort_keys=true` is honoured for the
+            // tool spec (already built in sorted key order) and for object
+            // argument values via `dictsort`; nested `tojson` values of
+            // arbitrary objects are emitted in minijinja's map order.
+            .replace(
+                "tojson(sort_keys=true, separators=(\",\", \":\"))",
+                "tojson",
+            )
+            .replace("tojson(separators=(\",\", \":\"))", "tojson");
         env.add_template("chat", &tmpl)
             .map_err(|e| format!("chat template parse error: {e}"))?;
         let tpl = env
@@ -685,6 +708,8 @@ impl Tokenizer {
             messages => msgs,
             add_generation_prompt => true,
             enable_thinking => enable_thinking,
+            // Inkling-2 template default; no CLI flag maps to it yet.
+            reasoning_effort => 0.9f64,
             tools => Vec::<String>::new(),
             bos_token => "",
             eos_token => "",

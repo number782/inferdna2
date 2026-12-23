@@ -1,12 +1,15 @@
 //! Model configuration and tensor-role conventions, read from GGUF metadata.
 
 use inferdna2_gguf::{Gguf, GgufSet, Value};
+use std::collections::HashMap;
 
 /// Metadata source shared by single-file `Gguf` and split `GgufSet`.
 trait Meta {
     fn arch(&self) -> Option<&str>;
     fn get_u32(&self, key: &str) -> Option<u32>;
     fn get_f32(&self, key: &str) -> Option<f32>;
+    fn get_bool(&self, key: &str) -> Option<bool>;
+    fn get_str(&self, key: &str) -> Option<&str>;
     fn get_array(&self, key: &str) -> Option<&[Value]>;
     fn has_tensor(&self, name: &str) -> bool;
 }
@@ -19,6 +22,12 @@ impl Meta for Gguf {
     }
     fn get_f32(&self, key: &str) -> Option<f32> {
         Gguf::get_f32(self, key)
+    }
+    fn get_bool(&self, key: &str) -> Option<bool> {
+        Gguf::get_bool(self, key)
+    }
+    fn get_str(&self, key: &str) -> Option<&str> {
+        Gguf::get_str(self, key)
     }
     fn get_array(&self, key: &str) -> Option<&[Value]> {
         Gguf::get_array(self, key)
@@ -36,6 +45,12 @@ impl Meta for GgufSet {
     }
     fn get_f32(&self, key: &str) -> Option<f32> {
         GgufSet::get_f32(self, key)
+    }
+    fn get_bool(&self, key: &str) -> Option<bool> {
+        GgufSet::get_bool(self, key)
+    }
+    fn get_str(&self, key: &str) -> Option<&str> {
+        GgufSet::get_str(self, key)
     }
     fn get_array(&self, key: &str) -> Option<&[Value]> {
         GgufSet::get_array(self, key)
@@ -102,6 +117,119 @@ pub struct MuseConfig {
     pub logit_softcap: f32,
 }
 
+/// `prism.hadamard`: Hadamard-folded weights. A folded weight stores
+/// `W_f = W * D * H` (per-input-width +1/-1 signs `D`, normalized block
+/// Sylvester-Walsh-Hadamard `H`); the forward pass must read the transformed
+/// input `H(D x)` (signs first, then H) instead of `x`. Lookup tables listed in
+/// `inverse_weight_names` store latent rows and get the inverse `D(H z)` after
+/// lookup. Block sizes are per weight when `weight_block_sizes` is present.
+#[derive(Debug, Clone, Default)]
+pub struct PrismConfig {
+    pub version: u32,
+    pub tied_output: bool,
+    /// Default block size (`prism.hadamard.block_size`).
+    pub block_size: u32,
+    pub transform: String,
+    pub axis: String,
+    pub sign_mode: String,
+    /// Sign vector per input width (values are +1.0 / -1.0).
+    pub signs: HashMap<u32, Vec<f32>>,
+    /// Folded weight name -> block size on its input dimension.
+    pub weight_blocks: HashMap<String, u32>,
+    /// Inverse-after-lookup table name -> block size.
+    pub inverse_blocks: HashMap<String, u32>,
+}
+
+impl PrismConfig {
+    pub fn weight_block(&self, weight_name: &str) -> Option<u32> {
+        self.weight_blocks.get(weight_name).copied()
+    }
+    pub fn inverse_block(&self, weight_name: &str) -> Option<u32> {
+        self.inverse_blocks.get(weight_name).copied()
+    }
+    /// Sign vector for the input width of `weight_name`, if one is defined
+    /// (width = the weight's `ne0`).
+    pub fn signs_for_width(&self, width: u32) -> Option<&[f32]> {
+        self.signs.get(&width).map(|v| v.as_slice())
+    }
+}
+
+/// Inkling-2 / Inkling-2-Looped (`inkling2` / `inkling2_loop`) parameters:
+/// looped MoE transformer with per-layer GQA heads, SWA/full pattern,
+/// relative-position bias (no RoPE), short convolutions, depth-attention
+/// residual blocks, and cross-pass loop control MLPs.
+#[derive(Debug, Clone)]
+pub struct Inkling2Config {
+    /// Physical layers (24 for femto-mini).
+    pub n_phys_layers: u32,
+    pub hidden: u32,
+    /// Per-physical-layer query heads.
+    pub n_heads: Vec<u32>,
+    /// Per-physical-layer KV heads.
+    pub n_head_kv: Vec<u32>,
+    pub head_dim: u32,
+    /// Per-expert FFN width (1152).
+    pub ffn: u32,
+    pub n_experts: u32,
+    pub n_experts_used: u32,
+    pub vocab_padded: u32,
+    pub vocab_unpadded: u32,
+    pub swa_window: u32,
+    /// Per-physical-layer SWA flag: true = sliding-window attention,
+    /// false = full attention (femto: full at 5, 11, 17, 23).
+    pub is_swa: Vec<bool>,
+    /// Short-convolution kernel width (`shortconv.l_cache`, 4).
+    pub n_shortconv: u32,
+    /// Relative-position feature width (`attention.relative_length`, 16).
+    pub n_relative: u32,
+    /// Relative-position table extent (`attention.relative_extent`, 1024);
+    /// distances >= extent read the zero row.
+    pub n_relative_extent: u32,
+    pub f_qk_clip: f32,
+    pub f_relative_clip: f32,
+    pub n_log_scale_floor: u32,
+    pub f_log_scale_alpha: f32,
+    pub situ_beta: f32,
+    pub situ_linear_beta: f32,
+    /// Attention-residual block size (`attn_res.block_size`, 6).
+    pub attn_res_block_size: u32,
+    pub final_logit_softcap: f32,
+    pub expert_weights_scale: f32,
+    /// Loop core range `[loop_start, loop_end)` and passes; the loop runs
+    /// `loop_count` passes over the core (femto: [6, 18) x 3, 48 cache slots).
+    pub loop_start: u32,
+    pub loop_end: u32,
+    pub loop_count: u32,
+    pub loop_gate_rank: u32,
+    pub loop_varying: bool,
+    /// Cache slots: `n_phys + (count-1) * (end-start)` (48 for femto).
+    pub n_slots: u32,
+    /// Short-convolution state channels: `2*kv_dim + 2*hidden` (6656).
+    pub n_sconv_channels: u32,
+}
+
+impl Inkling2Config {
+    /// Map a cache slot to its physical layer: slots below `n_phys` are the
+    /// physical layers; extra slots wrap over the loop core.
+    pub fn layer_phys(&self, il: u32) -> u32 {
+        if il < self.n_phys_layers || self.loop_end <= self.loop_start {
+            il
+        } else {
+            self.loop_start + (il - self.n_phys_layers) % (self.loop_end - self.loop_start)
+        }
+    }
+    pub fn is_swa_slot(&self, il: u32) -> bool {
+        self.is_swa
+            .get(self.layer_phys(il) as usize)
+            .copied()
+            .unwrap_or(true)
+    }
+    /// KV width of a physical layer (`n_head_kv * head_dim`).
+    pub fn kv_dim_phys(&self, il: u32) -> u32 {
+        self.n_head_kv[il as usize] * self.head_dim
+    }
+}
+
 /// Parsed architecture parameters. Supports `qwen3` (dense), `qwen3moe`/`qwen3_moe`,
 /// `ernie4_5-moe`, `qwen35`/`qwen35moe` and `qwen4exp` (round 50: mHC/PLE/QSA/GDN
 /// geometry in `Qwen4Config`, parsed from single-file or split GGUF sets).
@@ -138,6 +266,428 @@ pub struct ModelConfig {
     pub qwen4: Option<Qwen4Config>,
     /// Muse-Glimmer text decoder parameters (None for other architectures).
     pub muse: Option<MuseConfig>,
+    /// Inkling-2 / Inkling-2-Looped architecture parameters (None otherwise).
+    pub inkling2: Option<Inkling2Config>,
+    /// `prism.hadamard` folded-weight metadata, when the model uses it.
+    pub prism: Option<PrismConfig>,
+}
+
+fn val_u32(v: &Value) -> Option<u32> {
+    v.as_u64().map(|x| x as u32)
+}
+
+/// Parse `prism.hadamard.*` metadata (returns None when the model does not
+/// declare `prism.hadamard.version`).
+fn parse_prism<M: Meta>(g: &M) -> Result<Option<PrismConfig>, String> {
+    let Some(version) = g.get_u32("prism.hadamard.version") else {
+        return Ok(None);
+    };
+    if version != 1 && version != 2 {
+        return Err(format!("unsupported prism.hadamard.version: {version}"));
+    }
+    let tied_output = g.get_bool("prism.hadamard.tied_output").unwrap_or(false);
+    if (version == 2) != tied_output {
+        return Err(
+            "prism.hadamard: version 2 requires tied_output=true; version 1 forbids it".into(),
+        );
+    }
+    if tied_output && g.has_tensor("output.weight") {
+        return Err("prism.hadamard.tied_output requires output.weight to be absent".into());
+    }
+    let block_size = g
+        .get_u32("prism.hadamard.block_size")
+        .ok_or("prism.hadamard.block_size missing")?;
+    if block_size == 0 || !block_size.is_power_of_two() {
+        return Err(format!("invalid prism.hadamard.block_size: {block_size}"));
+    }
+    let transform = g
+        .get_str("prism.hadamard.transform")
+        .ok_or("prism.hadamard.transform missing")?
+        .to_string();
+    let axis = g
+        .get_str("prism.hadamard.axis")
+        .ok_or("prism.hadamard.axis missing")?
+        .to_string();
+    let sign_mode = g
+        .get_str("prism.hadamard.sign_mode")
+        .ok_or("prism.hadamard.sign_mode missing")?
+        .to_string();
+    if transform != "normalized-sylvester-walsh-hadamard" {
+        return Err(format!("unsupported prism.hadamard.transform: {transform}"));
+    }
+    if axis != "input-last-dimension" {
+        return Err(format!("unsupported prism.hadamard.axis: {axis}"));
+    }
+    if sign_mode != "identity" && sign_mode != "explicit" {
+        return Err(format!("unsupported prism.hadamard.sign_mode: {sign_mode}"));
+    }
+    let weight_names: Vec<String> = g
+        .get_array("prism.hadamard.weight_names")
+        .ok_or("prism.hadamard.weight_names missing")?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(|s| s.to_string())
+                .ok_or_else(|| "prism.hadamard.weight_names: non-string item".to_string())
+        })
+        .collect::<Result<_, _>>()?;
+    if weight_names.is_empty() {
+        return Err("prism.hadamard.weight_names is empty".into());
+    }
+    let weight_block_sizes: Option<Vec<u32>> = match g.get_array("prism.hadamard.weight_block_sizes")
+    {
+        Some(a) => Some(
+            a.iter()
+                .map(|v| {
+                    val_u32(v).ok_or_else(|| {
+                        "prism.hadamard.weight_block_sizes: non-integer item".to_string()
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+        ),
+        None => None,
+    };
+    if let Some(wbs) = &weight_block_sizes {
+        if wbs.len() != weight_names.len() {
+            return Err("prism.hadamard.weight_block_sizes length mismatch".into());
+        }
+    }
+    let mut signs: HashMap<u32, Vec<f32>> = HashMap::new();
+    if sign_mode == "explicit" {
+        let widths: Vec<i64> = g
+            .get_array("prism.hadamard.sign_widths")
+            .ok_or("prism.hadamard.sign_widths missing")?
+            .iter()
+            .map(|v| {
+                v.as_i64()
+                    .ok_or_else(|| "prism.hadamard.sign_widths: non-integer item".to_string())
+            })
+            .collect::<Result<_, _>>()?;
+        let values: Vec<i64> = g
+            .get_array("prism.hadamard.sign_values")
+            .ok_or("prism.hadamard.sign_values missing")?
+            .iter()
+            .map(|v| {
+                v.as_i64()
+                    .ok_or_else(|| "prism.hadamard.sign_values: non-integer item".to_string())
+            })
+            .collect::<Result<_, _>>()?;
+        if widths.is_empty() {
+            return Err("prism.hadamard.sign_mode is explicit but sign_widths is empty".into());
+        }
+        let mut off = 0usize;
+        for w in widths {
+            if w <= 0 || off + w as usize > values.len() {
+                return Err(format!("invalid prism.hadamard sign width: {w}"));
+            }
+            let width = w as u32;
+            if signs.contains_key(&width) {
+                return Err(format!("duplicate prism.hadamard sign width: {width}"));
+            }
+            let slice = &values[off..off + width as usize];
+            let mut vec = Vec::with_capacity(width as usize);
+            for &v in slice {
+                if v != 1 && v != -1 {
+                    return Err("prism.hadamard sign values must be +/-1".into());
+                }
+                vec.push(v as f32);
+            }
+            signs.insert(width, vec);
+            off += width as usize;
+        }
+        if off != values.len() {
+            return Err("prism.hadamard.sign_values length mismatch".into());
+        }
+    }
+    let mut weight_blocks = HashMap::with_capacity(weight_names.len());
+    for (i, name) in weight_names.iter().enumerate() {
+        let w_block = weight_block_sizes
+            .as_ref()
+            .map(|v| v[i])
+            .unwrap_or(block_size);
+        if w_block == 0 || !w_block.is_power_of_two() {
+            return Err(format!(
+                "invalid prism.hadamard block size {w_block} for {name}"
+            ));
+        }
+        weight_blocks.insert(name.clone(), w_block);
+    }
+    let mut inverse_blocks = HashMap::new();
+    if let Some(names) = g.get_array("prism.hadamard.inverse_weight_names") {
+        for v in names {
+            let name = v
+                .as_str()
+                .ok_or("prism.hadamard.inverse_weight_names: non-string item")?;
+            if name != "token_embd.weight" {
+                return Err(format!(
+                    "prism.hadamard: weight '{name}' is not a verified inverse-after-lookup table"
+                ));
+            }
+            if weight_blocks.contains_key(name) || inverse_blocks.insert(name.to_string(), block_size).is_some() {
+                return Err(format!("duplicate prism.hadamard inverse weight: {name}"));
+            }
+        }
+    }
+    if tied_output {
+        if let Some(&b) = inverse_blocks.get("token_embd.weight") {
+            weight_blocks.entry("token_embd.weight".to_string()).or_insert(b);
+        } else {
+            return Err("prism.hadamard.tied_output requires a latent token embedding".into());
+        }
+    }
+    Ok(Some(PrismConfig {
+        version,
+        tied_output,
+        block_size,
+        transform,
+        axis,
+        sign_mode,
+        signs,
+        weight_blocks,
+        inverse_blocks,
+    }))
+}
+
+fn scalar_or_arr_u32<M: Meta>(g: &M, key: &str, n: usize) -> Result<Vec<u32>, String> {
+    match g.get_array(key) {
+        Some(a) => {
+            let v: Vec<u32> = a
+                .iter()
+                .map(|x| val_u32(x).ok_or_else(|| format!("'{key}': non-integer array item")))
+                .collect::<Result<_, _>>()?;
+            if v.len() != n {
+                return Err(format!("'{key}' has {} entries, expected {n}", v.len()));
+            }
+            Ok(v)
+        }
+        None => {
+            let v = g
+                .get_u32(key)
+                .ok_or_else(|| format!("missing metadata key '{key}'"))?;
+            Ok(vec![v; n])
+        }
+    }
+}
+
+fn parse_inkling2<M: Meta>(g: &M, arch: &str) -> Result<ModelConfig, String> {
+    let key = |k: &str| format!("{arch}.{k}");
+    let need_u32 = |k: &str| -> Result<u32, String> {
+        g.get_u32(&key(k))
+            .ok_or_else(|| format!("missing metadata key '{}'", key(k)))
+    };
+    let need_f32 = |k: &str| -> Result<f32, String> {
+        g.get_f32(&key(k))
+            .ok_or_else(|| format!("missing metadata key '{}'", key(k)))
+    };
+    let looped = arch == "inkling2_loop";
+
+    let n_phys = need_u32("block_count")?;
+    let hidden = need_u32("embedding_length")?;
+    let ffn = g
+        .get_u32(&key("feed_forward_length"))
+        .or_else(|| g.get_u32(&key("expert_feed_forward_length")))
+        .ok_or_else(|| format!("missing metadata key '{}'", key("feed_forward_length")))?;
+    let n_experts = need_u32("expert_count")?;
+    let n_experts_used = need_u32("expert_used_count")?;
+    let moe_ffn = g
+        .get_u32(&key("expert_feed_forward_length"))
+        .unwrap_or(ffn);
+    let n_heads = scalar_or_arr_u32(g, &key("attention.head_count"), n_phys as usize)?;
+    let n_head_kv = match g.get_array(&key("attention.head_count_kv")) {
+        Some(_) => scalar_or_arr_u32(g, &key("attention.head_count_kv"), n_phys as usize)?,
+        None => vec![
+            g.get_u32(&key("attention.head_count_kv"))
+                .ok_or_else(|| format!("missing metadata key '{}'", key("attention.head_count_kv")))?;
+            n_phys as usize
+        ],
+    };
+    let head_dim = match g.get_array(&key("attention.key_length")) {
+        Some(a) => {
+            let v: Vec<u32> = a
+                .iter()
+                .map(|x| {
+                    val_u32(x).ok_or_else(|| "attention.key_length: non-integer item".to_string())
+                })
+                .collect::<Result<_, _>>()?;
+            let first = *v.first().ok_or("attention.key_length is empty")?;
+            if v.iter().any(|&x| x != first) {
+                return Err("attention.key_length is not uniform across layers".into());
+            }
+            first
+        }
+        None => g
+            .get_u32(&key("attention.key_length"))
+            .or_else(|| g.get_u32(&key("attention.key_length_swa")))
+            .unwrap_or(hidden / n_heads[0]),
+    };
+    let value_length = g
+        .get_u32(&key("attention.value_length"))
+        .or_else(|| g.get_u32(&key("attention.value_length_swa")))
+        .unwrap_or(head_dim);
+    if value_length != head_dim {
+        return Err(format!(
+            "inkling2: attention value_length {value_length} != key_length {head_dim}"
+        ));
+    }
+    for il in 0..n_phys as usize {
+        if n_head_kv[il] == 0 || n_heads[il] % n_head_kv[il] != 0 || n_experts_used > n_experts {
+            return Err(format!(
+                "inkling2: invalid attention/expert dimensions at layer {il}"
+            ));
+        }
+    }
+    let n_swa = need_u32("attention.sliding_window")?;
+    let pat = g
+        .get_array(&key("attention.sliding_window_pattern"))
+        .ok_or_else(|| format!("missing metadata key '{}'", key("attention.sliding_window_pattern")))?;
+    if pat.len() != n_phys as usize {
+        return Err(format!(
+            "inkling2: sliding_window_pattern length {} != block_count {n_phys}",
+            pat.len()
+        ));
+    }
+    let is_swa: Vec<bool> = pat
+        .iter()
+        .map(|v| {
+            v.as_bool()
+                .or_else(|| val_u32(v).map(|x| x != 0))
+                .ok_or_else(|| "sliding_window_pattern: non-boolean item".to_string())
+        })
+        .collect::<Result<_, _>>()?;
+    let n_shortconv = need_u32("shortconv.l_cache")?;
+    let n_relative = need_u32("attention.relative_length")?;
+    let n_relative_extent = need_u32("attention.relative_extent")?;
+    let f_qk_clip = need_f32("attention.qk_clip")?;
+    let f_relative_clip = need_f32("attention.relative_clip")?;
+    let n_log_scale_floor = need_u32("attention.log_scale_floor")?;
+    let f_log_scale_alpha = need_f32("attention.log_scale_alpha")?;
+    let situ_beta = need_f32("activation.situ_beta")?;
+    let situ_linear_beta = need_f32("activation.situ_linear_beta")?;
+    let attn_res_block_size = need_u32("attn_res.block_size")?;
+    let final_logit_softcap = g.get_f32(&key("final_logit_softcapping")).unwrap_or(0.0);
+    let expert_weights_scale = g.get_f32(&key("expert_weights_scale")).unwrap_or(1.0);
+    let vocab_padded = need_u32("vocab_size")?;
+    let vocab_unpadded = need_u32("vocab_size_unpadded")?;
+    if vocab_unpadded == 0 || vocab_unpadded > vocab_padded {
+        return Err(format!(
+            "inkling2: invalid vocab sizes padded={vocab_padded} unpadded={vocab_unpadded}"
+        ));
+    }
+    if let Some(tokens) = g.get_array("tokenizer.ggml.tokens") {
+        if tokens.len() != vocab_unpadded as usize {
+            return Err(format!(
+                "inkling2: tokenizer size {} != vocab_size_unpadded {vocab_unpadded}",
+                tokens.len()
+            ));
+        }
+    }
+    if n_relative == 0 || n_relative_extent == 0 || n_shortconv < 2 || attn_res_block_size == 0 {
+        return Err("inkling2: invalid relative/shortconv/attn_res dimensions".into());
+    }
+    if n_log_scale_floor == 0 || f_log_scale_alpha < 0.0 {
+        return Err("inkling2: invalid log-scale parameters".into());
+    }
+    let (loop_start, loop_end, loop_count, loop_gate_rank, loop_varying) = if looped {
+        let start = need_u32("loop.start")?;
+        let end = need_u32("loop.end")?;
+        let count = need_u32("loop.count")?;
+        let gate_rank = need_u32("loop.gate_rank")?;
+        let varying = g.get_bool(&key("loop.varying")).unwrap_or(false);
+        if count < if varying { 1 } else { 2 }
+            || gate_rank == 0
+            || start == 0
+            || start >= end
+            || end > n_phys
+            || start % attn_res_block_size != 0
+            || end % attn_res_block_size != 0
+        {
+            return Err(format!(
+                "inkling2_loop: invalid loop core [{start}, {end}) block {attn_res_block_size} {count} passes rank {gate_rank} for {n_phys} layers"
+            ));
+        }
+        (start, end, count, gate_rank, varying)
+    } else {
+        (0, 0, 1, 0, false)
+    };
+    let n_slots = if looped {
+        n_phys + (loop_count - 1) * (loop_end - loop_start)
+    } else {
+        n_phys
+    };
+    if n_slots > 512 {
+        return Err(format!("inkling2: {n_slots} cache slots exceed 512"));
+    }
+    let mut n_sconv_channels = 0u32;
+    for il in 0..n_phys as usize {
+        let kv_dim = n_head_kv[il] * head_dim;
+        n_sconv_channels = n_sconv_channels.max(2 * kv_dim + 2 * hidden);
+    }
+    let context_length = g.get_u32(&key("context_length")).unwrap_or(1_048_576);
+    let rms_eps = g
+        .get_f32(&key("attention.layer_norm_rms_epsilon"))
+        .unwrap_or(1e-6);
+    let prism = parse_prism(g)?;
+    let inkling2 = Inkling2Config {
+        n_phys_layers: n_phys,
+        hidden,
+        n_heads: n_heads.clone(),
+        n_head_kv,
+        head_dim,
+        ffn,
+        n_experts,
+        n_experts_used,
+        vocab_padded,
+        vocab_unpadded,
+        swa_window: n_swa,
+        is_swa,
+        n_shortconv,
+        n_relative,
+        n_relative_extent,
+        f_qk_clip,
+        f_relative_clip,
+        n_log_scale_floor,
+        f_log_scale_alpha,
+        situ_beta,
+        situ_linear_beta,
+        attn_res_block_size,
+        final_logit_softcap,
+        expert_weights_scale,
+        loop_start,
+        loop_end,
+        loop_count,
+        loop_gate_rank,
+        loop_varying,
+        n_slots,
+        n_sconv_channels,
+    };
+    Ok(ModelConfig {
+        arch: arch.to_string(),
+        n_layers: n_phys,
+        hidden,
+        ffn,
+        n_heads: n_heads[0],
+        n_kv_heads: inkling2.n_head_kv[0],
+        head_dim,
+        vocab: vocab_padded,
+        rope_theta: 0.0,
+        rms_eps,
+        n_experts,
+        n_experts_used,
+        moe_ffn,
+        is_moe: true,
+        tie_embeddings: false,
+        context_length,
+        max_ctx_train: context_length,
+        leading_dense_layers: 0,
+        n_ff_shexp: 0,
+        moe_layer_step: 1,
+        has_qk_norm: false,
+        rope_norm_style: false,
+        qwen4: None,
+        muse: None,
+        inkling2: Some(inkling2),
+        prism,
+    })
 }
 
 impl ModelConfig {
@@ -159,9 +709,13 @@ impl ModelConfig {
         let is_qwen35 = arch == "qwen35" || arch == "qwen35moe";
         let is_qwen4 = arch == "qwen4exp";
         let is_muse = arch == "muse-glimmer" || arch == "muse_glimmer";
+        let is_inkling2 = arch == "inkling2_loop" || arch == "inkling2";
+        if is_inkling2 {
+            return parse_inkling2(g, &arch);
+        }
         if !arch.starts_with("qwen3") && !is_ernie && !is_qwen35 && !is_qwen4 && !is_muse {
             return Err(format!(
-                "unsupported architecture '{arch}' (this engine targets qwen3 / qwen3moe / qwen35 / qwen4exp / ernie4_5-moe / muse-glimmer)"
+                "unsupported architecture '{arch}' (this engine targets qwen3 / qwen3moe / qwen35 / qwen4exp / ernie4_5-moe / muse-glimmer / inkling2_loop)"
             ));
         }
         let key = |k: &str| format!("{arch}.{k}");
@@ -371,6 +925,8 @@ impl ModelConfig {
             rope_norm_style,
             qwen4,
             muse,
+            inkling2: None,
+            prism: None,
         })
     }
 
@@ -497,6 +1053,8 @@ mod tests {
         arch: String,
         u32s: HashMap<String, u32>,
         f32s: HashMap<String, f32>,
+        bools: HashMap<String, bool>,
+        strs: HashMap<String, String>,
         arrs: HashMap<String, Vec<Value>>,
         tensors: Vec<String>,
     }
@@ -509,6 +1067,12 @@ mod tests {
         }
         fn get_f32(&self, key: &str) -> Option<f32> {
             self.f32s.get(key).copied()
+        }
+        fn get_bool(&self, key: &str) -> Option<bool> {
+            self.bools.get(key).copied()
+        }
+        fn get_str(&self, key: &str) -> Option<&str> {
+            self.strs.get(key).map(|s| s.as_str())
         }
         fn get_array(&self, key: &str) -> Option<&[Value]> {
             self.arrs.get(key).map(|v| v.as_slice())
@@ -593,6 +1157,8 @@ mod tests {
             arch: "qwen4exp".into(),
             u32s,
             f32s,
+            bools: HashMap::new(),
+            strs: HashMap::new(),
             arrs,
             tensors: vec!["output.weight".into()],
         };
@@ -633,5 +1199,199 @@ mod tests {
         assert!(!q4.recurrent_layers[40]);
         assert!(q4.recurrent_layers[1]);
         assert_eq!(q4.nextn_layers, 1);
+    }
+
+    #[test]
+    fn parses_inkling2_loop_metadata_and_prism() {
+        let k = |s: &str| format!("inkling2_loop.{s}");
+        let mut u32s = HashMap::new();
+        for (name, v) in [
+            ("block_count", 24u32),
+            ("embedding_length", 2304),
+            ("feed_forward_length", 1152),
+            ("expert_feed_forward_length", 1152),
+            ("attention.key_length", 128),
+            ("attention.value_length", 128),
+            ("attention.key_length_swa", 128),
+            ("attention.value_length_swa", 128),
+            ("attention.sliding_window", 1024),
+            ("shortconv.l_cache", 4),
+            ("expert_count", 128),
+            ("expert_used_count", 8),
+            ("vocab_size", 201024),
+            ("vocab_size_unpadded", 200058),
+            ("attn_res.block_size", 6),
+            ("attention.relative_length", 16),
+            ("attention.relative_extent", 1024),
+            ("attention.log_scale_floor", 8192),
+            ("loop.start", 6),
+            ("loop.end", 18),
+            ("loop.count", 3),
+            ("loop.gate_rank", 64),
+            ("context_length", 1_048_576),
+        ] {
+            u32s.insert(k(name), v);
+        }
+        u32s.insert("prism.hadamard.version".to_string(), 1);
+        u32s.insert("prism.hadamard.block_size".to_string(), 256);
+        let mut f32s = HashMap::new();
+        f32s.insert(k("attention.layer_norm_rms_epsilon"), 1e-6);
+        f32s.insert(k("attention.qk_clip"), 22.627_417);
+        f32s.insert(k("attention.relative_clip"), 8.0);
+        f32s.insert(k("attention.log_scale_alpha"), 0.1);
+        f32s.insert(k("activation.situ_beta"), 4.0);
+        f32s.insert(k("activation.situ_linear_beta"), 25.0);
+        f32s.insert(k("final_logit_softcapping"), 30.0);
+        f32s.insert(k("expert_weights_scale"), 8.0);
+        f32s.insert(k("rope.freq_base"), 0.0);
+        let mut bools = HashMap::new();
+        bools.insert(k("loop.varying"), false);
+        bools.insert("prism.hadamard.tied_output".to_string(), false);
+        let mut strs = HashMap::new();
+        strs.insert(
+            "prism.hadamard.transform".to_string(),
+            "normalized-sylvester-walsh-hadamard".to_string(),
+        );
+        strs.insert(
+            "prism.hadamard.axis".to_string(),
+            "input-last-dimension".to_string(),
+        );
+        strs.insert("prism.hadamard.sign_mode".to_string(), "explicit".to_string());
+        let mut arrs = HashMap::new();
+        arrs.insert(
+            k("attention.head_count"),
+            (0..24).map(|_| Value::U32(24)).collect(),
+        );
+        arrs.insert(
+            k("attention.head_count_kv"),
+            (0..24).map(|_| Value::U32(8)).collect(),
+        );
+        arrs.insert(
+            k("attention.sliding_window_pattern"),
+            (0..24)
+                .map(|l| Value::Bool(!matches!(l, 5 | 11 | 17 | 23)))
+                .collect(),
+        );
+        // 200058 tokenizer entries: force the length check to pass.
+        arrs.insert(
+            "tokenizer.ggml.tokens".to_string(),
+            (0..200058).map(|i| Value::String(format!("t{i}"))).collect(),
+        );
+        let mut names: Vec<String> = Vec::new();
+        let mut wbs: Vec<Value> = Vec::new();
+        for l in 0..24 {
+            for (kind, bs) in [
+                ("attn_gate", 256u32),
+                ("attn_k", 256),
+                ("attn_output", 1024),
+                ("attn_q", 256),
+                ("attn_rel", 256),
+                ("attn_v", 256),
+                ("ffn_gate_up_exps", 256),
+                ("ffn_down_exps", 32),
+            ] {
+                names.push(format!("blk.{l}.{kind}.weight"));
+                wbs.push(Value::I32(bs as i32));
+            }
+        }
+        names.push("output.weight".into());
+        wbs.push(Value::I32(256));
+        arrs.insert(
+            "prism.hadamard.weight_names".into(),
+            names.into_iter().map(Value::String).collect(),
+        );
+        arrs.insert("prism.hadamard.weight_block_sizes".into(), wbs);
+        arrs.insert(
+            "prism.hadamard.inverse_weight_names".into(),
+            vec![Value::String("token_embd.weight".into())],
+        );
+        arrs.insert(
+            "prism.hadamard.sign_widths".into(),
+            vec![Value::I32(1152), Value::I32(2304), Value::I32(3072)],
+        );
+        let mut signs = Vec::new();
+        for w in [1152usize, 2304, 3072] {
+            for i in 0..w {
+                signs.push(Value::I32(if i % 3 == 0 { -1 } else { 1 }));
+            }
+        }
+        arrs.insert("prism.hadamard.sign_values".into(), signs);
+        let fake = FakeMeta {
+            arch: "inkling2_loop".into(),
+            u32s,
+            f32s,
+            bools,
+            strs,
+            arrs,
+            tensors: vec!["output.weight".into()],
+        };
+        let cfg = ModelConfig::from_meta(&fake).unwrap();
+        assert_eq!(cfg.arch, "inkling2_loop");
+        assert_eq!(cfg.n_layers, 24);
+        assert_eq!(cfg.hidden, 2304);
+        assert_eq!(cfg.ffn, 1152);
+        assert_eq!(cfg.n_heads, 24);
+        assert_eq!(cfg.n_kv_heads, 8);
+        assert_eq!(cfg.head_dim, 128);
+        assert_eq!(cfg.vocab, 201024);
+        assert!(cfg.is_moe);
+        assert!(!cfg.tie_embeddings);
+        let ik = cfg.inkling2.as_ref().unwrap();
+        assert_eq!(ik.n_phys_layers, 24);
+        assert_eq!(ik.n_slots, 48);
+        assert_eq!(ik.n_sconv_channels, 6656);
+        assert_eq!(ik.swa_window, 1024);
+        assert_eq!(ik.vocab_unpadded, 200058);
+        assert_eq!(ik.loop_start, 6);
+        assert_eq!(ik.loop_end, 18);
+        assert_eq!(ik.loop_count, 3);
+        assert_eq!(ik.loop_gate_rank, 64);
+        assert_eq!(ik.f_qk_clip, 22.627_417);
+        assert_eq!(ik.n_relative, 16);
+        assert_eq!(ik.n_relative_extent, 1024);
+        assert_eq!(ik.attn_res_block_size, 6);
+        for l in 0..24u32 {
+            assert_eq!(ik.is_swa_slot(l), !matches!(l, 5 | 11 | 17 | 23), "layer {l}");
+        }
+        // loop slots wrap over the core
+        assert_eq!(ik.layer_phys(24), 6);
+        assert_eq!(ik.layer_phys(29), 11);
+        assert_eq!(ik.layer_phys(35), 17);
+        assert_eq!(ik.layer_phys(36), 6);
+        assert!(ik.is_swa_slot(24));
+        assert!(!ik.is_swa_slot(29));
+        assert!(!ik.is_swa_slot(35));
+        let p = cfg.prism.as_ref().unwrap();
+        assert_eq!(p.version, 1);
+        assert_eq!(p.weight_blocks.len(), 193);
+        assert_eq!(p.weight_block("blk.3.attn_output.weight"), Some(1024));
+        assert_eq!(p.weight_block("blk.3.ffn_down_exps.weight"), Some(32));
+        assert_eq!(p.weight_block("blk.3.attn_rel.weight"), Some(256));
+        assert_eq!(p.weight_block("output.weight"), Some(256));
+        assert_eq!(p.inverse_block("token_embd.weight"), Some(256));
+        assert_eq!(p.weight_block("token_embd.weight"), None);
+        assert_eq!(p.signs_for_width(2304).unwrap().len(), 2304);
+        assert_eq!(p.signs_for_width(2304).unwrap()[0], -1.0);
+        assert_eq!(p.signs_for_width(3072).unwrap().len(), 3072);
+    }
+
+    #[test]
+    fn prism_requires_version2_for_tied_output() {
+        let mut u32s = HashMap::new();
+        u32s.insert("prism.hadamard.version".to_string(), 1);
+        u32s.insert("prism.hadamard.block_size".to_string(), 256);
+        let mut bools = HashMap::new();
+        bools.insert("prism.hadamard.tied_output".to_string(), true);
+        let fake = FakeMeta {
+            arch: "inkling2_loop".into(),
+            u32s,
+            f32s: HashMap::new(),
+            bools,
+            strs: HashMap::new(),
+            arrs: HashMap::new(),
+            tensors: Vec::new(),
+        };
+        let err = parse_prism(&fake).unwrap_err();
+        assert!(err.contains("version 2 requires tied_output"), "{err}");
     }
 }

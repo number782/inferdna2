@@ -130,7 +130,7 @@ incl. IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S; QSA selection + sparse attention) plus wiring
 the existing primitives through the shared runtime and a recipe, rather than a
 third vertical engine.
 
-## 4b. Example: muse-glimmer (rounds 70-111, CPU backend + Vulkan layer offload + GPU attention/KV + ring/delta KV sync + SoA IQ3_XXS + Q4_K 256-WG + Qwen4 MoE batch GEMV + GPU submit polling + GDN/gate-up fusions + down8 + deferred MoE)
+## 4b. Example: muse-glimmer (rounds 70-112, CPU backend + Vulkan layer offload + GPU attention/KV + ring/delta KV sync + SoA IQ3_XXS + Q4_K 256-WG + Qwen4 MoE batch GEMV + GPU submit polling + GDN/gate-up fusions + down8 + deferred MoE)
 
 `inferdna2 flow S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf`:
 52 full layers, GQA 32/2x128, no GDN/MoE, vocab 202048; quant formats F32
@@ -469,6 +469,18 @@ Key recipe notes:
   raw ring, tokens) + Session prefix reuse (identical prompt 17/17, turn2
   13/40, long-prefix 64/90; ~40 ms save/~15 ms restore; ~67 MiB short prefix).
   `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.112-2.115 / `round108..111_handoff.md`.
+
+- Round 112: femto-mini-1.0_26B (`inkling2_loop`) CPU reference phase 1.
+  New GGUF quant type PTQ1_0 (143), Inkling2 config + prism Hadamard folding
+  (193 folded weights, per-weight blocks 32/256/1024, inverse token_embd),
+  tokenizer `inkling2` + `ignore_merges`, full f32 reference (24 layers, loop
+  core x3 = 48 slots, rel-bias/sink/clip/tau attention, shortconv, depth mix,
+  control MLPs, sigmoid MoE + route_scale 8 + SiTU, softcap 30/unpad 200058).
+  Validated vs locally patched llama.cpp master 70138320 oracle: prompt1 8/8
+  and "Hello" 16/16 greedy ids exact; first-step logits r=0.99997, top-20
+  20/20. CPU only (~4.3 s/token); no Vulkan/serve/bench/vision yet.
+  `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.116 / `round112_handoff.md`
+  (`round112_femto.md`, `femto_oracle.md`).
    - The flow's fast/missing split records the reusable capability pattern and
   the genuine gaps now closed for Muse (`flow`: gaps none). The vertical `muse_cpu.rs` is the
   current per-arch implementation before shared runtime extraction; a future

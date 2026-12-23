@@ -1005,3 +1005,6 @@ only. Remaining:
 
 
 **Rounds 108-111 (M6 2.112-2.115).** `shaders/qsa_prep.comp`/`qsa_attend.comp` K/V f16 -> q8_0 histories (`qsa_prep_f16`/`qsa_attend_f16` env-selectable), `qsa_attend_gqa` experiment, `qsa_gpu_bench` cross-checks, `Qwen4Gpu::snapshot_state`/`restore_state` (`Q4SN`), `Qwen4Cpu` snapshot hooks, `Runner`/`Session` prefix reuse. QSA state 660 -> 340 -> 200 MiB @16k; cache 76 -> 83 -> 87 slots; 2058-token sparse validated; prefix reuse 17/17, 13/40, 64/90.
+
+
+**Round 112 (femto-mini phase 1; M6 2.116).** `crates/inf-gguf` PTQ1_0 dequant; `crates/inferdna2-model` Inkling2Config/PrismConfig; `crates/inferdna2-tokenizer` `inkling2`/`ignore_merges`; new `crates/inferdna2-engine/src/{femto_prism.rs,femto_cpu.rs}`; `Runner::FemtoCpu`; `Session::open_femto`; CLI help + `INF_LOGITS_OUT`. Validated against a locally patched llama.cpp 70138320 oracle (`tools/ref/femto_upstream/`): prompt1 8/8, Hello 16/16 greedy ids exact; logits r=0.99997. Next: Vulkan PTQ1_0 kernels/MoE cache, serve/bench, long-context SWA validation, Inkling chat/tool parser, vision.

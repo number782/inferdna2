@@ -2183,3 +2183,26 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
   Host fallback modes keep full replay (`supports_state_snapshot()==false`).
   Limits: re-tokenized assistant text stops LCP at header boundary; GDN state
   dominates snapshot size/time; snapshot store in host RAM.
+
+- **ADR-48 — femto-mini-1.0_26B (`inkling2_loop`) CPU reference phase 1 (round
+  112).** A new model family: 24 physical layers (prelude 0..5, core 6..17 x3
+  passes = 48 cache slots, postlude 18..23), hidden 2304, 24 q / 8 kv heads x
+  128 (no RoPE; relative bias `attn_rel` + `attn_rel_bias` + per-query sinks +
+  qk/rel L2 clip + sigmoid output gate; full layers log-scaled tau), 128
+  experts top-8 with sigmoid routing + `exp_probs_b` bias + route_scale 8 +
+  SiTU, shortconv k=4, depth-attention residual mix, loop cross-pass control
+  MLPs, softcap 30, vocab 201024 padded / 200058 usable. PTQ1_0 (ggml type
+  143): 128-weight/28-byte blocks, ternary {-1,0,+1}, 1.75 bpw. Hadamard
+  folding: 193 folded weights (per-weight block sizes 32 ffn_down / 1024
+  attn_output / 256 otherwise; signs 1152/2304/3072) + inverse-after-lookup
+  `token_embd`; forward `H(D x)`, inverse `D(H z)`, output.weight folded.
+  Added `inf-gguf` PTQ1_0 dequant, `Inkling2Config`/`PrismConfig`, tokenizer
+  `pre=inkling2` + `ignore_merges`, `femto_prism.rs`, `femto_cpu.rs` +
+  `Runner::FemtoCpu` + `Session::open_femto`. Validated against a locally
+  patched llama.cpp master `70138320` oracle (upstream lacks per-weight prism
+  blocks/attn_rel/inkling2 whitelist): prompt1 greedy 8/8 ids exact, "Hello"
+  16/16 exact, chat start exact; first-step logits r=0.999970, mean|diff|
+  0.028, top-20 20/20 (residual = oracle q8_0 expert activation quantisation
+  vs our f32). CPU-only (~4.3 s/token warm, 16 threads; cold first prefill
+  ~125 s for 5.76 GiB); no Vulkan/serve/bench/vision/tool parser yet; `flow`
+  not femto-aware; snapshots <=256 positions.

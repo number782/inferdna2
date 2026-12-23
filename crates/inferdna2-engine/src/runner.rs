@@ -4,8 +4,8 @@
 use inferdna2_model::ModelConfig;
 
 use crate::{
-    Engine, KvFormat, MoeEngine, MoeStats, MuseCpu, Qwen35Cpu, Qwen35Engine, Qwen35MoeEngine,
-    Qwen4Cpu,
+    Engine, FemtoCpu, KvFormat, MoeEngine, MoeStats, MuseCpu, Qwen35Cpu, Qwen35Engine,
+    Qwen35MoeEngine, Qwen4Cpu,
 };
 
 /// Calibrated routing profile: per-layer expert order from hottest to coldest.
@@ -55,6 +55,8 @@ pub enum Runner<'a> {
     /// Qwen4-35B-A3B (`qwen4exp`): host mHC/GDN/QSA/PLE state + Vulkan
     /// dense/MoE/head projections (CPU reference fallback via `INF_QWEN4_GPU=0`).
     Qwen4(Qwen4Cpu),
+    /// Inkling-2-Looped (`inkling2_loop`, femto-mini-1.0_26B) CPU reference.
+    FemtoCpu(FemtoCpu),
 }
 
 impl Runner<'_> {
@@ -67,6 +69,7 @@ impl Runner<'_> {
             Runner::Qwen35Moe(e) => e.config(),
             Runner::MuseCpu(e) => e.config(),
             Runner::Qwen4(e) => &e.cfg,
+            Runner::FemtoCpu(e) => &e.cfg,
         }
     }
     pub fn kv_format(&self) -> KvFormat {
@@ -78,6 +81,7 @@ impl Runner<'_> {
             Runner::Qwen35Moe(e) => e.kv_format(),
             Runner::MuseCpu(_) => KvFormat::F16,
             Runner::Qwen4(_) => KvFormat::F16,
+            Runner::FemtoCpu(_) => KvFormat::F16,
         }
     }
     pub fn max_ctx(&self) -> u32 {
@@ -89,6 +93,7 @@ impl Runner<'_> {
             Runner::Qwen35Moe(e) => e.max_ctx(),
             Runner::MuseCpu(e) => e.max_ctx(),
             Runner::Qwen4(e) => e.max_ctx(),
+            Runner::FemtoCpu(e) => e.max_ctx(),
         }
     }
     pub fn chunk_size(&self) -> u32 {
@@ -102,6 +107,7 @@ impl Runner<'_> {
             // and token-by-token decode; the reported chunk is the prompt batch.
             Runner::MuseCpu(_) => 16,
             Runner::Qwen4(_) => 1,
+            Runner::FemtoCpu(_) => 1,
         }
     }
     pub fn prefill(&mut self, ids: &[u32]) -> Result<(), String> {
@@ -113,6 +119,7 @@ impl Runner<'_> {
             Runner::Qwen35Moe(e) => e.prefill(ids),
             Runner::MuseCpu(e) => e.prefill(ids),
             Runner::Qwen4(e) => e.prefill(ids),
+            Runner::FemtoCpu(e) => e.prefill(ids),
         }
     }
     /// Prefill and capture full-state snapshots after the given token counts
@@ -127,6 +134,7 @@ impl Runner<'_> {
             Runner::Qwen35Moe(e) => e.prefill_with_snapshots(ids, snap_after),
             Runner::MuseCpu(e) => e.prefill_with_snapshots(ids, snap_after),
             Runner::Qwen4(e) => e.prefill_with_snapshots(ids, snap_after),
+            Runner::FemtoCpu(e) => e.prefill_with_snapshots(ids, snap_after),
             _ => {
                 self.prefill(ids)?;
                 Ok(Vec::new())
@@ -142,6 +150,7 @@ impl Runner<'_> {
             Runner::Qwen35Moe(e) => e.decode_token(t),
             Runner::MuseCpu(e) => e.decode_token(t),
             Runner::Qwen4(e) => e.decode_token(t),
+            Runner::FemtoCpu(e) => e.decode_token(t),
         }
     }
     /// Speculative verification: run `drafts` as one batch and return target
@@ -159,6 +168,9 @@ impl Runner<'_> {
             Runner::MuseCpu(e) => e.verify_drafts(drafts),
             Runner::Qwen4(_) => {
                 Err("speculative decoding is not yet supported with the qwen4exp backend".into())
+            }
+            Runner::FemtoCpu(_) => {
+                Err("speculative decoding is not supported with the inkling2_loop CPU reference".into())
             }
         }
     }
@@ -233,6 +245,7 @@ impl Runner<'_> {
             Runner::Qwen35Moe(e) => e.logits(),
             Runner::MuseCpu(e) => e.logits(),
             Runner::Qwen4(e) => e.logits(),
+            Runner::FemtoCpu(e) => e.logits(),
         }
     }
     pub fn stats(&self) -> Option<MoeStats> {
@@ -243,7 +256,8 @@ impl Runner<'_> {
             | Runner::Qwen35(_)
             | Runner::Qwen35Moe(_)
             | Runner::MuseCpu(_)
-            | Runner::Qwen4(_) => None,
+            | Runner::Qwen4(_)
+            | Runner::FemtoCpu(_) => None,
         }
     }
     pub fn reset(&mut self) {
@@ -255,6 +269,7 @@ impl Runner<'_> {
             Runner::Qwen35Moe(e) => e.reset(),
             Runner::MuseCpu(e) => e.reset(),
             Runner::Qwen4(e) => e.reset(),
+            Runner::FemtoCpu(e) => e.reset(),
         }
     }
     /// Current KV sequence position (tokens already in the KV cache).
@@ -267,6 +282,7 @@ impl Runner<'_> {
             Runner::Qwen35Moe(e) => e.pos(),
             Runner::MuseCpu(e) => e.pos(),
             Runner::Qwen4(e) => e.pos(),
+            Runner::FemtoCpu(e) => e.pos(),
         }
     }
     /// Move the sequence position (resume prefill from a cached prefix).
@@ -279,6 +295,7 @@ impl Runner<'_> {
             Runner::Qwen35Moe(e) => e.set_pos(pos),
             Runner::MuseCpu(e) => e.set_pos(pos),
             Runner::Qwen4(e) => e.set_pos(pos),
+            Runner::FemtoCpu(e) => e.set_pos(pos),
         }
     }
     pub fn start_calibration(&mut self) {
@@ -294,7 +311,8 @@ impl Runner<'_> {
             | Runner::Qwen35(_)
             | Runner::Qwen35Moe(_)
             | Runner::MuseCpu(_)
-            | Runner::Qwen4(_) => None,
+            | Runner::Qwen4(_)
+            | Runner::FemtoCpu(_) => None,
         }
     }
     /// Apply a calibrated hot-set profile; returns true if it was applied (MoE only).
@@ -309,7 +327,8 @@ impl Runner<'_> {
             | Runner::Qwen35(_)
             | Runner::Qwen35Moe(_)
             | Runner::MuseCpu(_)
-            | Runner::Qwen4(_) => Ok(false),
+            | Runner::Qwen4(_)
+            | Runner::FemtoCpu(_) => Ok(false),
         }
     }
 
@@ -323,7 +342,8 @@ impl Runner<'_> {
             | Runner::Qwen35(_)
             | Runner::Qwen35Moe(_)
             | Runner::MuseCpu(_)
-            | Runner::Qwen4(_) => Ok(0),
+            | Runner::Qwen4(_)
+            | Runner::FemtoCpu(_) => Ok(0),
         }
     }
 
@@ -336,6 +356,7 @@ impl Runner<'_> {
             Runner::Qwen35Moe(e) => e.supports_state_snapshot(),
             Runner::MuseCpu(_) => true,
             Runner::Qwen4(e) => e.supports_state_snapshot(),
+            Runner::FemtoCpu(e) => e.supports_state_snapshot(),
             _ => false,
         }
     }
@@ -346,6 +367,7 @@ impl Runner<'_> {
             Runner::Qwen35Moe(e) => e.snapshot_state(),
             Runner::MuseCpu(e) => e.snapshot_state(),
             Runner::Qwen4(e) => e.snapshot_state(),
+            Runner::FemtoCpu(e) => e.snapshot_state(),
             _ => Err("state snapshots are supported for qwen35/qwen35moe, muse-glimmer and qwen4exp (GPU) only".into()),
         }
     }
@@ -356,6 +378,7 @@ impl Runner<'_> {
             Runner::Qwen35Moe(e) => e.restore_state(data),
             Runner::MuseCpu(e) => e.restore_state(data),
             Runner::Qwen4(e) => e.restore_state(data),
+            Runner::FemtoCpu(e) => e.restore_state(data),
             _ => Err("state snapshots are supported for qwen35/qwen35moe, muse-glimmer and qwen4exp (GPU) only".into()),
         }
     }

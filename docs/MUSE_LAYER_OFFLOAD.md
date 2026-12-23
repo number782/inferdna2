@@ -1,7 +1,7 @@
 # Muse-Glimmer-1.5-30B layer offload (rounds 95-111)
 
 Status: **implemented (round 95), tuned (round 96), GPU attention/KV (round 97),
-host path & metric tuning (round 98), ring wrap + delta KV sync (round 99), research IQ3_XXS SoA + 256-thread-WG kernels (round 100), Q4_K 256-thread WG (round 101), Qwen4 MoE batched expert GEMV (round 102), GPU submit polling + opt-in DLD (round 103), fused GDN delta+gnorm + fused gate/up+SwiGLU (round 104), 8-row routed-down batch + deferred MoE submit (round 105), GPU-decided MoE (top-8 + LRU cache + device cache fill) + deferred GDN/QSA-ffn (round 106), QSA attention on GPU + one wait per token (round 107), QSA K/V f16/q8 history + sparse >2051 validation + Qwen4 prefix reuse (rounds 108-111)**.
+host path & metric tuning (round 98), ring wrap + delta KV sync (round 99), research IQ3_XXS SoA + 256-thread-WG kernels (round 100), Q4_K 256-thread WG (round 101), Qwen4 MoE batched expert GEMV (round 102), GPU submit polling + opt-in DLD (round 103), fused GDN delta+gnorm + fused gate/up+SwiGLU (round 104), 8-row routed-down batch + deferred MoE submit (round 105), GPU-decided MoE (top-8 + LRU cache + device cache fill) + deferred GDN/QSA-ffn (round 106), QSA attention on GPU + one wait per token (round 107), QSA K/V f16/q8 history + sparse >2051 validation + Qwen4 prefix reuse (rounds 108-111), femto-mini inkling2_loop CPU reference (round 112)**.
 The Muse text decoder runs the first `ngl` decoder layers' projections, FFN and
 (when VRAM allows) the 924 MiB Q5_K LM head on Vulkan; round 97 also runs
 qk-norm/RoPE, causal GQA/SWA attention and the KV cache for those layers in
@@ -1004,6 +1004,70 @@ GPU; moving it removes the last projection syncs and the host attention.
   long-prefix turn `cached_tokens=64/90` (1060 vs 3400 ms, `Rome.` identical).
   Host-fallback modes keep full replay (`supports_state_snapshot()==false`).
 
+## Round 112: femto-mini-1.0_26B (inkling2_loop) phase 1 — CPU reference
+
+**Why.** The model is Thinking Machines' Inkling-2 looped MoE: 24 physical
+layers (prelude 0..5, core 6..17 x3 passes = 48 cache slots, postlude 18..23),
+hidden 2304, 24 q / 8 kv heads x 128 (no RoPE; relative bias + sinks + qk L2
+clip + sigmoid output gate), 128 experts top-8 (sigmoid routing + exp_probs_b
+bias + route_scale 8 + SiTU), shortconv k=4 on K/V/post/FFN, depth-attention
+residual mix, loop cross-pass control MLPs, final softcap 30, vocab 201024
+padded / 200058 usable. Weights are Hadamard-folded (`prism.hadamard`): 193
+folded weights + inverse-only `token_embd`; experts are PTQ1_0 (ggml type 143,
+ternary {-1,0,+1} per 128, 1.75 bpw, 5.35 GiB).
+
+**What landed.**
+- `inf-gguf`: PTQ1_0 block layout `(128, 28)` (qs[24]|qh[2]|d f16) and
+  dequant (5 trits/byte over 16 streams els 0..79, 8 streams els 80..119,
+  4 trits/byte over els 120..127; `u8` product wrap then `(q*3)>>8` ->
+  `(xi-1)*d`, d = f16 amax). `gguf` now lists the 704 tensors.
+- `inferdna2-model`: `Inkling2Config` + `PrismConfig`; `inkling2`/
+  `inkling2_loop` arch parse; per-layer heads, SWA pattern (full at 5/11/17/23),
+  rel length 16/extent 1024, qk/rel clips, tau floor 8192/alpha 0.1, loop
+  6..18 x3 rank 64, attn_res block 6, SiTU beta 4/lb 25, route_scale 8,
+  softcap 30; prism sign widths/values, per-weight block sizes, names,
+  inverse names, validation.
+- `inferdna2-tokenizer`: `pre="inkling2"` -> GPT4O/llama4 regex +
+  `ignore_merges` (exact vocab-token word emitted directly, else BPE), no BOS;
+  chat template context `reasoning_effort=0.9`, `tojson(sort_keys/separators)`
+  kwargs stripped for minijinja.
+- `femto_prism.rs`: normalized Sylvester-Walsh Hadamard / FWHT; `HadamardFold`
+  (forward `H(D x)`, inverse `D(H z)`), per-weight block sizes; weight-set
+  validation.
+- `femto_cpu.rs` + `Runner::FemtoCpu` + `Session::open_femto`: full f32 CPU
+  reference (PTQ1_0/F32/BF16/Q3_K matvecs, threaded; per-slot KV+conv state,
+  snapshots <=256 positions), CLI `gguf/tok/run/chat`; `INF_FEMTO_TRACE=1`,
+  `INF_FEMTO_THREADS`; `INF_LOGITS_OUT` for full-logit dumps.
+- Fixture/oracle: `tools/ref/femto_oracle.md` (spec + oracle), upstream source
+  dumps and oracle outputs under `tools/ref/femto_upstream/` (not tracked per
+  repo policy; `femto_upstream/` is ignored, only `*.md` at tools/ref root are
+  tracked), `tools/ref/round112_femto.md`.
+
+**Validation (patched llama.cpp master 70138320 oracle).**
+Upstream master lacks `prism.hadamard.weight_block_sizes`, folds `attn_rel`,
+and whitelists `inkling2*`; a 4-edit local patch (`oracle_patch.diff`) builds
+and runs the model CPU-only. Oracle greedy: `"The capital of France is"` ->
+`[152717,13,68014,371,151451,149879,151194,149884]`; `"Hello"` -> 16 ids;
+chat prompt starts `[200001,200008]`. Ours: prompt1 **8/8 exact**, Hello
+**16/16 exact**, chat start exact; first-step logits vs oracle r=0.999970,
+mean|diff| 0.0276, rms 0.0347, max|diff| 0.169, top-1/5/10/20 overlap
+1/1,5/5,10/10,20/20, argmax 152717 (27.058308 vs 27.064117; rank 16/17 swap
+with ~0.002 margin). Residual is expected: the oracle's PTQ1_0 CPU matvec
+quantises activations to q8_0; our reference is f32. Tokenizer ids match the
+oracle on ASCII/number/space/special probes and the chat prompt (22 ids).
+`cargo test --release --workspace` green: engine 58 + 13 ignored, gguf 10,
+model 3, serve 6, tokenizer 2. Warm CPU speed ~4.3 s/token (16 threads); cold
+first prefill read 5.76 GiB (~125 s).
+
+**Limits / next (phase 2).**
+CPU reference only: no Vulkan PTQ1_0 GEMV/dequant, no `serve`/`bench`/
+`calibrate`, `--spec` rejected; `flow` capability table not femto-aware;
+snapshots capped at 256 positions (longer prompts replay); SWA/dist>=1024
+implemented but not run end-to-end in inferdna2 (oracle longctx reference
+exists); EOS 200006 wired but stop-on-EOS not exercised; chat/tools: plain
+text only (no Inkling response/tool parser; reasoning_effort fixed 0.9);
+vision/mmproj out of scope; no MTP.
+
 ## What is not done / next steps
 
 1. **GPU prompt / spec verify / MTP**: prefill and DFlash verify run on CPU
@@ -1034,7 +1098,7 @@ GPU; moving it removes the last projection syncs and the host attention.
    could recover most of that. Pair fusion gives no kernel gain (measured);
    CPU attention now parallel at long ctx. `INF_MUSE_THREADS` default 16: at
    short ctx 16 > 12 > 8 (e.g. CPU-only 389 vs 447/575 ms in the quiet scan).
-6. **Qwen4 / other engines**: **round 111: QSA K/V f16 -> q8 history, sparse >2051 validated, prefix reuse.** Round 108: QSA K/V history packed half2 (f16), 660 -> 340 MiB @16k, cache 76 -> 83 slots, logits drift ~1.3e-4, ids exact. Round 109: q8_0 K/V (per-32 block: f32 scale + 32 int8), 200 MiB @16k / 400 MiB @32k, cache 87/82 slots; `INF_QWEN4_QSA_KV=f16` keeps the near-lossless layout; greedy ids exact, q8 logits drift ~0.02-0.03 (short) / ~0.4 (2058-token prefill, ids exact). Round 110: GQA-shared 2-WG attention kernel (8 query heads share shared-decoded K/V, online softmax) validated <=3.7e-7 vs 16-WG but slower at every tested n on RX 6600M (2 CUs, barriers; 16-WG q8 K/V already L2/L1-served) -> default off, `INF_QWEN4_QSA_GQA=1/auto` opt-in; sparse >2051 end-to-end 2058-token prompt: host f32 prefill 127.3s/decode 96.5ms vs GPU q8 60.5s/35.5ms, identical greedy ids. Round 111: Qwen4 full-state snapshots (Q4SN: GDN conv/delta 30 layers, PLE hist, QSA K/V 0..pos + pooled blocks + raw ring, tokens); Session no longer forces Qwen4 replay; serve identical prompt cached 17/17 (315 vs 1199 ms), turn2 cached 13/40, long-prefix cached 64/90 with content identical to fresh replay; save ~40ms/restore ~15ms, snapshot ~67 MiB at short prefix. Round 107: QSA attention on GPU QSA attention on GPU + one wait per token.** `qsa_prep` (RoPE/norm/pool/history), `qsa_select` (dense fill for n_cells <= 2051; sparse indexer top-512 pools + tail), `qsa_attend` (16-head GQA, 2 KV heads, hd 256, scale 0.0625, sigmoid gate) write `qsa_attn`; `wo` GEMV reads it directly; `qsa_layer_gpu` records the whole QSA layer as one deferred ring submit; `write_residual_deferred` + `ple_pipe_deferred` mean **one host wait per token (head)**. QSA K/V history f32: 40 KB/token -> 660 MiB at ctx 16384; `open_with_ctx` auto-shrinks cache 90 -> 76 slots to fit (ctx 32768 -> 59 slots/1320 MiB; ctx 2048 -> 90/83 MiB); `INF_QWEN4_HOST_QSA=1` or ctx>32768 -> r106 host QSA path. 48-gen **32.3/32.4 vs 34.0/34.2 ms** r106 default; prompt 284 vs 288 ms (~1.7-1.9 ms/token). Greedy ids exact (8/24/48-gen; 30-token prompt identical; gpu==host 48 ids); logits drift 4e-6/1e-6/0 (17.591297/16.203794/16.121712 vs 17.591293/16.203793/16.121712); ignored `qsa_gpu_bench` dense diff 6e-8 / sparse 2100-cell 2.8e-7. Remaining: GQA-shared long-context attention (8x less K/V traffic), MoE cache-miss copy (~6-8 ms, >90 slots need u64 offsets), bit-exact only via host path. Round 106: GPU-decided MoE + deferred GDN/QSA-ffn (~1.8-2.5 ms; ids exact, logits 2-3e-6). Round 105: down8 + shared-Q8 fix + deferred MoE. Round 104: GDN/gate-up fusions; LFU/decay-write negatives; GDN near DRAM floor. Research reports
+6. **Qwen4 / other engines**: **round 112: femto-mini-1.0_26B (`inkling2_loop`) CPU reference.** PTQ1_0 (type 143) loader/dequant, ModelConfig + prism.hadamard per-weight folding, tokenizer `pre=inkling2` + `ignore_merges`, Hadamard fold utilities, full f32 reference (24 layers, loop core x3, 48 slots, relative-bias/sink/clip/gate attention, shortconv, depth mix, loop control MLPs, sigmoid MoE route_scale 8 + SiTU, softcap 30/unpad 200058); validated vs locally patched llama.cpp master 70138320 oracle: prompt1 8/8 ids exact, Hello 16/16 exact, chat start exact, logits r=0.99997; CPU-only ~4.3 s/token; no Vulkan/serve/vision/tool parser yet. Round 111: QSA K/V f16 -> q8 history QSA K/V f16 -> q8 history, sparse >2051 validated, prefix reuse.** Round 108: QSA K/V history packed half2 (f16), 660 -> 340 MiB @16k, cache 76 -> 83 slots, logits drift ~1.3e-4, ids exact. Round 109: q8_0 K/V (per-32 block: f32 scale + 32 int8), 200 MiB @16k / 400 MiB @32k, cache 87/82 slots; `INF_QWEN4_QSA_KV=f16` keeps the near-lossless layout; greedy ids exact, q8 logits drift ~0.02-0.03 (short) / ~0.4 (2058-token prefill, ids exact). Round 110: GQA-shared 2-WG attention kernel (8 query heads share shared-decoded K/V, online softmax) validated <=3.7e-7 vs 16-WG but slower at every tested n on RX 6600M (2 CUs, barriers; 16-WG q8 K/V already L2/L1-served) -> default off, `INF_QWEN4_QSA_GQA=1/auto` opt-in; sparse >2051 end-to-end 2058-token prompt: host f32 prefill 127.3s/decode 96.5ms vs GPU q8 60.5s/35.5ms, identical greedy ids. Round 111: Qwen4 full-state snapshots (Q4SN: GDN conv/delta 30 layers, PLE hist, QSA K/V 0..pos + pooled blocks + raw ring, tokens); Session no longer forces Qwen4 replay; serve identical prompt cached 17/17 (315 vs 1199 ms), turn2 cached 13/40, long-prefix cached 64/90 with content identical to fresh replay; save ~40ms/restore ~15ms, snapshot ~67 MiB at short prefix. Round 107: QSA attention on GPU QSA attention on GPU + one wait per token.** `qsa_prep` (RoPE/norm/pool/history), `qsa_select` (dense fill for n_cells <= 2051; sparse indexer top-512 pools + tail), `qsa_attend` (16-head GQA, 2 KV heads, hd 256, scale 0.0625, sigmoid gate) write `qsa_attn`; `wo` GEMV reads it directly; `qsa_layer_gpu` records the whole QSA layer as one deferred ring submit; `write_residual_deferred` + `ple_pipe_deferred` mean **one host wait per token (head)**. QSA K/V history f32: 40 KB/token -> 660 MiB at ctx 16384; `open_with_ctx` auto-shrinks cache 90 -> 76 slots to fit (ctx 32768 -> 59 slots/1320 MiB; ctx 2048 -> 90/83 MiB); `INF_QWEN4_HOST_QSA=1` or ctx>32768 -> r106 host QSA path. 48-gen **32.3/32.4 vs 34.0/34.2 ms** r106 default; prompt 284 vs 288 ms (~1.7-1.9 ms/token). Greedy ids exact (8/24/48-gen; 30-token prompt identical; gpu==host 48 ids); logits drift 4e-6/1e-6/0 (17.591297/16.203794/16.121712 vs 17.591293/16.203793/16.121712); ignored `qsa_gpu_bench` dense diff 6e-8 / sparse 2100-cell 2.8e-7. Remaining: GQA-shared long-context attention (8x less K/V traffic), MoE cache-miss copy (~6-8 ms, >90 slots need u64 offsets), bit-exact only via host path. Round 106: GPU-decided MoE + deferred GDN/QSA-ffn (~1.8-2.5 ms; ids exact, logits 2-3e-6). Round 105: down8 + shared-Q8 fix + deferred MoE. Round 104: GDN/gate-up fusions; LFU/decay-write negatives; GDN near DRAM floor. Research reports
    `r99_research_aidevgen.md` (aidevgen-engine is a llama.cpp fork: Vulkan is
    stock, no RDNA2 benchmarks, no stock GSQ-RCO IQ3_XXS release; DLD top-5/6
    expert reduction, FR-Spec 65k draft vocab and BF16 ngram table are the
