@@ -7,7 +7,10 @@
 //   S[j,:] *= exp(gate); delta[j] = (v[j] - S[j,:].k) * beta; S[j,:] += delta[j] k
 //   out[j] = (S[j,:].q) / sqrt(128)
 // Y is [count][conv_ch]; ALPHA/BETA [count][n_v_heads]; OUT [count][value_dim].
-// State layout [layer][v_head][j][i] = row-major 128x128.
+// State layout [layer][v_head][i][j] = transposed 128x128: thread j owns state
+// row j and loops i, so at a fixed i the 128 threads read/write consecutive j
+// (coalesced 128 B lines) instead of 512 B-strided row-major accesses. The
+// per-thread arithmetic/order is unchanged -> bitwise identical outputs.
 layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer W { float w[]; };
 layout(set = 0, binding = 1) readonly buffer Y { float y[]; };
@@ -42,7 +45,7 @@ void main() {
     uint y_stride = (2u * n_k_heads + n_v_heads) * hd;
     uint out_stride = n_v_heads * hd;
     uint sbase = state_off + hv * hd * hd;
-    uint row = sbase + j * hd;
+    uint row = sbase + j;
     for (uint t = 0u; t < count; t++) {
         uint yt = t * y_stride;
         float qj = y[yt + qbase + j];
@@ -65,15 +68,15 @@ void main() {
         float vj = y[yt + vbase + j];
         float dot = 0.0;
         for (uint i = 0; i < hd; i++) {
-            float r = state[row + i] * decay;
-            state[row + i] = r;
+            float r = state[row + i * hd] * decay;
+            state[row + i * hd] = r;
             dot += r * (y[yt + kbase + i] * rk);
         }
         float delta = (vj - dot) * beta;
         float od = 0.0;
         for (uint i = 0; i < hd; i++) {
-            float r = state[row + i] + delta * (y[yt + kbase + i] * rk);
-            state[row + i] = r;
+            float r = state[row + i * hd] + delta * (y[yt + kbase + i] * rk);
+            state[row + i * hd] = r;
             od += r * (y[yt + qbase + i] * rq);
         }
         outv[t * out_stride + hv * hd + j] = od * inversesqrt(float(hd));

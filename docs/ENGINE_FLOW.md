@@ -395,6 +395,16 @@ Key recipe notes:
   14/14 2957 ms; DFlash 14/14 2050 ms; short ffn 155-180 (was 170-193). Qwen4
   re-verified exact (57.1 ms/step vs 60.0). Tests: engine 45 + 10 ignored.
   Details `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.104 / `round100_handoff.md`.
+- Round 101: Q4_K r4 256-thread WG (8 waves x 4 rows = 32 rows/WG,
+  bit-identical; 0.678 -> 0.619 ms, 110.3 -> 121.1 GB/s); Q5_K 2/4-row
+  regressed (reverted; 1-row 110 GB/s best here); bench Q8_0 large 132.5 GB/s,
+  Q6_K/IQ4_XS/BF16 small-matrix 31-69 GB/s. Muse short16 221.3 ms/step (CPU
+  410.3, 1.85x), 24-gen 221.0, p2 226.9; lookup/DFlash 14/14; ids exact. Qwen4:
+  GDN state transposed coalesced (q35_delta/ck/restore) -> GDN 25 -> ~13 ms,
+  decode 57.1 -> 45.6 ms, prompt 225 -> 169 ms, ids/logits exact; adaptive
+  expert cache 90 slots/8 GB (<4 GiB u32 cap) neutral vs 64 -> MoE ~20 ms is
+  ~570 GEMV launches/token; batched expert GEMV next. Details
+  `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.105 / `round101_handoff.md`.
    - The flow's fast/missing split records the reusable capability pattern and
   the genuine gaps now closed for Muse (`flow`: gaps none). The vertical `muse_cpu.rs` is the
   current per-arch implementation before shared runtime extraction; a future

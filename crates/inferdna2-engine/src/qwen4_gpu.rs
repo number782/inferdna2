@@ -24,7 +24,7 @@ use crate::qwen4exp::f32_to_bf16;
 
 use super::{
     MatRef, alloc_bytes, alloc_f32, barrier, dispatch_gemv, dispatch_gemv_extra,
-    extra_iq_table_bytes, gemv_r4_on, iq_extra_ty_code, mk_set, upload_bytes,
+    extra_iq_table_bytes, gemv_r4_on, iq_extra_ty_code, mk_set, upload_bytes, upload_bytes_at,
 };
 
 #[link(name = "kernel32")]
@@ -51,8 +51,16 @@ const N_XSLOT: usize = 9;
 const O_SLOT: usize = 12288;
 const N_OSLOT: usize = 20;
 /// Per-layer VRAM expert cache slots (selected experts are copied here from
-/// the host arena on misses; LRU eviction).
-const CACHE_SLOTS: usize = 64;
+/// the host arena on misses; LRU eviction). Round 102 sizes the slot count
+/// from the free device-local budget at open (bounded by `CACHE_SLOTS_MAX`),
+/// leaving `CACHE_RESERVE_BYTES` unused; `INF_QWEN4_CACHE_SLOTS` overrides it.
+const CACHE_SLOTS_DEFAULT: usize = 64;
+const CACHE_SLOTS_MAX: usize = 256;
+const CACHE_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
+/// `MatRef.off` (and kernel `w_byte_off`) are u32: offsets into the single
+/// expert-cache buffer must stay below 4 GiB, so cache data is capped just
+/// under 4 GiB (90 slots on Qwen4-35B's ~45 MiB/slot; 4 GiB+ would wrap).
+const CACHE_MAX_U32_BYTES: u64 = 4 * 1024 * 1024 * 1024 - 1024 * 1024;
 
 fn align_up(v: u64, a: u64) -> u64 {
     v.div_ceil(a) * a
@@ -267,8 +275,9 @@ pub struct Qwen4Gpu {
     dense: WBuf,
     cache: WBuf,
     cache_base: Vec<u64>,
-    cache_ids: std::cell::RefCell<Vec<[u32; CACHE_SLOTS]>>,
-    cache_tick: std::cell::RefCell<Vec<[u64; CACHE_SLOTS]>>,
+    cache_slots: usize,
+    cache_ids: std::cell::RefCell<Vec<Vec<u32>>>,
+    cache_tick: std::cell::RefCell<Vec<Vec<u64>>>,
     cache_clock: std::cell::Cell<u64>,
     // mHC GPU pipeline scratch (residual/norm input host-visible; intermediate
     // buffers device-local; mixed/inject read back).
@@ -1076,38 +1085,107 @@ impl Qwen4Gpu {
             tab_word: (scratch_cap / 4) as u32,
             sets: ssets,
         };
-        // ---- per-layer VRAM expert cache (16 slots/layer, LRU) so repeated
+        // ---- per-layer VRAM expert cache (LRU): round 102 sizes the slot
+        //      count from the live free device-local budget so repeated
         //      experts are not re-copied from the host arena each token.
-        let mut cache_base = Vec::with_capacity(n_layer);
-        let mut cache_data = 0u64;
-        for l in 0..n_layer {
-            cache_base.push(cache_data);
-            cache_data += align_up(exp[l].stride * CACHE_SLOTS as u64, ALIGN);
-        }
-        let cache_data = align_up(cache_data, ALIGN);
-        let mut cbytes = vec![0u8; (cache_data + table_bytes) as usize];
+        let slots_env = std::env::var("INF_QWEN4_CACHE_SLOTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+        let cache_data_for = |slots: usize| -> u64 {
+            let mut t = 0u64;
+            for l in 0..n_layer {
+                t += align_up(exp[l].stride * slots as u64, ALIGN);
+            }
+            align_up(t, ALIGN)
+        };
+        let per_slot_bytes = |slots: usize| -> u64 { cache_data_for(slots) + table_bytes };
+        let mut slots = match slots_env {
+            Some(s) => {
+                let req = s.clamp(1, CACHE_SLOTS_MAX);
+                let mut s = req;
+                while s > 1 && cache_data_for(s) > CACHE_MAX_U32_BYTES {
+                    s -= 1;
+                }
+                if s != req {
+                    eprintln!(
+                        "[qwen4-gpu] INF_QWEN4_CACHE_SLOTS clamped to {} (u32 cache offset limit)",
+                        s
+                    );
+                }
+                s
+            }
+            None => {
+                if let Some((budget, usage)) = vk.device_memory_budget() {
+                    let avail = budget
+                        .saturating_sub(usage)
+                        .saturating_sub(CACHE_RESERVE_BYTES);
+                    let mut s = CACHE_SLOTS_MAX;
+                    while s > 1
+                        && (per_slot_bytes(s) > avail
+                            || cache_data_for(s) > CACHE_MAX_U32_BYTES)
+                    {
+                        s -= 1;
+                    }
+                    s
+                } else {
+                    CACHE_SLOTS_DEFAULT
+                }
+            }
+        };
+        let (cbuf, cache_base, cache_data) = loop {
+            let mut base = Vec::with_capacity(n_layer);
+            let mut data = 0u64;
+            for l in 0..n_layer {
+                base.push(data);
+                data += align_up(exp[l].stride * slots as u64, ALIGN);
+            }
+            let data = align_up(data, ALIGN);
+            let size = data + table_bytes;
+            match alloc_bytes(&vk, size) {
+                Ok(buf) => break (buf, base, data),
+                Err(e) => {
+                    if slots_env.is_some() || slots <= 8 {
+                        return Err(format!(
+                            "qwen4-gpu: expert cache alloc failed ({} slots, {:.0} MiB): {e}",
+                            slots,
+                            size as f64 / 1048576.0
+                        ));
+                    }
+                    let next = (slots / 2).max(8);
+                    eprintln!(
+                        "[qwen4-gpu] expert cache {} slots ({:.0} MiB) unavailable ({e}); retrying with {} slots",
+                        slots,
+                        size as f64 / 1048576.0,
+                        next
+                    );
+                    slots = next;
+                }
+            }
+        };
+        // Only the IQ tables at the end need initialising; cache slots are
+        // filled by copy_buffer before use (avoids a multi-GiB staging upload
+        // and the ~4 GiB single-staging-buffer limit).
+        let mut tbuf = vec![0u8; table_bytes as usize];
         for (i, w) in tw.iter().enumerate() {
-            let o = cache_data as usize + i * 4;
-            cbytes[o..o + 4].copy_from_slice(&w.to_le_bytes());
+            tbuf[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }
-        let cbuf = alloc_bytes(&vk, cbytes.len() as u64)?;
-        upload_bytes(&vk, &cbuf, &cbytes)?;
-        drop(cbytes);
+        upload_bytes_at(&vk, &cbuf, cache_data, &tbuf)?;
         let csets = KSets::new(&vk, &kernels, &cbuf, &x_buf, &o_buf, &extra_tab);
         let cache = WBuf {
             buf: cbuf,
             tab_word: (cache_data / 4) as u32,
             sets: csets,
         };
-        let cache_ids = vec![[u32::MAX; CACHE_SLOTS]; n_layer];
-        let cache_tick = vec![[0u64; CACHE_SLOTS]; n_layer];
+        let cache_ids = vec![vec![u32::MAX; slots]; n_layer];
+        let cache_tick = vec![vec![0u64; slots]; n_layer];
         eprintln!(
-            "[qwen4-gpu] ready in {:.1}s: arena {:.2} GiB ({} tensors), scratch {:.1} MiB, cache {:.0} MiB, head {} MiB, shared {} MiB, dense {:.0} MiB",
+            "[qwen4-gpu] ready in {:.1}s: arena {:.2} GiB ({} tensors), scratch {:.1} MiB, cache {:.0} MiB ({} slots/layer), head {} MiB, shared {} MiB, dense {:.0} MiB",
             t0.elapsed().as_secs_f64(),
             arena_bytes as f64 / 1073741824.0,
             arena.len(),
             scratch_cap as f64 / 1048576.0,
             cache_data as f64 / 1048576.0,
+            slots,
             head_wb.buf.size as f64 / 1048576.0,
             shared_wb.buf.size as f64 / 1048576.0,
             dense_mib
@@ -1135,6 +1213,7 @@ impl Qwen4Gpu {
             dense: dense_wb,
             cache,
             cache_base,
+            cache_slots: slots,
             cache_ids: std::cell::RefCell::new(cache_ids),
             cache_tick: std::cell::RefCell::new(cache_tick),
             cache_clock: std::cell::Cell::new(0),
@@ -2575,7 +2654,7 @@ impl Qwen4Gpu {
                         s
                     }
                     None => {
-                        let s = (0..CACHE_SLOTS)
+                let s = (0..self.cache_slots)
                             .min_by_key(|&s| ctick[l][s])
                             .unwrap_or(0);
                         cids[l][s] = ce;

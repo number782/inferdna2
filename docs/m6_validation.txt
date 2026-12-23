@@ -3850,3 +3850,38 @@ Round 100 (research-derived IQ3_XXS SoA + 256-thread WG; M6 2.104)
   gate+up+SwiGLU, GPU batched prefill/verify (CPU prefill 15.8-18 tok/s), CPU
   spin pool, Qwen4 DLD/FR-Spec/MTP. Swap: rerun INF_MUSE_GPU_BENCH_SOA=1 and
   test 4 rows/wave + fused gate+up on the RX 6600 XT.
+
+
+Round 101 (Q4_K 256-thread WG + Q5_K 2/4-row negative + Qwen4 GDN transpose + adaptive cache; M6 2.105)
+- Q4_K r4 256-thread WG (8 waves x 4 rows = 32 rows/WG; grid ceil(out/32));
+  bit-identical. Bench N=200 same window: Q4_K ffn gate/up 0.678 -> 0.619
+  ms/gemv, 110.3 -> 121.1 GB/s (+9.8%); Q4_K wk 256x6656 0.127 -> 0.094 ms.
+- Q5_K 2/4-row experiments (reverted): 4-row/256WG ffn 1.280 ms/71.4 GB/s,
+  head 12.58 ms/73.5; 4-row/local32 1.315/69.5, head 14.60/63.3; 2-row/256WG
+  1.003/91.1, head 9.02/102.5; 1-row 0.883-0.891/102.5-103.5, head 8.35-8.44/
+  109.5-111.1 (VGPR/spill; x re-read L1-hidden on this card).
+- Bench additions (N=150): Q8_0 12288x2048 0.202 ms/132.5 GB/s; Q8_0 4096x2048
+  0.117/76.1; BF16 2048x2048 0.272/30.9; Q6_K 2048x4096 0.106/64.7; Q6_K
+  2048x2048 0.114/30.2; IQ4_XS 12288x2048 0.194/68.9; IQ4_XS 2048x4096
+  0.116/38.5.
+- Muse r98b_verify all after Q4_K change: short16 221.3 ms/step (CPU 410.3 ->
+  1.85x), 24-gen 221.0, p2 226.9; ids exact; lookup 14/14 2934.3 ms; DFlash
+  k14 14/14 2034.5 ms.
+- Qwen4 GDN state transposed [layer][hv][i][j] (q35_delta/q35_delta_ck/
+  q35_delta_restore; checkpoint stays [hv][i/4][j][4]; same per-thread order):
+  INF_QWEN4_PROF gdn 25.0 -> ~13.0 ms; non-prof 8-gen decode 57.1 -> 45.6 ms
+  (prompt 224.9 -> 169.7 ms); 48-gen 42.5 ms/step; ids
+  [11751,13,561,6511,314,9338,369,11751], logits 17.591295/16.203796/16.121712
+  exact. qwen4exp GPU-vs-CPU GDN test updated to compare transposed state
+  (cpu[hv][j][i] == gpu[hv][i][j]) and passes.
+- Adaptive Qwen4 expert cache: slots from VK_EXT_memory_budget (free - 512 MiB
+  reserve), capped so cache data < 4 GiB (u32 MatRef.off: 109-slot auto wrapped
+  offsets -> NaN; 4.8 GiB full staging upload failed), table-only upload via
+  `upload_bytes_at`, INF_QWEN4_CACHE_SLOTS override, alloc fallback halves
+  slots. 8 GiB auto = 90 slots (4060 MiB, ready 7.5 s). 90 vs 64 slots over
+  48 gen: 42.5 vs 42.6 ms -> expert DMA not the bottleneck; MoE ~20 ms/token =
+  ~570 small GEMV launches (30 layers x 19; ~35 us each) -> batched expert
+  GEMV next (grid z=8 + per-expert weight offsets).
+- Tests: cargo test --release --workspace green: engine 45 passed + 10 ignored,
+  gguf 7, model 1, serve 6, tokenizer 2. qwen35 ck/restore updated consistently
+  but not live-run (no Qwen35 model locally); Qwen4 exercises q35_delta.

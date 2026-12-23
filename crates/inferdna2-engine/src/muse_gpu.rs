@@ -1002,6 +1002,13 @@ mod bench {
             ("Q4_K ffn gate/up 19968x6656", GgmlType::Q4_K, 19968, 6656),
             ("Q5_K ffn gate/up 19968x6656", GgmlType::Q5_K, 19968, 6656),
             ("Q4_K wk 256x6656", GgmlType::Q4_K, 256, 6656),
+            ("Q8_0 12288x2048", GgmlType::Q8_0, 12288, 2048),
+            ("Q8_0 4096x2048", GgmlType::Q8_0, 4096, 2048),
+            ("BF16 2048x2048", GgmlType::BF16, 2048, 2048),
+            ("Q6_K 2048x4096", GgmlType::Q6_K, 2048, 4096),
+            ("Q6_K 2048x2048", GgmlType::Q6_K, 2048, 2048),
+            ("IQ4_XS 12288x2048", GgmlType::IQ4_XS, 12288, 2048),
+            ("IQ4_XS 2048x4096", GgmlType::IQ4_XS, 2048, 4096),
             ("Q5_K head 202048x6656", GgmlType::Q5_K, 202048, 6656),
         ];
         for &(name, ty, out_dim, in_dim) in cases {

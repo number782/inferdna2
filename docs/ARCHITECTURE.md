@@ -1945,3 +1945,31 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
     256-WG/factored (109.9), split-head `muse_attn`, fused gate+up+SwiGLU, GPU
     batched prefill/verify, CPU spin pool, Qwen4 DLD/FR-Spec/MTP. On the RX 6600
     XT rerun `INF_MUSE_GPU_BENCH_SOA=1`, test 4 rows/wave + fused gate+up.
+
+- **ADR-38 — Q4_K 256-thread WG; Q5_K row-batching negative; Qwen4 GDN
+  coalesced state and adaptive expert cache (round 101).**
+  - `gemv_q4_k_r4.comp`: 256-thread WG = 8 waves x 4 rows = 32 rows/WG, grid
+    `ceil(out_dim/32)`; bit-identical. Bench: Q4_K ffn gate/up 0.678 -> 0.619
+    ms/gemv, 110.3 -> 121.1 GB/s (+9.8%); wk 0.127 -> 0.094 ms.
+  - Q5_K 2/4-row experiments regressed on the 6600M (4-row/256-WG ffn 1.280 ms,
+    head 12.58 ms; 2-row 1.003/9.02 ms vs 1-row 0.883/8.35 ms) - VGPR/spill
+    pressure; reverted. 1-row stays; retry with factored terminal/repack or on
+    the XT. Bench additions: Q8_0 12288x2048 132.5 GB/s (copy ceiling); Q6_K
+    2048x4096 64.7; IQ4_XS 12288x2048 68.9; BF16 2048x2048 30.9.
+  - Qwen4 `q35_delta` state transposed to `[layer][hv][i][j]` so thread j's
+    i-loop accesses consecutive j across lanes (coalesced); `q35_delta_ck`
+    keeps checkpoint `[hv][i/4][j][4]`; `q35_delta_restore` writes transposed;
+    per-thread arithmetic order unchanged -> bit-identical. GDN 25.0 -> ~13.0
+    ms; Qwen4 decode 57.1 -> 45.6 ms (48-gen 42.5 ms), prompt 225 -> 169 ms;
+    ids/logits exact; qwen4exp test compares transposed state.
+  - Qwen4 expert cache slots now from `VK_EXT_memory_budget` (free - 512 MiB
+    reserve), capped so cache data < 4 GiB (MatRef.off / kernel w_byte_off are
+    u32; 109-slot auto choice wrapped offsets -> NaN; 4.8 GiB full staging
+    upload also failed): 90 slots on 8 GiB, env `INF_QWEN4_CACHE_SLOTS`,
+    table-only upload via `upload_bytes_at`, alloc fallback halves slots.
+    90 vs 64 slots over 48 gen: 42.5 vs 42.6 ms -> MoE (~20 ms) is ~570 small
+    GEMV launches/token (~35 us each), not expert DMA. Next: batched expert
+    GEMV (grid z / per-expert weight offsets, shared x or per-expert x slots).
+  - Tests: engine 45 + 10 ignored, gguf 7, model 1, serve 6, tokenizer 2.
+    qwen35 ck/restore updated consistently but not live-run (no Qwen35 model
+    locally); Qwen4 exercises q35_delta.

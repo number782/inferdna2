@@ -345,3 +345,16 @@ first; host dense 4,948 → 0 MiB; load ~9.1 s); cache 80 tested no gain → 64.
   `[11751,13,561,6511,314,9338,369,11751]`, logits 17.591295 / 16.203796 /
   16.121712 **exact**; prompt 227.7 ms, decode 399.8 ms for 8 gen = 57.1
   ms/step (prior 60.0).
+
+## Round 101: Qwen4 GDN coalesced state + adaptive cache; ids/logits still exact
+- `q35_delta`/`q35_delta_ck`/`q35_delta_restore`: GDN delta state transposed to
+  `[layer][hv][i][j]` (coalesced thread j across i; same per-thread arithmetic
+  order -> bit-identical). GDN 25.0 -> ~13.0 ms; decode 57.1 -> 45.6 ms (8 gen;
+  48-gen 42.5 ms), prompt 225 -> 169 ms.
+- Expert cache slots sized from `VK_EXT_memory_budget` minus reserve, capped
+  <4 GiB by u32 MatRef.off: 90 slots on 8 GiB (`INF_QWEN4_CACHE_SLOTS`
+  override); 90 vs 64 slots neutral over 48 gen (42.5 vs 42.6 ms); MoE ~20 ms
+  is ~570 small GEMV launches -> batched expert GEMV next.
+- Qwen4-35B-A3B re-verified: ids `[11751,13,561,6511,314,9338,369,11751]`,
+  logits 17.591295 / 16.203796 / 16.121712 **exact**; prompt 169.7 ms,
+  321.2 ms for 8 gen = 45.9 ms/step.

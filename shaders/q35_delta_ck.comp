@@ -1,7 +1,8 @@
 #version 460
 // q35_delta + per-token GDN state checkpoint (verify rollback without replay).
-// Same as q35_delta but after each token t (0-based) copies each thread's state
-// row to checkpoint slot t+1: [chk_off + (t+1)*slot_stride + hv*hd*hd + j*hd + i].
+// Same as q35_delta (transposed state [layer][hv][i][j], coalesced) but after
+// each token t (0-based) copies each thread's state row to checkpoint slot
+// t+1 in the transposed [hv][i/4][j][4] checkpoint layout.
 // Slots beyond 15 are skipped (slot 16 is never restored).
 layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer W { float w[]; };
@@ -40,7 +41,7 @@ void main() {
     uint y_stride = (2u * n_k_heads + n_v_heads) * hd;
     uint out_stride = n_v_heads * hd;
     uint sbase = state_off + hv * hd * hd;
-    uint row = sbase + j * hd;
+    uint row = sbase + j;
     for (uint t = 0u; t < count; t++) {
         uint yt = t * y_stride;
         float qj = y[yt + qbase + j];
@@ -63,8 +64,8 @@ void main() {
         float vj = y[yt + vbase + j];
         float dot = 0.0;
         for (uint i = 0; i < hd; i++) {
-            float r = state[row + i] * decay;
-            state[row + i] = r;
+            float r = state[row + i * hd] * decay;
+            state[row + i * hd] = r;
             dot += r * (y[yt + kbase + i] * rk);
         }
         float delta = (vj - dot) * beta;
@@ -73,14 +74,14 @@ void main() {
         // (layout [hv][i/4][j][4]: consecutive j write contiguous 16 B).
         uint base4 = ((t + 1u) * slot_stride + chk_off + hv * hd * hd) >> 2u;
         for (uint i = 0; i < hd; i += 4) {
-            float r0 = state[row + i] + delta * (y[yt + kbase + i] * rk);
-            float r1 = state[row + i + 1u] + delta * (y[yt + kbase + i + 1u] * rk);
-            float r2 = state[row + i + 2u] + delta * (y[yt + kbase + i + 2u] * rk);
-            float r3 = state[row + i + 3u] + delta * (y[yt + kbase + i + 3u] * rk);
-            state[row + i] = r0;
-            state[row + i + 1u] = r1;
-            state[row + i + 2u] = r2;
-            state[row + i + 3u] = r3;
+            float r0 = state[row + i * hd] + delta * (y[yt + kbase + i] * rk);
+            float r1 = state[row + (i + 1u) * hd] + delta * (y[yt + kbase + i + 1u] * rk);
+            float r2 = state[row + (i + 2u) * hd] + delta * (y[yt + kbase + i + 2u] * rk);
+            float r3 = state[row + (i + 3u) * hd] + delta * (y[yt + kbase + i + 3u] * rk);
+            state[row + i * hd] = r0;
+            state[row + (i + 1u) * hd] = r1;
+            state[row + (i + 2u) * hd] = r2;
+            state[row + (i + 3u) * hd] = r3;
             od += r0 * (y[yt + qbase + i] * rq)
                 + r1 * (y[yt + qbase + i + 1u] * rq)
                 + r2 * (y[yt + qbase + i + 2u] * rq)

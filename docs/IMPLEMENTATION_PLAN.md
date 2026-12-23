@@ -981,3 +981,6 @@ only. Remaining:
 
 
 **Round 100 (research-derived IQ3_XXS SoA + 256-thread WG; M6 2.104).** `shaders/gemv_iq3_soa.comp` (new), `shaders/gemv_iq.comp` 256-WG, `muse_gpu.rs` `repack_iq3xxs_soa`/`dispatch_muse_gemv`/SoA load path + `INF_MUSE_GPU_BENCH_SOA` + `muse_iq3_soa_matches_generic`, `lib.rs` `dispatch_gemv` grids + `gemv_iq3_soa` kernel, docs/round100_handoff. Bench generic -> SoA: gate/up 109.0 -> 124.9 GB/s, down 100.0 -> 126.0 GB/s (=copy ceiling 125.77); short16 225.7 ms/step (1.82x CPU, ids exact), 24-gen 222.8, p2 231.2; Qwen4 exact 57.1 ms/step.
+
+
+**Round 101 (Q4_K 256-WG + Qwen4 GDN transpose + adaptive cache; M6 2.105).** `shaders/gemv_q4_k_r4.comp` 256-WG + `dispatch_gemv` grid; `shaders/q35_delta.comp`/`q35_delta_ck.comp`/`q35_delta_restore.comp` transposed state; `qwen4exp.rs` GDN state compare test; `qwen4_gpu.rs` adaptive `cache_slots` (VK_EXT_memory_budget, 4 GiB u32 cap, INF_QWEN4_CACHE_SLOTS, alloc fallback, table-only upload); `lib.rs` `upload_bytes_at`; `muse_gpu.rs` bench cases. Bench Q4_K 110.3 -> 121.1 GB/s; Qwen4 57.1 -> 45.6 ms, prompt 225 -> 169 ms, ids/logits exact; Muse short 221.3 ms, 1.85x CPU, ids exact.

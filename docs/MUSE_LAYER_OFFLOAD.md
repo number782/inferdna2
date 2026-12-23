@@ -1,7 +1,7 @@
-# Muse-Glimmer-1.5-30B layer offload (rounds 95-100)
+# Muse-Glimmer-1.5-30B layer offload (rounds 95-101)
 
 Status: **implemented (round 95), tuned (round 96), GPU attention/KV (round 97),
-host path & metric tuning (round 98), ring wrap + delta KV sync (round 99), research IQ3_XXS SoA + 256-thread-WG kernels (round 100)**.
+host path & metric tuning (round 98), ring wrap + delta KV sync (round 99), research IQ3_XXS SoA + 256-thread-WG kernels (round 100), Q4_K 256-thread WG (round 101)**.
 The Muse text decoder runs the first `ngl` decoder layers' projections, FFN and
 (when VRAM allows) the 924 MiB Q5_K LM head on Vulkan; round 97 also runs
 qk-norm/RoPE, causal GQA/SWA attention and the KV cache for those layers in
@@ -13,8 +13,9 @@ host attention heads and CPU-layer SiLU across the thread pool, and fixes the
 decode per-step metric; round 99 live-validates the SWA ring at >2048 tokens
 and uploads only the accepted draft rows when speculating at long ctx. Round 100
 applies the `llm.asm`-informed IQ3_XXS SoA repack + 256-thread workgroup layout
-(bit-identical; now at the 126 GB/s copy ceiling of this 6600M). Details in the
-round-96..100 sections below.
+(bit-identical; now at the 126 GB/s copy ceiling of this 6600M); round 101 moves
+Q4_K r4 to 256-thread WGs (110.3 -> 121.1 GB/s, bit-identical) and records the
+Q5_K 2/4-row negative results. Details in the round-96..101 sections below.
 
 ## Why
 
@@ -515,6 +516,52 @@ On the RX 6600 XT, SoA already removed load/shift pressure; rerun
 Expected XT ffn: (0.404*2 + 0.407)*31 = 37.7 ms at 126 GB/s -> ~21-24 ms at
 200-220 GB/s.
 
+## Round 101: Q4_K 256-thread WG (applied) + Q5_K 2/4-row (negative, reverted) + bench additions
+
+**Q4_K 256-thread WG (applied).** `gemv_q4_k_r4.comp` moved from one wave32
+per 4 rows to a 256-thread WG = 8 waves x 4 rows = 32 rows/WG; `dispatch_gemv`
+grid is `ceil(out_dim/32)` (2D if >2048). Lane mapping, per-row expression
+order and reduction are unchanged -> bit-identical. Bench same window
+(`muse_gemv_bench`, N=200): Q4_K ffn gate/up 19968x6656 0.678 -> **0.619
+ms/gemv**, 110.3 -> **121.1 GB/s** (+9.8%, near the 125.8 GB/s copy ceiling);
+Q4_K wk 256x6656 0.127 -> 0.094 ms. Muse itself only uses Q4_K for wk/wv (tiny,
+~60 MB total), so the end-to-end Muse change is noise: `r98b_verify all` gives
+short16 **221.3 ms/step** (CPU 410.3 -> **1.85x**), 24-gen **221.0**, p2 16-gen
+**226.9**, lookup 14/14 2934.3 ms, DFlash k14 14/14 2034.5 ms; all ids exact.
+Qwen4 uses Q4_K for dense/GDN projections and some experts; Qwen4 logits/ids
+re-verified exact (M6 2.105).
+
+**Q5_K 2/4-row negative (reverted; 1-row stays).** `r99_research_llm_asm.md`
+reaches 204 GB/s on a desktop 6600 with 4 rows/wave + factored terminal; on
+this 6600M (126 GB/s ceiling) merely sharing x across rows regresses:
+- 4 rows/wave + 256-WG: ffn gate/up 0.887 -> 1.280 ms (71.4 GB/s); head
+  8.45 -> 12.58 ms (73.5 GB/s)
+- 4 rows/wave local-32: 1.315 ms (69.5); head 14.60 ms (63.3)
+- 2 rows/wave + 256-WG: 1.003 ms (91.1); head 9.02 ms (102.5)
+- 1 row/wave (kept): 0.883-0.891 ms (102.5-103.5); head 8.35-8.44 ms
+  (109.5-111.1).
+The extra per-row state (d/dmin/scales/qh/qs, scales unpack) raises VGPR/spill
+pressure and loop overhead; the 1-row x re-read is L1-hidden here. Q5_K head
+remains the largest single GPU kernel (8.4 ms, 110 GB/s); retry 4-row only with
+a factored terminal + repacked layout, or on the RX 6600 XT where the bandwidth
+ceiling is ~2x.
+
+**Bench additions** (`muse_gemv_bench`, N=150): Q8_0 12288x2048 0.202 ms /
+**132.5 GB/s** (large in_dim at the copy ceiling), Q8_0 4096x2048 0.117 / 76.1,
+BF16 2048x2048 0.272 / 30.9, Q6_K 2048x4096 0.106 / 64.7, Q6_K 2048x2048
+0.114 / 30.2, IQ4_XS 12288x2048 0.194 / 68.9, IQ4_XS 2048x4096 0.116 / 38.5.
+Q8_0 (large) is fine; Q6_K/IQ4_XS/BF16 small-matrix kernels are latency /
+loop-bound (candidate x-sharing rows), relevant to Qwen4 GDN/dense projections.
+
+**Qwen4 side (M6 2.105).** GDN state transposed to `[layer][hv][i][j]` in
+`q35_delta`/`q35_delta_ck`/`q35_delta_restore` (coalesced across thread j,
+same per-thread math order, bit-identical) -> GDN 25 -> ~13 ms/step, Qwen4
+decode 57.1 -> 45.6 ms, prompt 225 -> 169 ms; adaptive expert cache from
+`VK_EXT_memory_budget` capped at the 4 GiB u32 offset limit (90 slots on 8 GB)
+is neutral vs 64 in 48-gen decode (42.5 vs 42.6 ms); MoE (~20 ms) is launch
+overhead of ~570 small GEMVs/token, not expert DMA -> next: batched expert
+GEMV.
+
 ## What is not done / next steps
 
 1. **GPU prompt / spec verify / MTP**: prefill and DFlash verify run on CPU
@@ -530,16 +577,14 @@ Expected XT ffn: (0.404*2 + 0.407)*31 = 37.7 ms at 126 GB/s -> ~21-24 ms at
    `n_heads x n_splits >= ~112` workgroups). Also needed before dropping the
    64-token host-attention threshold (`INF_MUSE_GPU_ATTN=0` is host-only).
 3. **KV sync after long-context spec / snapshots**: round 99 delta sync uploads only accepted draft rows after verify (post-verify steps 272-290 ms vs 328 first step at 2160 tokens); a full sync is ~20-24 ms at 1k and ~53 ms at 2160 tokens, and snapshot/restore still pays it once; device-side copy/rollback (or GPU verify) would remove it.
-4. **GPU kernel layout**: round 100 applied the llm.asm IQ3_XXS SoA repack +
-   256-thread WG: gate/up 109.0 -> 124.9 GB/s, down 100.0 -> 126.0 GB/s, at the
-   125.8 GB/s device-local copy ceiling of this 6600M (the old 105-112 floor was
-   load/shift pressure, not only DRAM). Remaining headroom here: Q5_K head
-   8.45 ms @109.5 GB/s (4-row/wave + factored terminal; target ~126 current /
-   ~200 XT), Q4_K 109.9 GB/s (256-WG/factored), wq 64-72 GB/s (small matrix
-   overhead). After the RX 6600 XT swap rerun `INF_MUSE_GPU_BENCH_SOA=1` and
-   test 4 rows/wave + fused gate+up+SwiGLU (2 rows/wave + SoA already saturates
-   the 6600M); `VK_KHR_shader_integer_dot_product` is enabled (`llm.asm` does
-   not use it either).
+4. **GPU kernel layout**: IQ3_XXS SoA + 256-WG (round 100) and Q4_K 256-WG
+   (round 101) are at/near the 125.8 GB/s copy ceiling of this 6600M; Q5_K
+   2/4-row and 256-WG regressed (VGPR/spill; reverted). Remaining here: Q5_K
+   head (8.4 ms @110 GB/s; 4-row + factored terminal/repack or on the XT),
+   Q6_K/IQ4_XS/BF16 small matrices (31-69 GB/s; x-sharing rows), wq 64-72 GB/s
+   (small matrix overhead). After the RX 6600 XT swap rerun
+   `INF_MUSE_GPU_BENCH_SOA=1` and the extended bench; test 4 rows/wave +
+   fused gate+up+SwiGLU where the current card is already saturated.
 5. **CPU layers** (21 at default 31; ~160 ms of the 239-242 ms short step):
    memory-bound at ~25-27 GB/s; CPU-only 409 ms vs llama CPU-only 380 ms in the
    same window. Dispatch overhead is ~28 us x 168 calls (hybrid) or 416 calls
@@ -547,7 +592,7 @@ Expected XT ffn: (0.404*2 + 0.407)*31 = 37.7 ms at 126 GB/s -> ~21-24 ms at
    could recover most of that. Pair fusion gives no kernel gain (measured);
    CPU attention now parallel at long ctx. `INF_MUSE_THREADS` default 16: at
    short ctx 16 > 12 > 8 (e.g. CPU-only 389 vs 447/575 ms in the quiet scan).
-6. **Qwen4 / other engines**: Qwen4 re-verified after the generic IQ 256-WG change (ids/logits exact; 57.1 ms/step vs 60.0); research reports
+6. **Qwen4 / other engines**: round 101: GDN state transposed (coalesced; GDN 25 -> ~13 ms, decode 57.1 -> 45.6 ms, prompt 225 -> 169 ms, ids/logits exact), adaptive expert cache (90 slots/8 GB, neutral vs 64), MoE ~20 ms = ~570 small GEMV launches/token -> batched expert GEMV next (M6 2.105); research reports
    `r99_research_aidevgen.md` (aidevgen-engine is a llama.cpp fork: Vulkan is
    stock, no RDNA2 benchmarks, no stock GSQ-RCO IQ3_XXS release; DLD top-5/6
    expert reduction, FR-Spec 65k draft vocab and BF16 ngram table are the

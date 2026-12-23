@@ -3071,15 +3071,22 @@ mod tests {
             );
         }
         let mut max_delta = 0f32;
-        for i in 0..got_delta.len() {
-            let d = (got_delta[i] - st.delta[i]).abs();
-            max_delta = max_delta.max(d);
-            assert!(
-                d <= 1e-4 * (1.0 + st.delta[i].abs()),
-                "gdn delta[{i}]: gpu {} vs cpu {}",
-                got_delta[i],
-                st.delta[i]
-            );
+        // GPU state is transposed [hv][i][j] (coalesced thread j = row); the
+        // CPU reference / st.delta is [hv][j][i]. Compare logically equal
+        // entries: cpu[hv][j][i] == gpu[hv][i][j].
+        for h in 0..rank {
+            for j in 0..state {
+                for i in 0..state {
+                    let g = got_delta[h * state * state + i * state + j];
+                    let c = st.delta[h * state * state + j * state + i];
+                    let d = (g - c).abs();
+                    max_delta = max_delta.max(d);
+                    assert!(
+                        d <= 1e-4 * (1.0 + c.abs()),
+                        "gdn delta[hv={h} j={j} i={i}]: gpu {g} vs cpu {c} (diff {d})"
+                    );
+                }
+            }
         }
         eprintln!(
             "gdn GPU vs CPU: max out diff {max_out:.2e}, conv {max_conv:.2e}, delta {max_delta:.2e}"

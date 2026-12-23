@@ -1,11 +1,12 @@
 #version 460
 // Quantized Q4_K GEMV, 4 output rows per wave32 subgroup:
 //   out[row0 + r] = dot(W row0+r, x), r = 0..3.
-// One wave per 4 rows; each lane keeps its K slice (sub = lane&3, b0 = lane>>2)
-// and loads the x vec4 pair once per g, reusing it for all 4 rows. Per-row FMA
+// 256-thread workgroup = 8 wave32 subgroups; each subgroup does 4 rows (32
+// rows/WG). Each lane keeps its K slice (sub = lane&3, b0 = lane>>2) and loads
+// the x vec4 pair once per g, reusing it for all 4 rows. Per-row FMA
 // expression/order and lane positions match gemv_q4_k exactly -> bitwise
 // unchanged; x LDS/L1 traffic and wave count drop ~4x.
-layout(local_size_x = 32) in;
+layout(local_size_x = 256) in;
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
@@ -29,7 +30,9 @@ void scale_min(uint j, uint sbase, out uint sc, out uint mn) {
     }
 }
 void main() {
-    uint row0 = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 4u;
+    uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint wave = wg * gl_NumSubgroups + gl_SubgroupID;
+    uint row0 = wave * 4u;
     if (row0 >= out_dim) return;
     uint lane = gl_SubgroupInvocationID;
     uint sub = lane & 3u;

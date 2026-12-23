@@ -282,12 +282,18 @@ fn alloc_bytes(vk: &Vulkan, size: u64) -> Result<Buffer, String> {
     )
 }
 
-/// Upload bytes to a device-local buffer via a temporary write-combined staging
-/// buffer and one transfer-queue copy.
-fn upload_bytes(vk: &Vulkan, dst: &Buffer, data: &[u8]) -> Result<(), String> {
-    if data.len() as u64 > dst.size {
+/// Upload bytes to a device-local buffer at `dst_off` via a temporary
+/// write-combined staging buffer and one transfer-queue copy.
+pub(crate) fn upload_bytes_at(
+    vk: &Vulkan,
+    dst: &Buffer,
+    dst_off: u64,
+    data: &[u8],
+) -> Result<(), String> {
+    if (dst_off + data.len() as u64) > dst.size {
         return Err(format!(
-            "upload_bytes: {} bytes > destination {} bytes",
+            "upload_bytes_at: {} + {} bytes > destination {} bytes",
+            dst_off,
             data.len(),
             dst.size
         ));
@@ -314,7 +320,7 @@ fn upload_bytes(vk: &Vulkan, dst: &Buffer, data: &[u8]) -> Result<(), String> {
             dst.buffer,
             &[vk::BufferCopy {
                 src_offset: 0,
-                dst_offset: 0,
+                dst_offset: dst_off,
                 size: data.len() as u64,
             }],
         );
@@ -327,6 +333,12 @@ fn upload_bytes(vk: &Vulkan, dst: &Buffer, data: &[u8]) -> Result<(), String> {
     }
     vk.destroy_buffer(staging);
     Ok(())
+}
+
+/// Upload bytes to a device-local buffer via a temporary write-combined staging
+/// buffer and one transfer-queue copy.
+fn upload_bytes(vk: &Vulkan, dst: &Buffer, data: &[u8]) -> Result<(), String> {
+    upload_bytes_at(vk, dst, 0, data)
 }
 
 // ---- hybrid state snapshots (qwen35 / qwen35moe prompt-prefix reuse) ----
@@ -830,13 +842,16 @@ fn dispatch_gemv(
             [gx, 1, 1],
         );
     } else if m.ty == GgmlType::Q4_K && r4 {
-        let gx = m.out_dim.div_ceil(4).max(1);
+        // 8 waves x 4 rows per 256-thread workgroup -> 32 rows/WG.
+        let total = m.out_dim.div_ceil(32).max(1);
+        let gx = total.min(2048).max(1);
+        let gy = total.div_ceil(gx);
         k.dispatch(
             vk,
             cmd,
             set,
             &push_u32s(&[m.off, m.in_dim, m.out_dim]),
-            [gx, 1, 1],
+            [gx, gy, 1],
         );
     } else {
         let gx = m.out_dim.min(2048).max(1);
