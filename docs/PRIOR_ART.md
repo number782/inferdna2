@@ -512,8 +512,9 @@ and the resulting follow-ups (ranked; no experiments run yet):
    LMCache (KV persistence across RAM/NVMe), vLLM/SGLang paged/radix prefix caches.
    **Done round 119:** `/slots` (snapshot pool + counters, JSON) and `/metrics`
    (Prometheus text) on our server. Round 118 added the multi-track prefix pool.
-   Still open: grammar/JSON-constrained decoding (~1–2 wk), optional snapshot
-   RAM/NVMe persistence, token-id history for assistant-boundary reuse.
+   Still open: grammar/JSON-constrained decoding (~1–2 wk), token-id history
+   for assistant-boundary reuse; optional snapshot persistence landed round 120
+   (`INF_SNAP_DIR`, our own format; no KV-cell sharing).
 9. **KV tiering / budget-flex options.** buun VBR KV, llamAmpere dynamic tiered KV
    (`--kv-tier`, `--kv-gpu-tokens`) on 8–24 GB, LMCache persistence, ExLlamaV3 2–8
    bit KV, TurboQuant fork `turbo2`–`turbo6`. Mostly CUDA; read for whether any

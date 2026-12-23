@@ -1,4 +1,4 @@
-# Round index — rounds 1–112 + follow-ups 113–119
+# Round index — rounds 1–112 + follow-ups 113–120
 
 > **Historical index.** Current state lives in [STATUS.md](../STATUS.md) and
 > [MODELS/](../MODELS/); the map of all docs is [INDEX.md](../INDEX.md). This
@@ -463,3 +463,27 @@ startup log no longer says "no prompt-prefix reuse yet".
   steps, PLAN P3/P7 #4/#6, PRIOR_ART §6 item 8 done note, tools/ref README,
   handoff `round119_handoff.md`. Tests: engine 60+13 ignored, gguf 10, model 3,
   serve 9, tokenizer 4; links 0.
+
+## Round 120 — persisted snapshots (`INF_SNAP_DIR`)
+
+- **Code (`crates/inferdna2-serve/src/session.rs`):** `StateSnapshot.file`;
+  `INF_SNAP_DIR` env (created if missing); prefill/end snapshots written to
+  `<dir>/snap-<fnv>.bin` on store, boundary checkpoints RAM-only. File format:
+  `INFSNP01` magic, canonical model key, arch, ctx, kind, pos, tokens, f32
+  logits, state bytes; `load_persisted_snapshots` at Session open validates
+  model/arch/ctx (incompatible files skipped, not deleted; newest mtime wins
+  duplicates), applies LRU caps and deletes files of evicted entries;
+  `reset()`/`reset_state()` clear memory only; LRU eviction deletes files.
+  Tests: file round-trip + wrong model/arch/ctx/magic/truncation rejection +
+  content-keyed filenames → serve tests 9→10.
+- **Live two-process Qwen4 test** (ctx 1024, q8, real template, `INF_SNAP_DEBUG=1`):
+  run 1 A `"The capital of France is"` → 28/0 Paris; B `"The capital of Italy
+  is"` → 16/28 Rome; persisted **4 files / 270,296,292 B** (A+B prefill+end).
+  Fresh process loaded 4 snapshots (266,322,168 B); A repeat restored pos=28
+  **28/28 cached**, same Paris; B repeat **28/28 cached**, same Rome; A turn-2
+  **35/53 cached** (`"The capital of Germany is **Berlin**."`); `/slots` after:
+  8 entries / 533,748,040 B; restores ~16 ms; prefill/end saves ~37–47 ms.
+- **Docs:** qwen4 (persistence format/results/limits), STATUS milestone 120 +
+  row/next steps, OPERATIONS env + reuse notes, PLAN P3/P7, PRIOR_ART §6,
+  README rounds 1–120, tools/ref README, handoff `round120_handoff.md`. Tests:
+  engine 60+13 ignored, gguf 10, model 3, serve 10, tokenizer 4; links 0.

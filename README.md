@@ -7,7 +7,7 @@ GGUF-compatible quantization, expert streaming for MoE models, and a
 measured, documented performance story on one machine (Ryzen 7 5700X + RX
 6600M 8 GiB + 96 GB RAM, Windows/Adrenalin).
 
-**Status: M0–M5 functionally complete; optimization rounds 1–119 done; docs restructured (goal 6).** It runs
+**Status: M0–M5 functionally complete; optimization rounds 1–120 done; docs restructured (goal 6).** It runs
 Qwen3 dense/MoE, ERNIE-4.5-MoE, Qwen35 dense/MoE, Muse-Glimmer-1.5-30B (text +
 vision + DFlash2/prompt-lookup speculation), Qwen4-35B-A3B (GDN/QSA/mHC/PLE/MoE
 on GPU) and femto-mini-1.0_26B (`inkling2_loop`, CPU reference). See

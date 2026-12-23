@@ -170,7 +170,15 @@ Behaviour and limits:
   298 ms; B turn-2 35/52 715 ms. Draft-attached sessions only restore snapshots
   along the live KV sequence. `INF_SNAP_DEBUG=1` logs `restore pos=… (N tracked)`
   and `cache entries=… bytes=…` (with `INF_SNAP_DEBUG=1` it adds one line per
-  stored snapshot).
+  stored snapshot). **Round 120 persistence:** set `INF_SNAP_DIR=<dir>` to
+  persist prefill/end snapshots as `<dir>/snap-<hash>.bin` and reload matching
+  ones at startup (boundary checkpoints stay RAM-only). Files carry canonical
+  model path, arch, ctx, kind, pos, tokens, logits and state bytes; other
+  model/ctx/versions are skipped (not deleted); newest mtime wins duplicates;
+  LRU-evicted files are deleted; `reset()` is memory-only. Live two-process
+  test: run 1 A+B → 4 files / 270,296,292 B; fresh process loaded 4 and A
+  repeat restored 28/28, B repeat 28/28, A turn-2 35/53 cached, same content;
+  restores ~16 ms, saves ~37–47 ms.
 - **Speculation:** greedy (`temperature 0`) requests only; Muse DFlash2
   disables prefix reuse; prompt-lookup reuses; `--spec mtp` qwen35 only.
 - **Vision:** Muse only; `image_url` accepts `data:image/...;base64,`,
@@ -206,7 +214,10 @@ The full set is large; the ones worth knowing (defaults in parentheses):
   save/restore and multi-track cache entries/bytes). `INF_SNAP_CACHE_MIB`
   (default 2048) and `INF_SNAP_MAX` (default 48) bound the multi-track
   snapshot pool; least-recently-used entries are evicted (at least one is
-  kept, even if it alone exceeds the byte budget).
+  kept, even if it alone exceeds the byte budget). `INF_SNAP_DIR=<dir>` —
+  optionally persist prefill/end snapshots to disk and reload matching ones at
+  startup (see prefix-reuse notes; boundary checkpoints stay RAM-only; remove
+  the dir to purge).
 - `INF_SPEC_DEBUG=1` — per-step speculative diagnostics.
 
 **Qwen4**

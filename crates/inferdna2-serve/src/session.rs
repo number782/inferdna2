@@ -3,7 +3,7 @@
 //! chat template, applies YaRN/context/KV options and an optional calibrated expert
 //! profile, and generates tokens with sampling and stop handling.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -410,8 +410,180 @@ struct StateSnapshot {
     kind: SnapKind,
     /// Monotonic LRU stamp (higher = more recently used/saved).
     last_used: u64,
+    /// Persisted file backing this snapshot (only set with `INF_SNAP_DIR` and
+    /// for prefill/end kinds; boundary checkpoints stay RAM-only).
+    file: Option<PathBuf>,
 }
 
+const SNAP_FILE_MAGIC: &[u8; 8] = b"INFSNP01";
+
+fn snap_dir_from_env() -> Option<PathBuf> {
+    let raw = std::env::var_os("INF_SNAP_DIR")?;
+    if raw.is_empty() {
+        return None;
+    }
+    let dir = PathBuf::from(raw);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("[snap] INF_SNAP_DIR {dir:?}: {e}");
+        return None;
+    }
+    Some(dir)
+}
+
+/// Stable identity for persisted snapshots: canonical model path when possible.
+fn snap_model_key(model: &str) -> String {
+    std::fs::canonicalize(model)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| model.to_string())
+}
+
+fn fnv_mix(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn snap_file_name(
+    model_key: &str,
+    arch: &str,
+    ctx: u32,
+    kind: SnapKind,
+    tokens: &[u32],
+) -> String {
+    let mut h = 0xcbf29ce484222325u64;
+    h = fnv_mix(h, model_key.as_bytes());
+    h = fnv_mix(h, &[0]);
+    h = fnv_mix(h, arch.as_bytes());
+    h = fnv_mix(h, &[0]);
+    h = fnv_mix(h, &ctx.to_le_bytes());
+    h = fnv_mix(h, &[kind as u8]);
+    h = fnv_mix(h, &(tokens.len() as u32).to_le_bytes());
+    for t in tokens {
+        h = fnv_mix(h, &t.to_le_bytes());
+    }
+    format!("snap-{h:016x}.bin")
+}
+
+fn rd_bytes<'a>(b: &'a [u8], p: &mut usize, n: usize) -> Option<&'a [u8]> {
+    let end = p.checked_add(n)?;
+    if end > b.len() {
+        return None;
+    }
+    let s = &b[*p..end];
+    *p = end;
+    Some(s)
+}
+
+fn rd_u32(b: &[u8], p: &mut usize) -> Option<u32> {
+    Some(u32::from_le_bytes(rd_bytes(b, p, 4)?.try_into().ok()?))
+}
+
+fn rd_u64(b: &[u8], p: &mut usize) -> Option<u64> {
+    Some(u64::from_le_bytes(rd_bytes(b, p, 8)?.try_into().ok()?))
+}
+
+/// Persisted snapshot file layout: magic | model key | arch | ctx | kind | pos
+/// | tokens | logits (f32 LE) | data. Logits are persisted so a full-reuse
+/// restore (`pos == prompt.len()`) works after a restart.
+fn encode_snapshot_file(
+    snap: &StateSnapshot,
+    model_key: &str,
+    arch: &str,
+    ctx: u32,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + snap.tokens.len() * 4 + snap.logits.len() * 4 + snap.data.len());
+    out.extend_from_slice(SNAP_FILE_MAGIC);
+    for s in [model_key, arch] {
+        let b = s.as_bytes();
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    }
+    out.extend_from_slice(&ctx.to_le_bytes());
+    out.push(match snap.kind {
+        SnapKind::End => 0,
+        SnapKind::Prefill => 1,
+        SnapKind::Boundary => 2,
+    });
+    out.extend_from_slice(&snap.pos.to_le_bytes());
+    out.extend_from_slice(&(snap.tokens.len() as u32).to_le_bytes());
+    for t in &snap.tokens {
+        out.extend_from_slice(&t.to_le_bytes());
+    }
+    out.extend_from_slice(&(snap.logits.len() as u32).to_le_bytes());
+    for &v in &snap.logits {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&(snap.data.len() as u64).to_le_bytes());
+    out.extend_from_slice(&snap.data);
+    out
+}
+
+fn decode_snapshot_file(
+    bytes: &[u8],
+    model_key: &str,
+    arch: &str,
+    ctx: u32,
+) -> Option<StateSnapshot> {
+    let mut p = 0usize;
+    if rd_bytes(bytes, &mut p, 8)? != SNAP_FILE_MAGIC {
+        return None;
+    }
+    let mut rd_str = |p: &mut usize| -> Option<String> {
+        let n = rd_u32(bytes, p)? as usize;
+        let b = rd_bytes(bytes, p, n)?;
+        std::str::from_utf8(b).ok().map(|s| s.to_string())
+    };
+    let m = rd_str(&mut p)?;
+    if m != model_key {
+        return None;
+    }
+    let a = rd_str(&mut p)?;
+    if a != arch {
+        return None;
+    }
+    if rd_u32(bytes, &mut p)? != ctx {
+        return None;
+    }
+    let kind = match rd_bytes(bytes, &mut p, 1)?[0] {
+        0 => SnapKind::End,
+        1 => SnapKind::Prefill,
+        2 => SnapKind::Boundary,
+        _ => return None,
+    };
+    let pos = rd_u32(bytes, &mut p)?;
+    let nt = rd_u32(bytes, &mut p)? as usize;
+    if nt != pos as usize || nt > 1_000_000 {
+        return None;
+    }
+    let mut tokens = Vec::with_capacity(nt);
+    for _ in 0..nt {
+        tokens.push(rd_u32(bytes, &mut p)?);
+    }
+    let nl = rd_u32(bytes, &mut p)? as usize;
+    if nl > 4_000_000 {
+        return None;
+    }
+    let mut logits = Vec::with_capacity(nl);
+    for _ in 0..nl {
+        logits.push(f32::from_le_bytes(rd_bytes(bytes, &mut p, 4)?.try_into().ok()?));
+    }
+    let nd = rd_u64(bytes, &mut p)? as usize;
+    let data = rd_bytes(bytes, &mut p, nd)?.to_vec();
+    if p != bytes.len() {
+        return None;
+    }
+    Some(StateSnapshot {
+        pos,
+        data,
+        logits,
+        tokens,
+        kind,
+        last_used: 0,
+        file: None,
+    })
+}
 fn snap_budget_bytes() -> usize {
     env_usize("INF_SNAP_CACHE_MIB", 2048).max(1).saturating_mul(1024 * 1024)
 }
@@ -462,7 +634,12 @@ fn snapshot_candidates(
 
 /// Drop least-recently-used snapshots until the pool fits the entry and byte
 /// budgets; always keep at least one snapshot even if it alone exceeds budget.
-fn prune_snapshots(snaps: &mut Vec<StateSnapshot>, max_entries: usize, budget_bytes: usize) {
+fn prune_snapshots(
+    snaps: &mut Vec<StateSnapshot>,
+    max_entries: usize,
+    budget_bytes: usize,
+) -> Vec<StateSnapshot> {
+    let mut removed = Vec::new();
     loop {
         let total: usize = snaps.iter().map(|s| s.data.len()).sum();
         if snaps.len() <= max_entries && (total <= budget_bytes || snaps.len() <= 1) {
@@ -475,11 +652,12 @@ fn prune_snapshots(snaps: &mut Vec<StateSnapshot>, max_entries: usize, budget_by
             .map(|(i, _)| i);
         match victim {
             Some(i) => {
-                snaps.remove(i);
+                removed.push(snaps.remove(i));
             }
             None => break,
         }
     }
+    removed
 }
 
 /// Public diagnostic view of one retained snapshot slot (`/slots`).
@@ -514,6 +692,11 @@ pub struct Session {
     /// with LRU eviction.
     snapshots: Vec<StateSnapshot>,
     snap_clock: u64,
+    /// Optional persistence directory (`INF_SNAP_DIR`): prefill/end snapshots
+    /// are written here and reloaded at startup across process restarts.
+    snap_dir: Option<PathBuf>,
+    /// Canonical model identity recorded in persisted snapshot files.
+    snap_model_key: String,
     /// Optional dense draft model for speculative decoding (kept KV-synced with
     /// the target in every generate call).
     draft: Option<Runner<'static>>,
@@ -564,7 +747,7 @@ impl Session {
             ctx
         );
         let spec_k = o.spec_k.max(1).min(SPEC_MAX_DRAFTS as u32);
-        Ok(Self {
+        let mut s = Self {
             model: model.to_string(),
             runner: Runner::Qwen4(eng),
             cfg,
@@ -576,13 +759,17 @@ impl Session {
             kv_tokens: Vec::new(),
             snapshots: Vec::new(),
             snap_clock: 0,
+            snap_dir: snap_dir_from_env(),
+            snap_model_key: snap_model_key(model),
             draft: None,
             muse_draft: None,
             spec_mode: SpecMode::Off,
             spec_k,
             spec_k_cur: spec_k,
             spec_ngram: o.spec_ngram.max(1),
-        })
+        };
+        s.load_persisted_snapshots();
+        Ok(s)
     }
 
     /// Inkling-2-Looped (`inkling2_loop`, femto-mini-1.0_26B): CPU reference
@@ -610,7 +797,7 @@ impl Session {
             nthreads, ctx
         );
         let spec_k = o.spec_k.max(1).min(SPEC_MAX_DRAFTS as u32);
-        Ok(Self {
+        let mut s = Self {
             model: model.to_string(),
             runner: Runner::FemtoCpu(eng),
             cfg,
@@ -622,13 +809,17 @@ impl Session {
             kv_tokens: Vec::new(),
             snapshots: Vec::new(),
             snap_clock: 0,
+            snap_dir: snap_dir_from_env(),
+            snap_model_key: snap_model_key(model),
             draft: None,
             muse_draft: None,
             spec_mode: SpecMode::Off,
             spec_k,
             spec_k_cur: spec_k,
             spec_ngram: o.spec_ngram.max(1),
-        })
+        };
+        s.load_persisted_snapshots();
+        Ok(s)
     }
 
     pub fn open(model: &str, o: &ModelConfigOpts) -> Result<Self, String> {
@@ -914,7 +1105,7 @@ impl Session {
         } else {
             SPEC_MAX_DRAFTS as u32
         };
-        Ok(Self {
+        let mut s = Self {
             model: model.to_string(),
             runner,
             cfg: cfg0,
@@ -927,13 +1118,17 @@ impl Session {
             kv_tokens: Vec::new(),
             snapshots: Vec::new(),
             snap_clock: 0,
+            snap_dir: snap_dir_from_env(),
+            snap_model_key: snap_model_key(model),
             draft,
             muse_draft,
             spec_mode,
             spec_k: o.spec_k.max(1).min(spec_k_cap),
             spec_k_cur: o.spec_k.max(1).min(spec_k_cap),
             spec_ngram: o.spec_ngram.max(1),
-        })
+        };
+        s.load_persisted_snapshots();
+        Ok(s)
     }
 
     pub fn yarn_str(&self) -> String {
@@ -960,8 +1155,7 @@ impl Session {
     pub fn reset(&mut self) {
         self.runner.reset();
         self.kv_tokens.clear();
-        self.snapshots.clear();
-        self.snap_clock = 0;
+        self.clear_snapshots();
     }
 
     /// Tokens currently valid in the KV prompt-prefix cache (for diagnostics).
@@ -1004,11 +1198,17 @@ impl Session {
     fn reset_state(&mut self) {
         self.runner.reset();
         self.kv_tokens.clear();
-        self.snapshots.clear();
-        self.snap_clock = 0;
+        self.clear_snapshots();
         if let Some(d) = self.draft.as_mut() {
             d.reset();
         }
+    }
+
+    fn clear_snapshots(&mut self) {
+        // Memory-only clear: persisted files stay for the next process start
+        // (LRU eviction is what removes files). Remove INF_SNAP_DIR to purge.
+        self.snapshots.clear();
+        self.snap_clock = 0;
     }
 
     fn next_snap_clock(&mut self) -> u64 {
@@ -1019,16 +1219,48 @@ impl Session {
     /// Insert/replace one retained snapshot and enforce the LRU byte/entry cap.
     fn store_snapshot(&mut self, mut snap: StateSnapshot) {
         snap.last_used = self.next_snap_clock();
+        // Persist prefill/end snapshots when INF_SNAP_DIR is set; boundary
+        // checkpoints are cheap to rebuild and stay RAM-only.
+        if snap.kind != SnapKind::Boundary {
+            if let Some(dir) = self.snap_dir.clone() {
+                let path = dir.join(snap_file_name(
+                    &self.snap_model_key,
+                    &self.cfg.arch,
+                    self.ctx,
+                    snap.kind,
+                    &snap.tokens,
+                ));
+                let bytes = encode_snapshot_file(
+                    &snap,
+                    &self.snap_model_key,
+                    &self.cfg.arch,
+                    self.ctx,
+                );
+                match std::fs::write(&path, &bytes) {
+                    Ok(()) => snap.file = Some(path),
+                    Err(e) => eprintln!("[snap] write {} failed: {e}", path.display()),
+                }
+            }
+        }
         if let Some(existing) = self
             .snapshots
             .iter_mut()
             .find(|e| e.kind == snap.kind && e.tokens == snap.tokens)
         {
+            if let Some(old) = existing.file.take() {
+                if Some(&old) != snap.file.as_ref() {
+                    let _ = std::fs::remove_file(old);
+                }
+            }
             *existing = snap;
         } else {
             self.snapshots.push(snap);
         }
-        prune_snapshots(&mut self.snapshots, snap_max_entries(), snap_budget_bytes());
+        for dead in prune_snapshots(&mut self.snapshots, snap_max_entries(), snap_budget_bytes()) {
+            if let Some(f) = dead.file {
+                let _ = std::fs::remove_file(f);
+            }
+        }
         if std::env::var("INF_SNAP_DEBUG").is_ok() {
             let bytes: usize = self.snapshots.iter().map(|s| s.data.len()).sum();
             eprintln!(
@@ -1037,6 +1269,76 @@ impl Session {
                 bytes,
                 snap_max_entries(),
                 snap_budget_bytes() / (1024 * 1024)
+            );
+        }
+    }
+
+    /// Load persisted prefill/end snapshots (`INF_SNAP_DIR`) at startup.
+    /// Files are validated against the canonical model key, arch and ctx;
+    /// mismatched/corrupt files are skipped (left for another configuration).
+    /// Newest mtime wins duplicates, and the normal LRU caps apply (evicted
+    /// files are deleted).
+    fn load_persisted_snapshots(&mut self) {
+        let Some(dir) = self.snap_dir.clone() else {
+            return;
+        };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let mut entries: Vec<(SystemTime, PathBuf)> = Vec::new();
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("bin") {
+                continue;
+            }
+            let t = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            entries.push((t, p));
+        }
+        entries.sort_by_key(|(t, _)| *t);
+        let mut loaded = 0usize;
+        for (_, path) in entries {
+            let Ok(raw) = std::fs::read(&path) else {
+                continue;
+            };
+            let Some(mut snap) =
+                decode_snapshot_file(&raw, &self.snap_model_key, &self.cfg.arch, self.ctx)
+            else {
+                // Leave files from other models/contexts/versions alone (a
+                // different launch configuration may still use them).
+                continue;
+            };
+            snap.file = Some(path);
+            snap.last_used = self.next_snap_clock();
+            if let Some(existing) = self
+                .snapshots
+                .iter_mut()
+                .find(|e| e.kind == snap.kind && e.tokens == snap.tokens)
+            {
+                if let Some(old) = existing.file.take() {
+                    let _ = std::fs::remove_file(old);
+                }
+                *existing = snap;
+            } else {
+                self.snapshots.push(snap);
+            }
+            loaded += 1;
+        }
+        for dead in prune_snapshots(&mut self.snapshots, snap_max_entries(), snap_budget_bytes()) {
+            if let Some(f) = dead.file {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+        if loaded > 0 {
+            let bytes: usize = self.snapshots.iter().map(|s| s.data.len()).sum();
+            eprintln!(
+                "[snap] loaded {} persisted snapshots ({} bytes) from {} ({} retained)",
+                loaded,
+                bytes,
+                dir.display(),
+                self.snapshots.len()
             );
         }
     }
@@ -1194,6 +1496,7 @@ impl Session {
                             tokens: prompt[..pos as usize].to_vec(),
                             kind: SnapKind::Boundary,
                             last_used: 0,
+                            file: None,
                         });
                     }
                 }
@@ -1261,6 +1564,7 @@ impl Session {
                         tokens: prompt[..self.runner.pos() as usize].to_vec(),
                         kind: SnapKind::Prefill,
                         last_used: 0,
+                        file: None,
                     });
                 }
                 Err(e) => eprintln!("[snapshot] prefill save failed: {e}"),
@@ -1891,6 +2195,7 @@ impl Session {
                         tokens: end_tokens,
                         kind: SnapKind::End,
                         last_used: 0,
+                        file: None,
                     });
                 }
                 Err(e) => eprintln!("[snapshot] save failed: {e}"),
@@ -1999,8 +2304,8 @@ pub fn profile_to_json(
 #[cfg(test)]
 mod spec_tests {
 use super::{
-    pick_spread, prompt_lookup_draft, prune_snapshots, select_snapshot_points, snapshot_candidates,
-    SnapKind, SpecMode, StateSnapshot,
+    decode_snapshot_file, encode_snapshot_file, pick_spread, prompt_lookup_draft, prune_snapshots,
+    select_snapshot_points, snap_file_name, snapshot_candidates, SnapKind, SpecMode, StateSnapshot,
 };
 
 fn snap_entry(pos: usize, tokens: &[u32], kind: SnapKind, last_used: u64, bytes: usize) -> StateSnapshot {
@@ -2014,6 +2319,7 @@ fn snap_entry(pos: usize, tokens: &[u32], kind: SnapKind, last_used: u64, bytes:
         tokens: tokens.to_vec(),
         kind,
         last_used,
+        file: None,
     }
 }
 
@@ -2151,5 +2457,38 @@ fn snap_entry(pos: usize, tokens: &[u32], kind: SnapKind, last_used: u64, bytes:
         let mut s = mk();
         prune_snapshots(&mut s, 4, 100);
         assert_eq!(s.len(), 4);
+    }
+
+    #[test]
+    fn persisted_snapshot_round_trip_and_header_validation() {
+        let mut snap = snap_entry(4, &[7, 8, 9, 10], SnapKind::Prefill, 0, 24);
+        snap.pos = 4;
+        snap.data = (0u8..24).collect();
+        snap.logits = vec![1.5, -2.25, 0.0];
+        let enc = encode_snapshot_file(&snap, "S:/m.gguf", "qwen4exp", 4096);
+        let dec = decode_snapshot_file(&enc, "S:/m.gguf", "qwen4exp", 4096).unwrap();
+        assert_eq!(dec.pos, 4);
+        assert_eq!(dec.tokens, vec![7, 8, 9, 10]);
+        assert_eq!(dec.kind, SnapKind::Prefill);
+        assert_eq!(dec.logits, vec![1.5, -2.25, 0.0]);
+        assert_eq!(dec.data, snap.data);
+        assert!(dec.file.is_none());
+        // Wrong model / arch / ctx / magic / truncation are rejected.
+        assert!(decode_snapshot_file(&enc, "S:/other.gguf", "qwen4exp", 4096).is_none());
+        assert!(decode_snapshot_file(&enc, "S:/m.gguf", "qwen35", 4096).is_none());
+        assert!(decode_snapshot_file(&enc, "S:/m.gguf", "qwen4exp", 2048).is_none());
+        let mut bad = enc.clone();
+        bad[0] = b'X';
+        assert!(decode_snapshot_file(&bad, "S:/m.gguf", "qwen4exp", 4096).is_none());
+        assert!(decode_snapshot_file(&enc[..enc.len() - 1], "S:/m.gguf", "qwen4exp", 4096).is_none());
+        // File names are stable and content-keyed.
+        let n1 = snap_file_name("S:/m.gguf", "qwen4exp", 4096, SnapKind::Prefill, &[7, 8, 9, 10]);
+        let n2 = snap_file_name("S:/m.gguf", "qwen4exp", 4096, SnapKind::Prefill, &[7, 8, 9, 10]);
+        let n3 = snap_file_name("S:/m.gguf", "qwen4exp", 4096, SnapKind::End, &[7, 8, 9, 10]);
+        let n4 = snap_file_name("S:/m.gguf", "qwen4exp", 4096, SnapKind::Prefill, &[7, 8, 9, 11]);
+        assert_eq!(n1, n2);
+        assert!(n1.starts_with("snap-") && n1.ends_with(".bin"));
+        assert_ne!(n1, n3);
+        assert_ne!(n1, n4);
     }
 }
