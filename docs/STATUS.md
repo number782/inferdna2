@@ -125,9 +125,10 @@ unimplemented-architecture assessments.
 ## Known limitations / issues
 
 1. **Serve is single-user:** one model per process, one generation at a time
-   (FIFO queue), no auth, no continuous batching, no tool-calling/JSON-mode/
-   logprobs API, no model hot-swap; `/v1/models` lists sibling GGUFs; the
-   `model` field is ignored.
+   (FIFO queue), no auth, no continuous batching, no tool-calling/JSON-mode
+   API, no streaming logprobs (non-streaming `logprobs`/`top_logprobs` is
+   supported since round 121), no model hot-swap; `/v1/models` lists sibling
+   GGUFs; the `model` field is ignored.
 2. **Qwen4 long context:** quality is sensitive to numeric path at >2k tokens
    (see above); 1M native context is impractical on 8 GB (QSA state scaling);
    QSA GPU is validated up to 32k; MTP (`blk.40`) and prompt batching are
