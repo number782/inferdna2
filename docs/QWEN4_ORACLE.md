@@ -452,3 +452,44 @@ first; host dense 4,948 → 0 MiB; load ~9.1 s); cache 80 tested no gain → 64.
 - `INF_QWEN4_HOST_MOE=1`/trace keep the bit-exact r105 path; `--ctx 512`
   48-gen ids equal; `INF_QWEN4_CACHE_SLOTS=90` -> QSA alloc fails -> host
   fallback, ids exact.
+
+## Round 108: QSA K/V f16 at write time (ids exact, logits ~1.3e-4)
+- K/V history packed half2; state 660 -> 340 MiB @16k (cache 76 -> 83 slots),
+  680 MiB/75 @32k (was 1320/59).
+- Greedy ids exact 8/24/48-gen + 30-token prompt; logits 17.591164/
+  16.203777/16.121567 vs f32 17.591297/16.203794/16.121712; bench dense
+  1.20e-4, sparse 2100 2.38e-7; 48-gen 32.8-32.9 vs host 34.3 ms.
+- `INF_QWEN4_HOST_QSA=1`/`INF_QWEN4_HOST_MOE=1` unchanged.
+
+## Round 109: QSA K/V q8_0 at write time (ids exact, logits ~0.02-0.03)
+- Per-32 block: f32 scale + 32 int8; state 200 MiB @16k (cache 87) / 400 @32k
+  (cache 82); `INF_QWEN4_QSA_KV=f16` restores the f16 layout.
+- Greedy ids exact 8/24/48-gen + 30-token prompt; q8 logits 17.572979/
+  16.172733/16.088610 vs f32 17.591297/16.203794/16.121712; f16 17.591164/
+  16.203777/16.121567. Bench dense 9.68e-4, sparse 6.41e-7; 48-gen 33.0-33.2
+  vs host 34.2-34.5 ms.
+
+## Round 110: GQA-shared attention experiment + sparse >2051 end-to-end
+- `qsa_attend_gqa` (2 WGs, 8 subgroups, shared-decoded K/V, online softmax)
+  matches 16-WG to <=3.7e-7 (dense n=600) / 8.4e-7 sparse vs CPU; slower on
+  RX 6600M (2.82 vs 2.33 ms at n_sel 2041; 39.8 vs 35.5 ms decode at 2058
+  tokens) -> default off, `INF_QWEN4_QSA_GQA=1|auto` opt-in.
+- 2058-token prompt (ctx 4096): host f32 QSA prefill 127.3 s / decode 96.5 ms,
+  logits 23.273930/16.921879/14.006200; GPU q8 60.5 s / 35.5 ms, logits
+  23.651573/17.039284/14.279766; f16 62.6 s / 37.4 ms, logits 23.333849/
+  17.255909/14.505426; q8 GQA 64.9 s / 39.8 ms, logits 23.693226/17.195621/
+  14.662106. All greedy ids `[561,6511,314,9338,369,11751,13,561]`.
+  Long-prefix raw-logit sensitivity 0.1-0.5 (q8 vs host 0.38); greedy ids
+  agree. Use f16/host when a long-context near-tie matters.
+
+## Round 111: Qwen4 prefix reuse via full-state snapshots
+- `Q4SN` v1: GDN conv/delta per recurrent layer, PLE hist, QSA K/V 0..pos +
+  pooled blocks + raw ring, tokens; 16 MiB staged copies; save ~40 ms / restore
+  ~15 ms; ~67 MiB short prefix (~270 MiB @16k).
+- Serve (ctx 4096, q8, temp 0): identical prompt `cached_tokens=17`, prompt
+  0 ms, total 315 vs 1199 ms, same content; turn2 `cached_tokens=13/40`,
+  1264 vs fresh 2057 ms, same `"The capital of Germany is **Berlin**."`;
+  long-prefix (68-token prompt) `cached_tokens=64/90`, 1060 vs fresh 3400 ms,
+  `"Rome."` identical (`reuse==fresh: True`).
+- Short logits/ids unchanged: 17.572979/16.172733/16.088610; 48-gen 32.5 ms,
+  prompt 284.4 ms. Host-fallback modes keep full replay.

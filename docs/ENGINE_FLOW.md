@@ -130,7 +130,7 @@ incl. IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S; QSA selection + sparse attention) plus wiring
 the existing primitives through the shared runtime and a recipe, rather than a
 third vertical engine.
 
-## 4b. Example: muse-glimmer (rounds 70-107, CPU backend + Vulkan layer offload + GPU attention/KV + ring/delta KV sync + SoA IQ3_XXS + Q4_K 256-WG + Qwen4 MoE batch GEMV + GPU submit polling + GDN/gate-up fusions + down8 + deferred MoE)
+## 4b. Example: muse-glimmer (rounds 70-111, CPU backend + Vulkan layer offload + GPU attention/KV + ring/delta KV sync + SoA IQ3_XXS + Q4_K 256-WG + Qwen4 MoE batch GEMV + GPU submit polling + GDN/gate-up fusions + down8 + deferred MoE)
 
 `inferdna2 flow S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf`:
 52 full layers, GQA 32/2x128, no GDN/MoE, vocab 202048; quant formats F32
@@ -459,6 +459,16 @@ Key recipe notes:
   vs 34.0/34.2 ms r106 default; greedy ids exact (8/24/48-gen; gpu==host 48);
   logits +4e-6/+1e-6/0; `qsa_gpu_bench` dense 6e-8 / sparse 2100-cell 2.8e-7.
   `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.111 / `round107_handoff.md`.
+- Rounds 108-111: QSA K/V history f16 (340 MiB @16k, cache 83) then q8_0
+  (200 MiB @16k / 400 @32k, cache 87/82; `INF_QWEN4_QSA_KV=f16` near-lossless);
+  GQA-shared 2-WG attention kernel correct (<=3.7e-7) but slower -> env
+  opt-in; 2058-token sparse end-to-end (host f32 127.3 s/96.5 ms, GPU q8
+  60.5 s/35.5 ms, f16 62.6 s/37.4 ms, GQA 64.9 s/39.8 ms; identical greedy
+  ids; raw logits 0.1-0.5 apart from long-prefix sensitivity); Qwen4 `Q4SN`
+  full-state snapshots (GDN conv/delta, PLE hist, QSA K/V 0..pos + pooled +
+  raw ring, tokens) + Session prefix reuse (identical prompt 17/17, turn2
+  13/40, long-prefix 64/90; ~40 ms save/~15 ms restore; ~67 MiB short prefix).
+  `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.112-2.115 / `round108..111_handoff.md`.
    - The flow's fast/missing split records the reusable capability pattern and
   the genuine gaps now closed for Muse (`flow`: gaps none). The vertical `muse_cpu.rs` is the
   current per-arch implementation before shared runtime extraction; a future

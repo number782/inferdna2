@@ -2145,3 +2145,41 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
     >90 slots needs u64 offsets), bit-exact only via host path.
   - Tests: engine 45 + 13 ignored (new `qsa_gpu_bench`), gguf 7, model 1,
     serve 6, tokenizer 2.
+
+- **ADR-45 — QSA K/V history f16 then q8_0 (rounds 108-109).** K/V history is
+  no longer f32. Round 108 packed half2 (one u32 word = 2 values): 660 -> 340
+  MiB at ctx 16384 (cache 76 -> 83 slots), 680 MiB/75 @32k; greedy ids exact,
+  logits drift ~1.3e-4. Round 109 made q8_0 the default: per KV head row 8
+  blocks of 32 values, each block = f32 scale + 32 signed int8 (9 words,
+  1.125 B/value), cell 144 words; state 200 MiB @16k (cache 87) / 400 MiB @32k
+  (cache 82). `INF_QWEN4_QSA_KV=f16` selects the f16 shaders/buffers
+  (`qsa_prep_f16`, `qsa_attend_f16`); `prepare_qsa` logs the format. Accuracy:
+  greedy ids exact 8/24/48-gen and 30-token prompt; q8 logits drift
+  -0.018/-0.031/-0.033 short context (up to ~0.4 at 2058-token prefill, ids
+  identical); f16 ~1.3e-4; host fallback bit-exact. Bench dense 9.7e-4 (q8) /
+  1.2e-4 (f16), sparse 6.4e-7 / 2.4e-7.
+- **ADR-46 — GQA-shared attention: validated but not enabled (round 110).**
+  `qsa_attend_gqa` (grid 2, local 256, forced wave32 => 8 subgroups/heads per
+  KV head, shared-decoded `s_k`/`s_v`, online softmax, q8 only) matches 16-WG
+  to <=3.7e-7 dense n=600 / 8.4e-7 sparse vs CPU, but is slower on RX 6600M
+  (2 CUs + 2 barriers/cell; 16-WG q8 K/V already served by L1/L2/Infinity
+  cache): 2.82 vs 2.33 ms at n_sel 2041; 39.8 vs 35.5 ms decode at 2058
+  tokens. Default stays 16-WG; `INF_QWEN4_QSA_GQA=1/auto` opts in. Sparse
+  >2051 validated end-to-end on a 2058-token prompt: host f32 127.3 s/96.5 ms,
+  GPU q8 60.5 s/35.5 ms, f16 62.6 s/37.4 ms, GQA 64.9 s/39.8 ms; identical
+  greedy ids `[561,6511,314,9338,369,11751,13,561]`; raw logits differ
+  0.1-0.5 across runs (long-prefix/MoE near-tie sensitivity).
+- **ADR-47 — Qwen4 prompt-prefix reuse via full-state snapshots (round 111).**
+  `Q4SN` v1 serializes: 16-word header (magic/version/pos/tokens/layers/qsa_n/
+  ctx/kvw/fmt/maxpools/n_gdn/conv_bytes/delta_bytes/ple_bytes), tokens, GDN
+  conv + delta per recurrent layer (30 layers: 2.9 MiB conv + 60 MiB delta),
+  PLE conv history, QSA K/V cells `0..pos`, completed pooled blocks + 4-cell
+  raw ring per QSA layer. Staged copies via reusable 16 MiB host-cached buffer;
+  restore writes + transfer->compute barrier; layout validated. `Qwen4Cpu`/
+  `Runner` snapshot hooks; `Session` no longer forces `reuse=0`. Save ~40 ms /
+  restore ~15 ms; ~67 MiB short prefix, ~270 MiB at full 16k. Serve: identical
+  prompt `cached_tokens=17` (315 vs 1199 ms), turn2 13/40 (1264 vs 2057 ms),
+  long-prefix 64/90 (1060 vs 3400 ms), content identical to fresh replay.
+  Host fallback modes keep full replay (`supports_state_snapshot()==false`).
+  Limits: re-tokenized assistant text stops LCP at header boundary; GDN state
+  dominates snapshot size/time; snapshot store in host RAM.

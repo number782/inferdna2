@@ -4127,3 +4127,11 @@ Round 107 (QSA attention on GPU + one wait per token; M6 2.111)
 - Tests: cargo test --release --workspace green: engine 45 passed + 13
   ignored (new ignored `qsa_gpu_bench`) + qwen4_select_copy_bench, gguf 7,
   model 1, serve 6, tokenizer 2.
+
+
+Rounds 108-111 (QSA K/V f16 -> q8, GQA-shared experiment + sparse validation, prefix reuse)
+- Round 108: K/V history packed half2; state 660->340 MiB @16k (cache 76->83), 680 MiB/75 @32k; ids exact; logits 17.591164/16.203777/16.121567; bench dense 1.20e-4, sparse 2.38e-7; 48-gen 32.8-32.9 vs host 34.3 ms.
+- Round 109: q8_0 K/V (per-32: f32 scale + 32 int8, 9 words/block); state 200 MiB @16k (cache 87), 400 @32k (cache 82); `INF_QWEN4_QSA_KV=f16`; ids exact; q8 logits 17.572979/16.172733/16.088610 short (-0.018/-0.031/-0.033), up to ~0.4 at 2058-token prefill with identical ids; bench dense 9.68e-4, sparse 6.41e-7; 48-gen 33.0-33.2 vs host 34.2-34.5 ms.
+- Round 110: `qsa_attend_gqa` 2-WG shared-decode online-softmax: kernel diff <=3.7e-7 dense n=600, 8.4e-7 sparse vs CPU; slower (2.82 vs 2.33 ms @n_sel 2041; 39.8 vs 35.5 ms decode @2058); default off (`INF_QWEN4_QSA_GQA=1|auto`). 2058-token prompt: host f32 127.3 s/96.5 ms; q8 60.5 s/35.5 ms; f16 62.6 s/37.4 ms; GQA 64.9 s/39.8 ms; ids identical `[561,6511,314,9338,369,11751,13,561]`; logits differ 0.1-0.5 (long-prefix/MoE near-tie sensitivity).
+- Round 111: `Q4SN` snapshots: GDN conv/delta (30 x 2 MiB + 2.9 MiB), PLE hist, QSA K/V 0..pos + pooled blocks + raw ring, tokens; save ~40 ms/restore ~15 ms (16 MiB staging); ~67 MiB short prefix (~270 MiB @16k). Serve: identical prompt `cached_tokens=17` (315 vs 1199 ms), turn2 13/40 (1264 vs 2057 ms, same `"Berlin"` answer), long-prefix 64/90 (1060 vs 3400 ms, `"Rome."` identical). Logits/ids unchanged (17.572979/16.172733/16.088610; 48-gen 32.5 ms).
+- Tests: cargo test --release --workspace green (engine 45 + 13 ignored at the time; later +1 ignored snapshot test, gguf 7, model 1, serve 6, tokenizer 2).

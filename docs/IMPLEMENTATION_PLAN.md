@@ -1002,3 +1002,6 @@ only. Remaining:
 
 
 **Round 107 (QSA attention on GPU + one wait per token; M6 2.111).** `shaders/qsa_prep.comp`, `qsa_select.comp`, `qsa_attend.comp`; `FwdKernels` fields; `qwen4_gpu.rs` `QsaGpuCfg`/`qsa_slots`/`qsa_norms`/`qsa_rope_inv`/`qsa_tmp`/`qsa_sel`/`qsa_attn`/`prepare_qsa`/`wo_qsa_set`/`record_qsa_attn`/`qsa_layer_gpu`/`write_residual_deferred`/`ple_pipe_deferred`; cache reserve via `qsa_ctx_hint`; `qwen4_cpu.rs` `open_with_ctx` + `gpu_qsa` branch; `session.rs` `open_with_ctx`; ignored `qsa_gpu_bench`. Greedy ids exact; logits ~4e-6; ~1.7-1.9 ms/token.
+
+
+**Rounds 108-111 (M6 2.112-2.115).** `shaders/qsa_prep.comp`/`qsa_attend.comp` K/V f16 -> q8_0 histories (`qsa_prep_f16`/`qsa_attend_f16` env-selectable), `qsa_attend_gqa` experiment, `qsa_gpu_bench` cross-checks, `Qwen4Gpu::snapshot_state`/`restore_state` (`Q4SN`), `Qwen4Cpu` snapshot hooks, `Runner`/`Session` prefix reuse. QSA state 660 -> 340 -> 200 MiB @16k; cache 76 -> 83 -> 87 slots; 2058-token sparse validated; prefix reuse 17/17, 13/40, 64/90.
