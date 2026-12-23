@@ -135,6 +135,10 @@ pub struct GenParams {
     pub stop_strings: Vec<String>,
     pub stop_token_ids: Vec<u32>,
     pub stop_on_eos: bool,
+    /// Include per-generated-token log probabilities (`logprobs` request field).
+    pub logprobs: bool,
+    /// Number of top alternatives per token (0 = chosen token only, max 20).
+    pub top_logprobs: usize,
 }
 
 impl Default for GenParams {
@@ -145,8 +149,56 @@ impl Default for GenParams {
             stop_strings: Vec::new(),
             stop_token_ids: Vec::new(),
             stop_on_eos: true,
+            logprobs: false,
+            top_logprobs: 0,
         }
     }
+}
+
+/// One generated token's log probability plus its top alternatives.
+#[derive(Clone, Debug)]
+pub struct TokenLogprob {
+    pub token: u32,
+    /// log-softmax of the raw model logits at this step.
+    pub logprob: f32,
+    /// Top `top_logprobs` alternatives, highest logprob first.
+    pub top: Vec<(u32, f32)>,
+}
+
+/// Log-softmax over raw logits; returns `(logsumexp, top_n [(id, logprob)])`.
+fn log_softmax_topk(logits: &[f32], top_n: usize) -> (f64, Vec<(u32, f32)>) {
+    let mut mx = f32::NEG_INFINITY;
+    for &v in logits {
+        if v > mx {
+            mx = v;
+        }
+    }
+    if !mx.is_finite() {
+        return (0.0, Vec::new());
+    }
+    let mut sum = 0f64;
+    for &v in logits {
+        sum += ((v - mx) as f64).exp();
+    }
+    let lse = mx as f64 + sum.ln();
+    let n = top_n.min(logits.len());
+    let mut top: Vec<(f32, u32)> = Vec::with_capacity(n);
+    if n > 0 {
+        for (i, &v) in logits.iter().enumerate() {
+            if top.len() < n || v > top[top.len() - 1].0 {
+                let pos = top.partition_point(|&(tv, _)| tv >= v);
+                top.insert(pos, (v, i as u32));
+                if top.len() > n {
+                    top.pop();
+                }
+            }
+        }
+    }
+    let top = top
+        .into_iter()
+        .map(|(v, i)| (i, (v as f64 - lse) as f32))
+        .collect();
+    (lse, top)
 }
 
 #[derive(Clone, Debug)]
@@ -166,6 +218,8 @@ pub struct GenResult {
     pub spec_drafted: usize,
     /// Speculative decoding: draft tokens accepted by target greedy verification.
     pub spec_accepted: usize,
+    /// Per-generated-token logprobs (`logprobs: true`); empty otherwise.
+    pub logprobs: Vec<TokenLogprob>,
 }
 
 /// Length of the longest common prefix of two token sequences.
@@ -1373,6 +1427,12 @@ impl Session {
                 SpecMode::Mtp => greedy_sampling && self.runner.mtp_available(),
                 _ => false,
             };
+        if params.logprobs && spec_active {
+            return Err(
+                "logprobs are not supported with speculative decoding; run with --spec off".into(),
+            );
+        }
+        let mut token_logprobs: Vec<TokenLogprob> = Vec::new();
         let dflash = self.muse_draft.is_some();
         if dflash {
             // Only capture target taps on greedy DFlash generation; baseline
@@ -1584,8 +1644,15 @@ impl Session {
         if !spec_active {
             // ---- baseline loop (non-spec / non-greedy) ----
             for _ in 0..params.max_new {
+                let lp = if params.logprobs {
+                    Some(log_softmax_topk(&logits, params.top_logprobs))
+                } else {
+                    None
+                };
                 let tok = sampler.sample(&logits, &history, &params.sampling);
-                if let EmitResult::Stop = emit_candidate(
+                let gen_before = generated.len();
+                let stop = matches!(
+                    emit_candidate(
                     tok,
                     params,
                     &tokz,
@@ -1593,7 +1660,23 @@ impl Session {
                     &mut generated,
                     &mut text,
                     on_token,
-                ) {
+                    ),
+                    EmitResult::Stop
+                );
+                if let Some((lse, top)) = lp {
+                    if generated.len() > gen_before {
+                        let v = logits
+                            .get(tok as usize)
+                            .copied()
+                            .unwrap_or(f32::NEG_INFINITY);
+                        token_logprobs.push(TokenLogprob {
+                            token: tok,
+                            logprob: (v as f64 - lse) as f32,
+                            top,
+                        });
+                    }
+                }
+                if stop {
                     finish_reason = "stop".into();
                     break;
                 }
@@ -2221,6 +2304,7 @@ impl Session {
             finish_reason,
             spec_drafted,
             spec_accepted,
+            logprobs: token_logprobs,
         })
     }
 }
@@ -2305,7 +2389,8 @@ pub fn profile_to_json(
 mod spec_tests {
 use super::{
     decode_snapshot_file, encode_snapshot_file, pick_spread, prompt_lookup_draft, prune_snapshots,
-    select_snapshot_points, snap_file_name, snapshot_candidates, SnapKind, SpecMode, StateSnapshot,
+    log_softmax_topk, select_snapshot_points, snap_file_name, snapshot_candidates, SnapKind,
+    SpecMode, StateSnapshot,
 };
 
 fn snap_entry(pos: usize, tokens: &[u32], kind: SnapKind, last_used: u64, bytes: usize) -> StateSnapshot {
@@ -2490,5 +2575,28 @@ fn snap_entry(pos: usize, tokens: &[u32], kind: SnapKind, last_used: u64, bytes:
         assert!(n1.starts_with("snap-") && n1.ends_with(".bin"));
         assert_ne!(n1, n3);
         assert_ne!(n1, n4);
+    }
+
+    #[test]
+    fn log_softmax_topk_orders_and_normalizes() {
+        let logits = [0.0f32, 1.0, 2.0, -1.0, 2.0];
+        let (lse, top) = log_softmax_topk(&logits, 3);
+        assert_eq!(top.len(), 3);
+        assert_eq!(top[0].0, 2); // ties keep scanning order (2 before 4)
+        assert_eq!(top[1].0, 4);
+        assert_eq!(top[2].0, 1);
+        for w in top.windows(2) {
+            assert!(w[0].1 >= w[1].1);
+        }
+        // logprob == logit - logsumexp; probabilities sum to 1 over full vocab.
+        assert!((top[0].1 - (2.0 - lse as f32)).abs() < 1e-6);
+        assert!((top[2].1 - (1.0 - lse as f32)).abs() < 1e-6);
+        let probs: f64 = logits.iter().map(|&v| ((v as f64) - lse).exp()).sum();
+        assert!((probs - 1.0).abs() < 1e-9);
+        // top_n=0 returns only the logsumexp; top_n > len clamps.
+        let (_, none) = log_softmax_topk(&logits, 0);
+        assert!(none.is_empty());
+        let (_, all) = log_softmax_topk(&logits, 99);
+        assert_eq!(all.len(), logits.len());
     }
 }

@@ -899,6 +899,8 @@ attention head_dim 256 + partial RoPE, IQ2_S MoE, MTP; see M6_ROUNDS 2.30).
   (SSE streaming + non-stream), `/v1/completions` (SSE streaming + non-stream),
   and diagnostics `/slots` (snapshot pool + counters, JSON) / `/metrics`
   (Prometheus text; last published worker state, no queue round-trip); `usage`
+  with prompt/completion token counts; non-streaming `logprobs`/`top_logprobs`
+  (raw-logit log-softmax; streaming logprobs unsupported); `usage`
   with prompt/completion token counts; SSE `data:` chunks + `data: [DONE]`; sampling
   and stop options (`temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`,
   `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `stop_token_ids`,

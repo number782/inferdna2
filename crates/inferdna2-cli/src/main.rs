@@ -798,6 +798,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         stop_strings: stops,
         stop_token_ids: stop_ids,
         stop_on_eos: true,
+        ..Default::default()
     };
     let mut prev = String::new();
     let mut cb = |_tok: u32, visible: &str| {
@@ -1020,11 +1021,12 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
         }
         let params = inferdna2_serve::session::GenParams {
             max_new,
-            sampling: s,
-            stop_strings: stops.clone(),
-            stop_token_ids: stop_ids.clone(),
-            stop_on_eos: true,
-        };
+        sampling: s,
+        stop_strings: stops.clone(),
+        stop_token_ids: stop_ids.clone(),
+        stop_on_eos: true,
+        ..Default::default()
+    };
         print!("assistant> ");
         let _ = std::io::stdout().flush();
         let mut prev = String::new();
@@ -1132,6 +1134,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         stop_strings: Vec::new(),
         stop_token_ids: Vec::new(),
         stop_on_eos: true,
+        ..Default::default()
     };
     let mut rows: Vec<serde_json::Value> = Vec::new();
     let mut agg_prompt = 0usize;
@@ -1356,6 +1359,7 @@ fn cmd_calibrate(args: &[String]) -> Result<(), String> {
         stop_strings: Vec::new(),
         stop_token_ids: Vec::new(),
         stop_on_eos: true,
+        ..Default::default()
     };
     let mut sink = |_t: u32, _v: &str| {};
     for (pi, text) in prompts.iter().enumerate() {

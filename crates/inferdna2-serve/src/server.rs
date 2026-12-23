@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use inferdna2_engine::{
     decode_image_bytes, expand_image_placeholders, MuseVision, SamplingParams, VisionEmbeddings,
 };
-use inferdna2_tokenizer::ChatMessage;
+use inferdna2_tokenizer::{ChatMessage, Tokenizer};
 use serde_json::{Value, json};
 
 use crate::session::{GenParams, GenResult, ModelConfigOpts, SendSession, Session, SnapshotSlot};
@@ -633,13 +633,79 @@ fn parse_stop_ids(v: &Value) -> Vec<u32> {
 fn build_params(v: &Value, sh: &Shared) -> GenParams {
     let max_new = parse_max_tokens(v, sh.default_max_tokens);
     let sampling = parse_sampling(v);
+    // Chat: `logprobs: true` + optional `top_logprobs: N` (0..20).
+    // Completions: `logprobs: N` selects the N top alternatives (0 = off).
+    let (mut logprobs, mut top_logprobs) = match v.get("logprobs") {
+        Some(Value::Bool(b)) => (*b, 0usize),
+        Some(Value::Number(n)) => {
+            let k = n.as_u64().unwrap_or(0) as usize;
+            (k > 0, k)
+        }
+        _ => (false, 0),
+    };
+    if let Some(k) = v.get("top_logprobs").and_then(|x| x.as_u64()) {
+        top_logprobs = k as usize;
+        if top_logprobs > 0 {
+            logprobs = true;
+        }
+    }
+    let top_logprobs = top_logprobs.min(20);
     GenParams {
         max_new,
         sampling,
         stop_strings: parse_stops(v),
         stop_token_ids: parse_stop_ids(v),
         stop_on_eos: true,
+        logprobs,
+        top_logprobs,
     }
+}
+
+/// Chat-completions `logprobs` object: `{content:[{token,logprob,bytes,top_logprobs}]}`.
+fn chat_logprobs(r: &GenResult, tok: &Tokenizer) -> Value {
+    let content: Vec<Value> = r
+        .logprobs
+        .iter()
+        .map(|lp| {
+            let top: Vec<Value> = lp
+                .top
+                .iter()
+                .map(|(id, p)| {
+                    json!({
+                        "token": tok.decode(&[*id]),
+                        "logprob": p,
+                        "bytes": null
+                    })
+                })
+                .collect();
+            json!({
+                "token": tok.decode(&[lp.token]),
+                "logprob": lp.logprob,
+                "bytes": null,
+                "top_logprobs": top
+            })
+        })
+        .collect();
+    json!({"content": content})
+}
+
+/// Legacy completions `logprobs` object: parallel `tokens` / `token_logprobs`
+/// / `top_logprobs` arrays.
+fn completion_logprobs(r: &GenResult, tok: &Tokenizer) -> Value {
+    let tokens: Vec<String> = r.logprobs.iter().map(|lp| tok.decode(&[lp.token])).collect();
+    let token_logprobs: Vec<f32> = r.logprobs.iter().map(|lp| lp.logprob).collect();
+    let top: Vec<Value> = r
+        .logprobs
+        .iter()
+        .map(|lp| {
+            let mut m = serde_json::Map::new();
+            for (id, p) in &lp.top {
+                m.insert(tok.decode(&[*id]), json!(p));
+            }
+            Value::Object(m)
+        })
+        .collect();
+    json!({"tokens": tokens, "token_logprobs": token_logprobs, "top_logprobs": top})
 }
 
 fn think_of(v: &Value, default: bool) -> bool {
@@ -854,6 +920,14 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
     };
     let params = build_params(&v, sh);
     let stream_mode = get_bool(&v, "stream").unwrap_or(false);
+    if params.logprobs && stream_mode {
+        return send_error(
+            stream,
+            400,
+            "logprobs is not supported with stream=true (use a non-streaming request)",
+        );
+    }
+    let want_logprobs = params.logprobs;
     let rx = match submit(sh, prompt, params, image_ranges) {
         Ok(rx) => rx,
         Err(e) => return send_error(stream, 500, &e),
@@ -902,6 +976,7 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
                 "choices": [{
                     "index": 0,
                     "message": {"role": "assistant", "content": r.text},
+                    "logprobs": if want_logprobs { chat_logprobs(&r, &sh.tok) } else { Value::Null },
                     "finish_reason": r.finish_reason
                 }],
                 "usage": usage_of(&r)
@@ -1124,6 +1199,14 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
     }
     let params = build_params(&v, sh);
     let stream_mode = get_bool(&v, "stream").unwrap_or(false);
+    if params.logprobs && stream_mode {
+        return send_error(
+            stream,
+            400,
+            "logprobs is not supported with stream=true (use a non-streaming request)",
+        );
+    }
+    let want_logprobs = params.logprobs;
     let rx = match submit(sh, prompt_ids, params, Vec::new()) {
         Ok(rx) => rx,
         Err(e) => return send_error(stream, 500, &e),
@@ -1168,7 +1251,11 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
             200,
             &json!({
                 "id": id, "object": "text_completion", "created": created, "model": model,
-                "choices": [{"text": r.text, "index": 0, "logprobs": null, "finish_reason": r.finish_reason}],
+                "choices": [{
+                    "text": r.text, "index": 0,
+                    "logprobs": if want_logprobs { completion_logprobs(&r, &sh.tok) } else { Value::Null },
+                    "finish_reason": r.finish_reason
+                }],
                 "usage": usage_of(&r)
             }),
         );

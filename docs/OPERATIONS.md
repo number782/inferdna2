@@ -142,6 +142,17 @@ Endpoints:
 - SSE (`stream: true`): `data: {chunk}` events, ends with `data: [DONE]`.
 - `usage` includes `prompt_tokens`, `completion_tokens`, `total_tokens`,
   `prompt_tokens_details.cached_tokens`; `finish_reason` is `stop` or `length`.
+- **Logprobs (round 121):** chat accepts `logprobs: true` and optional
+  `top_logprobs: 0..20`; completions accepts `logprobs: N` (0 = off; N top
+  alternatives). Non-streaming only: `stream: true` + logprobs returns 400
+  (`logprobs is not supported with stream=true`). Chat response
+  `choices[0].logprobs = {"content":[{token, logprob, bytes:null,
+  top_logprobs:[{token, logprob, bytes:null}]}]}`; completions response
+  `choices[0].logprobs = {"tokens":[...], "token_logprobs":[...],
+  "top_logprobs":[{token: logprob}]}`. Values are log-softmax of the **raw
+  model logits** (before temperature/penalties), so a greedy top-1 logprob
+  need not be 0 (e.g. Qwen4 `The` = −0.0741); `bytes` is always `null`.
+  Speculative decoding + logprobs is rejected (`--spec off` required).
 - Error responses: JSON `{"error":{"code":400,"message":"…","type":"invalid_request_error"}}`.
 
 Behaviour and limits:
@@ -184,7 +195,7 @@ Behaviour and limits:
 - **Vision:** Muse only; `image_url` accepts `data:image/...;base64,`,
   `file://`, or a local path; **no HTTP fetch** server-side.
 - **Not implemented:** tools/function-calling API (`tools`/`tool_calls`),
-  `response_format`/JSON mode, logprobs, multi-user auth/rate limiting.
+  `response_format`/JSON mode, streaming logprobs, multi-user auth/rate limiting.
 
 Typical timings on the dev box (loaded desktop): Qwen3-0.6B 17-token chat +
 8 gen ≈ 0.10 s (repeat ≈ 0.096 s, 16/17 cached); Qwen3-30B IQ3 8-gen ≈ 0.4 s

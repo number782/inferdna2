@@ -1,4 +1,4 @@
-# Round index — rounds 1–112 + follow-ups 113–120
+# Round index — rounds 1–112 + follow-ups 113–121
 
 > **Historical index.** Current state lives in [STATUS.md](../STATUS.md) and
 > [MODELS/](../MODELS/); the map of all docs is [INDEX.md](../INDEX.md). This
@@ -487,3 +487,29 @@ startup log no longer says "no prompt-prefix reuse yet".
   row/next steps, OPERATIONS env + reuse notes, PLAN P3/P7, PRIOR_ART §6,
   README rounds 1–120, tools/ref README, handoff `round120_handoff.md`. Tests:
   engine 60+13 ignored, gguf 10, model 3, serve 10, tokenizer 4; links 0.
+
+## Round 121 — non-streaming `logprobs`/`top_logprobs`
+
+- **Code (`session.rs`, `server.rs`, CLI GenParams literals):** `GenParams`
+  gains `logprobs: bool` + `top_logprobs: usize`; `GenResult` gains
+  `Vec<TokenLogprob>` (token, chosen logprob, top alternatives). Helper
+  `log_softmax_topk` computes raw-logit log-softmax + top-N; baseline loop
+  records one entry per emitted token (including stop-string-trimmed tokens,
+  excluding EOS/stop tokens that don't enter `tokens`). Speculative decoding +
+  logprobs rejected (`--spec off`); `stream: true` + logprobs → 400. Chat
+  response `choices[].logprobs.content`; completions
+  `tokens`/`token_logprobs`/`top_logprobs` maps. `build_params` parses chat
+  bool/`top_logprobs` and completions numeric `logprobs`.
+- **Live Qwen4 test** (ctx 1024, greedy): chat 4 tokens `The`/` capital`/` of`/
+  ` France` with logprobs −0.07411/−6.4e-5/−2.1e-4/−1.2e-3 and 3 alternatives
+  each (chosen = top-1); `logprobs: true` without `top_logprobs` → empty top
+  list; completions 4 tokens ` Paris`/`.`/` The`/` capital`, logprobs
+  −1.098/−0.496/−1.610/−0.236, 2 alternatives per token; `stream: true` +
+  logprobs → 400; temp 0.7 seed 7 request returned logprobs as well.
+- **Tests:** `log_softmax_topk_orders_and_normalizes` (ordering, logprob =
+  logit − lse, probabilities sum 1, top_n=0/overflow). Serve tests 10→11.
+- **Docs:** OPERATIONS (request/response semantics, raw-logit caveat,
+  non-stream/spec limits), README, ARCHITECTURE, qwen4, STATUS milestone/row/
+  next steps, PLAN P3, tools/ref README, handoff `round121_handoff.md`.
+  Tests: engine 60+13 ignored, gguf 10, model 3, serve 11, tokenizer 4;
+  links 0.
