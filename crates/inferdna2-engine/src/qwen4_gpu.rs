@@ -59,11 +59,24 @@ const QSA_KPOOL: usize = 4;
 const QSA_TOPK: usize = 2048;
 const QSA_NROT: usize = 64;
 const QSA_MAX_CTX: usize = 32768;
+/// QSA K/V history storage (round 109): q8_0 blocks of 32 values (9 u32 words:
+/// f32 scale + 8 words of signed int8) => 72 words per 256-dim KV head row and
+/// 144 words per cell for both KV heads. `INF_QWEN4_QSA_KV=f16` selects the
+/// round-108 packed-half2 layout instead (128 words per row, 256 per cell).
+const QSA_HDW: usize = 72;
+const QSA_KVW: usize = QSA_NKV * QSA_HDW;
 /// Free-VRAM baseline assumed when auto-sizing the expert cache alongside a
 /// GPU QSA history (MiB): with 90 slots the 4 GiB u32 cap leaves ~160-200 MiB
 /// of the 7.21 GiB device-local budget free on the 8 GB card.
 const QSA_BASE_FREE_MIB: u64 = 160;
 const QSA_FREE_MARGIN_MIB: u64 = 64;
+
+fn qsa_kv_f16() -> bool {
+    std::env::var("INF_QWEN4_QSA_KV")
+        .map(|v| v.eq_ignore_ascii_case("f16"))
+        .unwrap_or(false)
+        || std::env::var_os("INF_QWEN4_QSA_F16").is_some()
+}
 
 /// QSA geometry passed from the model config (validated against the shader
 /// constants in `prepare_qsa`).
@@ -84,6 +97,8 @@ pub struct QsaGpuCfg {
 struct QsaGpu {
     ctx: usize,
     maxpools: usize,
+    /// 0 = q8_0 (default), 1 = f16 packed half2 (`INF_QWEN4_QSA_KV=f16`).
+    fmt: u8,
     khist: Buffer,
     vhist: Buffer,
     pool: Buffer,
@@ -1278,9 +1293,14 @@ impl Qwen4Gpu {
             if let Some(c) = qsa_ctx_hint.filter(|&c| c <= QSA_MAX_CTX) {
                 let ctx_al = (c.max(1) + QSA_KPOOL - 1) / QSA_KPOOL * QSA_KPOOL;
                 let qsa_layers = recurrent.iter().filter(|r| !**r).count();
-                // K/V history is packed f16 (2 bytes/value); the indexer pool
-                // (pooled + raw ring) stays f32 (round 108).
-                let qsa_bytes = qsa_layers * ctx_al * QSA_NKV * QSA_HD * 4
+                // K/V history: q8_0 by default (144 words/cell), f16 via env
+                // (256 words/cell); the indexer pool stays f32.
+                let kvw = if qsa_kv_f16() {
+                    QSA_NKV * (QSA_HD / 2)
+                } else {
+                    QSA_KVW
+                };
+                let qsa_bytes = 2 * qsa_layers * ctx_al * kvw * 4
                     + (qsa_layers * (ctx_al / QSA_KPOOL) * QSA_IDX_DIM
                         + qsa_layers * QSA_KPOOL * QSA_IDX_DIM)
                         * 4;
@@ -3588,8 +3608,13 @@ impl Qwen4Gpu {
         }
         let ctx = (max_ctx.max(1) + QSA_KPOOL - 1) / QSA_KPOOL * QSA_KPOOL;
         let maxpools = ctx / QSA_KPOOL;
-        // Packed half2 history: (2 KV heads * 256 dims / 2) words per cell.
-        let kbytes = (self.qsa_n * ctx * QSA_NKV * (QSA_HD / 2) * 4) as u64;
+        let f16 = qsa_kv_f16();
+        let kvw = if f16 {
+            QSA_NKV * (QSA_HD / 2)
+        } else {
+            QSA_KVW
+        };
+        let kbytes = (self.qsa_n * ctx * kvw * 4) as u64;
         let pbytes = ((self.qsa_n * maxpools * QSA_IDX_DIM
             + self.qsa_n * QSA_KPOOL * QSA_IDX_DIM)
             * 4) as u64;
@@ -3615,9 +3640,14 @@ impl Qwen4Gpu {
                 return;
             }
         };
+        let prep_kernel = if f16 {
+            &self.kernels.qsa_prep_f16
+        } else {
+            &self.kernels.qsa_prep
+        };
         let prep_set = mk_set(
             &self.vk,
-            &self.kernels.qsa_prep,
+            prep_kernel,
             &[
                 (&self.o_buf, 0),
                 (&khist, 0),
@@ -3633,9 +3663,14 @@ impl Qwen4Gpu {
             &self.kernels.qsa_select,
             &[(&self.qsa_tmp, 0), (&pool, 0), (&self.qsa_sel, 0)],
         );
+        let attend_kernel = if f16 {
+            &self.kernels.qsa_attend_f16
+        } else {
+            &self.kernels.qsa_attend
+        };
         let attend_set = mk_set(
             &self.vk,
-            &self.kernels.qsa_attend,
+            attend_kernel,
             &[
                 (&self.qsa_tmp, 0),
                 (&khist, 0),
@@ -3647,6 +3682,7 @@ impl Qwen4Gpu {
         *self.qsa_state.borrow_mut() = Some(QsaGpu {
             ctx,
             maxpools,
+            fmt: if f16 { 1 } else { 0 },
             khist,
             vhist,
             pool,
@@ -3657,8 +3693,9 @@ impl Qwen4Gpu {
         self.qsa_ctx.set(ctx);
         self.qsa_on.set(true);
         eprintln!(
-            "[qwen4-gpu] QSA GPU attention: ctx={ctx}, {:.0} MiB K/V+pool state",
-            (2 * kbytes + pbytes) as f64 / 1048576.0
+            "[qwen4-gpu] QSA GPU attention: ctx={ctx}, {:.0} MiB K/V+pool state ({})",
+            (2 * kbytes + pbytes) as f64 / 1048576.0,
+            if f16 { "f16" } else { "q8_0" }
         );
     }
 
@@ -3748,7 +3785,17 @@ impl Qwen4Gpu {
         let idx_scale = (1.0f32 / (QSA_IDX_DIM as f32).sqrt()).to_bits();
         let theta_bits = self.qsa_cfg.theta.to_bits();
         let eps_bits = self.qsa_cfg.eps.to_bits();
-        self.kernels.qsa_prep.dispatch(
+        let prep_kernel = if q.fmt == 1 {
+            &self.kernels.qsa_prep_f16
+        } else {
+            &self.kernels.qsa_prep
+        };
+        let attend_kernel = if q.fmt == 1 {
+            &self.kernels.qsa_attend_f16
+        } else {
+            &self.kernels.qsa_attend
+        };
+        prep_kernel.dispatch(
             &self.vk,
             cmd,
             q.prep_set,
@@ -3779,7 +3826,7 @@ impl Qwen4Gpu {
             [1, 1, 1],
         );
         barrier(&self.vk, cmd);
-        self.kernels.qsa_attend.dispatch(
+        attend_kernel.dispatch(
             &self.vk,
             cmd,
             q.attend_set,
@@ -4681,73 +4728,30 @@ mod qsa_gpu_bench {
         (((*state >> 33) as u32) as f32 / (u32::MAX as f32)) * 1.0 - 0.5
     }
 
-    /// IEEE f32 -> f16 round-to-nearest-even (same rounding as GPU
-    /// `packHalf2x16` for the finite inputs used by the QSA bench).
-    fn f16_bits(x: f32) -> u16 {
-        let bits = x.to_bits();
-        let sign = ((bits >> 16) & 0x8000) as u16;
-        let exp = ((bits >> 23) & 0xff) as i32;
-        let mut mant = bits & 0x007f_ffff;
-        if exp == 0xff {
-            return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
-        }
-        let mut e = exp - 127 + 15;
-        if e >= 31 {
-            return sign | 0x7c00;
-        }
-        if e <= 0 {
-            if e < -10 {
-                return sign;
-            }
-            mant |= 0x0080_0000;
-            let shift = (14 - e) as u32;
-            let mut m = mant >> shift;
-            let rem = mant & ((1u32 << shift) - 1);
-            let half = 1u32 << (shift - 1);
-            if rem > half || (rem == half && (m & 1) != 0) {
-                m += 1;
-            }
-            return sign | (m as u16);
-        }
-        mant += 0x1000;
-        if mant >= 0x0080_0000 {
-            mant = 0;
-            e += 1;
-            if e >= 31 {
-                return sign | 0x7c00;
-            }
-        }
-        sign | ((e as u16) << 10) | ((mant >> 13) as u16)
-    }
-
-    fn f16_round(x: f32) -> f32 {
-        let h = f16_bits(x) as u32;
-        let sign = (h & 0x8000) << 16;
-        let exp = (h >> 10) & 0x1f;
-        let mant = h & 0x3ff;
-        let bits = if exp == 0 {
-            if mant == 0 {
-                sign
-            } else {
-                let mut m = mant;
-                let mut e = -1i32;
-                while m & 0x400 == 0 {
-                    m <<= 1;
-                    e -= 1;
+    /// Host model of the kernel's q8_0 row layout: symmetric per-32 blocks,
+    /// f32 scale, 32 signed int8 (LE bytes). Returns the dequantized row and
+    /// the 72 u32 words for one 256-dim KV head row.
+    fn q8_row(vals: &[f32]) -> (Vec<f32>, Vec<u32>) {
+        assert_eq!(vals.len(), 256);
+        let mut deq = vec![0f32; 256];
+        let mut words = Vec::with_capacity(72);
+        for blk in 0..8 {
+            let src = &vals[blk * 32..blk * 32 + 32];
+            let amax = src.iter().fold(0f32, |m, &v| m.max(v.abs()));
+            let scale = amax / 127.0;
+            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+            words.push(scale.to_bits());
+            for w in 0..8 {
+                let mut word = 0u32;
+                for k in 0..4 {
+                    let q = (src[w * 4 + k] * inv).round().clamp(-127.0, 127.0) as i32;
+                    deq[blk * 32 + w * 4 + k] = q as f32 * scale;
+                    word |= ((q as u32) & 0xFF) << (8 * k);
                 }
-                m &= 0x3ff;
-                sign | (((127 - 14 + e) as u32) << 23) | (m << 13)
+                words.push(word);
             }
-        } else if exp == 31 {
-            sign | 0x7f80_0000 | (mant << 13)
-        } else {
-            sign | (((exp as i32 - 15 + 127) as u32) << 23) | (mant << 13)
-        };
-        f32::from_bits(bits)
-    }
-
-    fn pack2(a: f32, b: f32) -> u32 {
-        (f16_bits(a) as u32) | ((f16_bits(b) as u32) << 16)
+        }
+        (deq, words)
     }
 
     /// Validate qsa_prep/qsa_select/qsa_attend against the CPU reference
@@ -4804,9 +4808,9 @@ mod qsa_gpu_bench {
 
         // Host-visible buffers (test only; production uses device-local).
         let o = alloc_f32(&vk, (N_OSLOT * O_SLOT) as u64, true).unwrap();
-        // f16 packed half2: two values per u32 word (same bytes as f32 count/2).
-        let khist = alloc_f32(&vk, (CTX * KV / 2) as u64, true).unwrap();
-        let vhist = alloc_f32(&vk, (CTX * KV / 2) as u64, true).unwrap();
+        // q8_0: QSA_KVW u32 words per cell (alloc_f32(n) = n f32 = n words).
+        let khist = alloc_f32(&vk, (CTX * QSA_KVW) as u64, true).unwrap();
+        let vhist = alloc_f32(&vk, (CTX * QSA_KVW) as u64, true).unwrap();
         let poolb = alloc_f32(&vk, (MAXPOOLS * ID + KPOOL * ID) as u64, true).unwrap();
         let tmp = alloc_f32(&vk, 8704, true).unwrap();
         let norms = alloc_f32(&vk, 768, true).unwrap();
@@ -4945,11 +4949,20 @@ mod qsa_gpu_bench {
             hist_k[i] = lcg(&mut st2);
             hist_v[i] = lcg(&mut st2);
         }
-        // Validate against the reference over the same f16-rounded history the
-        // GPU stores (the new cell at pos 2100 is still compared f32 vs f16).
-        for i in 0..hist_k.len() {
-            hist_k[i] = f16_round(hist_k[i]);
-            hist_v[i] = f16_round(hist_v[i]);
+        // Validate against the reference over the same q8_0-rounded history the
+        // GPU stores (the new cell at pos 2100 is still compared f32 vs q8).
+        let mut kwords: Vec<u32> = Vec::with_capacity(2100 * QSA_KVW);
+        let mut vwords: Vec<u32> = Vec::with_capacity(2100 * QSA_KVW);
+        for c in 0..2100usize {
+            for h in 0..NKV {
+                let off = c * KV + h * HD;
+                let (dk, wk) = q8_row(&hist_k[off..off + HD]);
+                hist_k[off..off + HD].copy_from_slice(&dk);
+                kwords.extend_from_slice(&wk);
+                let (dv, wv) = q8_row(&hist_v[off..off + HD]);
+                hist_v[off..off + HD].copy_from_slice(&dv);
+                vwords.extend_from_slice(&wv);
+            }
         }
         let mut pool2 = QsaKeyPool::new(ID, KPOOL, NROT, theta, eps, idx_k_norm.clone());
         for c in 0..2100usize {
@@ -4960,14 +4973,10 @@ mod qsa_gpu_bench {
         assert_eq!(pool2.n_pool(), 525);
         unsafe {
             let p = vk.map_raw(&khist) as *mut u32;
-            for i in 0..hist_k.len() / 2 {
-                *p.add(i) = pack2(hist_k[2 * i], hist_k[2 * i + 1]);
-            }
+            for i in 0..kwords.len() { *p.add(i) = kwords[i]; }
             vk.unmap(&khist);
             let p = vk.map_raw(&vhist) as *mut u32;
-            for i in 0..hist_v.len() / 2 {
-                *p.add(i) = pack2(hist_v[2 * i], hist_v[2 * i + 1]);
-            }
+            for i in 0..vwords.len() { *p.add(i) = vwords[i]; }
             vk.unmap(&vhist);
             let p = vk.map_raw(&poolb) as *mut f32;
             // raw ring: cells 2096..2099 at slots 0..3
@@ -5026,21 +5035,25 @@ mod qsa_gpu_bench {
         // ---- timing: dense token with 50 cells (repeated) ----
         // Reuse current state; write 50 cells of history.
         unsafe {
-            let p = vk.map_raw(&khist) as *mut u32;
-            for i in 0..50 * KV / 2 {
-                *p.add(i) = pack2(
-                    0.01 * ((2 * i) % 7) as f32,
-                    0.01 * ((2 * i + 1) % 7) as f32,
-                );
+            let mut kw: Vec<u32> = Vec::with_capacity(50 * QSA_KVW);
+            let mut vw: Vec<u32> = Vec::with_capacity(50 * QSA_KVW);
+            for c in 0..50usize {
+                for h in 0..NKV {
+                    let rowk: Vec<f32> = (0..HD)
+                        .map(|i| 0.01 * (((h * HD + i + c) % 7) as f32))
+                        .collect();
+                    let rowv: Vec<f32> = (0..HD)
+                        .map(|i| 0.01 * (((h * HD + i + c) % 5) as f32))
+                        .collect();
+                    kw.extend_from_slice(&q8_row(&rowk).1);
+                    vw.extend_from_slice(&q8_row(&rowv).1);
+                }
             }
+            let p = vk.map_raw(&khist) as *mut u32;
+            for i in 0..kw.len() { *p.add(i) = kw[i]; }
             vk.unmap(&khist);
             let p = vk.map_raw(&vhist) as *mut u32;
-            for i in 0..50 * KV / 2 {
-                *p.add(i) = pack2(
-                    0.01 * ((2 * i) % 5) as f32,
-                    0.01 * ((2 * i + 1) % 5) as f32,
-                );
-            }
+            for i in 0..vw.len() { *p.add(i) = vw[i]; }
             vk.unmap(&vhist);
         }
         let run_dense = |pos: usize| {

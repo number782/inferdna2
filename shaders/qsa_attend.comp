@@ -1,10 +1,11 @@
 #version 460
 // QSA GQA attention over selected cells for one token (round 107; K/V history
-// f16 from round 108), Qwen4 shapes: 16 query heads, 2 KV heads (GQA 8),
-// head_dim 256, scale 1/sqrt(256) = 0.0625, sigmoid output gate. One workgroup
-// per query head; grid x = 16.
-// Bindings: Tmp(q_n at 512, gate at 4608), KHist(u32 packed half2 words),
-//           VHist(u32 packed half2 words), Sel, Attn.
+// q8_0 blocks from round 109), Qwen4 shapes: 16 query heads, 2 KV heads
+// (GQA 8), head_dim 256, scale 1/sqrt(256) = 0.0625, sigmoid output gate.
+// One workgroup per query head; grid x = 16.
+// q8_0 block = 9 u32: word0 f32 scale, words1..8 = 32 signed int8 (LE bytes).
+// Bindings: Tmp(q_n at 512, gate at 4608), KHist(u32 words), VHist(u32 words),
+//           Sel, Attn.
 // Push 16 B: slot, ctx, n_cells, n_sel.
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer TP { float tmp[]; };
@@ -20,8 +21,8 @@ layout(push_constant) uniform PC {
 };
 const uint NH = 16u;
 const uint HD = 256u;
-const uint HDW = 128u; // packed half2 words per KV head row
-const uint KVW = 256u; // packed half2 words per cell
+const uint HDW = 72u;  // q8 words per KV head row: 8 blocks * 9 words
+const uint KVW = 144u; // q8 words per cell: 2 KV heads * 72
 const uint QN = 512u;
 const uint GATE = 4608u;
 const float SCALE = 0.0625;
@@ -39,18 +40,29 @@ void main() {
     float best = -3.4028234e38;
     for (uint i = tid; i < n_sel; i += 256u) {
         uint c = s_sel[i];
-        float sc = -3.4028234e38;
+        float score = -3.4028234e38;
         if (c < n_cells) {
             uint ko = slot * ctx * KVW + c * KVW + kh * HDW;
             float dot = 0.0;
-            for (uint w = 0u; w < HDW; w++) {
-                vec2 kk = unpackHalf2x16(khist[ko + w]);
-                dot += s_q[2u * w] * kk.x + s_q[2u * w + 1u] * kk.y;
+            for (uint blk = 0u; blk < 8u; blk++) {
+                uint bo = ko + blk * 9u;
+                float bscale = uintBitsToFloat(khist[bo]);
+                float acc = 0.0;
+                uint qb = blk * 32u;
+                for (uint w = 0u; w < 8u; w++) {
+                    uint word = khist[bo + 1u + w];
+                    for (uint k = 0u; k < 4u; k++) {
+                        int q = int((word >> (8u * k)) & 0xFFu);
+                        q = (q ^ 128) - 128;
+                        acc += float(q) * s_q[qb + w * 4u + k];
+                    }
+                }
+                dot += acc * bscale;
             }
-            sc = dot * SCALE;
-            if (sc > best) best = sc;
+            score = dot * SCALE;
+            if (score > best) best = score;
         }
-        s_scores[i] = sc;
+        s_scores[i] = score;
     }
     s_red[tid] = best;
     barrier();
@@ -80,17 +92,22 @@ void main() {
     barrier();
     for (uint i = tid; i < n_sel; i += 256u) s_scores[i] = s_scores[i] / sum;
     barrier();
-    uint vbase0 = slot * ctx * KVW + kh * HDW;
+    uint vb0 = slot * ctx * KVW + kh * HDW;
     for (uint d = tid; d < HD; d += 256u) {
-        uint word_off = (d >> 1u);
-        uint odd = d & 1u;
+        uint blk = d >> 5u;
+        uint wi = (d & 31u) >> 2u;
+        uint ki = d & 3u;
+        uint boff = blk * 9u + 1u + wi;
         float acc = 0.0;
         for (uint i = 0u; i < n_sel; i++) {
             uint c = s_sel[i];
             if (c < n_cells) {
-                vec2 vv = unpackHalf2x16(vhist[vbase0 + c * KVW + word_off]);
-                float v = (odd == 0u) ? vv.x : vv.y;
-                acc += s_scores[i] * v;
+                uint cell = vb0 + c * KVW;
+                float bscale = uintBitsToFloat(vhist[cell + blk * 9u]);
+                uint word = vhist[cell + boff];
+                int q = int((word >> (8u * ki)) & 0xFFu);
+                q = (q ^ 128) - 128;
+                acc += s_scores[i] * (float(q) * bscale);
             }
         }
         attn[h * HD + d] = acc * tmp[GATE + h * HD + d];

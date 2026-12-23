@@ -1,13 +1,15 @@
 #version 460
-// QSA attention prep for one token (round 107; K/V history f16 from round 108),
-// Qwen4 shapes:
+// QSA attention prep for one token (round 107; K/V history q8_0 blocks from
+// round 109), Qwen4 shapes:
 //   idx query rows: RMSNorm(idx_q, indexer.q_norm) + partial NeoX RoPE at pos
 //   indexer key pool: raw key stored in a 4-cell ring; when a block of 4
 //     completes, mean -> RMSNorm(indexer.k_norm) -> RoPE at block start; pooled
 //   Q/K: per-head RMSNorm + partial RoPE at pos (K stored into the layer's
-//     history cell pos as packed half2)
-//   V: raw projection stored into the layer's history cell pos as packed half2
+//     history cell pos as 8 q8_0 blocks of 32 values)
+//   V: raw projection stored into the layer's history cell pos as 8 q8_0 blocks
 //   query gate: sigmoid(second half of qg)
+// q8_0 block layout (9 u32 words): word0 = f32 block scale, words1..8 = 32
+// signed int8 values (little-endian bytes). K/V row = 72 words; cell = 144.
 // Inputs: O slots 0..4 = idx_q(512), idx_k(128), qg(8192), kraw(512), vraw(512).
 // Bindings: O, KHist(u32 words), VHist(u32 words), Pool(raw ring + pooled f32),
 //           Tmp(qrows, qn, gate), Norms(q_norm 256, k_norm 256, idx_q_norm 128,
@@ -41,14 +43,15 @@ const uint KV = 512u;
 const uint KPOOL = 4u;
 const uint NROT = 64u;
 const uint HALF = 32u;
-const uint HDW = 128u; // packed half2 words per KV head row (256 values)
-const uint KVW = 256u; // packed half2 words per cell (2 KV heads)
+const uint HDW = 72u;  // q8 words per KV head row: 8 blocks * 9 words
+const uint KVW = 144u; // q8 words per cell: 2 KV heads * 72
 const uint QROWS = 0u;
 const uint QN = 512u;
 const uint GATE = 4608u;
 shared float s_pk[128];
 shared float s_ropeiq[IH * 64u];
-shared float s_k[KV];
+shared float s_kraw[KV];
+shared float s_kfin[KV];
 shared float s_ropeq[NH * 64u];
 shared float s_r[32];
 shared float s_red[256];
@@ -61,16 +64,30 @@ void main() {
     uint raw_base = qsa_n * maxpools * ID + slot * KPOOL * ID;
     uint kvbase = slot * ctx * KVW + pos * KVW;
 
-    // 1) V row (packed half2) + raw indexer key ring slot.
-    if (tid < 256u) {
-        uint h = tid / HDW;
-        uint w = tid % HDW;
-        uint v0 = 4u * OSLOT + h * HD + 2u * w;
-        vec2 vv = vec2(o[v0], o[v0 + 1u]);
-        vhist[kvbase + tid] = packHalf2x16(vv);
-        if (tid < ID) {
-            pool[raw_base + (pos % KPOOL) * ID + tid] = o[1u * OSLOT + tid];
+    // 1) V row as q8_0 blocks (16 blocks = 2 heads * 8 blocks of 32 values)
+    //    + raw indexer key ring slot.
+    if (tid < 16u) {
+        uint h = tid >> 3u;
+        uint blk = tid & 7u;
+        uint ob = 4u * OSLOT + h * HD + blk * 32u;
+        float amax = 0.0;
+        for (uint d = 0u; d < 32u; d++) amax = max(amax, abs(o[ob + d]));
+        float sc = amax / 127.0;
+        float inv = amax > 0.0 ? 127.0 / amax : 0.0;
+        uint base = kvbase + h * HDW + blk * 9u;
+        vhist[base] = floatBitsToUint(sc);
+        for (uint w = 0u; w < 8u; w++) {
+            uint word = 0u;
+            for (uint k = 0u; k < 4u; k++) {
+                int q = int(round(o[ob + w * 4u + k] * inv));
+                q = clamp(q, -127, 127);
+                word |= (uint(q) & 0xFFu) << (8u * k);
+            }
+            vhist[base + 1u + w] = word;
         }
+    }
+    if (tid < ID) {
+        pool[raw_base + (pos % KPOOL) * ID + tid] = o[1u * OSLOT + tid];
     }
     barrier();
 
@@ -157,7 +174,7 @@ void main() {
     for (uint e = tid; e < KV; e += 256u) {
         uint h = e / HD;
         uint d = e % HD;
-        s_k[e] = o[3u * OSLOT + e] * s_r[4u + h] * norms[norms_off + 256u + d];
+        s_kraw[e] = o[3u * OSLOT + e] * s_r[4u + h] * norms[norms_off + 256u + d];
     }
     for (uint e = tid; e < NH * HD; e += 256u) {
         uint h = e / HD;
@@ -174,28 +191,23 @@ void main() {
     }
     barrier();
 
-    // 5a) Partial NeoX RoPE on K (half-pairs j, j+32) + packed half2 store.
-    if (tid < KVW) {
-        uint h = tid / HDW;
-        uint w = tid % HDW;
-        float outv[2];
-        for (uint k = 0u; k < 2u; k++) {
-            uint d = 2u * w + k;
-            float val;
-            if (d < NROT) {
-                uint j = d & (HALF - 1u);
-                float a = s_k[h * HD + j];
-                float b = s_k[h * HD + j + HALF];
-                float ang = posf * ropeinv[j];
-                float c = cos(ang);
-                float s = sin(ang);
-                val = (d < HALF) ? (a * c - b * s) : (b * c + a * s);
-            } else {
-                val = s_k[h * HD + d];
-            }
-            outv[k] = val;
+    // 5a) Partial NeoX RoPE on K (half-pairs j, j+32) into s_kfin.
+    for (uint e = tid; e < KV; e += 256u) {
+        uint h = e / HD;
+        uint d = e % HD;
+        float val;
+        if (d < NROT) {
+            uint j = d & (HALF - 1u);
+            float a = s_kraw[h * HD + j];
+            float b = s_kraw[h * HD + j + HALF];
+            float ang = posf * ropeinv[j];
+            float c = cos(ang);
+            float s = sin(ang);
+            val = (d < HALF) ? (a * c - b * s) : (b * c + a * s);
+        } else {
+            val = s_kraw[e];
         }
-        khist[kvbase + tid] = packHalf2x16(vec2(outv[0], outv[1]));
+        s_kfin[e] = val;
     }
     // 5b) Partial NeoX RoPE on indexer query rows.
     if (tid < IH * HALF) {
@@ -220,5 +232,28 @@ void main() {
         float s = sin(ang);
         tmp[QN + h * HD + j] = a * c - b * s;
         tmp[QN + h * HD + j + HALF] = b * c + a * s;
+    }
+    barrier();
+
+    // 6) K row as q8_0 blocks (16 blocks = 2 heads * 8 blocks of 32 values).
+    if (tid < 16u) {
+        uint h = tid >> 3u;
+        uint blk = tid & 7u;
+        uint sb = h * HD + blk * 32u;
+        float amax = 0.0;
+        for (uint d = 0u; d < 32u; d++) amax = max(amax, abs(s_kfin[sb + d]));
+        float sc = amax / 127.0;
+        float inv = amax > 0.0 ? 127.0 / amax : 0.0;
+        uint base = kvbase + h * HDW + blk * 9u;
+        khist[base] = floatBitsToUint(sc);
+        for (uint w = 0u; w < 8u; w++) {
+            uint word = 0u;
+            for (uint k = 0u; k < 4u; k++) {
+                int q = int(round(s_kfin[sb + w * 4u + k] * inv));
+                q = clamp(q, -127, 127);
+                word |= (uint(q) & 0xFFu) << (8u * k);
+            }
+            khist[base + 1u + w] = word;
+        }
     }
 }
