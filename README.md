@@ -7,7 +7,7 @@ GGUF-compatible quantization, expert streaming for MoE models, and a
 measured, documented performance story on one machine (Ryzen 7 5700X + RX
 6600M 8 GiB + 96 GB RAM, Windows/Adrenalin).
 
-**Status: M0–M5 functionally complete; optimization rounds 1–118 done; docs restructured (goal 6).** It runs
+**Status: M0–M5 functionally complete; optimization rounds 1–119 done; docs restructured (goal 6).** It runs
 Qwen3 dense/MoE, ERNIE-4.5-MoE, Qwen35 dense/MoE, Muse-Glimmer-1.5-30B (text +
 vision + DFlash2/prompt-lookup speculation), Qwen4-35B-A3B (GDN/QSA/mHC/PLE/MoE
 on GPU) and femto-mini-1.0_26B (`inkling2_loop`, CPU reference). See
@@ -50,7 +50,7 @@ cargo build --release                     # glslang is vendored in tools/glslang
 
 # OpenAI-compatible server
 .\target\release\inferdna2.exe serve models\Qwen3-30B-A3B-IQ3_XXS.gguf --port 8080
-# GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions (SSE streaming)
+# GET /health, /v1/models, /slots, /metrics; POST /v1/chat/completions, /v1/completions (SSE streaming)
 ```
 
 `inferdna2 --help` lists every flag; [docs/OPERATIONS.md](docs/OPERATIONS.md)
@@ -71,15 +71,19 @@ options, env vars, troubleshooting). Highlights:
 
 `inferdna2 serve <model.gguf> [--host 127.0.0.1 --port 8080 --ctx N --mmproj … --draft …]`
 exposes `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`,
-`POST /v1/completions`, SSE streaming, sampling (`temperature`, `top_p`,
+`POST /v1/completions`, diagnostics `GET /slots` (prefix-snapshot pool and
+request counters, JSON) and `GET /metrics` (Prometheus text), SSE streaming,
+sampling (`temperature`, `top_p`,
 `top_k`, `min_p`, penalties, `seed`, `stop`, `stop_token_ids`), `usage` with
 `cached_tokens`, GGUF Jinja chat templates (`enable_thinking`), and Muse vision
 `image_url` (data/file/local; no HTTP fetch). It is a **single-flight worker**
 (one request at a time) with no auth, no tool-calling/JSON-mode API and no
 batching; one model per process. Qwen3/30B/Qwen35/Muse reuse prompt prefixes
-automatically; Qwen4 does so via round-111 full-state snapshots (identical
-prompts get 100% reuse; multi-turn reuse stops at the assistant-header
-boundary when the re-tokenized assistant text differs). Full details and
+automatically; Qwen4 does so via full-state snapshots since round 111 and a
+multi-track self-keyed snapshot pool since round 118 (identical prompts get
+100% reuse; switching between conversation tracks restores each; multi-turn
+reuse stops at the assistant-header boundary when the re-tokenized assistant
+text differs). Full details and
 caveats: [docs/OPERATIONS.md](docs/OPERATIONS.md) and
 [docs/STATUS.md](docs/STATUS.md).
 

@@ -35,7 +35,7 @@ unimplemented-architecture assessments.
 | Capability | Status |
 |---|---|
 | `info`, `m0`, `gguf`, `tok`, `q4`, `flow`, `run`, `chat`, `bench`/`profile`, `calibrate`, `serve` | Implemented; per-arch availability below |
-| OpenAI-compatible serve: `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, SSE streaming, sampling, `usage.cached_tokens`, stop strings/ids | Yes; single-flight worker, no auth, no tools/JSON-mode/logprobs, one model per process |
+| OpenAI-compatible serve: `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, diagnostics `/slots` + `/metrics` (round 119), SSE streaming, sampling, `usage.cached_tokens`, stop strings/ids | Yes; single-flight worker, no auth, no tools/JSON-mode/logprobs, one model per process |
 | Chat templates | GGUF Jinja (Qwen3/Qwen35/ERNIE/Muse/Qwen4) + Inkling template; Qwen4 real template renders since round 114 (generic `.get` rewrite), Muse effort fixed round 113, Inkling effort `0.9` only for `inkling2`; tool branches approximate; fallback Qwen3 template |
 | Speculative decoding | `--spec prompt` (n-gram lookup: Muse, dense/Qwen3), `--spec draft` (dense draft; Muse DFlash2 `dflash` GGUF), `--spec mtp` (qwen35 dense + qwen35moe where block present; greedy; snapshots disabled; qwen35moe verify sequential = exact but no speedup yet). Not supported for Qwen4. |
 | Prefix reuse / snapshots | Legacy KV rollback for Qwen3/30B; full-state snapshots for Qwen35/Qwen35-MoE/Muse; **Qwen4** `Q4SN` snapshots (GDN conv/delta, PLE hist, QSA K/V+pool, tokens; save ~40 ms, restore ~15 ms). Identical prompts: full reuse; multi-turn: LCP/assistant-header boundary. Round 114/115 with the real Qwen4 template: identical prompt 1548 → 297 ms (`cached_tokens=28`); short turn-2 `cached_tokens=35/53` (971 vs 2430 ms); long-prefix turn `cached_tokens=77/95` (989 vs 3864 ms). **Round 118:** multi-track self-keyed snapshot pool (LRU `INF_SNAP_CACHE_MIB` 2048 / `INF_SNAP_MAX` 48) — tracks coexist and restore across switches (A 28/28 298 ms; B 16/28 704 ms; A turn-2 35/53 873 ms; B turn-2 35/52 715 ms). Round-111 17/17, 13/40, 64/90 used the earlier ChatML fallback prompt. |
@@ -154,7 +154,7 @@ unimplemented-architecture assessments.
    `tools/ref/round*_handoff.md`; some historical links point to old paths
    (mapping in [INDEX.md](INDEX.md)).
 
-## Recent milestones (rounds 108–118)
+## Recent milestones (rounds 108–119)
 
 - **108:** QSA K/V history f16 (660→340 MiB @16k, cache 76→83; ids exact,
   logits ~1.3e-4).
@@ -243,10 +243,23 @@ unimplemented-architecture assessments.
   turn-2 35/53 873 ms; B again 28/28 298 ms; B turn-2 35/52 715 ms; 15 entries /
   ~954 MiB retained. Draft-attached sessions only restore along the live KV.
   Tests: engine 60+13 ignored, gguf 10, model 3, **serve 8**, tokenizer 4.
+- **119:** diagnostics endpoints **`GET /slots`** (JSON: retained snapshot list
+  with pos/tokens/bytes/kind/last_used, pool limits, cached prefix length,
+  requests/generated/queue/errors counters) and **`GET /metrics`** (Prometheus
+  text: up, uptime, request/error/prompt/cached/generated/token counters, queue
+  depth, snapshot entries/bytes/budget/max, last prompt/cached/prefill/decode
+  gauges). Shared `ServerState` is updated by the worker after each job and
+  refreshed from Session; handlers read the last published state without
+  touching the generation queue. Live Qwen4 serve (ctx 1024, A/B/A): `/slots`
+  → 7 entries / 465,725,128 B, budget 2048 MiB / 48, cached_prefix 35,
+  requests 3, generated 24, queue 0, errors 0; `/metrics` → 84 prompt tokens,
+  44 cached, 24 generated, last cached 28, last decode 190.752 ms. Tests: engine
+  60+13 ignored, gguf 10, model 3, **serve 9**, tokenizer 4 (new diagnostics
+  view test).
 
 Full round index: [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md). Handoffs for these
-rounds: `tools/ref/round108_handoff.md` … `round118_handoff.md`; details for
-114–118: `tools/ref/round114_handoff.md` … `round118_handoff.md`; research:
+rounds: `tools/ref/round108_handoff.md` … `round119_handoff.md`; details for
+114–119: `tools/ref/round114_handoff.md` … `round119_handoff.md`; research:
 [PRIOR_ART.md](PRIOR_ART.md) §6 + `tools/ref/engine_list_scan.md` + round-117
 verified deep reads `tools/ref/scan_{qwen4_prefill_spec,magnitude_llama,femto_prior}.md`.
 
@@ -261,10 +274,10 @@ verified deep reads `tools/ref/scan_{qwen4_prefill_spec,magnitude_llama,femto_pr
    landed round 117: 57.2 s), row-oriented QSA attention; then MTP/DFlash2
    batched verify (MTP first unless ≥0.3 GiB VRAM free; DFlash2 needs ~272+
    242.5 MiB resident).
-3. **Qwen4 serving usability:** multi-track prefix cache **done round 118**;
-   next: `/slots`+`/metrics` introspection, token-id history for better
-   multi-turn `cached_tokens`, trim GDN snapshot cost, optional OpenAI
-   tools/JSON mode.
+3. **Qwen4 serving usability:** multi-track prefix cache **done round 118** and
+   `/slots`+`/metrics` diagnostics **done round 119**; next: token-id history
+   for better multi-turn `cached_tokens`, optional snapshot persistence, trim
+   GDN snapshot cost, optional OpenAI tools/JSON mode.
 4. **Muse:** GPU prompt/DFlash verify (1–2 weeks) to move DFlash clearly ahead
    of CPU-only; long-context KV q8 only if ≥16k matters.
 5. **Docs/goal 6:** keep active docs current; archive round notes as they land.

@@ -119,6 +119,22 @@ Endpoints:
 - `GET /v1/models` → loaded model `id`; **also lists sibling GGUFs in the same
   directory** (including shards/mmproj) even though only the loaded model is
   served; the request `model` field is echoed but not used for routing.
+- `GET /slots` (round 119) → JSON snapshot/prefix view: `object:"list"`, `model`,
+  `data` (one entry per retained snapshot: `id`, `pos`, `tokens`, `bytes`,
+  `kind` = `prefill`/`end`/`boundary`, `last_used`), pool limits
+  (`snapshot_entries`, `snapshot_bytes`, `snapshot_budget_bytes`,
+  `snapshot_budget_mib`, `snapshot_max`), `cached_prefix_tokens` (live KV
+  length), and counters (`requests_total`, `generated_tokens_total`,
+  `queue_depth`, `errors_total`).
+- `GET /metrics` (round 119) → Prometheus text (`text/plain; version=0.0.4`):
+  `inferdna2_up`, `_uptime_seconds`, `_requests_total`, `_errors_total`,
+  `_prompt_tokens_total`, `_cached_prompt_tokens_total`,
+  `_generated_tokens_total`, `_queue_depth`, `_cached_prefix_tokens`,
+  `_snapshot_entries`, `_snapshot_bytes`, `_snapshot_budget_bytes`,
+  `_snapshot_max`, and `_last_{prompt_tokens,cached_prompt_tokens,prefill_ms,
+  decode_ms}`. Counters update after each queued job finishes; `/slots` and
+  `/metrics` never wait on the generation worker — they read the last
+  published state even while a job is running.
 - `POST /v1/chat/completions` — `messages` (OpenAI roles; Muse `image_url`
   content parts when `--mmproj`), `max_tokens`, sampling fields, `stop`,
   `stop_token_ids`, `stream`, `enable_thinking` / `chat_template_kwargs`.

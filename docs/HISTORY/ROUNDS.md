@@ -1,4 +1,4 @@
-# Round index — rounds 1–112 + follow-ups 113–118
+# Round index — rounds 1–112 + follow-ups 113–119
 
 > **Historical index.** Current state lives in [STATUS.md](../STATUS.md) and
 > [MODELS/](../MODELS/); the map of all docs is [INDEX.md](../INDEX.md). This
@@ -435,3 +435,31 @@ startup log no longer says "no prompt-prefix reuse yet".
   PLAN P3/P7 #4 done, README rounds 1–118, tools/ref README, handoff
   `round118_handoff.md`. Tests: engine 60+13 ignored, gguf 10, model 3, serve 8,
   tokenizer 4; links 0.
+
+## Round 119 — `/slots` + `/metrics` diagnostics
+
+- **Code (`crates/inferdna2-serve/src/{session,server}.rs`):**
+  `Session::snapshot_slots()` (pos/tokens/bytes/kind/last_used sorted by pos) +
+  `Session::snapshot_pool_limits()`; server `Shared` gains
+  `Arc<Mutex<ServerState>>` holding counters (requests/errors/prompt/cached/
+  generated/queue depth, last prompt/cached/prefill/decode, last error) and the
+  last `Session` snapshot view. Worker updates it after every job (including
+  errors); `submit()` increments queue depth before enqueue and decrements on
+  send failure; worker decrements on dequeue. New GET routes: **`/slots`** (JSON
+  list + pool limits + cached_prefix_tokens + counters) and **`/metrics`**
+  (Prometheus text, 17 metrics with HELP/TYPE; `send_text` helper); 404 hint
+  lists them. Handlers never touch the generation queue (read last published
+  state). New unit test `diagnostics_views_report_slots_and_metrics` parses
+  every metric line; serve tests 8→9.
+- **Live Qwen4 serve** (ctx 1024, A/B/A, `INF_SNAP_DEBUG=1`): `/slots` → 7
+  entries / 465,725,128 B, budget 2048 MiB / 48, cached_prefix 35, requests 3,
+  generated 24, queue 0, errors 0, slots at pos 16/26×2/28×2/35×2 (boundary/
+  prefill/end); `/metrics` → 84 prompt tokens, 44 cached, 24 generated, last
+  cached 28, last decode 190.752 ms, snapshot entries 7, budget 2,147,483,648.
+  Content-type `application/json` / `text/plain; version=0.0.4`.
+- **Docs:** OPERATIONS endpoint reference (`/slots`, `/metrics` fields + last-
+  published-state semantics), README/ARCHITECTURE endpoint lists, qwen4 page
+  (introspection + live values, source map), STATUS milestone 119 + row + next
+  steps, PLAN P3/P7 #4/#6, PRIOR_ART §6 item 8 done note, tools/ref README,
+  handoff `round119_handoff.md`. Tests: engine 60+13 ignored, gguf 10, model 3,
+  serve 9, tokenizer 4; links 0.

@@ -482,6 +482,16 @@ fn prune_snapshots(snaps: &mut Vec<StateSnapshot>, max_entries: usize, budget_by
     }
 }
 
+/// Public diagnostic view of one retained snapshot slot (`/slots`).
+#[derive(Clone, Debug)]
+pub struct SnapshotSlot {
+    pub pos: u32,
+    pub tokens: usize,
+    pub bytes: usize,
+    pub kind: &'static str,
+    pub last_used: u64,
+}
+
 pub struct Session {
     pub model: String,
     pub runner: Runner<'static>,
@@ -957,6 +967,32 @@ impl Session {
     /// Tokens currently valid in the KV prompt-prefix cache (for diagnostics).
     pub fn cached_prefix_len(&self) -> usize {
         self.kv_tokens.len()
+    }
+
+    /// Snapshot-pool contents for `/slots` diagnostics, sorted by position.
+    pub fn snapshot_slots(&self) -> Vec<SnapshotSlot> {
+        let mut v: Vec<SnapshotSlot> = self
+            .snapshots
+            .iter()
+            .map(|s| SnapshotSlot {
+                pos: s.pos,
+                tokens: s.tokens.len(),
+                bytes: s.data.len(),
+                kind: match s.kind {
+                    SnapKind::End => "end",
+                    SnapKind::Prefill => "prefill",
+                    SnapKind::Boundary => "boundary",
+                },
+                last_used: s.last_used,
+            })
+            .collect();
+        v.sort_by_key(|s| (s.pos, s.kind, s.last_used));
+        v
+    }
+
+    /// `(byte budget, max entries)` of the multi-track snapshot pool.
+    pub fn snapshot_pool_limits() -> (usize, usize) {
+        (snap_budget_bytes(), snap_max_entries())
     }
 
     /// Prefill `prompt` and generate up to `params.max_new` tokens. `on_token` is

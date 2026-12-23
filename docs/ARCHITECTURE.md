@@ -896,7 +896,9 @@ attention head_dim 256 + partial RoPE, IQ2_S MoE, MTP; see M6_ROUNDS 2.30).
   thread per connection, one engine-owning worker thread consuming jobs from an mpsc
   queue (single-flight; queued requests wait in FIFO order). Endpoints `/health`,
   `/v1/models` (GGUF stems in the model's directory + loaded model), `/v1/chat/completions`
-  (SSE streaming + non-stream), `/v1/completions` (SSE streaming + non-stream); `usage`
+  (SSE streaming + non-stream), `/v1/completions` (SSE streaming + non-stream),
+  and diagnostics `/slots` (snapshot pool + counters, JSON) / `/metrics`
+  (Prometheus text; last published worker state, no queue round-trip); `usage`
   with prompt/completion token counts; SSE `data:` chunks + `data: [DONE]`; sampling
   and stop options (`temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`,
   `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `stop_token_ids`,

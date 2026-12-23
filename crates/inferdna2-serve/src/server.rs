@@ -1,6 +1,8 @@
 //! OpenAI-compatible HTTP server (v1): `GET /health`, `GET /v1/models`,
 //! `POST /v1/chat/completions` (SSE streaming + non-streaming),
-//! `POST /v1/completions` (SSE streaming + non-streaming).
+//! `POST /v1/completions` (SSE streaming + non-streaming), plus diagnostics
+//! `GET /slots` (snapshot pool / request counters, JSON) and `GET /metrics`
+//! (Prometheus text).
 //!
 //! Implementation: one `std::net::TcpListener`, a thread per connection, and a
 //! single worker thread that owns the engine and processes jobs from an mpsc queue
@@ -21,7 +23,7 @@ use inferdna2_engine::{
 use inferdna2_tokenizer::ChatMessage;
 use serde_json::{Value, json};
 
-use crate::session::{GenParams, GenResult, ModelConfigOpts, SendSession, Session};
+use crate::session::{GenParams, GenResult, ModelConfigOpts, SendSession, Session, SnapshotSlot};
 
 #[derive(Clone, Debug)]
 pub struct ServerOpts {
@@ -68,6 +70,41 @@ struct Job {
     tx: Sender<Event>,
 }
 
+/// Live server counters + latest session snapshot-pool view, shared by the
+/// worker thread (writer) and HTTP handlers (`/slots`, `/metrics` readers).
+#[derive(Default)]
+struct ServerState {
+    requests_total: u64,
+    errors_total: u64,
+    prompt_tokens_total: u64,
+    cached_prompt_tokens_total: u64,
+    generated_tokens_total: u64,
+    queue_depth: u64,
+    last_prompt_tokens: usize,
+    last_cached_tokens: usize,
+    last_prefill_ms: f64,
+    last_decode_ms: f64,
+    last_error: Option<String>,
+    cached_prefix_tokens: usize,
+    snapshot_budget_bytes: usize,
+    snapshot_max: usize,
+    snapshot_entries: usize,
+    snapshot_bytes: usize,
+    slots: Vec<SnapshotSlot>,
+}
+
+impl ServerState {
+    fn refresh_from_session(&mut self, sess: &Session) {
+        let (budget, max) = Session::snapshot_pool_limits();
+        self.cached_prefix_tokens = sess.cached_prefix_len();
+        self.snapshot_budget_bytes = budget;
+        self.snapshot_max = max;
+        self.slots = sess.snapshot_slots();
+        self.snapshot_entries = self.slots.len();
+        self.snapshot_bytes = self.slots.iter().map(|s| s.bytes).sum();
+    }
+}
+
 #[derive(Clone)]
 struct Shared {
     model_id: String,
@@ -84,6 +121,7 @@ struct Shared {
     vision: Option<Arc<MuseVision>>,
     image_max_tokens: usize,
     image_cache: Arc<Mutex<HashMap<(usize, u64), Arc<VisionEmbeddings>>>>,
+    state: Arc<Mutex<ServerState>>,
 }
 
 fn unix_now() -> u64 {
@@ -93,9 +131,13 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn worker_loop(send: SendSession, rx: Receiver<Job>) {
+fn worker_loop(send: SendSession, rx: Receiver<Job>, state: Arc<Mutex<ServerState>>) {
     let mut sess = send.0;
     while let Ok(job) = rx.recv() {
+        {
+            let mut st = state.lock().unwrap();
+            st.queue_depth = st.queue_depth.saturating_sub(1);
+        }
         let Job {
             prompt,
             params,
@@ -103,6 +145,12 @@ fn worker_loop(send: SendSession, rx: Receiver<Job>) {
             tx,
         } = job;
         if let Err(e) = sess.runner.set_image_embeddings(image_ranges) {
+            {
+                let mut st = state.lock().unwrap();
+                st.errors_total += 1;
+                st.last_error = Some(e.clone());
+                st.refresh_from_session(&sess);
+            }
             let _ = tx.send(Event::Error(e));
             continue;
         }
@@ -114,9 +162,28 @@ fn worker_loop(send: SendSession, rx: Receiver<Job>) {
         let res = sess.generate(&prompt, &params, &mut cb);
         match res {
             Ok(r) => {
+                {
+                    let mut st = state.lock().unwrap();
+                    st.requests_total += 1;
+                    st.prompt_tokens_total += r.prompt_tokens as u64;
+                    st.cached_prompt_tokens_total += r.cached_tokens as u64;
+                    st.generated_tokens_total += r.tokens.len() as u64;
+                    st.last_prompt_tokens = r.prompt_tokens;
+                    st.last_cached_tokens = r.cached_tokens;
+                    st.last_prefill_ms = r.prefill_ms;
+                    st.last_decode_ms = r.decode_ms;
+                    st.last_error = None;
+                    st.refresh_from_session(&sess);
+                }
                 let _ = tx.send(Event::Done(r));
             }
             Err(e) => {
+                {
+                    let mut st = state.lock().unwrap();
+                    st.errors_total += 1;
+                    st.last_error = Some(e.clone());
+                    st.refresh_from_session(&sess);
+                }
                 let _ = tx.send(Event::Error(e));
             }
         }
@@ -172,10 +239,17 @@ pub fn run_server(opts: ServerOpts) -> Result<(), String> {
     );
     let (job_tx, job_rx) = mpsc::channel::<Job>();
     let tok_shared = sess.tok.clone();
+    let (snap_budget, snap_max) = Session::snapshot_pool_limits();
+    let state = Arc::new(Mutex::new(ServerState {
+        snapshot_budget_bytes: snap_budget,
+        snapshot_max: snap_max,
+        ..Default::default()
+    }));
     let send = SendSession(sess);
+    let worker_state = Arc::clone(&state);
     std::thread::Builder::new()
         .name("inferdna2-worker".into())
-        .spawn(move || worker_loop(send, job_rx))
+        .spawn(move || worker_loop(send, job_rx, worker_state))
         .map_err(|e| format!("spawn worker: {e}"))?;
 
     let mut models: Vec<String> = Vec::new();
@@ -217,6 +291,7 @@ pub fn run_server(opts: ServerOpts) -> Result<(), String> {
         vision,
         image_max_tokens: opts.image_max_tokens.max(4),
         image_cache: Arc::new(Mutex::new(HashMap::new())),
+        state,
     });
     let addr = format!("{}:{}", opts.host, opts.port);
     let listener =
@@ -334,6 +409,80 @@ fn send_json(stream: &mut TcpStream, code: u16, v: &Value) -> Result<(), String>
         .map_err(|e| format!("write: {e}"))
 }
 
+fn send_text(stream: &mut TcpStream, code: u16, content_type: &str, body: &str) -> Result<(), String> {
+    let head = format!(
+        "HTTP/1.1 {code} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+        status_text(code),
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|_| stream.write_all(body.as_bytes()))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("write: {e}"))
+}
+
+/// `/slots` view: list of retained prefix snapshots + pool limits/counters.
+fn slots_json(st: &ServerState, model: &str) -> Value {
+    let data: Vec<Value> = st
+        .slots
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            json!({
+                "id": i,
+                "pos": s.pos,
+                "tokens": s.tokens,
+                "bytes": s.bytes,
+                "kind": s.kind,
+                "last_used": s.last_used,
+            })
+        })
+        .collect();
+    json!({
+        "object": "list",
+        "model": model,
+        "data": data,
+        "snapshot_entries": st.snapshot_entries,
+        "snapshot_bytes": st.snapshot_bytes,
+        "snapshot_budget_bytes": st.snapshot_budget_bytes,
+        "snapshot_budget_mib": st.snapshot_budget_bytes / (1024 * 1024),
+        "snapshot_max": st.snapshot_max,
+        "cached_prefix_tokens": st.cached_prefix_tokens,
+        "requests_total": st.requests_total,
+        "generated_tokens_total": st.generated_tokens_total,
+        "queue_depth": st.queue_depth,
+        "errors_total": st.errors_total,
+    })
+}
+
+/// `/metrics` view: Prometheus text format (counters + gauges).
+fn metrics_text(st: &ServerState, created: u64, now: u64) -> String {
+    let uptime = now.saturating_sub(created);
+    let mut s = String::new();
+    let mut add = |name: &str, help: &str, kind: &str, value: String| {
+        s.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"));
+    };
+    add("inferdna2_up", "Always 1 while the server is responding", "gauge", "1".into());
+    add("inferdna2_uptime_seconds", "Seconds since server start", "gauge", uptime.to_string());
+    add("inferdna2_requests_total", "Completed generation requests", "counter", st.requests_total.to_string());
+    add("inferdna2_errors_total", "Failed generation requests", "counter", st.errors_total.to_string());
+    add("inferdna2_prompt_tokens_total", "Prompt tokens processed", "counter", st.prompt_tokens_total.to_string());
+    add("inferdna2_cached_prompt_tokens_total", "Prompt tokens served from cached prefix", "counter", st.cached_prompt_tokens_total.to_string());
+    add("inferdna2_generated_tokens_total", "Generated tokens", "counter", st.generated_tokens_total.to_string());
+    add("inferdna2_queue_depth", "Queued generation requests", "gauge", st.queue_depth.to_string());
+    add("inferdna2_cached_prefix_tokens", "Live KV token prefix length", "gauge", st.cached_prefix_tokens.to_string());
+    add("inferdna2_snapshot_entries", "Retained prefix snapshots", "gauge", st.snapshot_entries.to_string());
+    add("inferdna2_snapshot_bytes", "Bytes held by retained snapshots", "gauge", st.snapshot_bytes.to_string());
+    add("inferdna2_snapshot_budget_bytes", "Snapshot pool byte budget", "gauge", st.snapshot_budget_bytes.to_string());
+    add("inferdna2_snapshot_max", "Snapshot pool max entries", "gauge", st.snapshot_max.to_string());
+    add("inferdna2_last_prompt_tokens", "Prompt tokens of the last request", "gauge", st.last_prompt_tokens.to_string());
+    add("inferdna2_last_cached_prompt_tokens", "Cached prompt tokens of the last request", "gauge", st.last_cached_tokens.to_string());
+    add("inferdna2_last_prefill_ms", "Prefill time of the last request (ms)", "gauge", format!("{:.3}", st.last_prefill_ms));
+    add("inferdna2_last_decode_ms", "Decode time of the last request (ms)", "gauge", format!("{:.3}", st.last_decode_ms));
+    s
+}
+
 fn send_error(stream: &mut TcpStream, code: u16, msg: &str) -> Result<(), String> {
     send_json(
         stream,
@@ -381,6 +530,15 @@ fn handle_conn(mut stream: TcpStream, sh: &Shared) -> Result<(), String> {
                 .collect();
             send_json(&mut stream, 200, &json!({"object": "list", "data": data}))
         }
+        ("GET", "/slots") => {
+            let st = sh.state.lock().unwrap();
+            send_json(&mut stream, 200, &slots_json(&st, &sh.model_id))
+        }
+        ("GET", "/metrics") => {
+            let st = sh.state.lock().unwrap();
+            let body = metrics_text(&st, sh.created, unix_now());
+            send_text(&mut stream, 200, "text/plain; version=0.0.4; charset=utf-8", &body)
+        }
         ("POST", "/v1/chat/completions") => handle_chat(&mut stream, sh, &req.body),
         ("POST", "/v1/completions") => handle_completions(&mut stream, sh, &req.body),
         ("OPTIONS", _) => {
@@ -393,7 +551,7 @@ fn handle_conn(mut stream: TcpStream, sh: &Shared) -> Result<(), String> {
         (m, p) => send_error(
             &mut stream,
             404,
-            &format!("unknown route {m} {p} (try /health, /v1/models, /v1/chat/completions, /v1/completions)"),
+            &format!("unknown route {m} {p} (try /health, /v1/models, /v1/chat/completions, /v1/completions, /slots, /metrics)"),
         ),
     }
 }
@@ -505,14 +663,23 @@ fn submit(
     image_ranges: Vec<(usize, Vec<f32>)>,
 ) -> Result<Receiver<Event>, String> {
     let (tx, rx) = mpsc::channel::<Event>();
-    sh.job_tx
+    {
+        sh.state.lock().unwrap().queue_depth += 1;
+    }
+    if let Err(e) = sh
+        .job_tx
         .send(Job {
             prompt,
             params,
             image_ranges,
             tx,
         })
-        .map_err(|_| "generation worker stopped".to_string())?;
+    {
+        let _ = e;
+        let mut st = sh.state.lock().unwrap();
+        st.queue_depth = st.queue_depth.saturating_sub(1);
+        return Err("generation worker stopped".to_string());
+    }
     Ok(rx)
 }
 
@@ -846,6 +1013,76 @@ mod tests {
         let p = std::env::temp_dir().join("inferdna2_r76_does_not_exist.png");
         let e = image_url_bytes(p.to_string_lossy().as_ref()).unwrap_err();
         assert!(e.contains("read image"), "{e}");
+    }
+
+    #[test]
+    fn diagnostics_views_report_slots_and_metrics() {
+        let st = ServerState {
+            requests_total: 3,
+            errors_total: 1,
+            prompt_tokens_total: 90,
+            cached_prompt_tokens_total: 28,
+            generated_tokens_total: 24,
+            queue_depth: 2,
+            last_prompt_tokens: 28,
+            last_cached_tokens: 28,
+            last_prefill_ms: 0.0,
+            last_decode_ms: 190.5,
+            last_error: None,
+            cached_prefix_tokens: 35,
+            snapshot_budget_bytes: 2048 * 1024 * 1024,
+            snapshot_max: 48,
+            snapshot_entries: 1,
+            snapshot_bytes: 66,
+            slots: vec![crate::session::SnapshotSlot {
+                pos: 28,
+                tokens: 28,
+                bytes: 66,
+                kind: "prefill",
+                last_used: 4,
+            }],
+        };
+        let v = slots_json(&st, "qwen4");
+        assert_eq!(v["object"], "list");
+        assert_eq!(v["model"], "qwen4");
+        assert_eq!(v["data"][0]["kind"], "prefill");
+        assert_eq!(v["data"][0]["pos"], 28);
+        assert_eq!(v["data"][0]["tokens"], 28);
+        assert_eq!(v["data"][0]["bytes"], 66);
+        assert_eq!(v["snapshot_entries"], 1);
+        assert_eq!(v["snapshot_bytes"], 66);
+        assert_eq!(v["snapshot_budget_mib"], 2048);
+        assert_eq!(v["snapshot_max"], 48);
+        assert_eq!(v["cached_prefix_tokens"], 35);
+        assert_eq!(v["queue_depth"], 2);
+        let m = metrics_text(&st, 1000, 1012);
+        for needle in [
+            "inferdna2_up 1\n",
+            "inferdna2_uptime_seconds 12\n",
+            "inferdna2_requests_total 3\n",
+            "inferdna2_errors_total 1\n",
+            "inferdna2_prompt_tokens_total 90\n",
+            "inferdna2_cached_prompt_tokens_total 28\n",
+            "inferdna2_generated_tokens_total 24\n",
+            "inferdna2_queue_depth 2\n",
+            "inferdna2_cached_prefix_tokens 35\n",
+            "inferdna2_snapshot_entries 1\n",
+            "inferdna2_snapshot_bytes 66\n",
+            "inferdna2_snapshot_budget_bytes 2147483648\n",
+            "inferdna2_snapshot_max 48\n",
+            "inferdna2_last_cached_prompt_tokens 28\n",
+            "inferdna2_last_decode_ms 190.500\n",
+        ] {
+            assert!(m.contains(needle), "missing {needle:?} in:\n{m}");
+        }
+        // Every non-comment line is `inferdna2_* <numeric>`.
+        for line in m.lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {
+            let mut it = line.split_whitespace();
+            let name = it.next().unwrap();
+            let val = it.next().unwrap();
+            assert!(name.starts_with("inferdna2_"), "bad metric line: {line}");
+            val.parse::<f64>().unwrap_or_else(|_| panic!("non-numeric value: {line}"));
+        }
     }
 }
 
