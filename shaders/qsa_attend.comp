@@ -1,13 +1,15 @@
 #version 460
-// QSA GQA attention over selected cells for one token (round 107), Qwen4
-// shapes: 16 query heads, 2 KV heads (GQA 8), head_dim 256, scale 1/sqrt(256)
-// = 0.0625, sigmoid output gate. One workgroup per query head; grid x = 16.
-// Bindings: Tmp(q_n at 512, gate at 4608), KHist, VHist, Sel, Attn.
+// QSA GQA attention over selected cells for one token (round 107; K/V history
+// f16 from round 108), Qwen4 shapes: 16 query heads, 2 KV heads (GQA 8),
+// head_dim 256, scale 1/sqrt(256) = 0.0625, sigmoid output gate. One workgroup
+// per query head; grid x = 16.
+// Bindings: Tmp(q_n at 512, gate at 4608), KHist(u32 packed half2 words),
+//           VHist(u32 packed half2 words), Sel, Attn.
 // Push 16 B: slot, ctx, n_cells, n_sel.
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer TP { float tmp[]; };
-layout(set = 0, binding = 1) readonly buffer KH { float khist[]; };
-layout(set = 0, binding = 2) readonly buffer VH { float vhist[]; };
+layout(set = 0, binding = 1) readonly buffer KH { uint khist[]; };
+layout(set = 0, binding = 2) readonly buffer VH { uint vhist[]; };
 layout(set = 0, binding = 3) readonly buffer SL { uint sel[]; };
 layout(set = 0, binding = 4) writeonly buffer AT { float attn[]; };
 layout(push_constant) uniform PC {
@@ -18,7 +20,8 @@ layout(push_constant) uniform PC {
 };
 const uint NH = 16u;
 const uint HD = 256u;
-const uint KV = 512u;
+const uint HDW = 128u; // packed half2 words per KV head row
+const uint KVW = 256u; // packed half2 words per cell
 const uint QN = 512u;
 const uint GATE = 4608u;
 const float SCALE = 0.0625;
@@ -38,9 +41,12 @@ void main() {
         uint c = s_sel[i];
         float sc = -3.4028234e38;
         if (c < n_cells) {
-            uint ko = slot * ctx * KV + c * KV + kh * HD;
+            uint ko = slot * ctx * KVW + c * KVW + kh * HDW;
             float dot = 0.0;
-            for (uint d = 0u; d < HD; d++) dot += s_q[d] * khist[ko + d];
+            for (uint w = 0u; w < HDW; w++) {
+                vec2 kk = unpackHalf2x16(khist[ko + w]);
+                dot += s_q[2u * w] * kk.x + s_q[2u * w + 1u] * kk.y;
+            }
             sc = dot * SCALE;
             if (sc > best) best = sc;
         }
@@ -74,12 +80,17 @@ void main() {
     barrier();
     for (uint i = tid; i < n_sel; i += 256u) s_scores[i] = s_scores[i] / sum;
     barrier();
+    uint vbase0 = slot * ctx * KVW + kh * HDW;
     for (uint d = tid; d < HD; d += 256u) {
+        uint word_off = (d >> 1u);
+        uint odd = d & 1u;
         float acc = 0.0;
         for (uint i = 0u; i < n_sel; i++) {
             uint c = s_sel[i];
             if (c < n_cells) {
-                acc += s_scores[i] * vhist[slot * ctx * KV + c * KV + kh * HD + d];
+                vec2 vv = unpackHalf2x16(vhist[vbase0 + c * KVW + word_off]);
+                float v = (odd == 0u) ? vv.x : vv.y;
+                acc += s_scores[i] * v;
             }
         }
         attn[h * HD + d] = acc * tmp[GATE + h * HD + d];

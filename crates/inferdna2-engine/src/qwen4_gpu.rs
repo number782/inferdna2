@@ -1278,10 +1278,12 @@ impl Qwen4Gpu {
             if let Some(c) = qsa_ctx_hint.filter(|&c| c <= QSA_MAX_CTX) {
                 let ctx_al = (c.max(1) + QSA_KPOOL - 1) / QSA_KPOOL * QSA_KPOOL;
                 let qsa_layers = recurrent.iter().filter(|r| !**r).count();
-                let qsa_bytes = (2 * qsa_layers * ctx_al * QSA_NKV * QSA_HD
+                // K/V history is packed f16 (2 bytes/value); the indexer pool
+                // (pooled + raw ring) stays f32 (round 108).
+                let qsa_bytes = qsa_layers * ctx_al * QSA_NKV * QSA_HD * 4
                     + (qsa_layers * (ctx_al / QSA_KPOOL) * QSA_IDX_DIM
-                        + qsa_layers * QSA_KPOOL * QSA_IDX_DIM))
-                    * 4;
+                        + qsa_layers * QSA_KPOOL * QSA_IDX_DIM)
+                        * 4;
                 let qsa_bytes = qsa_bytes as u64;
                 if qsa_bytes > 120 * 1024 * 1024 {
                     let per_slot = cache_data_for(1).max(1);
@@ -3586,7 +3588,8 @@ impl Qwen4Gpu {
         }
         let ctx = (max_ctx.max(1) + QSA_KPOOL - 1) / QSA_KPOOL * QSA_KPOOL;
         let maxpools = ctx / QSA_KPOOL;
-        let kbytes = (self.qsa_n * ctx * QSA_NKV * QSA_HD * 4) as u64;
+        // Packed half2 history: (2 KV heads * 256 dims / 2) words per cell.
+        let kbytes = (self.qsa_n * ctx * QSA_NKV * (QSA_HD / 2) * 4) as u64;
         let pbytes = ((self.qsa_n * maxpools * QSA_IDX_DIM
             + self.qsa_n * QSA_KPOOL * QSA_IDX_DIM)
             * 4) as u64;
@@ -4678,6 +4681,75 @@ mod qsa_gpu_bench {
         (((*state >> 33) as u32) as f32 / (u32::MAX as f32)) * 1.0 - 0.5
     }
 
+    /// IEEE f32 -> f16 round-to-nearest-even (same rounding as GPU
+    /// `packHalf2x16` for the finite inputs used by the QSA bench).
+    fn f16_bits(x: f32) -> u16 {
+        let bits = x.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32;
+        let mut mant = bits & 0x007f_ffff;
+        if exp == 0xff {
+            return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+        }
+        let mut e = exp - 127 + 15;
+        if e >= 31 {
+            return sign | 0x7c00;
+        }
+        if e <= 0 {
+            if e < -10 {
+                return sign;
+            }
+            mant |= 0x0080_0000;
+            let shift = (14 - e) as u32;
+            let mut m = mant >> shift;
+            let rem = mant & ((1u32 << shift) - 1);
+            let half = 1u32 << (shift - 1);
+            if rem > half || (rem == half && (m & 1) != 0) {
+                m += 1;
+            }
+            return sign | (m as u16);
+        }
+        mant += 0x1000;
+        if mant >= 0x0080_0000 {
+            mant = 0;
+            e += 1;
+            if e >= 31 {
+                return sign | 0x7c00;
+            }
+        }
+        sign | ((e as u16) << 10) | ((mant >> 13) as u16)
+    }
+
+    fn f16_round(x: f32) -> f32 {
+        let h = f16_bits(x) as u32;
+        let sign = (h & 0x8000) << 16;
+        let exp = (h >> 10) & 0x1f;
+        let mant = h & 0x3ff;
+        let bits = if exp == 0 {
+            if mant == 0 {
+                sign
+            } else {
+                let mut m = mant;
+                let mut e = -1i32;
+                while m & 0x400 == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                m &= 0x3ff;
+                sign | (((127 - 14 + e) as u32) << 23) | (m << 13)
+            }
+        } else if exp == 31 {
+            sign | 0x7f80_0000 | (mant << 13)
+        } else {
+            sign | (((exp as i32 - 15 + 127) as u32) << 23) | (mant << 13)
+        };
+        f32::from_bits(bits)
+    }
+
+    fn pack2(a: f32, b: f32) -> u32 {
+        (f16_bits(a) as u32) | ((f16_bits(b) as u32) << 16)
+    }
+
     /// Validate qsa_prep/qsa_select/qsa_attend against the CPU reference
     /// (dense short history + sparse 2100-cell history) and time a token.
     #[test]
@@ -4732,8 +4804,9 @@ mod qsa_gpu_bench {
 
         // Host-visible buffers (test only; production uses device-local).
         let o = alloc_f32(&vk, (N_OSLOT * O_SLOT) as u64, true).unwrap();
-        let khist = alloc_f32(&vk, (CTX * KV) as u64, true).unwrap();
-        let vhist = alloc_f32(&vk, (CTX * KV) as u64, true).unwrap();
+        // f16 packed half2: two values per u32 word (same bytes as f32 count/2).
+        let khist = alloc_f32(&vk, (CTX * KV / 2) as u64, true).unwrap();
+        let vhist = alloc_f32(&vk, (CTX * KV / 2) as u64, true).unwrap();
         let poolb = alloc_f32(&vk, (MAXPOOLS * ID + KPOOL * ID) as u64, true).unwrap();
         let tmp = alloc_f32(&vk, 8704, true).unwrap();
         let norms = alloc_f32(&vk, 768, true).unwrap();
@@ -4872,6 +4945,12 @@ mod qsa_gpu_bench {
             hist_k[i] = lcg(&mut st2);
             hist_v[i] = lcg(&mut st2);
         }
+        // Validate against the reference over the same f16-rounded history the
+        // GPU stores (the new cell at pos 2100 is still compared f32 vs f16).
+        for i in 0..hist_k.len() {
+            hist_k[i] = f16_round(hist_k[i]);
+            hist_v[i] = f16_round(hist_v[i]);
+        }
         let mut pool2 = QsaKeyPool::new(ID, KPOOL, NROT, theta, eps, idx_k_norm.clone());
         for c in 0..2100usize {
             let rk: Vec<f32> = (0..ID).map(|_| lcg(&mut st2)).collect();
@@ -4880,11 +4959,15 @@ mod qsa_gpu_bench {
         assert_eq!(pool2.n_cells, 2100);
         assert_eq!(pool2.n_pool(), 525);
         unsafe {
-            let p = vk.map_raw(&khist) as *mut f32;
-            for i in 0..hist_k.len() { *p.add(i) = hist_k[i]; }
+            let p = vk.map_raw(&khist) as *mut u32;
+            for i in 0..hist_k.len() / 2 {
+                *p.add(i) = pack2(hist_k[2 * i], hist_k[2 * i + 1]);
+            }
             vk.unmap(&khist);
-            let p = vk.map_raw(&vhist) as *mut f32;
-            for i in 0..hist_v.len() { *p.add(i) = hist_v[i]; }
+            let p = vk.map_raw(&vhist) as *mut u32;
+            for i in 0..hist_v.len() / 2 {
+                *p.add(i) = pack2(hist_v[2 * i], hist_v[2 * i + 1]);
+            }
             vk.unmap(&vhist);
             let p = vk.map_raw(&poolb) as *mut f32;
             // raw ring: cells 2096..2099 at slots 0..3
@@ -4943,11 +5026,21 @@ mod qsa_gpu_bench {
         // ---- timing: dense token with 50 cells (repeated) ----
         // Reuse current state; write 50 cells of history.
         unsafe {
-            let p = vk.map_raw(&khist) as *mut f32;
-            for i in 0..50 * KV { *p.add(i) = 0.01 * (i % 7) as f32; }
+            let p = vk.map_raw(&khist) as *mut u32;
+            for i in 0..50 * KV / 2 {
+                *p.add(i) = pack2(
+                    0.01 * ((2 * i) % 7) as f32,
+                    0.01 * ((2 * i + 1) % 7) as f32,
+                );
+            }
             vk.unmap(&khist);
-            let p = vk.map_raw(&vhist) as *mut f32;
-            for i in 0..50 * KV { *p.add(i) = 0.01 * (i % 5) as f32; }
+            let p = vk.map_raw(&vhist) as *mut u32;
+            for i in 0..50 * KV / 2 {
+                *p.add(i) = pack2(
+                    0.01 * ((2 * i) % 5) as f32,
+                    0.01 * ((2 * i + 1) % 5) as f32,
+                );
+            }
             vk.unmap(&vhist);
         }
         let run_dense = |pos: usize| {

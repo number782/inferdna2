@@ -1,20 +1,22 @@
 #version 460
-// QSA attention prep for one token (round 107), Qwen4 shapes:
+// QSA attention prep for one token (round 107; K/V history f16 from round 108),
+// Qwen4 shapes:
 //   idx query rows: RMSNorm(idx_q, indexer.q_norm) + partial NeoX RoPE at pos
 //   indexer key pool: raw key stored in a 4-cell ring; when a block of 4
 //     completes, mean -> RMSNorm(indexer.k_norm) -> RoPE at block start; pooled
 //   Q/K: per-head RMSNorm + partial RoPE at pos (K stored into the layer's
-//     history cell pos)
-//   V: raw projection stored into the layer's history cell pos
+//     history cell pos as packed half2)
+//   V: raw projection stored into the layer's history cell pos as packed half2
 //   query gate: sigmoid(second half of qg)
 // Inputs: O slots 0..4 = idx_q(512), idx_k(128), qg(8192), kraw(512), vraw(512).
-// Bindings: O, KHist, VHist, Pool(raw ring + pooled), Tmp(qrows, qn, gate),
-//           Norms(q_norm 256, k_norm 256, idx_q_norm 128, idx_k_norm 128), RopeInv(32).
+// Bindings: O, KHist(u32 words), VHist(u32 words), Pool(raw ring + pooled f32),
+//           Tmp(qrows, qn, gate), Norms(q_norm 256, k_norm 256, idx_q_norm 128,
+//           idx_k_norm 128), RopeInv(32).
 // Push 32 B: layer, slot, pos, ctx, norms_off, theta_bits, eps_bits, qsa_n.
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer O { float o[]; };
-layout(set = 0, binding = 1) buffer KH { float khist[]; };
-layout(set = 0, binding = 2) buffer VH { float vhist[]; };
+layout(set = 0, binding = 1) buffer KH { uint khist[]; };
+layout(set = 0, binding = 2) buffer VH { uint vhist[]; };
 layout(set = 0, binding = 3) buffer PL { float pool[]; };
 layout(set = 0, binding = 4) buffer TP { float tmp[]; };
 layout(set = 0, binding = 5) readonly buffer NM { float norms[]; };
@@ -39,12 +41,14 @@ const uint KV = 512u;
 const uint KPOOL = 4u;
 const uint NROT = 64u;
 const uint HALF = 32u;
+const uint HDW = 128u; // packed half2 words per KV head row (256 values)
+const uint KVW = 256u; // packed half2 words per cell (2 KV heads)
 const uint QROWS = 0u;
 const uint QN = 512u;
 const uint GATE = 4608u;
 shared float s_pk[128];
 shared float s_ropeiq[IH * 64u];
-shared float s_ropek[NKV * 64u];
+shared float s_k[KV];
 shared float s_ropeq[NH * 64u];
 shared float s_r[32];
 shared float s_red[256];
@@ -55,12 +59,15 @@ void main() {
     uint maxpools = ctx / KPOOL;
     uint pooled_base = slot * maxpools * ID;
     uint raw_base = qsa_n * maxpools * ID + slot * KPOOL * ID;
-    uint kvbase = slot * ctx * KV + pos * KV;
+    uint kvbase = slot * ctx * KVW + pos * KVW;
 
-    // 1) V row + raw indexer key ring slot.
+    // 1) V row (packed half2) + raw indexer key ring slot.
     if (tid < 256u) {
-        vhist[kvbase + tid] = o[4u * OSLOT + tid];
-        vhist[kvbase + 256u + tid] = o[4u * OSLOT + 256u + tid];
+        uint h = tid / HDW;
+        uint w = tid % HDW;
+        uint v0 = 4u * OSLOT + h * HD + 2u * w;
+        vec2 vv = vec2(o[v0], o[v0 + 1u]);
+        vhist[kvbase + tid] = packHalf2x16(vv);
         if (tid < ID) {
             pool[raw_base + (pos % KPOOL) * ID + tid] = o[1u * OSLOT + tid];
         }
@@ -150,12 +157,7 @@ void main() {
     for (uint e = tid; e < KV; e += 256u) {
         uint h = e / HD;
         uint d = e % HD;
-        float val = o[3u * OSLOT + e] * s_r[4u + h] * norms[norms_off + 256u + d];
-        if (d < NROT) {
-            s_ropek[h * 64u + d] = val;
-        } else {
-            khist[kvbase + e] = val;
-        }
+        s_k[e] = o[3u * OSLOT + e] * s_r[4u + h] * norms[norms_off + 256u + d];
     }
     for (uint e = tid; e < NH * HD; e += 256u) {
         uint h = e / HD;
@@ -172,7 +174,30 @@ void main() {
     }
     barrier();
 
-    // 5) Partial NeoX RoPE on the first 64 dims (half-pairs j, j+32).
+    // 5a) Partial NeoX RoPE on K (half-pairs j, j+32) + packed half2 store.
+    if (tid < KVW) {
+        uint h = tid / HDW;
+        uint w = tid % HDW;
+        float outv[2];
+        for (uint k = 0u; k < 2u; k++) {
+            uint d = 2u * w + k;
+            float val;
+            if (d < NROT) {
+                uint j = d & (HALF - 1u);
+                float a = s_k[h * HD + j];
+                float b = s_k[h * HD + j + HALF];
+                float ang = posf * ropeinv[j];
+                float c = cos(ang);
+                float s = sin(ang);
+                val = (d < HALF) ? (a * c - b * s) : (b * c + a * s);
+            } else {
+                val = s_k[h * HD + d];
+            }
+            outv[k] = val;
+        }
+        khist[kvbase + tid] = packHalf2x16(vec2(outv[0], outv[1]));
+    }
+    // 5b) Partial NeoX RoPE on indexer query rows.
     if (tid < IH * HALF) {
         uint h = tid / HALF;
         uint j = tid % HALF;
@@ -183,29 +208,17 @@ void main() {
         float s = sin(ang);
         tmp[QROWS + h * ID + j] = a * c - b * s;
         tmp[QROWS + h * ID + j + HALF] = b * c + a * s;
-    } else if (tid < IH * HALF + NKV * HALF) {
-        uint t = tid - IH * HALF;
-        uint h = t / HALF;
-        uint j = t % HALF;
-        float a = s_ropek[h * 64u + j];
-        float b = s_ropek[h * 64u + j + HALF];
+    }
+    // 5c) Partial NeoX RoPE on query heads.
+    for (uint p = tid; p < NH * HALF; p += 256u) {
+        uint h = p / HALF;
+        uint j = p % HALF;
+        float a = s_ropeq[h * 64u + j];
+        float b = s_ropeq[h * 64u + j + HALF];
         float ang = posf * ropeinv[j];
         float c = cos(ang);
         float s = sin(ang);
-        khist[kvbase + h * HD + j] = a * c - b * s;
-        khist[kvbase + h * HD + j + HALF] = b * c + a * s;
-    } else {
-        uint t0 = tid - (IH + NKV) * HALF;
-        for (uint p = t0; p < NH * HALF; p += 64u) {
-            uint h = p / HALF;
-            uint j = p % HALF;
-            float a = s_ropeq[h * 64u + j];
-            float b = s_ropeq[h * 64u + j + HALF];
-            float ang = posf * ropeinv[j];
-            float c = cos(ang);
-            float s = sin(ang);
-            tmp[QN + h * HD + j] = a * c - b * s;
-            tmp[QN + h * HD + j + HALF] = b * c + a * s;
-        }
+        tmp[QN + h * HD + j] = a * c - b * s;
+        tmp[QN + h * HD + j + HALF] = b * c + a * s;
     }
 }
