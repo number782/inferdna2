@@ -1,0 +1,65 @@
+#version 460
+// Fused shared-expert gate+up+SwiGLU for Qwen4 MoE (Q8_0, large in_dim):
+//   out[row] = SiLU(dot(W_gate row, x)) * dot(W_up row, x)
+// One wave32 per row (r = 0..ff-1), x slice loaded once and reused for both
+// rows; gate/up offsets are byte offsets in the bound shared weight buffer.
+// Per-row dot math/reduction order match gemv_q8_0, so the output is
+// bit-identical to the two Q8_0 GEMVs + silu_mul_multi (shared slot).
+// Bindings: W, X (mhc_mix_dev), O (X slot 8); push: g_off, u_off, in_dim,
+// out_dim. Grid: x = out_dim waves.
+layout(local_size_x = 32) in;
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint g_off;
+    uint u_off;
+    uint in_dim;
+    uint out_dim;
+};
+uint w8(uint b) { return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu; }
+uint w16(uint b) { return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu; }
+float wh(uint b) { return unpackHalf2x16(w16(b)).x; }
+float qs8(uint b) {
+    uint v = w8(b);
+    return float(int(v) - (v >= 128u ? 256 : 0));
+}
+float q8_block_dot_x(uint boff, vec4 xs[8]) {
+    float d = wh(boff + 0u);
+    uint qb = boff + 2u;
+    float acc = 0.0;
+    for (uint g = 0; g < 8u; g++) {
+        vec4 x = xs[g];
+        acc += (d * qs8(qb + 4u * g + 0u)) * x.x;
+        acc += (d * qs8(qb + 4u * g + 1u)) * x.y;
+        acc += (d * qs8(qb + 4u * g + 2u)) * x.z;
+        acc += (d * qs8(qb + 4u * g + 3u)) * x.w;
+    }
+    return acc;
+}
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint nblocks = in_dim >> 5u;
+    uint row_bytes = nblocks * 34u;
+    uint row = gl_WorkGroupID.x;
+    if (row >= out_dim) return;
+    uint bg = g_off + row * row_bytes;
+    uint bu = u_off + row * row_bytes;
+    float a0 = 0.0;
+    float a1 = 0.0;
+    for (uint b = lane; b < nblocks; b += 32u) {
+        vec4 xs[8];
+        uint xb = b * 8u;
+        for (uint i = 0u; i < 8u; i++) xs[i] = xv[xb + i];
+        a0 += q8_block_dot_x(bg + b * 34u, xs);
+        a1 += q8_block_dot_x(bu + b * 34u, xs);
+    }
+    a0 = subgroupAdd(a0);
+    a1 = subgroupAdd(a1);
+    if (lane == 0u) {
+        float s = a0 / (1.0 + exp(-a0));
+        o[row] = s * a1;
+    }
+}

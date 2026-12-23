@@ -343,6 +343,11 @@ pub struct Qwen4Gpu {
     moe_gate_batch_extra: vk::DescriptorSet,
     moe_down_batch_iq: vk::DescriptorSet,
     moe_down_batch_extra: vk::DescriptorSet,
+    /// Fused gate+up+SwiGLU sets: routed IQ batch (W=cache, X=mhc_mix_dev,
+    /// O=x_buf slot 0) and shared Q8_0 (W=shared, X=mhc_mix_dev, O=x_buf
+    /// slot 8).
+    moe_gateup_iq_set: vk::DescriptorSet,
+    shexp_gateup_set: vk::DescriptorSet,
     // GDN GPU pipeline: f32 aux (conv/dt/a/norm), projections from dense,
     // recurrent state on device, one submit per GDN layer.
     gdn_aux: Buffer,
@@ -374,6 +379,7 @@ pub struct Qwen4Gpu {
     gdn_conv_set: vk::DescriptorSet,
     gdn_delta_set: vk::DescriptorSet,
     gdn_gnorm_set: vk::DescriptorSet,
+    gdn_delta_gnorm_set: vk::DescriptorSet,
     ple: Option<PleGpu>,
     mhc: Vec<[MatRef; 4]>,
     head_down: MatRef,
@@ -961,6 +967,19 @@ impl Qwen4Gpu {
                 (&gdn_gn, 0),
             ],
         );
+        let gdn_delta_gnorm_set = mk_set(
+            &vk,
+            &kernels.q4_delta_gnorm,
+            &[
+                (&gdn_aux, 0),
+                (&gdn_y, 0),
+                (&gdn_ba, (ssm_rank * 4) as u64),
+                (&gdn_ba, 0),
+                (&gdn_delta_state, 0),
+                (&gdn_gn, 0),
+                (&gdn_qkvz, (gdn_conv_ch * 4) as u64),
+            ],
+        );
         let mut gdn_sets: Vec<Option<GdnSets>> = Vec::with_capacity(n_layer);
         let mut gdn_qkv_dev: Vec<Option<vk::DescriptorSet>> = Vec::with_capacity(n_layer);
         for l in 0..n_layer {
@@ -1216,6 +1235,20 @@ impl Qwen4Gpu {
                 (&extra_tab, 0),
             ],
         );
+        let moe_gateup_iq_set = mk_set(
+            &vk,
+            &kernels.gemv_iq_gateup,
+            &[(&cache.buf, 0), (&mhc_mix_dev, 0), (&x_buf, 0)],
+        );
+        let shexp_gateup_set = mk_set(
+            &vk,
+            &kernels.gemv_q8_gateup,
+            &[
+                (&shared_wb.buf, 0),
+                (&mhc_mix_dev, 0),
+                (&x_buf, (8 * X_SLOT * 4) as u64),
+            ],
+        );
         let poll = super::PollSync::new(&vk);
         eprintln!(
             "[qwen4-gpu] ready in {:.1}s: arena {:.2} GiB ({} tensors), scratch {:.1} MiB, cache {:.0} MiB ({} slots/layer), head {} MiB, shared {} MiB, dense {:.0} MiB",
@@ -1301,6 +1334,8 @@ impl Qwen4Gpu {
             moe_gate_batch_extra,
             moe_down_batch_iq,
             moe_down_batch_extra,
+            moe_gateup_iq_set,
+            shexp_gateup_set,
             gdn_aux,
             gdn_aux_off,
             gdn_x,
@@ -1328,6 +1363,7 @@ impl Qwen4Gpu {
             gdn_conv_set,
             gdn_delta_set,
             gdn_gnorm_set,
+            gdn_delta_gnorm_set,
             ple: None,
             mhc: mhc_mats,
             head_down,
@@ -1825,6 +1861,62 @@ impl Qwen4Gpu {
     /// Full GDN layer on GPU in one submit: qkv/beta-alpha projections from
     /// the dense buffer, causal conv+SiLU, gated delta rule, sigmoid-gated
     /// RMSNorm and ssm_out. Recurrent state stays in VRAM across calls.
+    /// Fused delta + gnorm (Qwen4) with `INF_QWEN4_GDN_OLD=1` fallback to the
+    /// separate `q35_delta` + `q4_gnorm` pair.
+    fn gdn_delta_gnorm(&self, l: usize, off: [u32; 4], eps: f32) -> Result<(), String> {
+        if std::env::var_os("INF_QWEN4_GDN_OLD").is_none() {
+            self.kernels.q4_delta_gnorm.dispatch(
+                &self.vk,
+                self.cmd,
+                self.gdn_delta_gnorm_set,
+                &push_u32s(&[
+                    l as u32 * self.gdn_delta_stride,
+                    off[1],
+                    off[2],
+                    eps.to_bits(),
+                    self.gdn_groups as u32,
+                    self.gdn_rank as u32,
+                    self.gdn_state as u32,
+                    1,
+                    off[3],
+                ]),
+                [self.gdn_rank as u32, 1, 1],
+            );
+            return Ok(());
+        }
+        self.kernels.q35_delta.dispatch(
+            &self.vk,
+            self.cmd,
+            self.gdn_delta_set,
+            &push_u32s(&[
+                l as u32 * self.gdn_delta_stride,
+                off[1],
+                off[2],
+                eps.to_bits(),
+                self.gdn_groups as u32,
+                self.gdn_rank as u32,
+                self.gdn_state as u32,
+                1,
+            ]),
+            [self.gdn_rank as u32, 1, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        self.kernels.q4_gnorm.dispatch(
+            &self.vk,
+            self.cmd,
+            self.gdn_gnorm_set,
+            &push_u32s(&[
+                off[3],
+                eps.to_bits(),
+                self.gdn_rank as u32,
+                self.gdn_state as u32,
+                1,
+            ]),
+            [self.gdn_rank as u32, 1, 1],
+        );
+        Ok(())
+    }
+
     pub fn gdn_step_pipe(&self, l: usize, x: &[f32], eps: f32) -> Result<Vec<f32>, String> {
         let mats = self.gdn_mats(l).ok_or("GPU GDN layer missing")?;
         if x.len() != self.gdn_hidden {
@@ -1878,36 +1970,7 @@ impl Qwen4Gpu {
             [(self.gdn_conv_ch as u32).div_ceil(256), 1, 1],
         );
         barrier(&self.vk, self.cmd);
-        self.kernels.q35_delta.dispatch(
-            &self.vk,
-            self.cmd,
-            self.gdn_delta_set,
-            &push_u32s(&[
-                l as u32 * self.gdn_delta_stride,
-                off[1],
-                off[2],
-                eps.to_bits(),
-                self.gdn_groups as u32,
-                self.gdn_rank as u32,
-                self.gdn_state as u32,
-                1,
-            ]),
-            [self.gdn_rank as u32, 1, 1],
-        );
-        barrier(&self.vk, self.cmd);
-        self.kernels.q4_gnorm.dispatch(
-            &self.vk,
-            self.cmd,
-            self.gdn_gnorm_set,
-            &push_u32s(&[
-                off[3],
-                eps.to_bits(),
-                self.gdn_rank as u32,
-                self.gdn_state as u32,
-                1,
-            ]),
-            [self.gdn_rank as u32, 1, 1],
-        );
+        self.gdn_delta_gnorm(l, off, eps)?;
         barrier(&self.vk, self.cmd);
         dispatch_gemv(
             &self.vk,
@@ -2523,36 +2586,7 @@ impl Qwen4Gpu {
             [(self.gdn_conv_ch as u32).div_ceil(256), 1, 1],
         );
         barrier(&self.vk, self.cmd);
-        self.kernels.q35_delta.dispatch(
-            &self.vk,
-            self.cmd,
-            self.gdn_delta_set,
-            &push_u32s(&[
-                l as u32 * self.gdn_delta_stride,
-                off[1],
-                off[2],
-                eps.to_bits(),
-                self.gdn_groups as u32,
-                self.gdn_rank as u32,
-                self.gdn_state as u32,
-                1,
-            ]),
-            [self.gdn_rank as u32, 1, 1],
-        );
-        barrier(&self.vk, self.cmd);
-        self.kernels.q4_gnorm.dispatch(
-            &self.vk,
-            self.cmd,
-            self.gdn_gnorm_set,
-            &push_u32s(&[
-                off[3],
-                eps.to_bits(),
-                self.gdn_rank as u32,
-                self.gdn_state as u32,
-                1,
-            ]),
-            [self.gdn_rank as u32, 1, 1],
-        );
+        self.gdn_delta_gnorm(l, off, eps)?;
         barrier(&self.vk, self.cmd);
         dispatch_gemv(
             &self.vk,
@@ -2688,7 +2722,7 @@ impl Qwen4Gpu {
                         s
                     }
                     None => {
-                let s = (0..self.cache_slots)
+                        let s = (0..self.cache_slots)
                             .min_by_key(|&s| ctick[l][s])
                             .unwrap_or(0);
                         cids[l][s] = ce;
@@ -2717,6 +2751,16 @@ impl Qwen4Gpu {
         }
         let [sg, su, sd] = self.shared_mats[l];
         let batch_on = std::env::var_os("INF_QWEN4_NO_MOE_BATCH").is_none();
+        // Fused gate+up+SwiGLU: routed IQ batches (gate row r + up row r
+        // sharing x, writing X slots 0..7) + shared Q8_0 (writing X slot 8),
+        // replacing routed+shared gate/up GEMVs and silu_mul_multi. Extra-IQ
+        // gate/up layers and non-Q8_0 shared weights keep the old path.
+        let fuse_gateup = batch_on
+            && ids.len() <= 8
+            && iq_ty_code(e.gate_ty).is_some()
+            && sg.ty == GgmlType::Q8_0
+            && su.ty == GgmlType::Q8_0
+            && std::env::var_os("INF_QWEN4_NO_GATEUP_FUSE").is_none();
         // Timing-only diagnostic: skip expert-cache DMA (cache contents stay
         // stale -> wrong logits) to measure the non-DMA MoE share.
         let skip_dma = std::env::var_os("INF_QWEN4_MOE_NODMA").is_some();
@@ -2766,10 +2810,7 @@ impl Qwen4Gpu {
             }
         }
         // Gate/up for the routed experts: gate and up are the same quant type
-        // and contiguous in the cache slot (gate_b == ag), so one
-        // [2*ff, hidden] matrix per expert writes [gate|up] into O slot k.
-        // With <= 8 experts in an IQ family, all run in ONE batched dispatch
-        // (grid z = expert, per-expert W offset) instead of 8 launches.
+        // and contiguous in the cache slot (gate_b == ag).
         if e.gate_ty != e.up_ty || e.ag != e.gate_b {
             return Err(format!(
                 "moe layer {l}: expert gate/up not contiguous/same type ({} vs {}, {} vs {})",
@@ -2782,74 +2823,113 @@ impl Qwen4Gpu {
         let mut g_disp = 0u64;
         let gate_std = iq_ty_code(e.gate_ty);
         let gate_extra = iq_extra_ty_code(e.gate_ty);
-        if batch_on && ids.len() <= 8 && (gate_std.is_some() || gate_extra.is_some()) {
+        if fuse_gateup {
             let mut w_offs = [0u32; 8];
             for (k, &slot) in slots.iter().enumerate() {
                 w_offs[k] = (self.cache_base[l] + slot as u64 * e.stride) as u32;
             }
             let n = ids.len() as u32;
-            if let Some(code) = gate_std {
-                dispatch_gemv_iq_batch(
-                    &self.vk,
-                    &self.kernels,
-                    self.cmd,
-                    self.moe_gate_batch_iq,
-                    hidden as u32,
-                    (2 * ff) as u32,
-                    code,
-                    self.cache.tab_word,
-                    &w_offs,
-                    n,
-                    0,
-                    0,
-                    0,
-                    O_SLOT as u32,
-                )?;
-            } else {
-                dispatch_gemv_extra_batch(
-                    &self.vk,
-                    &self.kernels,
-                    self.cmd,
-                    self.moe_gate_batch_extra,
-                    hidden as u32,
-                    (2 * ff) as u32,
-                    gate_extra.unwrap(),
-                    &w_offs,
-                    n,
-                    0,
-                    0,
-                    0,
-                    O_SLOT as u32,
-                )?;
-            }
-            g_disp = 1;
+            let code = gate_std.ok_or("fused gate/up: gate weight is not an IQ type")?;
+            let mut pc = [0u32; 16];
+            pc[..8].copy_from_slice(&w_offs);
+            pc[8..].copy_from_slice(&[
+                e.ag as u32,
+                hidden as u32,
+                ff as u32,
+                code,
+                self.cache.tab_word,
+                0,
+                X_SLOT as u32,
+                n,
+            ]);
+            self.kernels.gemv_iq_gateup.dispatch(
+                &self.vk,
+                self.cmd,
+                self.moe_gateup_iq_set,
+                &push_u32s(&pc),
+                [(ff as u32).div_ceil(8).max(1), 1, n],
+            );
+            self.kernels.gemv_q8_gateup.dispatch(
+                &self.vk,
+                self.cmd,
+                self.shexp_gateup_set,
+                &push_u32s(&[sg.off, su.off, hidden as u32, ff as u32]),
+                [ff as u32, 1, 1],
+            );
+            g_disp = 2;
         } else {
-            for (k, &ex) in ids.iter().enumerate() {
-                let _ = ex;
-                let base = self.cache_base[l] + slots[k] as u64 * e.stride;
-                let mat = MatRef {
-                    off: base as u32,
-                    ty: e.gate_ty,
-                    in_dim: hidden as u32,
-                    out_dim: (2 * ff) as u32,
-                };
-                self.moe_gate_dispatch(WKind::Cache, &mat, k)?;
-                g_disp += 1;
+            if batch_on && ids.len() <= 8 && (gate_std.is_some() || gate_extra.is_some()) {
+                let mut w_offs = [0u32; 8];
+                for (k, &slot) in slots.iter().enumerate() {
+                    w_offs[k] = (self.cache_base[l] + slot as u64 * e.stride) as u32;
+                }
+                let n = ids.len() as u32;
+                if let Some(code) = gate_std {
+                    dispatch_gemv_iq_batch(
+                        &self.vk,
+                        &self.kernels,
+                        self.cmd,
+                        self.moe_gate_batch_iq,
+                        hidden as u32,
+                        (2 * ff) as u32,
+                        code,
+                        self.cache.tab_word,
+                        &w_offs,
+                        n,
+                        0,
+                        0,
+                        0,
+                        O_SLOT as u32,
+                    )?;
+                } else {
+                    dispatch_gemv_extra_batch(
+                        &self.vk,
+                        &self.kernels,
+                        self.cmd,
+                        self.moe_gate_batch_extra,
+                        hidden as u32,
+                        (2 * ff) as u32,
+                        gate_extra.unwrap(),
+                        &w_offs,
+                        n,
+                        0,
+                        0,
+                        0,
+                        O_SLOT as u32,
+                    )?;
+                }
+                g_disp = 1;
+            } else {
+                for (k, &ex) in ids.iter().enumerate() {
+                    let _ = ex;
+                    let base = self.cache_base[l] + slots[k] as u64 * e.stride;
+                    let mat = MatRef {
+                        off: base as u32,
+                        ty: e.gate_ty,
+                        in_dim: hidden as u32,
+                        out_dim: (2 * ff) as u32,
+                    };
+                    self.moe_gate_dispatch(WKind::Cache, &mat, k)?;
+                    g_disp += 1;
+                }
             }
+            // Shared expert gate/up stay separate (O slots 16/17).
+            self.moe_gate_dispatch(WKind::Shared, &sg, 16)?;
+            self.moe_gate_dispatch(WKind::Shared, &su, 17)?;
+            g_disp += 2;
         }
-        // Shared expert gate/up stay separate (O slots 16/17).
-        self.moe_gate_dispatch(WKind::Shared, &sg, 16)?;
-        self.moe_gate_dispatch(WKind::Shared, &su, 17)?;
         barrier(&self.vk, self.cmd);
-        // One dispatch for all 9 SiLU*mul (O slots -> X slots 0..8).
-        self.kernels.silu_mul_multi.dispatch(
-            &self.vk,
-            self.cmd,
-            self.moe_silu_set,
-            &push_u32s(&[ff as u32]),
-            [(ff as u32).div_ceil(64), 9, 1],
-        );
-        barrier(&self.vk, self.cmd);
+        if !fuse_gateup {
+            // One dispatch for all 9 SiLU*mul (O slots -> X slots 0..8).
+            self.kernels.silu_mul_multi.dispatch(
+                &self.vk,
+                self.cmd,
+                self.moe_silu_set,
+                &push_u32s(&[ff as u32]),
+                [(ff as u32).div_ceil(64), 9, 1],
+            );
+            barrier(&self.vk, self.cmd);
+        }
         // Down projections read X slot k and write O slot k (shared at 8).
         // Batched across routed experts when the type is in an IQ family:
         // X stride = one X slot (vec4 units), O stride = one O slot (floats).
@@ -2962,7 +3042,9 @@ impl Qwen4Gpu {
         let t_pre_submit = t_build.elapsed().as_secs_f64() * 1000.0;
         let t_wait0 = Instant::now();
         self.poll.finish(&self.vk, self.cmd, self.fence);
-        self.calls.set(self.calls.get() + g_disp + d_disp + 5);
+        self.calls.set(
+            self.calls.get() + g_disp + d_disp + if fuse_gateup { 2 } else { 3 },
+        );
         if std::env::var("INF_QWEN4_GPU_TRACE").is_ok() {
             eprintln!(
                 "[qwen4-gpu] moe l={} ids={:?} gate_disp={} down_disp={} miss={} copy={:.1}ms build={:.1}ms wait={:.1}ms total={:.1}ms",

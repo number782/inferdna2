@@ -30,6 +30,12 @@ pub struct FwdKernels {
     /// same per-row math as `gemv_iq` / `gemv_iq_extra`.
     pub gemv_iq_batch: Kernel,
     pub gemv_iq_extra_batch: Kernel,
+    /// Fused Qwen4 gate+up+SwiGLU (routed IQ experts, large in_dim): grid z =
+    /// expert, wave = gate row r + up row r, writes X slot; 16 u32 push.
+    pub gemv_iq_gateup: Kernel,
+    /// Fused Qwen4 shared-expert gate+up+SwiGLU (Q8_0, large in_dim): one
+    /// wave per row, writes X slot 8; push g_off, u_off, in_dim, out_dim.
+    pub gemv_q8_gateup: Kernel,
     /// 4 output rows per wave32 (shared x vec4 loads, 4x fewer waves);
     /// bitwise identical per row to gemv_q4k.
     pub gemv_q4k_r4: Kernel,
@@ -190,6 +196,9 @@ pub struct FwdKernels {
     pub moe_reduce_mix: Kernel,
     /// qwen4exp GDN gated RMSNorm with sigmoid(z) gate: IN,Z,W,OUT; push 20
     pub q4_gnorm: Kernel,
+    /// q35_delta + q4_gnorm fused for Qwen4: W, Y, ALPHA, BETA, STATE, OUT
+    /// (gn), Z (gdn_qkvz at conv_ch); push 36 B.
+    pub q4_delta_gnorm: Kernel,
     /// fused MoE gate+up+SiLU for Q3_K experts (one token): W(stage uint[]), X(vec4), H; local 32; push 72
     pub moe_gate_up_q3k: Kernel,
     /// fused MoE down+router scale for Q3_K experts (one token): W(stage uint[]), H, P; local 32; push 72
@@ -220,6 +229,8 @@ impl FwdKernels {
         gemv_iq3_soa: vk.create_kernel(shaders::GEMV_IQ3_SOA, Some(32), 3, 16)?,
         gemv_iq_batch: vk.create_kernel(shaders::GEMV_IQ_BATCH, Some(32), 3, 68)?,
         gemv_iq_extra_batch: vk.create_kernel(shaders::GEMV_IQ_EXTRA_BATCH, Some(32), 4, 64)?,
+        gemv_iq_gateup: vk.create_kernel(shaders::GEMV_IQ_GATEUP, Some(32), 3, 64)?,
+        gemv_q8_gateup: vk.create_kernel(shaders::GEMV_Q8_GATEUP, Some(32), 3, 16)?,
             gemv_q4k_r4: vk.create_kernel(shaders::GEMV_Q4_K_R4, Some(32), 3, 12)?,
             deq_q4k: vk.create_kernel(shaders::DEQUANT_ROW_Q4K, None, 2, 12)?,
             deq_q6k: vk.create_kernel(shaders::DEQUANT_ROW_Q6K, None, 2, 12)?,
@@ -306,6 +317,7 @@ impl FwdKernels {
             ple_conv_add: vk.create_kernel(shaders::PLE_CONV_ADD, None, 6, 20)?,
             qsa_score: vk.create_kernel(shaders::QSA_SCORE, Some(32), 4, 16)?,
             q4_gnorm: vk.create_kernel(shaders::Q4_GNORM, None, 4, 20)?,
+            q4_delta_gnorm: vk.create_kernel(shaders::Q4_DELTA_GNORM, None, 7, 36)?,
             moe_gate_up_q3k: vk.create_kernel(shaders::MOE_GATE_UP_SILU_Q3K, None, 3, 72)?,
             moe_down_q3k: vk.create_kernel(shaders::MOE_DOWN_ACCUM_Q3K, None, 3, 72)?,
             muse_qkprep: vk.create_kernel(shaders::MUSE_QKPREP, Some(32), 10, 32)?,

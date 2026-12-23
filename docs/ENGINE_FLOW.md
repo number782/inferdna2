@@ -130,7 +130,7 @@ incl. IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S; QSA selection + sparse attention) plus wiring
 the existing primitives through the shared runtime and a recipe, rather than a
 third vertical engine.
 
-## 4b. Example: muse-glimmer (rounds 70-103, CPU backend + Vulkan layer offload + GPU attention/KV + ring/delta KV sync + SoA IQ3_XXS + Q4_K 256-WG + Qwen4 MoE batch GEMV + GPU submit polling)
+## 4b. Example: muse-glimmer (rounds 70-104, CPU backend + Vulkan layer offload + GPU attention/KV + ring/delta KV sync + SoA IQ3_XXS + Q4_K 256-WG + Qwen4 MoE batch GEMV + GPU submit polling + GDN/gate-up fusions)
 
 `inferdna2 flow S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf`:
 52 full layers, GQA 32/2x128, no GDN/MoE, vocab 202048; quant formats F32
@@ -423,6 +423,14 @@ Key recipe notes:
   `INF_QWEN4_MOE_NODMA` timing-only -> ~6 ms/token DMA; bench burst mode adds
   true kernel times. Details `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.107 /
   `round103_handoff.md`.
+- Round 104 Qwen4 exact fusions: `q4_delta_gnorm` (delta+gnorm, 30 GDN layers;
+  `INF_QWEN4_GDN_OLD` fallback) and `gemv_iq_gateup`/`gemv_q8_gateup` (routed
+  IQ + shared Q8_0 gate+up+SwiGLU, 30/40 layers, 5 kernels/2 barriers vs 7/3;
+  `INF_QWEN4_NO_GATEUP_FUSE` fallback). Ids/logits exact; 48-gen ~38.2-38.5
+  vs old 38.3-38.5 ms (~0.1-0.3 ms only). LFU cache / decay-write negatives;
+  NODMA DMA ~6.0 ms/token; non-DMA MoE small-kernel row work (~50-70 GB/s);
+  GDN near DRAM floor. `docs/MUSE_LAYER_OFFLOAD.md`; M6 2.108 /
+  `round104_handoff.md`.
    - The flow's fast/missing split records the reusable capability pattern and
   the genuine gaps now closed for Muse (`flow`: gaps none). The vertical `muse_cpu.rs` is the
   current per-arch implementation before shared runtime extraction; a future

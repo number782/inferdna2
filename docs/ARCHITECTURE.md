@@ -2022,3 +2022,31 @@ lm_head weight reads; ~1.7 ms sync; partially overlapped). `T ≈ (1−h)·A/B +
     201 GB/s, IQ3_XXS ffn 0.385/132, Q4_K ffn 0.495/151; expert gate/up
     0.008-0.013 ms, down 0.008-0.009, Q8_0 shared 0.009-0.010.
   - Tests: engine 45 + 10 ignored, gguf 7, model 1, serve 6, tokenizer 2.
+
+- **ADR-41 — Qwen4 fused GDN delta+gnorm and fused gate+up+SwiGLU (round 104).**
+  - `q4_delta_gnorm.comp`: Qwen4-only fusion of `q35_delta` + `q4_gnorm` in one
+    128-thread/V-head WG; bindings W,Y,ALPHA,BETA,STATE,OUT=gn,Z=gdn_qkvz@conv_ch;
+    36 B push adds norm_f32. Pass-1 decayed-state store kept: recomputing it
+    in pass 2 drifted logits 1-2 ulp (bitcast and plain variants), so rejected
+    to keep bit-identity. `gdn_delta_gnorm_set`; `gdn_mix_pipe` +
+    `gdn_step_pipe`; `INF_QWEN4_GDN_OLD=1` fallback; qwen35/Muse kernels
+    unchanged.
+  - `gemv_iq_gateup.comp` (from gemv_iq via `tools/ref/gen_gateup.py`): 256-
+    thread WG/8 waves; grid x=ceil(ff/8), z=expert; wave computes gate row r
+    and up row r from the fused [2*ff, hidden] cache matrix (up at +gate_b)
+    sharing x, writes SiLU(gate)*up to X slot e row r; 64 B push (w0..w7,
+    gate_b, in_dim, out_dim, ty, tab, o_base, o_stride, n_exp).
+  - `gemv_q8_gateup.comp`: shared Q8_0 gate+up+SwiGLU, one wave32/row, x slice
+    reused, writes X slot 8; 16 B push (g_off, u_off, in_dim, out_dim).
+  - `moe()` fused path for <=8 experts, gemv_iq gate type, shared Q8_0:
+    30/40 layers (IQ3_S 18, IQ2_S 9, IQ3_XXS 3); extra-IQ 10 layers keep old
+    batch+shared+silu; 5 kernels/2 barriers vs 7/3; `INF_QWEN4_NO_GATEUP_FUSE`
+    fallback. Both exact (ids/logits; 24-gen ids).
+  - 48-gen A/B (loaded desktop): gate/up 38.3/38.2/38.1 vs 38.3/38.3/38.4;
+    GDN 38.7/38.3 vs 38.8/38.8; combined 38.2/38.5/38.2 vs 38.5/38.4/38.3 ms
+    (~0.1-0.3 ms/token). Launch/barrier count is no longer the limiter.
+  - Negatives: LFU cache misses identical to LRU (reverted; steady misses
+    compulsory at 90 slots); decay-write recompute 1-2 ulp (rejected). NODMA:
+    expert DMA ~6.0 ms/token; MoE non-DMA is small-kernel row work (~50-70
+    GB/s effective); GDN near DRAM floor (12.6 ms). Qwen4-shape burst bench
+    added. Tests: engine 45 + 10 ignored, gguf 7, model 1, serve 6, tokenizer 2.

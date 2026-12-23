@@ -385,3 +385,16 @@ first; host dense 4,948 → 0 MiB; load ~9.1 s); cache 80 tested no gain → 64.
   (7-token cycle); DLD7 at token 7. Not default.
 - `INF_QWEN4_MOE_NODMA=1` (timing only): 36.7 vs 42.6-43.3 ms fence -> expert
   DMA ~6 ms/token.
+
+## Round 104: Qwen4 fused GDN delta+gnorm + fused gate+up+SwiGLU (exact)
+- `q4_delta_gnorm` (delta+gnorm in one WG; pass-1 state store kept) and
+  `gemv_iq_gateup` / `gemv_q8_gateup` (routed IQ 30/40 layers + shared Q8_0;
+  extra-IQ layers keep old path). Fallbacks `INF_QWEN4_GDN_OLD=1`,
+  `INF_QWEN4_NO_GATEUP_FUSE=1`.
+- Exact: ids `[11751,13,561,6511,314,9338,369,11751]`, logits 17.591295 /
+  16.203796 / 16.121712; 24-gen ids identical to old.
+- 48-gen A/B (loaded desktop): gate/up 38.3/38.2/38.1 vs 38.3/38.3/38.4; GDN
+  38.7/38.3 vs 38.8/38.8; combined 38.2/38.5/38.2 vs 38.5/38.4/38.3 ms
+  (~0.1-0.3 ms/token). NODMA (timing only): 38.3 vs 32.3/32.4 -> expert DMA
+  ~6.0 ms/token. LFU cache == LRU misses (reverted); decay-write recompute
+  drifted 1-2 ulp (rejected).

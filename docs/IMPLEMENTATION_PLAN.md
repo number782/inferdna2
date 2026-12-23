@@ -990,3 +990,6 @@ only. Remaining:
 
 
 **Round 103 (Qwen4 GPU submit polling + opt-in DLD; M6 2.107).** `lib.rs` `PollSync` (device-coherent marker + `WRITE_VALUE`, `submit_poll_wait`, fence fallback, `INF_GPU_POLL`); `qwen4_gpu.rs` `poll` field + 11 submits -> `poll.finish`, GPU reduce `n_used=ids.len()`; `qwen4_cpu.rs` `topk_softmax_dld` + `INF_QWEN4_DLD`; `muse_gpu.rs` bench burst mode (`INF_MUSE_GPU_BENCH_BURST`). Qwen4 48-gen 42 -> ~39 ms (exact); DLD6 37.2 ms lossy opt-in.
+
+
+**Round 104 (Qwen4 exact fusions; M6 2.108).** `shaders/q4_delta_gnorm.comp`, `shaders/gemv_iq_gateup.comp` (via `tools/ref/gen_gateup.py`), `shaders/gemv_q8_gateup.comp`; `FwdKernels` fields; `qwen4_gpu.rs` `gdn_delta_gnorm_set`, `moe_gateup_iq_set`, `shexp_gateup_set`, `gdn_delta_gnorm()` helper + `moe()` fused path; `muse_gpu.rs` Qwen4-shape bench cases. Exact; ~0.1-0.3 ms.

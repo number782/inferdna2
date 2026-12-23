@@ -3960,3 +3960,47 @@ Round 103 (Qwen4 GPU submit polling + opt-in DLD; M6 2.107)
   0.009 ms/126.6, Q8_0 2048x512 0.010/107.4.
 - Tests: cargo test --release --workspace green: engine 45 passed + 10 ignored,
   gguf 7, model 1, serve 6, tokenizer 2.
+
+
+Round 104 (Qwen4 fused GDN delta+gnorm + fused gate+up+SwiGLU; M6 2.108)
+- `shaders/q4_delta_gnorm.comp`: q35_delta + q4_gnorm in one 128-thread/V-head
+  WG; bindings W,Y,ALPHA,BETA,STATE,OUT(gdn_gn),Z(gdn_qkvz@conv_ch); 36 B push
+  (adds norm_f32); writes gn directly. `gdn_delta_gnorm_set`; `gdn_mix_pipe` +
+  `gdn_step_pipe`; `INF_QWEN4_GDN_OLD=1` restores q35_delta+q4_gnorm.
+  Pass-1 decayed-state store kept: recomputing state*decay in pass 2 drifted
+  logits 1-2 ulp (17.591293/16.203794/16.121710, bitcast and plain) -> rejected.
+- `shaders/gemv_iq_gateup.comp` (generated from gemv_iq via
+  `tools/ref/gen_gateup.py`): grid x=ceil(ff/8) (256-thread WG/8 waves),
+  z=n_exp; wave = gate row r + up row r sharing x slice; writes SiLU(gate)*up
+  to X slot e row r; push 64 B (w0..w7, gate_b, in_dim, out_dim, ty, tab,
+  o_base, o_stride, n_exp); 3 bindings. Uses iq3xxs_pair for IQ3_XXS and a
+  preloaded-xs `iq_block_dot_x` for the other types; dot/reduction order matches
+  gemv_iq.
+- `shaders/gemv_q8_gateup.comp`: shared Q8_0 gate+up+SwiGLU, one wave32/row,
+  x slice reused, writes X slot 8; 16 B push (g_off,u_off,in_dim,out_dim).
+- `FwdKernels.gemv_iq_gateup` (3 bindings, 64 B) / `gemv_q8_gateup` (3, 16);
+  sets `moe_gateup_iq_set` (W=cache,X=mhc_mix_dev,O=x_buf@0) and
+  `shexp_gateup_set` (W=shared,X=mhc_mix_dev,O=x_buf@slot8).
+- `moe()` fused when batch_on, <=8 experts, gate type in gemv_iq family,
+  shared gate/up Q8_0, `INF_QWEN4_NO_GATEUP_FUSE` unset -> 30/40 layers (IQ3_S
+  18, IQ2_S 9, IQ3_XXS 3); extra-IQ 10 layers (IQ2_XXS 5, IQ2_XS 4, IQ1_M 1)
+  keep old batch+shared+silu; fused layers 5 kernels/2 barriers vs 7/3; calls
+  counter g_disp(2)+d_disp(1)+2 = 5.
+- Exact: ids [11751,13,561,6511,314,9338,369,11751], logits 17.591295/
+  16.203796/16.121712; 24-gen ids identical fused vs old.
+- 48-gen A/B (loaded desktop, interleaved): gate/up fused 38.3/38.2/38.1 vs
+  old 38.3/38.3/38.4; GDN fused 38.7/38.3 vs old 38.8/38.8; combined
+  38.2/38.5/38.2 vs all-old 38.5/38.4/38.3 ms (~0.1-0.3 ms/token). 8-gen
+  42.7 ms; prompt 155.2 ms.
+- LFU cache experiment (`cache_freq`, tie oldest): 6-gen trace misses identical
+  to LRU (320,202,271,153,141,133,82,127,68,50,44 per token); 48-gen 38.3/38.5
+  vs LRU 38.4/38.4 -> reverted (steady misses compulsory at 90 slots).
+- `INF_QWEN4_MOE_NODMA=1` (timing only, stale cache): 38.3 vs 32.3/32.4 ->
+  expert DMA ~6.0 ms/token. Steady MoE trace ~17 ms/token incl. trace overhead
+  (all-hit layer ~0.2 ms, 1-miss layer ~0.4-0.5 ms).
+- Burst bench additions (N=100, BURST=20): Q4_K qkv 12288x2048 0.056 ms/
+  252.7 GB/s (IC-warm), Q5_K 0.111/155.4, IQ4_XS 0.119/112.4; Q6_K out
+  2048x4096 0.029/236.0, Q5_K 0.044/130.9, Q4_K 0.026/184.1; BF16 ba 64x2048
+  0.009/29.6; Q8_0 mhc down 260x8192 0.016/142.4, mhc up 8192x256 0.014/157.9.
+- Tests: cargo test --release --workspace green: engine 45 passed + 10 ignored,
+  gguf 7, model 1, serve 6, tokenizer 2.
