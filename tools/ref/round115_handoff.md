@@ -53,8 +53,8 @@ New `tools/ref/smoke_models.py` (tracked):
   `[152717,13,68014,371,151451,149879,151194,149884]`.
 - Missing local files are SKIPped, not failed.
 - Run: `python tools/ref/smoke_models.py --gen` → **all PASS (32 checks),
-  0 failures** on this box. `--heavy` not re-run this round (ids captured in
-  round 112/114 runs; same binary baseline).
+  0 failures**; `--heavy` also run → **all PASS** (raw8 `qwen30b`, `muse`,
+  `femto` exact ids, including femto prompt1 8/8).
 
 ## 4. Docs
 
