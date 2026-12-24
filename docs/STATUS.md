@@ -42,7 +42,7 @@ unimplemented-architecture assessments.
 | KV formats | `q8` default (16K / Muse), `f16`, `q4` (128K path for Qwen3-30B); Qwen35/Muse use f32 KV only (`--kv` not wired); Qwen4 uses its own QSA history (q8 default, f16 via `INF_QWEN4_QSA_KV=f16`); YaRN auto when `--ctx` > native for Qwen3 dense/MoE only (not wired for Qwen35/Qwen4/Muse). |
 | MoE | Expert streaming from host arena, per-layer LRU VRAM cache, calibration hot-expert profile, CPU-share of missed experts (`--cpu-share`), grouped/chunked prefill, Qwen4 GPU-decided top-8/LRU/cache-fill + deferred GDN/QSA/ffn ring. |
 | Vision | Muse-Glimmer only: CLIP tower + injection via `--mmproj`/`--image`/serve `image_url` (data/file/local; no HTTP fetch). |
-| Qwen4 | GPU QSA attention (prep/RoPE/pool/select/attend; split-K q8 attention round 122; tiled scorer + radix top-k select round 124), GDN/mHC/PLE/head on GPU, prompt-prefix snapshots, q8/f16 QSA K/V, host fallbacks (`INF_QWEN4_HOST_QSA=1`, `INF_QWEN4_HOST_MOE=1`). Prompt non-final tokens skip the head/readback (headless prefill, round 117); decode keeps one host wait per token. |
+| Qwen4 | GPU QSA attention (prep/RoPE/pool/select/attend; split-K q8 attention round 122; tiled scorer + radix top-k select round 124; row-oriented 8-heads/KV attention default on round 128, `INF_QWEN4_QSA_ROWS=0` off), GDN/mHC/PLE/head on GPU, prompt-prefix snapshots, q8/f16 QSA K/V, host fallbacks (`INF_QWEN4_HOST_QSA=1`, `INF_QWEN4_HOST_MOE=1`). Prompt non-final tokens skip the head/readback (headless prefill, round 117); decode keeps one host wait per token. |
 | femto-mini | Phase 1 CPU reference: PTQ1_0 (type 143) loader/dequant, Inkling2/Prism config, tokenizer `inkling2`+`ignore_merges`, Hadamard folding, full f32 forward, snapshots ≤256 positions. No Vulkan/serve/bench/vision/--spec. |
 | `flow` capability table | Updated round 114: Qwen4 GPU paths (engine/QSA/GDN/PLE/MoE/snapshots fast; gaps = grouped/batched prefill + MTP), Qwen35-MoE grouped fast (only MTP-generic), femto CPU reference (loop/shortconv/prism/rel-bias features; generic CPU pieces + phase-2 gaps), Muse unchanged. `Generic`/`Partial`/`Missing` rows appear under `gaps`; still a wiring diagnostic, not a speed report (e.g. femto CPU reference is `generic`). |
 
@@ -57,9 +57,12 @@ unimplemented-architecture assessments.
   (ctx 8192): prefill **110.4 s** (113.7 s radix-off), decode **31.3 ms/step**
   (34.8 radix-off), output `" is Paris"` identical (round-125 A/B, full GPU QSA;
   2058 radix off/on 52.77→52.56 s, 32.7→32.3 ms, `" The capital"`). 8000-token
-  prompt (ctx 8192, round 126, radix on): prefill **299.2 s** (26.7 tok/s),
-  decode 32.9 ms/step, output `" The capital"`; 16k/32k prompt runs not run
-  (measured scaling implies ~15 / ~45–50 min per run). Cold serve request
+  prompt (ctx 8192, round 128 quiet, rows+radix on): prefill **213.3 s**
+  (37.5 tok/s), decode **32.2 ms/step** (224.1 s / 33.0–34.0 ms rows-off; r126
+  299.2 s was under external load); 16000-token (ctx 16384): **451.8 s**
+  (35.4 tok/s), decode **34.5 ms/step**; 32000-token (ctx 32768): **1,026.5 s**
+  (31.9 tok/s), decode **41.2 ms/step**, output `" is Paris"`; 8k/16k output
+  `" The capital"`. Cold serve request
   (17-token chat + 8 gen) ≈ 1.0 s; repeat identical prompt (snapshot reuse) ≈
   0.3 s. Multi-track (round 118): switching back to a
   previous conversation restores its snapshots (A 28/28 298 ms; B 16/28 704 ms;
@@ -402,6 +405,16 @@ unimplemented-architecture assessments.
   - **Qwen4 rows A/B and 16k/32k e2e not run:** Qwen4 GPU init failed
     `vkAllocateMemory` even at `--ctx 512` (desktop/game apps held VRAM); the
     row kernel remains default OFF and 16k/32k remain pending.
+  - **Round-128 rows default + long context (see round128 handoff):**
+    quiet same-window e2e A/B rows off→on (radix on, identical outputs):
+    2058 52,134→50,905 ms (−2.4 %), decode 30.1→29.4 ms; 4096 109,150→104,812 ms
+    (−4.0 %), decode 31.4→30.2 ms; 8000 224.1→213.3 s (−4.8 %), decode
+    33.0–34.0→32.2 ms (first 8k on sample 251.9 s was under external load; rerun
+    quiet = 213.3 s; three off samples 224.0/224.0/224.3 s). `qsa_attend_rows`
+    **now default on** (`INF_QWEN4_QSA_ROWS=0` opts out). Long prompts rows on:
+    16000 = **451.8 s** / 34.5 ms (`ctx=16384, 200 MiB`), 32000 (ctx 32768,
+    400 MiB) = **1,026.5 s** / 41.2 ms (`" is Paris"`; 16k `" The capital"`).
+    Tests unchanged 118 passed / 19 ignored.
   - **Prefetch longer-trace follow-up (partially salvaged):** planned 64-slot
     multi-prompt trace + held-out rewrite was blocked by VRAM pressure (64
     slots failed allocation; auto-shrank to 52/51). Three 160-decode traces at
@@ -414,8 +427,8 @@ unimplemented-architecture assessments.
     tokenizer 7 (**118 passed total**); release rebuilt.
 
 Full round index: [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md). Handoffs for these
-rounds: `tools/ref/round108_handoff.md` … `round127_handoff.md`; details for
-114–127: `tools/ref/round114_handoff.md` … `round127_handoff.md`; research:
+rounds: `tools/ref/round108_handoff.md` … `round128_handoff.md`; details for
+114–128: `tools/ref/round114_handoff.md` … `round128_handoff.md`; research:
 [PRIOR_ART.md](PRIOR_ART.md) §6 + `tools/ref/engine_list_scan.md` + round-117
 verified deep reads `tools/ref/scan_{qwen4_prefill_spec,magnitude_llama,femto_prior}.md`.
 
@@ -427,13 +440,13 @@ verified deep reads `tools/ref/scan_{qwen4_prefill_spec,magnitude_llama,femto_pr
    wire engine forward (norms/attention/shortconv/loop MLPs/router/SiTU/head;
    dense Q3_K/F32/BF16 via existing kernels), expert cache/pool, batched visit
    scheduling, GPU vs CPU oracle gate (`flow femto` gaps).
-2. **Qwen4 long-context quality/perf:** 8k prompt e2e done round 126 (299.2 s,
-   32.9 ms decode); 16k/32k e2e still unrun (est. 15 / 45–50 min each).
-   **Batched prefill B=16 is the top perf item** (assessment: target 12–20 s
-   for 2058; dense types covered except BF16; grouped IQ MoE is main gap);
-   row-oriented `qsa_attend_rows` done behind env (1.1–1.3× attention dispatch;
-   2058 e2e −2.4 % prefill/−2.3 % decode; 4096/8k A/B + 16k/32k **blocked by
-   GPU `vkAllocateMemory` failures** in r127, rerun when VRAM free); `qsa_select`
+2. **Qwen4 long-context quality/perf:** long prompts done r128: 8k quiet
+   213.3 s / 32.2 ms, 16k **451.8 s** / 34.5 ms, 32k **1,026.5 s** / 41.2 ms
+   (rows+radix on; 8k/16k `" The capital"`, 32k `" is Paris"`); 4096 104.8 s /
+   30.2 ms. **Batched prefill B=16
+   is the top perf item** (assessment: target 12–20 s for 2058; dense types
+   covered except BF16; grouped IQ MoE is main gap); `qsa_attend_rows` **default
+   on r128** (−2.4/−4.0/−4.8 % prefill at 2058/4096/8000, identical); `qsa_select`
    radix done r124/125; MTP first (blk.40 30
    tensors/464 MiB, est. 1.1–1.3×), DFlash2 memory fits (~0.8–0.9 GiB with
    rollback) but is second; see `tools/ref/qwen4_batch_mtp_assessment.md`.
@@ -446,8 +459,8 @@ verified deep reads `tools/ref/scan_{qwen4_prefill_spec,magnitude_llama,femto_pr
    of CPU-only; long-context KV q8 only if ≥16k matters.
 5. **Docs/goal 6:** keep active docs current; archive round notes as they land.
 6. **Prior-art follow-ups (round 116 scan, verified round 117; [PRIOR_ART §6](PRIOR_ART.md), PLAN P7):**
-   Qwen4 prefill: headless/split-K/8k e2e done, next batched prefill + rows e2e
-   + MTP verify; Magnitude prefetch offline replay **done round 126 → TUNE/do
+   Qwen4 prefill: headless/split-K/rows(default on)/4k–32k e2e done, next batched
+   prefill + MTP verify; Magnitude prefetch offline replay **done round 126 → TUNE/do
    not wire yet** (41% useful precision; need longer traces/better predictors;
    round-127 reduced-cache 160-decode traces gave +0.09–0.18 ms/tok at full
    contention — sign flip but still below go/no-go; TUNE stands);

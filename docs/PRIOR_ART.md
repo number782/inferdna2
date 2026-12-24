@@ -428,10 +428,13 @@ and the resulting follow-ups (ranked; no experiments run yet):
    `n_pool >= 512`; **round-125 e2e:** 4096-token prompt prefill 113.68→
    110.36 s (−2.9 %), decode 34.8→31.3 ms, output identical; 2058
    52.77→52.56 s, identical. **Round 126:** 8000-token prompt ctx 8192 =
-   299.2 s prefill / 32.9 ms decode / `" The capital"` (16k/32k unrun; ~15 /
-   ~45–50 min est.); own row-oriented 8-heads/KV kernel `qsa_attend_rows`
-   validated (≤5.2e-7) and bench 1.28–1.30× split4 attention dispatch at
-   2040/2050 cells (default off); batched-prefill + MTP/DFlash2 assessment
+   299.2 s prefill / 32.9 ms decode / `" The capital"` under external load; own
+   row-oriented 8-heads/KV kernel `qsa_attend_rows` validated (≤5.2e-7) and
+   bench 1.28–1.30× split4 attention dispatch at 2040/2050 cells. **Round 128:**
+   quiet rows off→on e2e: 2058 −2.4 %, 4096 109.2→104.8 s (−4.0 %), 8000
+   224.1→213.3 s (−4.8 %), outputs identical; **default on** (`=0` off); long
+   prompts rows+radix on: 8000 213.3 s/32.2 ms, 16000 451.8 s/34.5 ms (`" The
+   capital"`), 32000 1026.5 s/41.2 ms (`" is Paris"`); batched-prefill + MTP/DFlash2 assessment
    written ([qwen4_batch_mtp_assessment.md](../tools/ref/qwen4_batch_mtp_assessment.md):
    batch B=16 target 12–20 s; MTP blk.40 30 tensors/464 MiB; DFlash2 memory
    fits, MTP first). Strix "QSA
@@ -459,11 +462,11 @@ and the resulting follow-ups (ranked; no experiments run yet):
    prefill 113.7→110.4 s, decode 34.8→31.3 ms, same output). *Also round
    126:* 8k prompt e2e 299.2 s; `qsa_attend_rows` bench; batched/MTP/DFlash2
    assessment; prefetch replay verdict TUNE; femto PTQ1_0+FWHT slice; tools +
-   FSM fuzz. *Next:* batched Qwen4 prefill B=16 on
+   FSM fuzz. *Round 128:* rows default on + quiet 4k/8k/16k/32k e2e. *Next:*
+   batched Qwen4 prefill B=16 on
    the existing 16-token GEMMs (only BF16 GEMM is missing) + grouped
-   token-expert loads (2058-token estimate ~12–20 s); row-oriented 8-head QSA
-   geometry (16 cells × 16 residues, ~8 KiB LDS) for the remaining attention
-   + verify rows; tools/JSON-schema.
+   token-expert loads (2058-token estimate ~12–20 s); row multi-head QSA now default on
+   (long/verify rows still per-head); tools/JSON-schema + incremental tool deltas.
 4. **Qwen4 speculation alternatives are moving outside `blk.40` MTP.** DFlash2
    for Qwen4 is real: RadixArk `Qwen4-35B-A3B-Dflash2` 0.8 GB (Apache-2.0, pin
    `162f0a55…`, config/LICENSE verified), gufo-org GGUF conversion

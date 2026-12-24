@@ -71,9 +71,10 @@ loader/config/oracle already done.
   2048, 4.89→0.79 at 4096, 15.28→3.32 at 8192; host-visible bench pool, sets
   CPU-validated; round-125 4096-token A/B radix off→on: prefill 113.68→
   110.36 s (−2.9 %), decode 34.8→31.3 ms (−10.1 %), output identical; 2058:
-  52.77→52.56 s). Remaining: row-oriented 8-heads/KV geometry (16 cells × 16 residues)
-  for more K/V reuse; f16 path still 16-WG. GQA-shared 2-WG remains slower
-  (opt-in only).
+  52.77→52.56 s). Row-oriented 8-heads/KV `qsa_attend_rows` is **default on** since round 128
+  (e2e −2.4/−4.0/−4.8 % prefill at 2058/4096/8000, decode −2.3/−3.8/−2.4 %;
+  `INF_QWEN4_QSA_ROWS=0` off); f16 path still 16-WG. GQA-shared 2-WG remains
+  slower (opt-in only).
 - **MTP (`blk.40`) + prompt batching:** assessed at ~2–4 weeks (needs batched
   k=3–4 verify + GDN/QSA state rollback; potential 1.2–1.35× decode). DLD
   stays opt-in diagnostic. Round 117: **headless prefill done** (non-final
@@ -85,9 +86,9 @@ loader/config/oracle already done.
   4096-token A/B prefill 113.7→110.4 s, decode 34.8→31.3 ms, same output).
   Next: batch
   B=8..32 on existing 16-token GEMMs (only BF16 GEMM missing) + grouped
-  token-expert loads (estimate ~12–20 s); row-oriented 8-heads/KV QSA geometry
-  (16 cells × 16 residues, ~8 KiB LDS) for the remaining attention/verify
-  work. Speculation: DFlash2-for-Qwen4 is real (RadixArk 0.8 GB) but needs
+  token-expert loads (estimate ~12–20 s); rows attention now default on for
+  long/verify rows; remaining attention work is per-head verify rows + batched
+  step. Speculation: DFlash2-for-Qwen4 is real (RadixArk 0.8 GB) but needs
   ~272 MiB drafter + 242.5 MiB selector tables resident → **MTP first unless
   ≥0.3 GiB VRAM free at ctx 4096; DFlash2 second**; deferred prefix-restore
   scheduling is a 1–3 d verifier trick.

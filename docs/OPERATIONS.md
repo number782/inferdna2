@@ -289,9 +289,11 @@ identical. Round-124/125 tiled scorer + radix select (sparse n_pool>=512):
 4096-token prompt (ctx 8192) 113.68→110.36 s prefill, decode 34.8→31.3 ms,
 both `" is Paris"`; 2058 prompt radix off→on 52.77→52.56 s, decode 32.7→32.3 ms,
 both `" The capital"` (final runs full GPU QSA; transient alloc fallbacks
-discarded). Round-126 8000-token prompt (ctx 8192, radix on): prefill 299.2 s
-(26.7 tok/s), decode 32.9 ms/step, output `" The capital"`; 16k/32k not run
-(scaling implies ~15 / ~45–50 min per run).
+discarded). Round-128 quiet 8000-token prompt (ctx 8192, rows+radix on): prefill 213.3 s
+(37.5 tok/s), decode 32.2 ms/step (224.1 s rows-off); 16000-token (ctx 16384):
+451.8 s (35.4 tok/s), decode 34.5 ms/step; 32000-token (ctx 32768): 1026.5 s (31.9 tok/s), decode 41.2 ms/step,
+output `" is Paris"`; 8k/16k output `" The capital"` (round-126 299.2 s 8k
+run was under external load).
 Round-111 fallback-prompt equivalents: 17-token 1.0 s cold / 0.64 s warm, 90-token
 turn-2 with 64 cached ≈ 1.06 s vs 3.40 s fresh. First Muse request after a cold boot can be
 dominated by mmap/disk reads (~9.6 s prompt).
@@ -329,10 +331,12 @@ The full set is large; the ones worth knowing (defaults in parentheses):
   `n_pool >= 512`, i.e. contexts above 2048 cells; bench 0.64→0.33 ms/layer at
   1024 pools and 4.89→0.79 ms at 4096 pools, host-visible bench pool; round-125
   4096-token prompt A/B: prefill 113.68→110.36 s, decode 34.8→31.3 ms, output
-  identical; 2058: 52.77→52.56 s). `INF_QWEN4_QSA_ROWS=1` enables the round-126
-  row-oriented 8-heads/KV attention (default off; q8, `n_sel>=256`;
-  `INF_QWEN4_QSA_ROWS_SPLITS=2..32` overrides auto 8/12; 2058-prompt same-window
-  A/B off→on: prefill 52,134→50,905 ms, decode 30.1→29.4 ms, output identical).
+  identical; 2058: 52.77→52.56 s). Round-126
+  row-oriented 8-heads/KV attention is **default on since round 128** (q8,
+  `n_sel>=256`; `INF_QWEN4_QSA_ROWS=0` disables; `INF_QWEN4_QSA_ROWS_SPLITS=2..32`
+  overrides auto 8/12). E2E A/B off→on (identical outputs): 2058 prefill
+  52,134→50,905 ms / decode 30.1→29.4 ms; 4096 109,150→104,812 ms / 31.4→30.2 ms;
+  8000 quiet 224.1→213.3 s / 33.0–34.0→32.2 ms.
   Note: `qsa_gpu_bench`
   module now has 3 ignored tests; run a single bench with `--test-threads=1`
   (or an exact filter) to avoid timing contention.

@@ -76,13 +76,15 @@ const QSA_GQA_MIN_CELLS: usize = 512;
 const QSA_SPLIT_MIN_SEL: usize = 64;
 /// Max splits accepted from `INF_QWEN4_QSA_SPLITS` (matches merge shader).
 const QSA_MAX_SPLITS: usize = 8;
-/// Row-oriented multi-head QSA attention (round 126 prototype): one WG per
-/// (KV head, split) handles all 8 query heads of the GQA group, so the partial
-/// buffer must hold up to `QSA_ROWS_MAX_SPLITS` splits per head (its merge
-/// shader accepts up to 32). Default off: `INF_QWEN4_QSA_ROWS=1` enables;
-/// `INF_QWEN4_QSA_ROWS_SPLITS=2..32` picks splits, else splits auto-scale
-/// with n_sel (8 up to 1500 selected cells, 12 above; r126 bench: 8 best at
-/// n_sel~1000, 12 best at 2041/2051).
+/// Row-oriented multi-head QSA attention (round 126; **default on** since
+/// round 128 after e2e A/B: 2058 -2.4 % prefill / -2.3 % decode, 4096 -4.0 %
+/// / -3.8 %, 8000 -4.9 % / -2.4 %, identical outputs): one WG per (KV head,
+/// split) handles all 8 query heads of the GQA group, so the partial buffer
+/// must hold up to `QSA_ROWS_MAX_SPLITS` splits per head (its merge shader
+/// accepts up to 32). `INF_QWEN4_QSA_ROWS=0` disables (back to per-head
+/// split-K); `INF_QWEN4_QSA_ROWS_SPLITS=2..32` picks splits, else splits
+/// auto-scale with n_sel (8 up to 1500 selected cells, 12 above; r126 bench:
+/// 8 best at n_sel~1000, 12 best at 2041/2051).
 const QSA_ROWS_MAX_SPLITS: usize = 32;
 /// Min selected cells for the row kernel (below this the per-head split-K
 /// kernel has more workgroups for the same work and wins).
@@ -142,7 +144,7 @@ fn qsa_rows_on() -> bool {
     *ON.get_or_init(|| {
         std::env::var("INF_QWEN4_QSA_ROWS")
             .map(|v| v != "0")
-            .unwrap_or(false)
+            .unwrap_or(true)
     })
 }
 

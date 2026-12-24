@@ -748,3 +748,35 @@ startup log no longer says "no prompt-prefix reuse yet".
   `logit_bias` parse/build; +5 tests from streaming tools, +1 test),\n  `crates/inferdna2-serve/src/session.rs` (`GenParams.logit_bias`,
   `apply_logit_bias`, spec rejection, +1 test); docs README/STATUS/OPERATIONS/
   ARCHITECTURE/PLAN/qwen3/qwen4/ROUNDS/tools README + `round127_handoff.md`.
+
+## Round 128 — row-oriented QSA default on + quiet 4k/8k/16k/32k e2e
+
+- **Quiet-window A/B (rows off → on; radix on; full GPU QSA; identical outputs):**
+  - 2058 (r126): prefill 52,134.3 → 50,905.1 ms (−2.4 %), decode 30.1 → 29.4 ms
+    (−2.3 %), `" The capital"`.
+  - 4096 (ctx 8192): prefill **109,150.0 → 104,811.6 ms** (−4,338 ms, −4.0 %),
+    decode **31.4 → 30.2 ms**, `" is Paris"`.
+  - 8000 (ctx 8192): off **224,055.5 / 223,951.6 / 224,306.0 ms** (decode
+    33.2/34.0/33.0; 0.16 % spread) → on **213,265.6 ms** (37.5 tok/s), decode
+    **32.2 ms**, `" The capital"`; −10.84 s prefill (−4.8 %). A first on sample
+    (251,941.8 ms) was under external host load; rerun quiet gave 213.3 s (r126
+    quiet mismatch: 299.2 s was under external load).
+- **Default change:** `qsa_rows_on()` default true (`qwen4_gpu.rs` comment
+  updated); `INF_QWEN4_QSA_ROWS=0` disables; `=1` still enables;
+  `INF_QWEN4_QSA_ROWS_SPLITS=2..32` unchanged. Rows still q8 only,
+  `n_sel>=256`; GQA/f16 paths unchanged.
+- **Long prompts (rows default on + radix on):**
+  - 16000 tokens, ctx 16384 (`QSA GPU attention: ctx=16384, 200 MiB state`):
+    prefill **451,849.3 ms** (35.4 tok/s; 2.12× the 8k 213.3 s), decode
+    **34.5 ms/step**, output `" The capital"`.
+  - 32000 tokens, ctx 32768 (`ctx=32768, 400 MiB state`, full GPU): prefill
+    **1,026,489.2 ms = 1026.5 s** (31.9 tok/s), decode **41.2 ms/step**, wall
+    1038.2 s; output `" is Paris"` (8k/16k output `" The capital"`; the longer
+    repeated-fixture context changes the 2-token greedy result).
+- **Tests/build:** `cargo test --release --workspace` green — engine **61
+  passed + 19 ignored**, gguf 10, model 3, serve 37, tokenizer 7 (**118 passed
+  / 19 ignored**); release rebuilt. Logs `tools/ref/r128_tests.txt`,
+  `r128_build.txt`, runs `tools/ref/scan_work/r128_*`.
+- **Docs/files:** `crates/inferdna2-engine/src/qwen4_gpu.rs` (rows default on +
+  comments only); README/STATUS/OPERATIONS/PRIOR_ART/PLAN/qwen4/ROUNDS/tools
+  README + `round128_handoff.md`. No prefetch/code changes beyond rows default.
