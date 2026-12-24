@@ -1,0 +1,94 @@
+#version 460
+// PTQ1_0 (ggml type 143) GEMV for femto-mini expert tensors:
+//   out[row] = dot(dequant(W_row), x)
+//
+// W is the raw packed tensor: 128 weights per 28-byte block = 7 u32 words
+// (qs[24] | qh[2] | f16 d, little-endian). Trit decode is the exact ggml
+// recurrence: q = (u8)(byte * 3^n), xi = (q * 3) >> 8, value = (xi - 1) * d.
+// Element map inside one block:
+//   qs[0..16]  -> elements  m + 16n        (m=0..15, n=0..4)
+//   qs[16..24] -> elements  80 + m + 8n    (m=0..7,  n=0..4)
+//   qh[0..2]   -> elements  120 + h + 2n   (h=0..1,  n=0..3)
+// One wave32 workgroup per output row; lane owns blocks lane, lane+32, ...
+// (femto expert shapes have 9 blocks for ffn_down and 18 for ffn_gate_up).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_word_off; // word (u32) offset of row 0 in W; must be 4-byte aligned
+    uint in_dim;     // multiple of 128
+    uint out_dim;
+};
+const uint POW3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+
+// Dequantized weight (+/- one block scale d, or 0) for one packed base-3 digit.
+float trit_w(uint byte, uint p, float d) {
+    uint q = (byte * p) & 0xFFu; // u8 truncation of byte * 3^n is essential
+    uint xi = (q * 3u) >> 8u;    // 0, 1, 2
+    return xi == 0u ? -d : (xi == 2u ? d : 0.0);
+}
+
+// Dot one u32 word (4 packed bytes -> 4 consecutive trits) with a vec4 of x.
+float dot4(uint word, vec4 x, uint p, float d) {
+    float s = trit_w(word & 0xFFu, p, d) * x.x;
+    s += trit_w((word >> 8u) & 0xFFu, p, d) * x.y;
+    s += trit_w((word >> 16u) & 0xFFu, p, d) * x.z;
+    s += trit_w((word >> 24u) & 0xFFu, p, d) * x.w;
+    return s;
+}
+
+// Dot one 128-weight PTQ1_0 block. `wb` is the block's word index in W and
+// `xb` is the vec4 index of the block's element 0 in x (x is 16-byte aligned).
+float block_dot(uint wb, uint xb) {
+    uint wd0 = w[wb + 0u];
+    uint wd1 = w[wb + 1u];
+    uint wd2 = w[wb + 2u];
+    uint wd3 = w[wb + 3u];
+    uint wd4 = w[wb + 4u];
+    uint wd5 = w[wb + 5u];
+    uint wd6 = w[wb + 6u];
+    // d is the f16 in bytes 26..27 = high half of word 6.
+    float d = unpackHalf2x16(wd6 >> 16u).x;
+    float acc = 0.0;
+    for (uint n = 0u; n < 5u; n++) {
+        uint p = POW3[n];
+        // qs[0..16] (words 0..3): 16 consecutive x values for each n.
+        uint x1 = xb + 4u * n;
+        acc += dot4(wd0, xv[x1 + 0u], p, d);
+        acc += dot4(wd1, xv[x1 + 1u], p, d);
+        acc += dot4(wd2, xv[x1 + 2u], p, d);
+        acc += dot4(wd3, xv[x1 + 3u], p, d);
+        // qs[16..24] (words 4,5): 8 consecutive x values for each n.
+        uint x2 = xb + 20u + 2u * n;
+        acc += dot4(wd4, xv[x2 + 0u], p, d);
+        acc += dot4(wd5, xv[x2 + 1u], p, d);
+    }
+    // qh[0..2] (word 6 bytes 0,1): 8 trailing x values at 120..127.
+    vec4 qa = xv[xb + 30u]; // elements 120..123
+    vec4 qb = xv[xb + 31u]; // elements 124..127
+    uint b0 = wd6 & 0xFFu;
+    uint b1 = (wd6 >> 8u) & 0xFFu;
+    acc += trit_w(b0, 1u, d) * qa.x + trit_w(b1, 1u, d) * qa.y;
+    acc += trit_w(b0, 3u, d) * qa.z + trit_w(b1, 3u, d) * qa.w;
+    acc += trit_w(b0, 9u, d) * qb.x + trit_w(b1, 9u, d) * qb.y;
+    acc += trit_w(b0, 27u, d) * qb.z + trit_w(b1, 27u, d) * qb.w;
+    return acc;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= out_dim) return;
+    uint nblocks = in_dim >> 7u;
+    uint lane = gl_SubgroupInvocationID;
+    uint row_words = nblocks * 7u;
+    uint wrow = w_word_off + row * row_words;
+    float acc = 0.0;
+    for (uint b = lane; b < nblocks; b += 32u) {
+        acc += block_dot(wrow + b * 7u, b * 32u);
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) o[row] = acc;
+}

@@ -7,7 +7,7 @@ GGUF-compatible quantization, expert streaming for MoE models, and a
 measured, documented performance story on one machine (Ryzen 7 5700X + RX
 6600M 8 GiB + 96 GB RAM, Windows/Adrenalin).
 
-**Status: M0–M5 functionally complete; optimization rounds 1–125 done; docs restructured (goal 6).** It runs
+**Status: M0–M5 functionally complete; optimization rounds 1–126 done; docs restructured (goal 6).** It runs
 Qwen3 dense/MoE, ERNIE-4.5-MoE, Qwen35 dense/MoE, Muse-Glimmer-1.5-30B (text +
 vision + DFlash2/prompt-lookup speculation), Qwen4-35B-A3B (GDN/QSA/mHC/PLE/MoE
 on GPU) and femto-mini-1.0_26B (`inkling2_loop`, CPU reference). See
@@ -77,11 +77,12 @@ non-streaming `logprobs`/`top_logprobs` (chat; `logprobs: N` for completions),
 `response_format: {"type":"json_object"}` constrained JSON-object decoding
 (byte grammar + token mask; streaming supported; syntax-only, no `json_schema`),
 sampling (`temperature`, `top_p`, `top_k`, `min_p`, penalties, `seed`, `stop`,
-`stop_token_ids`), `usage` with `cached_tokens`, GGUF Jinja chat templates
-(`enable_thinking`), and Muse vision `image_url` (data/file/local; no HTTP
-fetch). It is a
+`stop_token_ids`), `usage` with `cached_tokens`, GGUF Jinja chat templates (`enable_thinking`), OpenAI `tools` /
+`tool_choice` pass-through with non-streaming `<tool_call>` parsing into
+`message.tool_calls` + tool-result round-trips (round 126), and Muse vision
+`image_url` (data/file/local; no HTTP fetch). It is a
 **single-flight worker** (one request at a time) with no auth, no
-tool-calling/`json_schema` API and no batching; one model per process. Qwen3/30B/Qwen35/Muse reuse prompt prefixes
+`json_schema`/streaming tool-call deltas and no batching; one model per process. Qwen3/30B/Qwen35/Muse reuse prompt prefixes
 automatically; Qwen4 does so via full-state snapshots since round 111 and a
 multi-track self-keyed snapshot pool since round 118 (identical prompts get
 100% reuse; switching between conversation tracks restores each; multi-turn
@@ -103,7 +104,7 @@ see the model pages and history for exact windows/conditions):
 | Qwen35-4B Q5_K_XL | 24.5 ms/step (40.8 tok/s) | prompt ~115 ms |
 | Qwen35-MoE 35B-A3B IQ3_XXS | 39.0 ms/step (25.7 tok/s) | prompt ~304 ms short; MTP wired; p2 16-gen ~2.63 s vs llama 4.71 s |
 | Muse-Glimmer-1.5-30B IQ3_XXS | 230–250 ms/step (short 8-gen 233.7 ms) | prompt ~1.2 s warm short / ~3.4 s p2 (cold mmap ≈ 9.6 s); DFlash2 k14 14/14 accepted, ~2.0–2.4 s per 16 gen after prompt |
-| Qwen4-35B-A3B IQ3_XXS | **32.5–33 ms/step** 48-gen (q8 K/V; f16 ~32.8–32.9) | prompt ~284 ms; 2058-tok: 32.7 ms/step, prefill 52.6 s (r122 split-K QSA; 60.5 s pre-r117; host QSA: 96.5 ms / 127.3 s); 4096-tok ctx8192: 31.3 ms/step, prefill 110.4 s (r125 radix select; 113.7 s off) |
+| Qwen4-35B-A3B IQ3_XXS | **32.5–33 ms/step** 48-gen (q8 K/V; f16 ~32.8–32.9) | prompt ~284 ms; 2058-tok: 32.7 ms/step, prefill 52.6 s (r122 split-K QSA; 60.5 s pre-r117; host QSA: 96.5 ms / 127.3 s); 4096-tok ctx8192: 31.3 ms/step, prefill 110.4 s (r125 radix; 113.7 s off); 8000-tok ctx8192: 32.9 ms/step, prefill 299.2 s (r126 radix on) |
 | femto-mini-1.0_26B PTQ1_0 | ~4.25 s/token warm CPU (16 threads) | prompt1 5 tok ~14.5 s warm, ~125 s cold (5.76 GiB read); reference only |
 
 ## Documentation

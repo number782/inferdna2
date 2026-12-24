@@ -64,6 +64,12 @@ pub struct FwdKernels {
     /// q8_0 history, replaces qsa_attend when n_sel is large enough.
     pub qsa_attend_split: Kernel,
     pub qsa_attend_merge: Kernel,
+    /// Row-oriented multi-head split-K QSA attention (round 126 prototype):
+    /// one WG per (KV head, split) with 8 wave32 subgroups (one per query
+    /// head); K/V q8 rows for the KV head staged in shared per 32-cell chunk
+    /// and shared by all 8 heads; partials + merge.
+    pub qsa_attend_rows: Kernel,
+    pub qsa_attend_rows_merge: Kernel,
     /// f16 packed-half2 K/V history variants (round 108; selectable with
     /// `INF_QWEN4_QSA_KV=f16`; q8_0 is the default from round 109).
     pub qsa_prep_f16: Kernel,
@@ -280,6 +286,8 @@ impl FwdKernels {
     qsa_attend: vk.create_kernel(shaders::QSA_ATTEND, None, 5, 16)?,
     qsa_attend_split: vk.create_kernel(shaders::QSA_ATTEND_SPLIT, None, 5, 20)?,
     qsa_attend_merge: vk.create_kernel(shaders::QSA_ATTEND_MERGE, None, 3, 16)?,
+    qsa_attend_rows: vk.create_kernel(shaders::QSA_ATTEND_ROWS, Some(32), 5, 20)?,
+    qsa_attend_rows_merge: vk.create_kernel(shaders::QSA_ATTEND_ROWS_MERGE, None, 3, 16)?,
         qsa_prep_f16: vk.create_kernel(shaders::QSA_PREP_F16, None, 7, 32)?,
         qsa_attend_f16: vk.create_kernel(shaders::QSA_ATTEND_F16, None, 5, 16)?,
         // Force wave32 subgroups: local 256 => 8 subgroups, one per query head.

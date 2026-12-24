@@ -1,0 +1,49 @@
+#version 460
+// Generic normalized Sylvester-Walsh-Hadamard block transform for the femto
+// prism block sizes 32, 256 and 1024 (32 also has the fast subgroup kernel
+// fwht32.comp; this shared-memory version covers 256 and 1024 and is used to
+// cross-check 32). Same semantics as fwht32.comp:
+//   forward (inverse == 0): out = H(D x)  -- signs first, then FWHT, then scale
+//   inverse (inverse == 1): out = D(H z)  -- FWHT, then scale, then signs
+// One workgroup (32 lanes) per block; stages run in the same order as
+// femto_prism::fwht_in_place with a barrier between stages.
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer S { float s[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint n_blocks;
+    uint block;      // 32, 256 or 1024 (power of two <= 1024)
+    uint inverse;    // 0: H(D x); 1: D(H z)
+    uint scale_bits; // f32 bits of 1/sqrt(block)
+};
+shared float buf[1024];
+void main() {
+    uint blk = gl_WorkGroupID.x;
+    if (blk >= n_blocks) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = blk * block;
+    float scale = uintBitsToFloat(scale_bits);
+    for (uint i = tid; i < block; i += 32u) {
+        float v = x[base + i];
+        if (inverse == 0u) v *= s[base + i];
+        buf[i] = v;
+    }
+    barrier();
+    for (uint h = 1u; h < block; h <<= 1u) {
+        for (uint i = tid; i < block; i += 32u) {
+            if ((i & h) == 0u) {
+                float a = buf[i];
+                float b = buf[i + h];
+                buf[i] = a + b;
+                buf[i + h] = a - b;
+            }
+        }
+        barrier();
+    }
+    for (uint i = tid; i < block; i += 32u) {
+        float v = buf[i] * scale;
+        if (inverse != 0u) v *= s[base + i];
+        o[base + i] = v;
+    }
+}

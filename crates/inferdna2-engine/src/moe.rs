@@ -18,6 +18,9 @@ use inferdna2_model::ModelConfig;
 use inferdna2_vulkan::{Buffer, Vulkan, push_u32s};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{BufWriter, Write as _};
 use std::time::Instant;
 
 // Host arena: VirtualAlloc'd, page-aligned RAM imported via VK_EXT_external_memory_host
@@ -574,6 +577,13 @@ pub struct MoeEngine<'a> {
     hot_order: Vec<Vec<u32>>,
     /// Optional routing histogram for `inferdna2 calibrate`: [layer * n_experts + expert].
     calib: Option<Vec<u64>>,
+    /// Env-gated route trace (`INF_MOE_ROUTE_TRACE=<path>`): one JSONL line per
+    /// (token, layer) with top-k expert ids and slot-cache hit flags at layer
+    /// start. `None` unless the env var is set; routes/math are unchanged.
+    trace: Option<BufWriter<File>>,
+    /// True while `prefill` drives the token-by-token `decode_token_inner`
+    /// path, so trace lines label the step kind `prefill` (not `decode`).
+    in_prefill: bool,
     // command state
     cmd_pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
@@ -1615,6 +1625,32 @@ impl<'a> MoeEngine<'a> {
                 None => "slots/8 (min 2)".to_string(),
             }
         );
+        // Env-gated route trace (off by default): never alters routing or math.
+        let trace = match std::env::var("INF_MOE_ROUTE_TRACE") {
+            Ok(p) if !p.is_empty() => {
+                let f = File::create(&p)
+                    .map_err(|e| format!("INF_MOE_ROUTE_TRACE: cannot create '{p}': {e}"))?;
+                let mut w = BufWriter::new(f);
+                // Header: geometry/cache facts needed to interpret the route lines.
+                let _ = writeln!(
+                    w,
+                    "{{\"v\":1,\"type\":\"meta\",\"arch\":\"{}\",\"layers\":{},\"experts\":{},\"topk\":{},\"slots_per_layer\":{},\"slots\":{},\"slot_bytes\":{},\"slot_mib\":{:.3},\"chunk\":{},\"expert_cache_mib\":{}}}",
+                    cfg.arch,
+                    cfg.n_layers,
+                    cfg.n_experts,
+                    cfg.n_experts_used,
+                    slots_per_layer,
+                    n_slots,
+                    slot_bytes,
+                    slot_bytes as f64 / 1048576.0,
+                    chunk,
+                    opts.expert_cache_mib
+                );
+                eprintln!("[moe] route trace -> {p}");
+                Some(w)
+            }
+            _ => None,
+        };
         Ok(Self {
             vk,
             cfg,
@@ -1764,6 +1800,8 @@ impl<'a> MoeEngine<'a> {
             hot_rank: Vec::new(),
             hot_order: Vec::new(),
             calib: None,
+            trace,
+            in_prefill: false,
             cmd_pool,
             cmd,
             fence,
@@ -1801,6 +1839,59 @@ impl<'a> MoeEngine<'a> {
     }
     pub fn take_calibration(&mut self) -> Option<Vec<u64>> {
         self.calib.take()
+    }
+    /// Record one routing decision in the env-gated trace (no-op when
+    /// `INF_MOE_ROUTE_TRACE` is unset). JSONL: one line per (token, layer) with
+    /// `kind`, absolute `token` position, `layer`, top-k `experts`, per-expert
+    /// slot-cache `hit` flags (1/0), and the full `resident` expert set at the
+    /// start of that layer (so offline replay can tell resident from remote
+    /// candidates, not only for experts that were used).
+    fn trace_route(&mut self, kind: &str, token: u32, layer: u32, ids: &[u32]) {
+        if self.trace.is_none() {
+            return;
+        }
+        let mut resident: Vec<u32> = self.layer_owner[layer as usize]
+            .iter()
+            .copied()
+            .filter(|&o| o != u32::MAX)
+            .collect();
+        resident.sort_unstable();
+        let Some(w) = self.trace.as_mut() else {
+            return;
+        };
+        let mut line = String::with_capacity(96 + (ids.len() + resident.len()) * 5);
+        let _ = write!(
+            line,
+            "{{\"v\":1,\"kind\":\"{kind}\",\"token\":{token},\"layer\":{layer},\"experts\":["
+        );
+        for (i, e) in ids.iter().enumerate() {
+            if i > 0 {
+                line.push(',');
+            }
+            let _ = write!(line, "{e}");
+        }
+        line.push_str("],\"hit\":[");
+        for (i, e) in ids.iter().enumerate() {
+            if i > 0 {
+                line.push(',');
+            }
+            line.push(if resident.binary_search(e).is_ok() { '1' } else { '0' });
+        }
+        line.push_str("],\"resident\":[");
+        for (i, e) in resident.iter().enumerate() {
+            if i > 0 {
+                line.push(',');
+            }
+            let _ = write!(line, "{e}");
+        }
+        line.push_str("]}\n");
+        // Tracing must never affect inference: ignore I/O errors.
+        let _ = w.write_all(line.as_bytes());
+    }
+    fn flush_trace(&mut self) {
+        if let Some(w) = self.trace.as_mut() {
+            let _ = w.flush();
+        }
     }
     /// Apply a calibrated hot-set order per layer (`hot[layer]` = expert ids hottest
     /// first). The first `slots_per_layer` experts of each layer are protected from
@@ -2987,6 +3078,9 @@ impl<'a> MoeEngine<'a> {
                     for &e in &ids {
                         c[calib_base + (e as usize).min(ne - 1)] += 1;
                     }
+                }
+                if self.trace.is_some() {
+                    self.trace_route("prefill", base_pos + t as u32, layer, &ids);
                 }
                 for (k, &e) in ids.iter().enumerate() {
                     groups[e as usize].push((t as u32, ws[k]));
@@ -4575,6 +4669,10 @@ impl<'a> MoeEngine<'a> {
                     c[idx] += 1;
                 }
             }
+            if self.trace.is_some() {
+                let kind = if self.in_prefill { "prefill" } else { "decode" };
+                self.trace_route(kind, pos, layer, &ids);
+            }
             let (slots, copies) = self.resolve_and_stage(layer, &ids, &ws)?;
             if dec_ov && !copies.is_empty() && slots.len() == 8 {
                 let lstart = Instant::now();
@@ -4870,6 +4968,9 @@ impl<'a> MoeEngine<'a> {
                     for &e in &ids {
                         c[calib_base + (e as usize).min(ne - 1)] += 1;
                     }
+                }
+                if self.trace.is_some() {
+                    self.trace_route("prefill", base_pos + t as u32, layer, &ids);
                 }
                 for (k, &e) in ids.iter().enumerate() {
                     groups[e as usize].push((t as u32, ws[k]));
@@ -5315,6 +5416,7 @@ impl<'a> MoeEngine<'a> {
         // Long prompts use the grouped/chunked prefill path (amortises expert loads
         // and uses batched GEMMs); short prompts and `--chunk 0` use token-by-token.
         // `INF_MOE_PREFILL=token` forces the token-by-token path for parity testing.
+        self.in_prefill = true;
         if self.cfg.arch == "ernie4_5-moe" {
             let pm = std::env::var("INF_MOE_PREFILL").ok();
             let ft = pm.as_deref() == Some("token");
@@ -5334,6 +5436,8 @@ impl<'a> MoeEngine<'a> {
                     off = end;
                 }
             }
+            self.in_prefill = false;
+            self.flush_trace();
             return Ok(());
         }
         let prefill_mode = std::env::var("INF_MOE_PREFILL").ok();
@@ -5345,6 +5449,8 @@ impl<'a> MoeEngine<'a> {
             for (i, &t) in prompt.iter().enumerate() {
                 self.decode_token_inner(t, i + 1 == n)?;
             }
+            self.in_prefill = false;
+            self.flush_trace();
             return Ok(());
         }
         // Transfer-queue DMA/compute overlap (default on; INF_MOE_OVERLAP=0 disables;
@@ -5367,11 +5473,16 @@ impl<'a> MoeEngine<'a> {
             }
             off = end;
         }
+        self.in_prefill = false;
+        self.flush_trace();
         Ok(())
     }
 
     pub fn decode_token(&mut self, token: u32) -> Result<(), String> {
-        self.decode_token_inner(token, true)
+        self.in_prefill = false;
+        let r = self.decode_token_inner(token, true);
+        self.flush_trace();
+        r
     }
 
     /// Speculative verification: feed `drafts` as one grouped batch (sequential

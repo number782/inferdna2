@@ -29,6 +29,7 @@ mod qwen4_cpu;
 mod qwen4_gpu;
 mod femto_prism;
 mod femto_cpu;
+mod femto_gpu;
 mod runner;
 mod sampling;
 pub use moe::{MoeEngine, MoeOpts, MoeStats};

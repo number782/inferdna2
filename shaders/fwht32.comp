@@ -1,0 +1,37 @@
+#version 460
+// 32-wide normalized Sylvester-Walsh-Hadamard block transform, matching
+// femto_prism::HadamardFold (and fwht_in_place * 1/sqrt(32) on each block):
+//   forward (inverse == 0): out = H(D x)  -- signs first, then FWHT, then scale
+//   inverse (inverse == 1): out = D(H z)  -- FWHT, then scale, then signs
+// H is the normalized Sylvester-Walsh-Hadamard matrix; the host passes the
+// f32 bits of 1/sqrt(32) so the factor is identical to the CPU reference.
+// One wave32 workgroup per 32-element block. The butterfly stage order
+// (h = 1, 2, 4, 8, 16) matches femto_prism::fwht_in_place; shuffle-xor maps
+// lane i to its partner i^h, so each lane computes exactly the CPU add/sub.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer S { float s[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint n_blocks;
+    uint inverse;    // 0: H(D x); 1: D(H z)
+    uint scale_bits; // f32 bits of 1/sqrt(32)
+};
+void main() {
+    uint blk = gl_WorkGroupID.x;
+    if (blk >= n_blocks) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint i = blk * 32u + lane;
+    float v = x[i];
+    if (inverse == 0u) v *= s[i];
+    for (uint h = 1u; h < 32u; h <<= 1u) {
+        float partner = subgroupShuffleXor(v, h);
+        // lane with bit h clear: (a, b) -> a + b; bit set: (a, b) -> a - b
+        v = ((lane & h) == 0u) ? (v + partner) : (partner - v);
+    }
+    v *= uintBitsToFloat(scale_bits);
+    if (inverse != 0u) v *= s[i];
+    o[i] = v;
+}

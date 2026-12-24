@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use inferdna2_engine::{
     decode_image_bytes, expand_image_placeholders, MuseVision, SamplingParams, VisionEmbeddings,
 };
-use inferdna2_tokenizer::{ChatMessage, Tokenizer};
+use inferdna2_tokenizer::{ChatMessage, FunctionCall, Tokenizer, ToolCall};
 use serde_json::{Value, json};
 
 use crate::session::{GenParams, GenResult, ModelConfigOpts, SendSession, Session, SnapshotSlot};
@@ -866,6 +866,393 @@ fn image_from_url(sh: &Shared, url: &str) -> Result<Arc<VisionEmbeddings>, Strin
     Ok(emb)
 }
 
+// ------------------------------------------------------------------ tools / function calling
+
+/// Parsed tool call extracted from generated assistant text, before OpenAI
+/// wire encoding.
+#[derive(Debug, Clone, PartialEq)]
+struct ParsedToolCall {
+    name: String,
+    arguments: Value,
+}
+
+impl ParsedToolCall {
+    /// OpenAI's wire form: `function.arguments` is a JSON-encoded string.
+    fn arguments_string(&self) -> String {
+        serde_json::to_string(&self.arguments).unwrap_or_else(|_| "{}".into())
+    }
+}
+
+/// Validated request `tool_choice` values (OpenAI: `"auto"`, `"none"`,
+/// `"required"`, or `{"type":"function","function":{"name":...}}`).
+#[derive(Debug, Clone, PartialEq)]
+enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    Function(String),
+}
+
+/// Validate request `tools` (OpenAI array of function tools). Absent/null ->
+/// empty. Only `type:"function"` entries with a non-empty `function.name` and
+/// an optional object `function.parameters` are accepted; the original tool
+/// objects are passed through to the chat template unchanged.
+fn parse_tools(v: &Value) -> Result<Vec<Value>, String> {
+    let Some(tv) = v.get("tools") else {
+        return Ok(Vec::new());
+    };
+    if tv.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = tv.as_array() else {
+        return Err("'tools' must be an array of function tool objects".into());
+    };
+    let mut tools = Vec::with_capacity(arr.len());
+    for (i, t) in arr.iter().enumerate() {
+        let Some(obj) = t.as_object() else {
+            return Err(format!("tools[{i}] must be an object"));
+        };
+        let ty = obj.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        if ty != "function" {
+            return Err(format!(
+                "tools[{i}].type must be 'function' (only function tools are supported)"
+            ));
+        }
+        let Some(func) = obj.get("function").and_then(|x| x.as_object()) else {
+            return Err(format!("tools[{i}].function must be an object"));
+        };
+        match func.get("name").and_then(|x| x.as_str()) {
+            Some(n) if !n.trim().is_empty() => {}
+            _ => return Err(format!("tools[{i}].function.name must be a non-empty string")),
+        }
+        if let Some(p) = func.get("parameters") {
+            if !p.is_null() && !p.is_object() {
+                return Err(format!(
+                    "tools[{i}].function.parameters must be a JSON object"
+                ));
+            }
+        }
+        tools.push(t.clone());
+    }
+    Ok(tools)
+}
+
+/// Validate request `tool_choice` against the supplied `tools`. `none`
+/// disables tool rendering/parsing (equivalent to no tools); `auto` and
+/// `required` use the tools; a function object must name one of the supplied
+/// tools. `required`/function objects require a non-empty `tools` array.
+fn parse_tool_choice(v: &Value, tools: &[Value]) -> Result<ToolChoice, String> {
+    let Some(tc) = v.get("tool_choice") else {
+        return Ok(ToolChoice::Auto);
+    };
+    if tc.is_null() {
+        return Ok(ToolChoice::Auto);
+    }
+    if let Some(s) = tc.as_str() {
+        return match s {
+            "auto" => Ok(ToolChoice::Auto),
+            "none" => Ok(ToolChoice::None),
+            "required" => {
+                if tools.is_empty() {
+                    Err("tool_choice 'required' requires a non-empty 'tools' array".into())
+                } else {
+                    Ok(ToolChoice::Required)
+                }
+            }
+            other => Err(format!(
+                "unsupported tool_choice '{other}' (use 'auto', 'none', 'required', or a function object)"
+            )),
+        };
+    }
+    let Some(obj) = tc.as_object() else {
+        return Err("'tool_choice' must be a string or object".into());
+    };
+    let ty = obj.get("type").and_then(|x| x.as_str()).unwrap_or("");
+    if ty != "function" {
+        return Err("tool_choice object must have type 'function'".into());
+    }
+    let name = obj
+        .get("function")
+        .and_then(|f| f.get("name"))
+        .and_then(|n| n.as_str())
+        .unwrap_or("")
+        .trim();
+    if name.is_empty() {
+        return Err("tool_choice.function.name must be a non-empty string".into());
+    }
+    if tools.is_empty() {
+        return Err("tool_choice function requires a non-empty 'tools' array".into());
+    }
+    let known = tools
+        .iter()
+        .any(|t| t.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()) == Some(name));
+    if !known {
+        return Err(format!(
+            "tool_choice function '{name}' is not one of the provided tools"
+        ));
+    }
+    Ok(ToolChoice::Function(name.to_string()))
+}
+
+/// Tools are active for rendering/parsing unless absent or `tool_choice:"none"`.
+fn tools_enabled(tools: &[Value], choice: &ToolChoice) -> bool {
+    !tools.is_empty() && !matches!(choice, ToolChoice::None)
+}
+
+/// Parse assistant message `tool_calls` (OpenAI array) into [`ToolCall`]s for
+/// template replay. `arguments` is normally a JSON-encoded string; valid JSON
+/// is parsed so templates can iterate it as a mapping, while non-JSON strings
+/// are preserved verbatim (Qwen3 renders string arguments as-is).
+fn parse_message_tool_calls(m: &Value, i: usize) -> Result<Vec<ToolCall>, String> {
+    let Some(arr) = m.get("tool_calls").and_then(|x| x.as_array()) else {
+        return Err(format!("messages[{i}].tool_calls must be an array"));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for (j, tc) in arr.iter().enumerate() {
+        let Some(obj) = tc.as_object() else {
+            return Err(format!(
+                "messages[{i}].tool_calls[{j}] must be an object"
+            ));
+        };
+        let id = match obj.get("id") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => {
+                return Err(format!(
+                    "messages[{i}].tool_calls[{j}].id must be a string"
+                ))
+            }
+        };
+        let kind = match obj.get("type") {
+            None | Some(Value::Null) => "function".to_string(),
+            Some(Value::String(s)) if s == "function" => s.clone(),
+            Some(Value::String(s)) => {
+                return Err(format!(
+                    "messages[{i}].tool_calls[{j}].type '{s}' is not supported (only 'function')"
+                ))
+            }
+            Some(_) => {
+                return Err(format!(
+                    "messages[{i}].tool_calls[{j}].type must be 'function'"
+                ))
+            }
+        };
+        let func = obj
+            .get("function")
+            .and_then(|x| x.as_object())
+            .ok_or_else(|| {
+                format!("messages[{i}].tool_calls[{j}].function must be an object")
+            })?;
+        let name = func
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            return Err(format!(
+                "messages[{i}].tool_calls[{j}].function.name must be a non-empty string"
+            ));
+        }
+        let arguments = match func.get("arguments") {
+            None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    Value::Object(serde_json::Map::new())
+                } else {
+                    match serde_json::from_str::<Value>(t) {
+                        Ok(v) => v,
+                        // Not valid JSON: keep the raw string so Qwen3's
+                        // `arguments is string` branch renders it verbatim.
+                        Err(_) => Value::String(s.clone()),
+                    }
+                }
+            }
+            Some(other) => other.clone(),
+        };
+        out.push(ToolCall {
+            id,
+            kind,
+            function: FunctionCall { name, arguments },
+        });
+    }
+    Ok(out)
+}
+
+/// Parse tool calls from generated assistant text. Recognized markup:
+///
+///  * Qwen3 / JSON form:
+///    `<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>`
+///    (`arguments` may be a JSON object or a JSON-encoded string; a missing
+///    arguments field means `{}`; an OpenAI-style `{"function":{...}}` wrapper
+///    and a JSON array of calls are also accepted).
+///  * Qwen3.5 / Qwen4 XML form:
+///    `<tool_call><function=get_weather><parameter=city>Paris</parameter></function></tool_call>`
+///    (one or more `<function=...>` blocks; object/array parameter values are
+///    parsed as JSON, other values stay strings).
+///
+/// Multiple `<tool_call>` blocks are supported. Everything outside the blocks
+/// must be whitespace (an optional leading `...` block is ignored); otherwise
+/// parsing fails (`None`) and the caller leaves the text as plain content.
+fn parse_tool_calls(text: &str) -> Option<Vec<ParsedToolCall>> {
+    let mut scan = text.trim();
+    // Thinking-enabled Qwen3 generations may end reasoning with `</think>`
+    // right before the tool call; drop that prefix in this case only.
+    if let Some(pos) = scan.rfind("</think>") {
+        let after = scan[pos + "</think>".len()..].trim();
+        if after.starts_with("<tool_call>") {
+            scan = after;
+        }
+    }
+    let mut rest = scan;
+    let mut out = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let after_open = rest.strip_prefix("<tool_call>")?;
+        let (body, after_close) = after_open.split_once("</tool_call>")?;
+        out.extend(parse_tool_call_body(body.trim())?);
+        rest = after_close;
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Body of one `<tool_call>...</tool_call>` block: JSON (object/array) or the
+/// Qwen3.5/Qwen4 `<function=...>` XML form.
+fn parse_tool_call_body(body: &str) -> Option<Vec<ParsedToolCall>> {
+    if body.starts_with('{') || body.starts_with('[') {
+        let v: Value = serde_json::from_str(body).ok()?;
+        match &v {
+            Value::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(parse_json_tool_call(item)?);
+                }
+                if out.is_empty() {
+                    None
+                } else {
+                    Some(out)
+                }
+            }
+            _ => Some(vec![parse_json_tool_call(&v)?]),
+        }
+    } else if body.starts_with("<function=") {
+        parse_xml_tool_calls(body)
+    } else {
+        None
+    }
+}
+
+/// One JSON tool call: `{"name": "...", "arguments": ...}` (or nested in
+/// `function`).
+fn parse_json_tool_call(v: &Value) -> Option<ParsedToolCall> {
+    let obj = v.as_object()?;
+    let func = match obj.get("function") {
+        Some(Value::Object(f)) => f,
+        _ => obj,
+    };
+    let name = func.get("name")?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let arguments = match func.get("arguments").or_else(|| func.get("parameters")) {
+        None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Value::Object(serde_json::Map::new())
+            } else {
+                // A string-valued `arguments` must itself be valid JSON.
+                serde_json::from_str::<Value>(t).ok()?
+            }
+        }
+        Some(other) => other.clone(),
+    };
+    Some(ParsedToolCall {
+        name: name.to_string(),
+        arguments,
+    })
+}
+
+/// Qwen3.5 / Qwen4 XML tool-call body:
+/// `<function=name><parameter=key>value</parameter>...</function>` (multiple
+/// functions per block allowed). Parameter values are stripped of the single
+/// leading/trailing newline the template adds; objects/arrays that parse as
+/// JSON become structured values, everything else stays a string.
+fn parse_xml_tool_calls(body: &str) -> Option<Vec<ParsedToolCall>> {
+    let mut rest = body.trim();
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let after = rest.strip_prefix("<function=")?;
+        let (name, after_name) = after.split_once('>')?;
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let (inner, after_fn) = after_name.split_once("</function>")?;
+        let mut args = serde_json::Map::new();
+        let mut r = inner.trim();
+        while !r.is_empty() {
+            let after_p = r.strip_prefix("<parameter=")?;
+            let (key, after_key) = after_p.split_once('>')?;
+            let key = key.trim();
+            if key.is_empty() {
+                return None;
+            }
+            let (val, after_val) = after_key.split_once("</parameter>")?;
+            let mut v = val;
+            v = v.strip_prefix('\n').unwrap_or(v);
+            v = v.strip_suffix('\n').unwrap_or(v);
+            v = v.strip_suffix('\r').unwrap_or(v);
+            let parsed = if (v.starts_with('{') && v.ends_with('}'))
+                || (v.starts_with('[') && v.ends_with(']'))
+            {
+                serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.to_string()))
+            } else {
+                Value::String(v.to_string())
+            };
+            args.insert(key.to_string(), parsed);
+            r = after_val.trim_start();
+        }
+        out.push(ParsedToolCall {
+            name: name.to_string(),
+            arguments: Value::Object(args),
+        });
+        rest = after_fn.trim_start();
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// OpenAI wire encoding of parsed tool calls. `stamp_us` distinguishes calls
+/// across responses; the index distinguishes multiple calls in one response.
+fn tool_calls_json(calls: &[ParsedToolCall], stamp_us: u128) -> Vec<Value> {
+    calls
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            json!({
+                "id": format!("call_{:016x}{:04x}", stamp_us, i),
+                "type": "function",
+                "function": {
+                    "name": &c.name,
+                    "arguments": c.arguments_string(),
+                }
+            })
+        })
+        .collect()
+}
+
 fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), String> {
     let v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -875,6 +1262,33 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
         Ok(b) => b,
         Err(e) => return send_error(stream, 400, &e),
     };
+    let tools = match parse_tools(&v) {
+        Ok(t) => t,
+        Err(e) => return send_error(stream, 400, &e),
+    };
+    let tool_choice = match parse_tool_choice(&v, &tools) {
+        Ok(c) => c,
+        Err(e) => return send_error(stream, 400, &e),
+    };
+    let tools_on = tools_enabled(&tools, &tool_choice);
+    let stream_mode = get_bool(&v, "stream").unwrap_or(false);
+    // Tool-call markup is incompatible with constrained JSON-object decoding,
+    // and streaming tool-call deltas are not implemented: reject both clearly
+    // before rendering/submitting.
+    if json_object && tools_on {
+        return send_error(
+            stream,
+            400,
+            "response_format json_object is not supported with tools (omit tools or use response_format text)",
+        );
+    }
+    if stream_mode && tools_on {
+        return send_error(
+            stream,
+            400,
+            "stream=true is not supported with tools (use a non-streaming request)",
+        );
+    }
     let msgs_v = match v.get("messages").and_then(|m| m.as_array()) {
         Some(a) if !a.is_empty() => a,
         _ => return send_error(stream, 400, "'messages' must be a non-empty array"),
@@ -925,19 +1339,71 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
                     }
                 }
             }
-            _ => return send_error(stream, 400, &format!("messages[{i}].content missing")),
+            // OpenAI allows null/absent content on assistant tool-call messages
+            // and on tool results; other roles keep the old missing-content 400.
+            None | Some(Value::Null) if role == "assistant" || role == "tool" => {}
+            None | Some(Value::Null) => {
+                return send_error(stream, 400, &format!("messages[{i}].content missing"))
+            }
+            Some(_) => {
+                return send_error(
+                    stream,
+                    400,
+                    &format!("messages[{i}].content must be a string or array of content parts"),
+                )
+            }
         };
         if role.is_empty() {
             return send_error(stream, 400, &format!("messages[{i}].role missing"));
         }
+        let tool_calls = match m.get("tool_calls") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(_) => {
+                if role != "assistant" {
+                    return send_error(
+                        stream,
+                        400,
+                        &format!("messages[{i}].tool_calls is only valid on assistant messages"),
+                    );
+                }
+                match parse_message_tool_calls(m, i) {
+                    Ok(c) => c,
+                    Err(e) => return send_error(stream, 400, &e),
+                }
+            }
+        };
+        let tool_call_id = match m.get("tool_call_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                return send_error(
+                    stream,
+                    400,
+                    &format!("messages[{i}].tool_call_id must be a string"),
+                )
+            }
+        };
+        let name = match m.get("name") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                return send_error(stream, 400, &format!("messages[{i}].name must be a string"))
+            }
+        };
         msgs.push(ChatMessage {
             role,
             content,
             images: n_images,
+            tool_calls,
+            tool_call_id,
+            name,
         });
     }
     let think = think_of(&v, sh.default_think);
-    let prompt = match sh.tok.render_chat(&msgs, think) {
+    // `tool_choice:"none"` renders as if no tools were supplied; otherwise the
+    // validated tools go into the GGUF template context.
+    let effective_tools: &[Value] = if tools_on { &tools } else { &[] };
+    let prompt = match sh.tok.render_chat_with_tools(&msgs, think, effective_tools) {
         Ok(text) => sh.tok.encode(&text),
         Err(e) => return send_error(stream, 500, &format!("chat template: {e}")),
     };
@@ -964,7 +1430,6 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
             "stop strings/token ids are not supported with response_format json_object",
         );
     }
-    let stream_mode = get_bool(&v, "stream").unwrap_or(false);
     if params.logprobs && stream_mode {
         return send_error(
             stream,
@@ -996,12 +1461,24 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
         if let Some(e) = err {
             return send_error(stream, 500, &e);
         }
-        let Some(r) = result else {
+        let Some(mut r) = result else {
             return send_error(stream, 500, "generation ended without a result");
+        };
+        // When tools were supplied, try to lift `<tool_call>` markup into
+        // structured `message.tool_calls` (non-streaming only). On parse
+        // failure the plain generated text is returned unchanged.
+        let parsed_calls = if tools_on {
+            parse_tool_calls(&r.text)
+        } else {
+            None
+        };
+        let tool_note = match &parsed_calls {
+            Some(c) => format!(" [tool_calls={}]", c.len()),
+            None => String::new(),
         };
         if !sh.quiet {
             eprintln!(
-                "[serve] chat {}: {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s){}",
+                "[serve] chat {}: {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s){}{}",
                 id,
                 r.prompt_tokens,
                 r.cached_tokens,
@@ -1010,9 +1487,24 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
                 r.prefill_ms,
                 r.decode_ms,
                 r.tokens.len() as f64 / (r.decode_ms / 1000.0).max(1e-9),
-                if r.finish_reason == "length" { " [length]" } else { "" }
+                if r.finish_reason == "length" { " [length]" } else { "" },
+                tool_note
             );
         }
+        let (message, finish_reason) = match &parsed_calls {
+            Some(calls) => (
+                json!({
+                    "role": "assistant",
+                    "content": Value::Null,
+                    "tool_calls": tool_calls_json(calls, unix_us()),
+                }),
+                "tool_calls".to_string(),
+            ),
+            None => (
+                json!({"role": "assistant", "content": std::mem::take(&mut r.text)}),
+                r.finish_reason.clone(),
+            ),
+        };
         return send_json(
             stream,
             200,
@@ -1020,9 +1512,9 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
                 "id": id, "object": "chat.completion", "created": created, "model": model,
                 "choices": [{
                     "index": 0,
-                    "message": {"role": "assistant", "content": r.text},
+                    "message": message,
                     "logprobs": if want_logprobs { chat_logprobs(&r, &sh.tok) } else { Value::Null },
-                    "finish_reason": r.finish_reason
+                    "finish_reason": finish_reason
                 }],
                 "usage": usage_of(&r)
             }),
@@ -1203,6 +1695,281 @@ mod tests {
             assert!(name.starts_with("inferdna2_"), "bad metric line: {line}");
             val.parse::<f64>().unwrap_or_else(|_| panic!("non-numeric value: {line}"));
         }
+    }
+
+    fn weather_tool() -> Value {
+        json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get the current weather for a city",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn parse_tools_validates_function_tools() {
+        assert!(parse_tools(&json!({})).unwrap().is_empty());
+        assert!(parse_tools(&json!({"tools": null})).unwrap().is_empty());
+        assert!(parse_tools(&json!({"tools": []})).unwrap().is_empty());
+        let tools = parse_tools(&json!({"tools": [weather_tool()]})).unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["function"]["name"], "get_weather");
+        // Non-array / wrong type / missing function or name / bad parameters.
+        assert!(parse_tools(&json!({"tools": "x"}))
+            .unwrap_err()
+            .contains("array"));
+        assert!(parse_tools(&json!({"tools": [{"type": "code_interpreter"}]}))
+            .unwrap_err()
+            .contains("type must be 'function'"));
+        assert!(parse_tools(&json!({"tools": [{"type": "function"}]}))
+            .unwrap_err()
+            .contains("function must be an object"));
+        assert!(
+            parse_tools(&json!({"tools": [{"type": "function", "function": {}}]}))
+                .unwrap_err()
+                .contains("function.name")
+        );
+        assert!(parse_tools(&json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": "x"}}]
+        }))
+        .unwrap_err()
+        .contains("parameters"));
+    }
+
+    #[test]
+    fn parse_tool_choice_accepts_openai_forms() {
+        let tools = vec![weather_tool()];
+        assert_eq!(
+            parse_tool_choice(&json!({}), &tools).unwrap(),
+            ToolChoice::Auto
+        );
+        assert_eq!(
+            parse_tool_choice(&json!({"tool_choice": null}), &tools).unwrap(),
+            ToolChoice::Auto
+        );
+        assert_eq!(
+            parse_tool_choice(&json!({"tool_choice": "auto"}), &tools).unwrap(),
+            ToolChoice::Auto
+        );
+        assert_eq!(
+            parse_tool_choice(&json!({"tool_choice": "none"}), &tools).unwrap(),
+            ToolChoice::None
+        );
+        assert_eq!(
+            parse_tool_choice(&json!({"tool_choice": "required"}), &tools).unwrap(),
+            ToolChoice::Required
+        );
+        assert_eq!(
+            parse_tool_choice(
+                &json!({"tool_choice": {"type": "function", "function": {"name": "get_weather"}}}),
+                &tools
+            )
+            .unwrap(),
+            ToolChoice::Function("get_weather".into())
+        );
+        // Invalid values.
+        assert!(parse_tool_choice(&json!({"tool_choice": "always"}), &tools)
+            .unwrap_err()
+            .contains("unsupported tool_choice"));
+        assert!(parse_tool_choice(&json!({"tool_choice": "required"}), &[])
+            .unwrap_err()
+            .contains("non-empty 'tools'"));
+        assert!(parse_tool_choice(
+            &json!({"tool_choice": {"type": "function", "function": {"name": "nope"}}}),
+            &tools
+        )
+        .unwrap_err()
+        .contains("not one of the provided tools"));
+        assert!(parse_tool_choice(
+            &json!({"tool_choice": {"type": "function", "function": {"name": "get_weather"}}}),
+            &[]
+        )
+        .unwrap_err()
+        .contains("non-empty 'tools'"));
+        assert!(parse_tool_choice(&json!({"tool_choice": 3}), &tools)
+            .unwrap_err()
+            .contains("string or object"));
+        // Activation semantics: "none" disables tools.
+        assert!(!tools_enabled(&[], &ToolChoice::Auto));
+        assert!(!tools_enabled(&tools, &ToolChoice::None));
+        assert!(tools_enabled(&tools, &ToolChoice::Auto));
+        assert!(tools_enabled(&tools, &ToolChoice::Required));
+        assert!(tools_enabled(
+            &tools,
+            &ToolChoice::Function("get_weather".into())
+        ));
+    }
+
+    #[test]
+    fn parse_tool_calls_json_forms() {
+        // Single JSON call with surrounding whitespace.
+        let calls = parse_tool_calls(
+            "  <tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\n",
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            vec![ParsedToolCall {
+                name: "get_weather".into(),
+                arguments: json!({"city": "Paris"}),
+            }]
+        );
+        // Multiple blocks, arguments as a JSON-encoded string.
+        let text = "<tool_call>{\"name\": \"get_weather\", \"arguments\": \"{\\\"city\\\": \\\"Paris\\\"}\"}</tool_call>\n<tool_call>{\"name\": \"get_time\", \"arguments\": {}}</tool_call>";
+        let calls = parse_tool_calls(text).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].arguments, json!({"city": "Paris"}));
+        assert_eq!(
+            calls[1],
+            ParsedToolCall {
+                name: "get_time".into(),
+                arguments: json!({}),
+            }
+        );
+        // Missing arguments defaults to {}; OpenAI-style function wrapper accepted.
+        let calls = parse_tool_calls("<tool_call>{\"name\": \"ping\"}</tool_call>").unwrap();
+        assert_eq!(calls[0].arguments, json!({}));
+        let calls = parse_tool_calls(
+            "<tool_call>{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"arguments\":{\"x\":1}}}</tool_call>",
+        )
+        .unwrap();
+        assert_eq!(calls[0].name, "ping");
+        assert_eq!(calls[0].arguments, json!({"x": 1}));
+        // Non-whitespace text outside the blocks: leave plain content.
+        assert!(parse_tool_calls(
+            "Sure! <tool_call>{\"name\": \"get_weather\", \"arguments\": {}}</tool_call>"
+        )
+        .is_none());
+        // Malformed JSON / missing name / bare JSON / no markup.
+        assert!(parse_tool_calls(
+            "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}</tool_call>"
+        )
+        .is_none());
+        assert!(parse_tool_calls("<tool_call>{\"arguments\": {}}</tool_call>").is_none());
+        assert!(parse_tool_calls("{\"name\": \"get_weather\", \"arguments\": {}}").is_none());
+        assert!(parse_tool_calls("no tool call here").is_none());
+        // Reasoning prefix ending at the think close tag before the call is ignored.
+        let text = "Let me check the weather.\u{3c}/think\u{3e}\n<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}</tool_call>";
+        assert_eq!(parse_tool_calls(text).unwrap()[0].name, "get_weather");
+    }
+
+    #[test]
+    fn parse_tool_calls_xml_forms() {
+        // Qwen3.5 / Qwen4 XML form (the exact layout the templates render).
+        let text = "\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>\n";
+        let calls = parse_tool_calls(text).unwrap();
+        assert_eq!(
+            calls,
+            vec![ParsedToolCall {
+                name: "get_weather".into(),
+                arguments: json!({"city": "Paris"}),
+            }]
+        );
+        // Multiple blocks, multiple parameters, nested JSON object value.
+        let text = "<tool_call>\n<function=search>\n<parameter=query>\nrust lang\n</parameter>\n<parameter=limit>\n5\n</parameter>\n<parameter=filters>\n{\"lang\":\"en\"}\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+        let calls = parse_tool_calls(text).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "search");
+        assert_eq!(
+            calls[0].arguments,
+            json!({"query": "rust lang", "limit": "5", "filters": {"lang": "en"}})
+        );
+        assert_eq!(
+            calls[1],
+            ParsedToolCall {
+                name: "get_weather".into(),
+                arguments: json!({"city": "Paris"}),
+            }
+        );
+        // Two functions in one block.
+        let text = "<tool_call><function=a></function><function=b><parameter=x>1</parameter></function></tool_call>";
+        let calls = parse_tool_calls(text).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0],
+            ParsedToolCall {
+                name: "a".into(),
+                arguments: json!({}),
+            }
+        );
+        assert_eq!(
+            calls[1],
+            ParsedToolCall {
+                name: "b".into(),
+                arguments: json!({"x": "1"}),
+            }
+        );
+        // Trailing non-whitespace text / empty function name fail.
+        assert!(
+            parse_tool_calls("<tool_call><function=a></function></tool_call> and more").is_none()
+        );
+        assert!(parse_tool_calls("<tool_call><function=>x</function></tool_call>").is_none());
+    }
+
+    #[test]
+    fn tool_calls_json_encodes_openai_shape() {
+        let calls = vec![
+            ParsedToolCall {
+                name: "get_weather".into(),
+                arguments: json!({"city": "Paris"}),
+            },
+            ParsedToolCall {
+                name: "get_time".into(),
+                arguments: json!({}),
+            },
+        ];
+        let v = tool_calls_json(&calls, 0x1234);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0]["type"], "function");
+        assert_eq!(v[0]["function"]["name"], "get_weather");
+        assert_eq!(v[0]["function"]["arguments"], "{\"city\":\"Paris\"}");
+        let id0 = v[0]["id"].as_str().unwrap();
+        let id1 = v[1]["id"].as_str().unwrap();
+        assert!(id0.starts_with("call_"), "{id0}");
+        assert!(id1.starts_with("call_"), "{id1}");
+        assert_ne!(id0, id1);
+        assert_eq!(v[1]["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn parse_message_tool_calls_roundtrips_arguments() {
+        let m = json!({"tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}},
+            {"function": {"name": "ping", "arguments": "{}"}}
+        ]});
+        let calls = parse_message_tool_calls(&m, 1).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].kind, "function");
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert_eq!(calls[0].function.arguments, json!({"city": "Paris"}));
+        assert_eq!(calls[1].id, "");
+        assert_eq!(calls[1].function.arguments, json!({}));
+        // Non-JSON argument string is preserved verbatim (Qwen3 string branch).
+        let m = json!({"tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": "raw args"}}]});
+        let calls = parse_message_tool_calls(&m, 0).unwrap();
+        assert_eq!(calls[0].function.arguments, json!("raw args"));
+        // Validation errors.
+        let err = parse_message_tool_calls(&json!({"tool_calls": "x"}), 2).unwrap_err();
+        assert!(err.contains("messages[2].tool_calls must be an array"), "{err}");
+        let err = parse_message_tool_calls(
+            &json!({"tool_calls": [{"id": "c", "type": "code", "function": {"name": "f"}}]}),
+            0,
+        )
+        .unwrap_err();
+        assert!(err.contains("only 'function'"), "{err}");
+        let err = parse_message_tool_calls(
+            &json!({"tool_calls": [{"id": "c", "function": {}}]}),
+            0,
+        )
+        .unwrap_err();
+        assert!(err.contains("function.name"), "{err}");
     }
 }
 

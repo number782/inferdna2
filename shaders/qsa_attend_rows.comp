@@ -1,0 +1,168 @@
+#version 460
+// Row-oriented multi-head split-K QSA GQA attention (round 126 prototype).
+// One workgroup per (KV head, split): grid = [2, n_splits]. Each WG has 8
+// wave32 subgroups, one per query head of the GQA group (h = group*8 + sg):
+// all 8 heads share the same KV head. Selected cells' q8_0 K/V rows for the
+// KV head are staged as raw words into shared memory once per 32-cell chunk
+// and read from there by every head, so global K/V traffic is 8x lower than
+// the per-head qsa_attend_split kernel. Each head runs an online softmax over
+// its chunk and writes the same (bmax, sum, V[256]) partial record as
+// qsa_attend_split (part[(h*n_splits+sp)*258]), merged by
+// qsa_attend_rows_merge.
+// Bindings: Tmp(q_n at 512), KHist, VHist, Sel, Part.
+// Push 20 B: slot, ctx, n_cells, n_sel, n_splits.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer TP { float tmp[]; };
+layout(set = 0, binding = 1) readonly buffer KH { uint khist[]; };
+layout(set = 0, binding = 2) readonly buffer VH { uint vhist[]; };
+layout(set = 0, binding = 3) readonly buffer SL { uint sel[]; };
+layout(set = 0, binding = 4) writeonly buffer PT { float part[]; };
+layout(push_constant) uniform PC {
+    uint slot;
+    uint ctx;
+    uint n_cells;
+    uint n_sel;
+    uint n_splits;
+};
+const uint HD = 256u;
+const uint HDW = 72u;   // q8 words per KV head row: 8 blocks * 9 words
+const uint KVW = 144u;  // q8 words per cell: 2 KV heads * 72
+const uint QN = 512u;
+const uint PS = 258u;   // partial stride: bmax, sum, 256 V accum
+const float SCALE = 0.0625;
+const uint CH = 32u;    // cells staged in shared per chunk: 32*144 u32 = 18 KB
+shared uint s_kv[CH * 144u]; // per staged cell: K row words 0..71, V row 72..143
+shared uint s_sel[CH];
+
+// Sign-extended int8 from byte k of a q8_0 data word (single BFE on RDNA).
+int q8i(uint word, uint k) {
+    return bitfieldExtract(int(word), int(k << 3u), 8);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint grp = gl_WorkGroupID.x; // KV head 0..1
+    uint sp = gl_WorkGroupID.y;
+    uint sg = gl_SubgroupID;     // query head within the GQA group 0..7
+    uint lane = gl_SubgroupInvocationID;
+    uint h = grp * 8u + sg;
+    uint kh = grp;
+    uint chunk = (n_sel + n_splits - 1u) / n_splits;
+    uint start = sp * chunk;
+    uint cnt = start < n_sel ? min(chunk, n_sel - start) : 0u;
+
+    // Lane l owns dims [8l, 8l+8) = block (l>>2), values (l&3)*8..+7, i.e.
+    // q8 words (1+2*(l&3)) and (2+2*(l&3)) of that block.
+    uint d0 = lane * 8u;
+    uint qb = QN + h * HD + d0;
+    float q0 = tmp[qb];
+    float q1 = tmp[qb + 1u];
+    float q2 = tmp[qb + 2u];
+    float q3 = tmp[qb + 3u];
+    float q4 = tmp[qb + 4u];
+    float q5 = tmp[qb + 5u];
+    float q6 = tmp[qb + 6u];
+    float q7 = tmp[qb + 7u];
+    uint blk = lane >> 2u;
+    uint sub = lane & 3u;
+    uint woff = 1u + (sub << 1u);
+    uint b0 = blk * 9u;
+    uint ko = slot * ctx * KVW + kh * HDW;
+
+    float m = -3.4028234e38;
+    float l = 0.0;
+    float a0 = 0.0;
+    float a1 = 0.0;
+    float a2 = 0.0;
+    float a3 = 0.0;
+    float a4 = 0.0;
+    float a5 = 0.0;
+    float a6 = 0.0;
+    float a7 = 0.0;
+
+    for (uint base = 0u; base < cnt; base += CH) {
+        uint n = min(CH, cnt - base);
+        if (tid < n) s_sel[tid] = sel[start + base + tid];
+        // Coalesced staging: consecutive threads fetch consecutive q8 words of
+        // a KV row (K and V together) for the chunk's selected cells.
+        for (uint i = tid; i < n * 72u; i += 256u) {
+            uint ci = i / 72u;
+            uint w = i - ci * 72u;
+            uint c = sel[start + base + ci];
+            // Sentinel entries (c == n_cells) are skipped in compute; clamp
+            // here so the staged read never leaves the K/V history buffer.
+            if (c >= n_cells) c = n_cells - 1u;
+            uint o = ko + c * KVW + w;
+            s_kv[ci * 144u + w] = khist[o];
+            s_kv[ci * 144u + 72u + w] = vhist[o];
+        }
+        barrier();
+        for (uint j = 0u; j < n; j++) {
+            uint c = s_sel[j];
+            if (c >= n_cells) continue; // sparse sentinel (uniform in a subgroup)
+            uint kb = j * 144u + b0;
+            float ks = uintBitsToFloat(s_kv[kb]);
+            uint k0 = s_kv[kb + woff];
+            uint k1 = s_kv[kb + woff + 1u];
+            float dot = 0.0;
+            dot += float(q8i(k0, 0u)) * q0;
+            dot += float(q8i(k0, 1u)) * q1;
+            dot += float(q8i(k0, 2u)) * q2;
+            dot += float(q8i(k0, 3u)) * q3;
+            dot += float(q8i(k1, 0u)) * q4;
+            dot += float(q8i(k1, 1u)) * q5;
+            dot += float(q8i(k1, 2u)) * q6;
+            dot += float(q8i(k1, 3u)) * q7;
+            float score = subgroupAdd(dot * ks) * SCALE;
+            // Online softmax: only rescale the accumulator when the running
+            // max grows (uniform branch: score/m are identical across lanes).
+            float pw;
+            if (score > m) {
+                float a = exp(m - score);
+                a0 *= a;
+                a1 *= a;
+                a2 *= a;
+                a3 *= a;
+                a4 *= a;
+                a5 *= a;
+                a6 *= a;
+                a7 *= a;
+                l *= a;
+                m = score;
+                pw = 1.0;
+            } else {
+                pw = exp(score - m);
+            }
+            l += pw;
+            float vs = uintBitsToFloat(s_kv[kb + 72u]);
+            uint v0 = s_kv[kb + 72u + woff];
+            uint v1 = s_kv[kb + 72u + woff + 1u];
+            float pvs = pw * vs;
+            a0 += pvs * float(q8i(v0, 0u));
+            a1 += pvs * float(q8i(v0, 1u));
+            a2 += pvs * float(q8i(v0, 2u));
+            a3 += pvs * float(q8i(v0, 3u));
+            a4 += pvs * float(q8i(v1, 0u));
+            a5 += pvs * float(q8i(v1, 1u));
+            a6 += pvs * float(q8i(v1, 2u));
+            a7 += pvs * float(q8i(v1, 3u));
+        }
+        barrier();
+    }
+    uint po = (h * n_splits + sp) * PS + 2u + d0;
+    part[po] = a0;
+    part[po + 1u] = a1;
+    part[po + 2u] = a2;
+    part[po + 3u] = a3;
+    part[po + 4u] = a4;
+    part[po + 5u] = a5;
+    part[po + 6u] = a6;
+    part[po + 7u] = a7;
+    if (lane == 0u) {
+        uint pb = (h * n_splits + sp) * PS;
+        part[pb] = m;
+        part[pb + 1u] = l;
+    }
+}

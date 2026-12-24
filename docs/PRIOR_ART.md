@@ -427,7 +427,14 @@ and the resulting follow-ups (ranked; no experiments run yet):
    (host-visible bench pool; production pool device-local); default for sparse
    `n_pool >= 512`; **round-125 e2e:** 4096-token prompt prefill 113.68→
    110.36 s (−2.9 %), decode 34.8→31.3 ms, output identical; 2058
-   52.77→52.56 s, identical. Strix "QSA
+   52.77→52.56 s, identical. **Round 126:** 8000-token prompt ctx 8192 =
+   299.2 s prefill / 32.9 ms decode / `" The capital"` (16k/32k unrun; ~15 /
+   ~45–50 min est.); own row-oriented 8-heads/KV kernel `qsa_attend_rows`
+   validated (≤5.2e-7) and bench 1.28–1.30× split4 attention dispatch at
+   2040/2050 cells (default off); batched-prefill + MTP/DFlash2 assessment
+   written ([qwen4_batch_mtp_assessment.md](../tools/ref/qwen4_batch_mtp_assessment.md):
+   batch B=16 target 12–20 s; MTP blk.40 30 tensors/464 MiB; DFlash2 memory
+   fits, MTP first). Strix "QSA
    FP32 strip budgets" = key-chunk byte budget (16 query rows × 64-key strips;
    BF16 pool runs `clamp(strips/64,1,4)`, FP32 pool half the strips; 35 KiB
    LDS/241 VGPR on RDNA3.5, so concept only for 32 KiB LDS). "Looped Qwen4" is
@@ -449,7 +456,10 @@ and the resulting follow-ups (ranked; no experiments run yet):
    live). *Also round 124:* tiled-scoring + 4-pass radix top-k
    `qsa_select` (sparse `n_pool >= 512`; bench 0.64→0.33 ms/layer at 1024,
    4.89→0.79 at 4096, 15.28→3.32 at 8192; sets CPU-validated; r125 4096 e2e
-   prefill 113.7→110.4 s, decode 34.8→31.3 ms, same output). *Next:* batched Qwen4 prefill B=8..32 on
+   prefill 113.7→110.4 s, decode 34.8→31.3 ms, same output). *Also round
+   126:* 8k prompt e2e 299.2 s; `qsa_attend_rows` bench; batched/MTP/DFlash2
+   assessment; prefetch replay verdict TUNE; femto PTQ1_0+FWHT slice; tools +
+   FSM fuzz. *Next:* batched Qwen4 prefill B=16 on
    the existing 16-token GEMMs (only BF16 GEMM is missing) + grouped
    token-expert loads (2058-token estimate ~12–20 s); row-oriented 8-head QSA
    geometry (16 cells × 16 residues, ~8 KiB LDS) for the remaining attention

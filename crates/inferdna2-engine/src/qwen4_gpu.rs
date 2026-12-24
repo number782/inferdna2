@@ -76,6 +76,17 @@ const QSA_GQA_MIN_CELLS: usize = 512;
 const QSA_SPLIT_MIN_SEL: usize = 64;
 /// Max splits accepted from `INF_QWEN4_QSA_SPLITS` (matches merge shader).
 const QSA_MAX_SPLITS: usize = 8;
+/// Row-oriented multi-head QSA attention (round 126 prototype): one WG per
+/// (KV head, split) handles all 8 query heads of the GQA group, so the partial
+/// buffer must hold up to `QSA_ROWS_MAX_SPLITS` splits per head (its merge
+/// shader accepts up to 32). Default off: `INF_QWEN4_QSA_ROWS=1` enables;
+/// `INF_QWEN4_QSA_ROWS_SPLITS=2..32` picks splits, else splits auto-scale
+/// with n_sel (8 up to 1500 selected cells, 12 above; r126 bench: 8 best at
+/// n_sel~1000, 12 best at 2041/2051).
+const QSA_ROWS_MAX_SPLITS: usize = 32;
+/// Min selected cells for the row kernel (below this the per-head split-K
+/// kernel has more workgroups for the same work and wins).
+const QSA_ROWS_MIN_SEL: usize = 256;
 /// Partial record stride: bmax, sum, HD V accumulators.
 const QSA_PART_STRIDE: usize = QSA_HD + 2;
 /// Sparse QSA selection switches from the O(n_pool^2) rank kernel to the
@@ -126,6 +137,28 @@ fn qsa_split_count() -> usize {
     })
 }
 
+fn qsa_rows_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("INF_QWEN4_QSA_ROWS")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
+}
+
+fn qsa_rows_splits(n_sel: usize) -> usize {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    if let Some(n) = *ENV.get_or_init(|| {
+        std::env::var("INF_QWEN4_QSA_ROWS_SPLITS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.clamp(2, QSA_ROWS_MAX_SPLITS))
+    }) {
+        return n;
+    }
+    if n_sel >= 1500 { 12 } else { 8 }
+}
+
 fn qsa_radix_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -166,10 +199,13 @@ struct QsaGpu {
     score_set: vk::DescriptorSet,
     topk_set: vk::DescriptorSet,
     _keys: Buffer,
-    /// Split-K partials (16 heads × MAX_SPLITS × 258 floats) + descriptor sets.
+    /// Shared split-K / row-oriented partials (16 heads × up to
+    /// QSA_ROWS_MAX_SPLITS splits × 258 floats) + descriptor sets.
     _part: Buffer,
     split_set: vk::DescriptorSet,
     merge_set: vk::DescriptorSet,
+    rows_set: vk::DescriptorSet,
+    rows_merge_set: vk::DescriptorSet,
 }
 /// Batch slots: X slots hold input vectors (`X_SLOT` f32 each; slot 0 shared
 /// by gate/up batches, slots 0..8 the selected experts' h for down, slot 8
@@ -3792,7 +3828,7 @@ impl Qwen4Gpu {
         );
         let part = match alloc_f32(
             &self.vk,
-            (QSA_NH * QSA_MAX_SPLITS * QSA_PART_STRIDE) as u64,
+            (QSA_NH * QSA_ROWS_MAX_SPLITS * QSA_PART_STRIDE) as u64,
             false,
         ) {
             Ok(b) => b,
@@ -3818,6 +3854,22 @@ impl Qwen4Gpu {
             &self.kernels.qsa_attend_merge,
             &[(&self.qsa_tmp, 0), (&part, 0), (&self.qsa_attn, 0)],
         );
+        let rows_set = mk_set(
+            &self.vk,
+            &self.kernels.qsa_attend_rows,
+            &[
+                (&self.qsa_tmp, 0),
+                (&khist, 0),
+                (&vhist, 0),
+                (&self.qsa_sel, 0),
+                (&part, 0),
+            ],
+        );
+        let rows_merge_set = mk_set(
+            &self.vk,
+            &self.kernels.qsa_attend_rows_merge,
+            &[(&self.qsa_tmp, 0), (&part, 0), (&self.qsa_attn, 0)],
+        );
         *self.qsa_state.borrow_mut() = Some(QsaGpu {
             ctx,
             maxpools,
@@ -3835,6 +3887,8 @@ impl Qwen4Gpu {
             _part: part,
             split_set,
             merge_set,
+            rows_set,
+            rows_merge_set,
         });
         self.qsa_ctx.set(ctx);
         self.qsa_on.set(true);
@@ -4409,6 +4463,29 @@ impl Qwen4Gpu {
                 q.gqa_set,
                 &push,
                 [QSA_NKV as u32, 1, 1],
+            );
+        } else if q.fmt == 0 && qsa_rows_on() && n_sel >= QSA_ROWS_MIN_SEL {
+            let splits = qsa_rows_splits(n_sel);
+            self.kernels.qsa_attend_rows.dispatch(
+                &self.vk,
+                cmd,
+                q.rows_set,
+                &push_u32s(&[
+                    slot as u32,
+                    ctx as u32,
+                    n_cells as u32,
+                    n_sel as u32,
+                    splits as u32,
+                ]),
+                [QSA_NKV as u32, splits as u32, 1],
+            );
+            barrier(&self.vk, cmd);
+            self.kernels.qsa_attend_rows_merge.dispatch(
+                &self.vk,
+                cmd,
+                q.rows_merge_set,
+                &push_u32s(&[splits as u32, 0, 0, 0]),
+                [QSA_NH as u32, 1, 1],
             );
         } else if q.fmt == 0 && qsa_split_on() && n_sel >= QSA_SPLIT_MIN_SEL {
             let splits = qsa_split_count();
@@ -5815,6 +5892,323 @@ mod qsa_gpu_bench {
                 );
                 assert!(dd < 2e-3, "split qsa attention diff too large: {dd}");
             }
+        }
+    }
+
+    /// Round-126 prototype: validate and time the row-oriented multi-head QSA
+    /// attention (`qsa_attend_rows` + `qsa_attend_rows_merge`, one WG per
+    /// (KV head, split) with 8 query heads sharing staged K/V) against the
+    /// 16-WG per-head kernel and split-K `qsa_attend_split` at dense pos
+    /// 1000/2040 and sparse 2100 (2051 selected cells), then time all
+    /// variants (attention dispatch only, same history/selection).
+    #[test]
+    #[ignore]
+    fn qsa_rows_bench() {
+        let vk = Vulkan::new().expect("vk");
+        let kernels = FwdKernels::new(&vk).expect("kernels");
+        let pool_cmd = vk.create_command_pool(vk.compute.family);
+        let cmd = vk.allocate_command_buffers(pool_cmd, 1)[0];
+        let fence = vk.create_fence();
+        const NH: usize = 16;
+        const NKV: usize = 2;
+        const HD: usize = 256;
+        const CTX: usize = 2104;
+        const ROWS_SPLITS: usize = 32;
+        const PS: usize = QSA_PART_STRIDE;
+        // Production QSA history is device-local VRAM; the older qsa_gpu_bench
+        // fixtures are host-visible. `INF_ROWS_DEV_KV=1` benches against
+        // device-local K/V (uploaded once), default keeps host-visible K/V so
+        // numbers are directly comparable to qsa_gpu_bench.
+        let dev_kv = std::env::var_os("INF_ROWS_DEV_KV").is_some();
+        let tmp = alloc_f32(&vk, 8704, true).unwrap();
+        let sel = alloc_f32(&vk, 2060, true).unwrap();
+        let attn = alloc_f32(&vk, (NH * HD) as u64, true).unwrap();
+        let part = alloc_f32(&vk, (NH * ROWS_SPLITS * PS) as u64, true).unwrap();
+
+        // q8_0 history for 2101 cells (both KV heads), as the GPU stores it.
+        let mut st = 0x1234_5678_9abc_def0u64;
+        let mut kw: Vec<u32> = Vec::with_capacity(2101 * QSA_KVW);
+        let mut vw: Vec<u32> = Vec::with_capacity(2101 * QSA_KVW);
+        for _c in 0..2101usize {
+            for _h in 0..NKV {
+                let rowk: Vec<f32> = (0..HD).map(|_| 2.0 * lcg(&mut st)).collect();
+                let rowv: Vec<f32> = (0..HD).map(|_| 2.0 * lcg(&mut st)).collect();
+                kw.extend_from_slice(&q8_row(&rowk).1);
+                vw.extend_from_slice(&q8_row(&rowv).1);
+            }
+        }
+        let (khist, vhist) = if dev_kv {
+            let mut kb = Vec::with_capacity(kw.len() * 4);
+            let mut vb = Vec::with_capacity(vw.len() * 4);
+            for w in &kw {
+                kb.extend_from_slice(&w.to_le_bytes());
+            }
+            for w in &vw {
+                vb.extend_from_slice(&w.to_le_bytes());
+            }
+            let k = alloc_bytes(&vk, kb.len() as u64).unwrap();
+            let v = alloc_bytes(&vk, vb.len() as u64).unwrap();
+            upload_bytes(&vk, &k, &kb).unwrap();
+            upload_bytes(&vk, &v, &vb).unwrap();
+            (k, v)
+        } else {
+            let k = alloc_f32(&vk, (CTX * QSA_KVW) as u64, true).unwrap();
+            let v = alloc_f32(&vk, (CTX * QSA_KVW) as u64, true).unwrap();
+            unsafe {
+                let p = vk.map_raw(&k) as *mut u32;
+                for i in 0..kw.len() {
+                    *p.add(i) = kw[i];
+                }
+                vk.unmap(&k);
+                let p = vk.map_raw(&v) as *mut u32;
+                for i in 0..vw.len() {
+                    *p.add(i) = vw[i];
+                }
+                vk.unmap(&v);
+            }
+            (k, v)
+        };
+        println!(
+            "qsa_rows_bench: K/V history = {}",
+            if dev_kv { "device-local (VRAM, production-like)" } else { "host-visible (qsa_gpu_bench fixtures)" }
+        );
+        let mut st2 = 0xdead_beef_1234_5678u64;
+        unsafe {
+            let p = vk.map_raw(&tmp) as *mut f32;
+            for i in 0..NH * HD {
+                *p.add(512 + i) = 6.0 * lcg(&mut st2);
+            }
+            for i in 0..NH * HD {
+                *p.add(4608 + i) = 0.5 + lcg(&mut st2);
+            }
+            vk.unmap(&tmp);
+        }
+
+        let attend_set = mk_set(
+            &vk,
+            &kernels.qsa_attend,
+            &[(&tmp, 0), (&khist, 0), (&vhist, 0), (&sel, 0), (&attn, 0)],
+        );
+        let split_set = mk_set(
+            &vk,
+            &kernels.qsa_attend_split,
+            &[(&tmp, 0), (&khist, 0), (&vhist, 0), (&sel, 0), (&part, 0)],
+        );
+        let merge_set = mk_set(
+            &vk,
+            &kernels.qsa_attend_merge,
+            &[(&tmp, 0), (&part, 0), (&attn, 0)],
+        );
+        let rows_set = mk_set(
+            &vk,
+            &kernels.qsa_attend_rows,
+            &[(&tmp, 0), (&khist, 0), (&vhist, 0), (&sel, 0), (&part, 0)],
+        );
+        let rows_merge_set = mk_set(
+            &vk,
+            &kernels.qsa_attend_rows_merge,
+            &[(&tmp, 0), (&part, 0), (&attn, 0)],
+        );
+
+        // Fill `sel`: dense = all cells in order; sparse = 512 pseudo-random
+        // pools (4 cells each) in rank order + the incomplete tail + sentinels.
+        let set_sel = |n_cells: usize, sparse: bool| -> usize {
+            let n_sel = if sparse { 2051 } else { n_cells };
+            let mut cells: Vec<u32> = Vec::with_capacity(n_sel);
+            if !sparse {
+                for i in 0..n_cells {
+                    cells.push(i as u32);
+                }
+            } else {
+                let n_pool = n_cells / 4;
+                for i in 0..512usize {
+                    let p = (i * 97 + 13) % n_pool;
+                    for k in 0..4 {
+                        cells.push((p * 4 + k) as u32);
+                    }
+                }
+                let rem = n_cells - n_pool * 4;
+                let tstart = n_cells - rem;
+                for t in 0..3usize {
+                    cells.push(if t < rem { (tstart + t) as u32 } else { n_cells as u32 });
+                }
+            }
+            assert_eq!(cells.len(), n_sel);
+            unsafe {
+                let p = vk.map_raw(&sel) as *mut u32;
+                for i in 0..n_sel {
+                    *p.add(i) = cells[i];
+                }
+                vk.unmap(&sel);
+            }
+            n_sel
+        };
+
+        // kind: 0 = 16-WG per-head, 1 = split-K per-head, 2 = row multi-head
+        // (+merge), 3 = row multi-head main only, 4 = row merge only.
+        let launch = |kind: u8, n_cells: usize, n_sel: usize, splits: usize| {
+            vk.reset_cmd(cmd);
+            vk.begin_cmd(cmd);
+            let push = push_u32s(&[0, CTX as u32, n_cells as u32, n_sel as u32]);
+            match kind {
+                0 => {
+                    kernels
+                        .qsa_attend
+                        .dispatch(&vk, cmd, attend_set, &push, [NH as u32, 1, 1]);
+                }
+                1 => {
+                    kernels.qsa_attend_split.dispatch(
+                        &vk,
+                        cmd,
+                        split_set,
+                        &push_u32s(&[
+                            0,
+                            CTX as u32,
+                            n_cells as u32,
+                            n_sel as u32,
+                            splits as u32,
+                        ]),
+                        [NH as u32, splits as u32, 1],
+                    );
+                    barrier(&vk, cmd);
+                    kernels.qsa_attend_merge.dispatch(
+                        &vk,
+                        cmd,
+                        merge_set,
+                        &push_u32s(&[splits as u32, 0, 0, 0]),
+                        [NH as u32, 1, 1],
+                    );
+                }
+                2 | 3 => {
+                    kernels.qsa_attend_rows.dispatch(
+                        &vk,
+                        cmd,
+                        rows_set,
+                        &push_u32s(&[
+                            0,
+                            CTX as u32,
+                            n_cells as u32,
+                            n_sel as u32,
+                            splits as u32,
+                        ]),
+                        [NKV as u32, splits as u32, 1],
+                    );
+                    if kind == 2 {
+                        barrier(&vk, cmd);
+                        kernels.qsa_attend_rows_merge.dispatch(
+                            &vk,
+                            cmd,
+                            rows_merge_set,
+                            &push_u32s(&[splits as u32, 0, 0, 0]),
+                            [NH as u32, 1, 1],
+                        );
+                    }
+                }
+                _ => {
+                    kernels.qsa_attend_rows_merge.dispatch(
+                        &vk,
+                        cmd,
+                        rows_merge_set,
+                        &push_u32s(&[splits as u32, 0, 0, 0]),
+                        [NH as u32, 1, 1],
+                    );
+                }
+            }
+            vk.end_cmd(cmd);
+            vk.submit_wait(vk.compute.handle, cmd, fence);
+        };
+        let read_attn = || -> Vec<f32> {
+            let mut v = vec![0f32; NH * HD];
+            unsafe {
+                let p = vk.map_raw(&attn) as *const f32;
+                std::ptr::copy_nonoverlapping(p, v.as_mut_ptr(), NH * HD);
+                vk.unmap(&attn);
+            }
+            v
+        };
+        let time = |kind: u8, n_cells: usize, n_sel: usize, splits: usize, reps: usize| -> f64 {
+            launch(kind, n_cells, n_sel, splits);
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                launch(kind, n_cells, n_sel, splits);
+            }
+            t.elapsed().as_secs_f64() * 1e6 / reps as f64
+        };
+        let maxdiff = |a: &[f32], b: &[f32]| -> f32 {
+            let mut d = 0f32;
+            for i in 0..a.len() {
+                d = d.max((a[i] - b[i]).abs());
+            }
+            d
+        };
+
+        let rows_split_list = [2usize, 4, 7, 8, 12, 14, 16, 20, 24, 28, 32];
+        for (pos, sparse) in [(1000usize, false), (2040, false), (2100, true)] {
+            let n_cells = pos + 1;
+            let n_sel = set_sel(n_cells, sparse);
+            launch(0, n_cells, n_sel, 0);
+            let base = read_attn();
+            launch(1, n_cells, n_sel, 4);
+            let sp4 = read_attn();
+            println!(
+                "rows validation pos={pos} n_cells={n_cells} n_sel={n_sel}: split4_vs_16wg={:e}",
+                maxdiff(&base, &sp4)
+            );
+            for splits in rows_split_list {
+                launch(2, n_cells, n_sel, splits);
+                let r = read_attn();
+                let d16 = maxdiff(&base, &r);
+                let d4 = maxdiff(&sp4, &r);
+                println!(
+                    "  rows splits={splits}: maxdiff_vs_16wg={d16:e} vs_split4={d4:e}"
+                );
+                assert!(
+                    d16 < 2e-3 && d4 < 2e-3,
+                    "rows attention diff too large at pos={pos} splits={splits}: 16wg={d16} split4={d4}"
+                );
+            }
+
+            let reps = if pos >= 2000 { 6 } else { 10 };
+            let t16 = time(0, n_cells, n_sel, 0, reps);
+            let ts4 = time(1, n_cells, n_sel, 4, reps);
+            let ts8 = time(1, n_cells, n_sel, 8, reps);
+            let mut tr: Vec<(usize, f64)> = Vec::new();
+            for splits in rows_split_list {
+                tr.push((splits, time(2, n_cells, n_sel, splits, reps)));
+            }
+            let best = tr.iter().map(|x| x.1).fold(f64::INFINITY, f64::min);
+            let best_sp = tr.iter().min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).unwrap().0;
+            let mut tm: Vec<(usize, f64, f64)> = Vec::new();
+            for splits in rows_split_list {
+                tm.push((
+                    splits,
+                    time(3, n_cells, n_sel, splits, reps),
+                    time(4, n_cells, n_sel, splits, reps),
+                ));
+            }
+            println!(
+                "timing pos={pos} n_sel={n_sel}: 16wg={t16:.1} split4={ts4:.1} split8={ts8:.1} us  | rows(total): {} us  | best rows{best_sp}={best:.1} ({:.2}x split4, {:.2}x 16wg)",
+                tr.iter()
+                    .map(|(s, t)| format!("s{s}={t:.1}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                ts4 / best,
+                t16 / best
+            );
+            println!(
+                "  rows main-only: {} us",
+                tm.iter()
+                    .map(|(s, m, _)| format!("s{s}={m:.1}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            println!(
+                "  rows merge-only: {} us",
+                tm.iter()
+                    .map(|(s, _, m)| format!("s{s}={m:.1}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
         }
     }
 

@@ -166,7 +166,31 @@ Endpoints:
   "こんにちは"}` (1.80 s), nested `items` of 3 `{name, price}` objects (3.94 s)
   — all valid JSON, finish `stop` (the round-123 attempt had hit transient
   `vkAllocateMemory`; retries that fall back to CPU/host QSA are not valid
-  measurements).
+  measurements). Round-126 differential fuzz (9 tests, ~4.4M exhaustive cases +
+  random/mutation/chunking) found no FSM bug; three **value-layer gaps** are
+  intentional syntax-only behaviour: raw non-UTF-8 bytes in strings (partial
+  UTF-8 tokens), unpaired `\uXXXX` surrogates, and f64-overflowing numbers.
+- **Tools / function calling (round 126):** chat accepts OpenAI `tools`
+  (array of `{"type":"function","function":{"name":…,"parameters":{…}}}`) and
+  `tool_choice` (`"auto"`/`"none"`/`"required"` or `{"type":"function",
+  "function":{"name":…}}`), passed to the GGUF Jinja template (`tools` var);
+  messages may carry assistant `tool_calls` (with `content:null`/absent) and
+  `role:"tool"` (`tool_call_id`, optional `name`, string or text-parts content).
+  Non-streaming responses with tools parse model output in both forms:
+  JSON `<tool_call>{"name":…,"arguments":{…}}</tool_call>` (Qwen3) and XML
+  `<tool_call><function=…><parameter=…>…</parameter></function></tool_call>`
+  (Qwen4/Qwen3.5 template) into `choices[0].message = {"role":"assistant",
+  "content":null,"tool_calls":[{"id":"call_<hex>","type":"function",
+  "function":{"name":…,"arguments":"<json string>"}}]}` with
+  `finish_reason:"tool_calls"`; text outside/malformed markup falls back to
+  plain content. **400:** `stream:true`+tools, `json_object`+tools (unless
+  `tool_choice:"none"`), invalid tools/tool_choice, `required`/named choice
+  without tools. Live Qwen3-0.6B: weather question → `get_weather`/Paris
+  `tool_calls`; tool-result follow-up → `"The weather in Paris is cloudy with a
+  temperature of 15°C."`; `tool_choice:"none"` plain; no-tools unchanged.
+  **Limits:** no streaming tool-call deltas; `required`/named tool_choice not
+  enforced; emitted names not validated; no `json_schema`; a template failure
+  with tools errors (500) instead of falling back.
 - SSE (`stream: true`): `data: {chunk}` events, ends with `data: [DONE]`.
 - `usage` includes `prompt_tokens`, `completion_tokens`, `total_tokens`,
   `prompt_tokens_details.cached_tokens`; `finish_reason` is `stop` or `length`.
@@ -222,10 +246,11 @@ Behaviour and limits:
   disables prefix reuse; prompt-lookup reuses; `--spec mtp` qwen35 only.
 - **Vision:** Muse only; `image_url` accepts `data:image/...;base64,`,
   `file://`, or a local path; **no HTTP fetch** server-side.
-- **Not implemented:** tools/function-calling API (`tools`/`tool_calls`),
-  `response_format: json_schema` / arbitrary grammar / tool-call grammar,
+- **Not implemented:** `response_format: json_schema` / arbitrary grammar /
+  tool-call grammar, streaming tool-call deltas, `tool_choice` enforcement,
   streaming logprobs, multi-user auth/rate limiting. `json_object` object mode
-  is supported since round 123 (see above).
+  (round 123) and non-streaming `tools`/`tool_calls` (round 126) are supported
+  (see above).
 
 Typical timings on the dev box (loaded desktop): Qwen3-0.6B 17-token chat +
 8 gen ≈ 0.10 s (repeat ≈ 0.096 s, 16/17 cached); Qwen3-30B IQ3 8-gen ≈ 0.4 s
@@ -242,7 +267,9 @@ identical. Round-124/125 tiled scorer + radix select (sparse n_pool>=512):
 4096-token prompt (ctx 8192) 113.68→110.36 s prefill, decode 34.8→31.3 ms,
 both `" is Paris"`; 2058 prompt radix off→on 52.77→52.56 s, decode 32.7→32.3 ms,
 both `" The capital"` (final runs full GPU QSA; transient alloc fallbacks
-discarded).
+discarded). Round-126 8000-token prompt (ctx 8192, radix on): prefill 299.2 s
+(26.7 tok/s), decode 32.9 ms/step, output `" The capital"`; 16k/32k not run
+(scaling implies ~15 / ~45–50 min per run).
 Round-111 fallback-prompt equivalents: 17-token 1.0 s cold / 0.64 s warm, 90-token
 turn-2 with 64 cached ≈ 1.06 s vs 3.40 s fresh. First Muse request after a cold boot can be
 dominated by mmap/disk reads (~9.6 s prompt).
@@ -280,7 +307,13 @@ The full set is large; the ones worth knowing (defaults in parentheses):
   `n_pool >= 512`, i.e. contexts above 2048 cells; bench 0.64→0.33 ms/layer at
   1024 pools and 4.89→0.79 ms at 4096 pools, host-visible bench pool; round-125
   4096-token prompt A/B: prefill 113.68→110.36 s, decode 34.8→31.3 ms, output
-  identical; 2058: 52.77→52.56 s).
+  identical; 2058: 52.77→52.56 s). `INF_QWEN4_QSA_ROWS=1` enables the round-126
+  row-oriented 8-heads/KV attention (default off; q8, `n_sel>=256`;
+  `INF_QWEN4_QSA_ROWS_SPLITS=2..32` overrides auto 8/12; 2058-prompt same-window
+  A/B off→on: prefill 52,134→50,905 ms, decode 30.1→29.4 ms, output identical).
+  Note: `qsa_gpu_bench`
+  module now has 3 ignored tests; run a single bench with `--test-threads=1`
+  (or an exact filter) to avoid timing contention.
 - `INF_QWEN4_MODEL <path>` — model path for the ignored Qwen4 oracle tests
   (`cargo test --release -p inferdna2-engine qwen4_ -- --ignored`).
 - `INF_QWEN4_CACHE_SLOTS <n>` — explicit expert-cache slots (overrides the
@@ -303,6 +336,8 @@ The full set is large; the ones worth knowing (defaults in parentheses):
   `INF_MOE_GROUP16_MIN`, `INF_MOE_GROUP16_Q6K`, `INF_MOE_ATTN_GQA=0`,
   `INF_MOE_GROUP_N64`, `INF_MOE_DECODE_OV`, `INF_MOE_PROF=1`,
   `INF_MOE_PROF_ATTN`, `INF_MOE_PROF_DECODE`, `INF_GEMM64`, `INF_GEMV_R4`.
+  `INF_MOE_ROUTE_TRACE=<path>` writes JSONL per-(token,layer) expert routes
+  (experts/hit/resident; round 126; default off, behavior unchanged).
 - `INF_CPU_SHARE_MIN` / `INF_CPU_SHARE_MAX` / `INF_CPU_SHARE_DEBUG=1` —
   CPU-share limits/timings.
 

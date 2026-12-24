@@ -578,13 +578,71 @@ impl Tokenizer {
     }
 }
 
-#[derive(Debug, Clone)]
+/// OpenAI-style function call carried by a [`ToolCall`].
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FunctionCall {
+    #[serde(default)]
+    pub name: String,
+    /// Arguments as a JSON value (normally an object). OpenAI's wire form is a
+    /// JSON-encoded string; `inferdna2-serve` parses that string for template
+    /// rendering and re-serializes it for responses. Templates accept either a
+    /// mapping (Qwen3.5/Qwen4) or a string (Qwen3).
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+}
+
+impl Default for FunctionCall {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            arguments: serde_json::Value::Object(serde_json::Map::new()),
+        }
+    }
+}
+
+/// OpenAI-style tool call (`id` / `type:"function"` / `function{name,arguments}`)
+/// attached to an assistant [`ChatMessage`] and serialized into the GGUF chat
+/// template context so models can see their earlier calls when replaying a
+/// tool round-trip.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ToolCall {
+    #[serde(default)]
+    pub id: String,
+    #[serde(rename = "type", default = "default_tool_type")]
+    pub kind: String,
+    #[serde(default)]
+    pub function: FunctionCall,
+}
+
+fn default_tool_type() -> String {
+    "function".to_string()
+}
+
+impl Default for ToolCall {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: default_tool_type(),
+            function: FunctionCall::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
     /// Number of image placeholders to render before `content` (`<|patch|>`
     /// per image in the Muse template). 0 for text-only messages.
     pub images: usize,
+    /// Assistant `tool_calls` to replay in the prompt (empty for normal
+    /// text/vision messages).
+    pub tool_calls: Vec<ToolCall>,
+    /// `role:"tool"` result's matching call id (`tool_call_id`).
+    pub tool_call_id: Option<String>,
+    /// Optional OpenAI `name` field (e.g. tool/function name on `tool`
+    /// messages, or a participant name on user/assistant messages).
+    pub name: Option<String>,
 }
 
 impl Tokenizer {
@@ -603,9 +661,43 @@ impl Tokenizer {
         messages: &[ChatMessage],
         enable_thinking: bool,
     ) -> Result<String, String> {
-        let Some(tmpl) = self.chat_template.as_deref() else {
-            return Ok(format_chat_qwen3(messages, enable_thinking));
-        };
+        self.render_chat_with_tools(messages, enable_thinking, &[])
+    }
+
+    /// Like [`Tokenizer::render_chat`], but also passes OpenAI-style `tools`
+    /// (function specs) into the GGUF Jinja template context and serializes
+    /// assistant `tool_calls` / `tool` result fields on the messages. With
+    /// empty `tools` and no tool fields on `messages` the rendered prompt is
+    /// identical to [`Tokenizer::render_chat`] (the tool compatibility helpers
+    /// are only installed when tools/tool messages are present).
+    pub fn render_chat_with_tools(
+        &self,
+        messages: &[ChatMessage],
+        enable_thinking: bool,
+        tools: &[serde_json::Value],
+    ) -> Result<String, String> {
+        render_chat_template(
+            &self.pre,
+            self.chat_template.as_deref(),
+            messages,
+            enable_thinking,
+            tools,
+        )
+    }
+}
+
+/// Shared implementation of [`Tokenizer::render_chat_with_tools`]; also used
+/// directly by tests with explicit Jinja template fixtures.
+fn render_chat_template(
+    pre: &str,
+    chat_template: Option<&str>,
+    messages: &[ChatMessage],
+    enable_thinking: bool,
+    tools: &[serde_json::Value],
+) -> Result<String, String> {
+    let Some(tmpl) = chat_template else {
+        return Ok(format_chat_qwen3(messages, enable_thinking));
+    };
         #[derive(serde::Serialize)]
         struct Part<'a> {
             #[serde(rename = "type")]
@@ -623,6 +715,12 @@ impl Tokenizer {
         struct Msg<'a> {
             role: &'a str,
             content: Content<'a>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            tool_calls: Vec<&'a ToolCall>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            tool_call_id: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            name: Option<&'a str>,
         }
         let msgs: Vec<Msg> = messages
             .iter()
@@ -648,9 +746,16 @@ impl Tokenizer {
                 Msg {
                     role: m.role.as_str(),
                     content,
+                    tool_calls: m.tool_calls.iter().collect(),
+                    tool_call_id: m.tool_call_id.as_deref(),
+                    name: m.name.as_deref(),
                 }
             })
             .collect();
+        let tool_mode = !tools.is_empty()
+            || messages.iter().any(|m| {
+                !m.tool_calls.is_empty() || m.tool_call_id.is_some() || m.role == "tool"
+            });
         let mut env = minijinja::Environment::new();
         // ERNIE-4.5 templates call Python-style `str.startswith` / `str.endswith`
         // (only in the multi-step-tool guard); expose them as functions and
@@ -672,6 +777,23 @@ impl Tokenizer {
         env.add_function("strftime_now", |fmt: String| -> String {
             strftime_now_format(&fmt)
         });
+        // Tool templates (Qwen3 / Qwen3.5 / Qwen4 / ...) need two things
+        // minijinja lacks or only ships behind its optional `json` feature:
+        //  - a `tojson` filter for tool specs and arguments (matching Jinja2's
+        //    HTML-safe escaping);
+        //  - Python string methods used in tool/assistant branches
+        //    (`split`, `strip`/`lstrip`/`rstrip`, `startswith`, ...).
+        // Install them only when tools or tool messages are present so plain
+        // text/vision prompts render exactly as before.
+        if tool_mode {
+            env.add_filter(
+                "tojson",
+                |v: minijinja::Value| -> Result<minijinja::Value, minijinja::Error> {
+                    json_tojs(&v)
+                },
+            );
+            env.set_unknown_method_callback(py_compat_method);
+        }
         let tmpl = &rewrite_py_str_methods(tmpl);
         let tmpl = tmpl
             // Transformers' `{% generation %}` assistant-span marker (Muse chat
@@ -741,24 +863,26 @@ impl Tokenizer {
         // `reasoning_effort` is only injected for Inkling-2; see
         // `chat_template_context` (Muse's template validates a string enum and
         // defaults to `xhigh` when the variable is absent).
-        let ctx = chat_template_context(&self.pre, msgs, enable_thinking);
+        let ctx = chat_template_context(pre, msgs, enable_thinking, tools);
         match tpl.render(ctx) {
             Ok(s) => Ok(s),
             // The Qwen3.5 template also uses Python str.split/rstrip/lstrip for
             // assistant messages containing </think>; minijinja has no string
             // methods. Fall back to the built-in Qwen3 ChatML formatter for
-            // this family instead of failing the whole request.
-            Err(e) if self.pre == "qwen35" || self.pre == "qwen4" => {
+            // this family instead of failing the whole request. Never fall
+            // back when tools/tool messages are present: the ChatML fallback
+            // cannot render tool specs/calls, so surface the error instead of
+            // silently dropping them from the prompt.
+            Err(e) if !tool_mode && (pre == "qwen35" || pre == "qwen4") => {
                 eprintln!(
                     "[tokenizer] {} chat template render failed ({e}); using built-in ChatML fallback",
-                    self.pre
+                    pre
                 );
                 Ok(format_chat_qwen3(messages, enable_thinking))
             }
             Err(e) => Err(format!("chat template render error: {e}")),
         }
     }
-}
 
 /// Local civil time `(year, month, day, hour, minute, second)`.
 fn local_time_parts() -> (i32, u32, u32, u32, u32, u32) {
@@ -860,6 +984,7 @@ fn chat_template_context<M: serde::Serialize>(
     pre: &str,
     msgs: M,
     enable_thinking: bool,
+    tools: &[serde_json::Value],
 ) -> minijinja::Value {
     if pre == "inkling2" {
         minijinja::context! {
@@ -867,7 +992,7 @@ fn chat_template_context<M: serde::Serialize>(
             add_generation_prompt => true,
             enable_thinking => enable_thinking,
             reasoning_effort => 0.9f64,
-            tools => Vec::<String>::new(),
+            tools => tools,
             bos_token => "",
             eos_token => "",
         }
@@ -876,10 +1001,140 @@ fn chat_template_context<M: serde::Serialize>(
             messages => msgs,
             add_generation_prompt => true,
             enable_thinking => enable_thinking,
-            tools => Vec::<String>::new(),
+            tools => tools,
             bos_token => "",
             eos_token => "",
         }
+    }
+}
+
+/// `tojson` filter used by tool-call template branches. Mirrors Jinja2 /
+/// minijinja's HTML-safe JSON escaping (`<`, `>`, `&`, `'` -> `\uXXXX`).
+fn json_tojs(value: &minijinja::Value) -> Result<minijinja::Value, minijinja::Error> {
+    let s = serde_json::to_string(value).map_err(|e| {
+        minijinja::Error::new(
+            minijinja::ErrorKind::InvalidOperation,
+            format!("tojson: {e}"),
+        )
+    })?;
+    let mut rv = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '<' => rv.push_str("\\u003c"),
+            '>' => rv.push_str("\\u003e"),
+            '&' => rv.push_str("\\u0026"),
+            '\'' => rv.push_str("\\u0027"),
+            _ => rv.push(c),
+        }
+    }
+    Ok(minijinja::Value::from_safe_string(rv))
+}
+
+/// Python-style string methods called from GGUF tool-call template branches
+/// (`content.strip()`, `content.split(...)`, `x.startswith(...)`, ...), which
+/// minijinja does not implement natively. Only installed for requests carrying
+/// tools or tool messages.
+fn py_compat_method(
+    _state: &minijinja::State,
+    value: &minijinja::Value,
+    method: &str,
+    args: &[minijinja::Value],
+) -> Result<minijinja::Value, minijinja::Error> {
+    let unknown = || minijinja::Error::from(minijinja::ErrorKind::UnknownMethod);
+    let Some(s) = value.as_str() else {
+        return Err(unknown());
+    };
+    let str_arg = |i: usize| -> Result<&str, minijinja::Error> {
+        args.get(i).and_then(|a| a.as_str()).ok_or_else(|| {
+            minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                format!("{method}() expects a string argument"),
+            )
+        })
+    };
+    match method {
+        "strip" | "lstrip" | "rstrip" => {
+            if args.len() > 1 {
+                return Err(unknown());
+            }
+            let chars = match args.first() {
+                Some(a) if !a.is_undefined() && !a.is_none() => Some(a.as_str().ok_or_else(
+                    || {
+                        minijinja::Error::new(
+                            minijinja::ErrorKind::InvalidOperation,
+                            format!("{method}() expects a string argument"),
+                        )
+                    },
+                )?),
+                _ => None,
+            };
+            let out = match chars {
+                Some(cs) => {
+                    let set: Vec<char> = cs.chars().collect();
+                    let mut t = s;
+                    if method != "rstrip" {
+                        t = t.trim_start_matches(|c| set.contains(&c));
+                    }
+                    if method != "lstrip" {
+                        t = t.trim_end_matches(|c| set.contains(&c));
+                    }
+                    t.to_string()
+                }
+                None => match method {
+                    "strip" => s.trim().to_string(),
+                    "lstrip" => s.trim_start().to_string(),
+                    _ => s.trim_end().to_string(),
+                },
+            };
+            Ok(minijinja::Value::from(out))
+        }
+        "split" => {
+            if args.len() > 1 {
+                return Err(unknown());
+            }
+            let parts: Vec<String> = match args.first() {
+                Some(a) if !a.is_undefined() && !a.is_none() => {
+                    let sep = a.as_str().ok_or_else(|| {
+                        minijinja::Error::new(
+                            minijinja::ErrorKind::InvalidOperation,
+                            "split() expects a string separator",
+                        )
+                    })?;
+                    if sep.is_empty() {
+                        return Err(minijinja::Error::new(
+                            minijinja::ErrorKind::InvalidOperation,
+                            "split() separator must not be empty",
+                        ));
+                    }
+                    s.split(sep).map(|x| x.to_string()).collect()
+                }
+                _ => s.split_whitespace().map(|x| x.to_string()).collect(),
+            };
+            Ok(minijinja::Value::from(parts))
+        }
+        "startswith" | "endswith" => {
+            if args.len() != 1 {
+                return Err(unknown());
+            }
+            let p = str_arg(0)?;
+            let r = if method == "startswith" {
+                s.starts_with(p)
+            } else {
+                s.ends_with(p)
+            };
+            Ok(minijinja::Value::from(r))
+        }
+        "replace" => {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(unknown());
+            }
+            let from = str_arg(0)?;
+            let to = str_arg(1)?;
+            Ok(minijinja::Value::from(s.replace(from, to)))
+        }
+        "lower" => Ok(minijinja::Value::from(s.to_lowercase())),
+        "upper" => Ok(minijinja::Value::from(s.to_uppercase())),
+        _ => Err(unknown()),
     }
 }
 
@@ -1046,7 +1301,7 @@ mod tests {
         let msgs: Vec<(String, String)> = Vec::new();
         // Muse (and every non-inkling2 family): variable absent -> template default.
         let muse = tpl
-            .render(chat_template_context("muse-glimmer", msgs.clone(), false))
+            .render(chat_template_context("muse-glimmer", msgs.clone(), false, &[]))
             .unwrap();
         assert_eq!(muse, "xhigh");
         // Muse-like strict validation sees an allowed value, not numeric 0.9.
@@ -1059,13 +1314,13 @@ mod tests {
         let strict = venv.get_template("strict").unwrap();
         assert_eq!(
             strict
-                .render(chat_template_context("muse-glimmer", msgs.clone(), false))
+                .render(chat_template_context("muse-glimmer", msgs.clone(), false, &[]))
                 .unwrap(),
             "xhigh"
         );
         // Inkling-2 still gets its numeric default 0.9.
         let ink = tpl
-            .render(chat_template_context("inkling2", msgs, false))
+            .render(chat_template_context("inkling2", msgs, false, &[]))
             .unwrap();
         assert_eq!(ink, "0.9");
     }
@@ -1089,5 +1344,193 @@ mod tests {
             rewrite_py_map_get("message.get(key)"),
             "message.get(key)"
         );
+    }
+
+    fn weather_tools() -> Vec<serde_json::Value> {
+        vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get the current weather for a city",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                }
+            }
+        })]
+    }
+
+    #[test]
+    fn tojson_matches_jinja_html_safe_escaping() {
+        let v = minijinja::Value::from_serialize(serde_json::json!({"a": "<x>&'"}));
+        let out = json_tojs(&v).unwrap();
+        assert_eq!(
+            out.as_str().unwrap(),
+            "{\"a\":\"\\u003cx\\u003e\\u0026\\u0027\"}"
+        );
+    }
+
+    #[test]
+    fn qwen3_template_renders_tools_and_tool_roundtrip() {
+        let tmpl = include_str!("../../../tools/ref/qwen3_chat_template.jinja");
+        let tools = weather_tools();
+        let msgs = vec![ChatMessage {
+            role: "user".into(),
+            content: "What's the weather in Paris?".into(),
+            ..Default::default()
+        }];
+        let out = render_chat_template("qwen3", Some(tmpl), &msgs, false, &tools).unwrap();
+        assert!(out.starts_with("<|im_start|>system\n# Tools\n\n"), "{out}");
+        assert!(out.contains("<tools>"), "{out}");
+        assert!(out.contains("\"name\":\"get_weather\""), "{out}");
+        assert!(out.contains("\"parameters\":{"), "{out}");
+        assert!(out.contains("</tools>"), "{out}");
+        assert!(
+            out.contains(
+                "<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("<|im_start|>user\nWhat's the weather in Paris?<|im_end|>\n"),
+            "{out}"
+        );
+        assert!(
+            out.trim_end()
+                .ends_with("<|im_start|>assistant\n\u{3c}think\u{3e}\n\n\u{3c}/think\u{3e}"),
+            "{out}"
+        );
+
+        // Follow-up: replay the assistant tool call + tool result, ask for the
+        // final answer (exercises `.strip()` and `tojson` in the template).
+        let tool_call = ToolCall {
+            id: "call_abc".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "get_weather".into(),
+                arguments: serde_json::json!({"city": "Paris"}),
+            },
+        };
+        let follow = vec![
+            msgs[0].clone(),
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: vec![tool_call],
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: "{\"temperature\": 15, \"condition\": \"cloudy\"}".into(),
+                tool_call_id: Some("call_abc".into()),
+                name: Some("get_weather".into()),
+                ..Default::default()
+            },
+        ];
+        let out = render_chat_template("qwen3", Some(tmpl), &follow, false, &tools).unwrap();
+        assert!(
+            out.contains(
+                "<|im_start|>assistant\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\":\"Paris\"}}\n</tool_call><|im_end|>\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "<|im_start|>user\n<tool_response>\n{\"temperature\": 15, \"condition\": \"cloudy\"}\n</tool_response><|im_end|>\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.trim_end()
+                .ends_with("<|im_start|>assistant\n\u{3c}think\u{3e}\n\n\u{3c}/think\u{3e}"),
+            "{out}"
+        );
+
+        // No tools: no tools block, text prompt unchanged.
+        let plain = render_chat_template("qwen3", Some(tmpl), &msgs, false, &[]).unwrap();
+        assert!(!plain.contains("# Tools"), "{plain}");
+        assert!(
+            plain.contains("<|im_start|>user\nWhat's the weather in Paris?<|im_end|>\n"),
+            "{plain}"
+        );
+    }
+
+    #[test]
+    fn qwen4_template_renders_tools_and_tool_roundtrip() {
+        let tmpl = include_str!("../../../tools/ref/qwen4_chat_template.txt");
+        let tools = weather_tools();
+        let msgs = vec![ChatMessage {
+            role: "user".into(),
+            content: "What's the weather in Paris?".into(),
+            ..Default::default()
+        }];
+        let out = render_chat_template("qwen4", Some(tmpl), &msgs, false, &tools).unwrap();
+        // Real Qwen4 template (not the ChatML fallback): system header with
+        // routing effort + tools block.
+        assert!(
+            out.starts_with("<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n"),
+            "{out}"
+        );
+        assert!(out.contains("<tools>\n"), "{out}");
+        assert!(out.contains("\"name\":\"get_weather\""), "{out}");
+        assert!(out.contains("<function={function-name}>"), "{out}");
+        assert!(
+            out.contains("<|im_start|>user\nWhat's the weather in Paris?<|im_end|>\n"),
+            "{out}"
+        );
+        assert!(
+            out.trim_end()
+                .ends_with("<|im_start|>assistant\n\u{3c}think\u{3e}\u{3c}/think\u{3e}"),
+            "{out}"
+        );
+
+        let tool_call = ToolCall {
+            id: "call_abc".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "get_weather".into(),
+                arguments: serde_json::json!({"city": "Paris"}),
+            },
+        };
+        let follow = vec![
+            msgs[0].clone(),
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: vec![tool_call],
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: "{\"temperature\": 15, \"condition\": \"cloudy\"}".into(),
+                tool_call_id: Some("call_abc".into()),
+                name: Some("get_weather".into()),
+                ..Default::default()
+            },
+        ];
+        let out = render_chat_template("qwen4", Some(tmpl), &follow, false, &tools).unwrap();
+        assert!(
+            out.contains(
+                "<|im_start|>assistant\n\u{3c}think\u{3e}\u{3c}/think\u{3e}<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "<|im_start|>tool\n{\"temperature\": 15, \"condition\": \"cloudy\"}\n<|im_end|>\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.trim_end()
+                .ends_with("<|im_start|>assistant\n\u{3c}think\u{3e}\u{3c}/think\u{3e}"),
+            "{out}"
+        );
+
+        // No tools: template still renders, without a tools block.
+        let plain = render_chat_template("qwen4", Some(tmpl), &msgs, false, &[]).unwrap();
+        assert!(plain.starts_with("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"), "{plain}");
+        assert!(!plain.contains("# Tools"), "{plain}");
     }
 }

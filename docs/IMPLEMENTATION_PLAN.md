@@ -19,12 +19,15 @@ current state: [STATUS.md](STATUS.md); round history:
 | **M6** | Optimisation rounds 1–112 + model-family extensions (ERNIE, Qwen35, Muse, Qwen4, femto-mini) + docs restructure (goal 6) | **Ongoing** | [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md), [M6_ROUNDS.md](HISTORY/M6_ROUNDS.md) |
 
 Round highlights by era are in [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md); the
-recent rounds (108–125) are summarised in [STATUS.md](STATUS.md#recent-milestones-rounds-108125).
+recent rounds (108–125) are summarised in [STATUS.md](STATUS.md#recent-milestones-rounds-108126).
 
 ## 2. Current roadmap (ranked)
 
 ### P1 — femto-mini phase 2 (biggest new capability)
-Phase 1 landed a validated CPU reference (round 112). Next:
+Phase 1 landed a validated CPU reference (round 112). **Round 126 first slice:**
+standalone Vulkan PTQ1_0 GEMV + 32-wide/generic FWHT (`femto_gpu.rs`, 3
+shaders) validated on gfx1032 with real femto weights (GEMV max_abs 3.1e-6;
+FWHT bit-exact; batched gate_up 0.0335 ms/expert, down 0.0264 ms/expert). Next:
 1. **Vulkan PTQ1_0 GEMV/dequant kernels** + F32/BF16/Q3_K matvecs for
    embeddings/heads (MTV/ternary); the 48-slot K/V + shortconv state and
    per-slot loop must stay GPU-resident. Round-117 verified reference:
@@ -110,12 +113,14 @@ loader/config/oracle already done.
   token-id history for assistant-boundary matches, grammar/JSON decoding;
   donor-slot sharing remains prior art only.
 - **Optional OpenAI API surface:** **non-streaming `logprobs`/`top_logprobs`
-  done round 121** (chat + completions, raw-logit log-softmax, rejects
-  stream/spec combinations); **`response_format: json_object` constrained
-  decoding done round 123** (byte FSM + per-state allowed-token mask; streaming;
-  syntax-only; rejects `json_schema`, logprobs/stop combos, spec); remaining:
-  tools/function-calling messages pass-through, `json_schema`/tool-call
-  grammar, token-id history; keep single-flight contract documented.
+  done round 121**; **`response_format: json_object` constrained decoding
+  done round 123** (byte FSM + per-state allowed-token mask; streaming;
+  syntax-only; round-126 differential fuzz: 9 tests/~4.4M cases, no FSM bug,
+  3 documented value-layer gaps); **tools/function-calling pass-through done
+  round 126** (non-streaming `tools`/`tool_choice`, Qwen3 JSON + Qwen4 XML
+  `<tool_call>` parsing, tool-result round-trip; 400 stream+tools/json_object+
+  tools); remaining: `json_schema`, streaming tool-call deltas, `tool_choice`
+  enforcement, token-id history; keep single-flight contract documented.
 - **One model per process** stays the design; document model routing absence.
 
 ### P4 — Muse
@@ -173,7 +178,14 @@ headless prefill started. Ranked status:
    verify batched). Decision: **MTP first unless ≥0.3 GiB VRAM free at ctx
    4096; DFlash2 second**; deferred-restore scheduling 1–3 d; MTP acceptance
    on the GSQ-RCO file still unmeasured.
-3. **Magnitude prefetch/auto-tune/KV flex** (P2): verified economic gate
+3. **Magnitude prefetch/auto-tune/KV flex** (P2): **round 126 offline replay
+   done** (`INF_MOE_ROUTE_TRACE`, Qwen3-30B 52-token trace, replay on resident
+   filtering + LOO calibration + economic gate): verdict **TUNE / do not wire
+   now** — cross-layer top-8 useful precision 41%, realized −0.15 ms/tok vs
+   11.18 ms/tok oracle bound; precision on non-resident experts is the blocker
+   (see [prefetch_replay.md](../tools/ref/prefetch_replay.md)). Next: longer
+   multi-prompt traces, token/bigram/span predictors, cache/hot-set tuning.
+   Original notes: verified economic gate
    `saving = p·s_demand − w_net` (admit iff `p ≥ w_net/s_demand`; `None` rejects
    even p=1.0), interest-ledger predictors (front-ring ahead rows, token/
    bigram/span history, cross-layer co-activation), 60 s pre-load auto-tune,

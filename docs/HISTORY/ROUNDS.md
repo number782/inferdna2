@@ -1,4 +1,4 @@
-# Round index — rounds 1–112 + follow-ups 113–125
+# Round index — rounds 1–112 + follow-ups 113–126
 
 > **Historical index.** Current state lives in [STATUS.md](../STATUS.md) and
 > [MODELS/](../MODELS/); the map of all docs is [INDEX.md](../INDEX.md). This
@@ -629,3 +629,74 @@ startup log no longer says "no prompt-prefix reuse yet".
 - **Tests:** unchanged/green — engine 60 passed + 14 ignored, gguf 10, model 3,
   serve 15, tokenizer 4. Docs: qwen4/STATUS/OPERATIONS/PLAN P2/P7/PRIOR_ART §6/
   README/ROUNDS/tools README/handoff + round-124 addendum; links 0.
+
+## Round 126 — four-lane sprint (long context / Qwen4 / serving / P7)
+
+- **L1 long-context radix:** 8000-token prompt (ctx 8192, repeated 8-id fixture,
+  greedy, 2-gen) radix on, full GPU QSA: **prefill 299.2 s (26.7 tok/s), decode
+  32.9 ms/step**, output `" The capital"`. 4096→8000 scaling 110→299 s implies
+  ~15 min (16k) / ~45–50 min (32k) per run, so 16k/32k e2e were **not** run;
+  32k selection remains ~3.3 ms/layer bench. 2058/4096 results from r125 stand.
+- **L2 Qwen4 attention + assessment:** `qsa_attend_rows.comp` +
+  `qsa_attend_rows_merge.comp`: grid [2 KV groups, splits], WG256 = 8 wave32
+  subgroups (one per query head of the GQA group), stages split's q8 K/V rows in
+  32-cell chunks (18 KB LDS), online softmax in registers, same partial layout;
+  default **off** (`INF_QWEN4_QSA_ROWS=1`, splits auto 8/<1500 / 12/≥1500 or
+  `INF_QWEN4_QSA_ROWS_SPLITS=2..32`, `n_sel>=256`, q8). Validated vs 16-WG/split4
+  at pos 1000/2040/2100 (maxdiff ≤5.2e-7/≤1.8e-7). Attention-dispatch-only bench
+  with device-local K/V (incl. ~62 µs submit/fence): pos 1000 16-WG 298.8 /
+  split4 163.8 / rows s8 **146.6 µs**; pos 2040 525.8 / 253.1 / rows s12
+  **198.1 µs** (1.28× split4, 2.65× 16-WG); pos 2100 sparse 531.9 / 262.4 /
+  rows s14 **201.4 µs** (1.30×/2.64×); kernel-work est. ~136 vs ~191 µs at
+  2040. 2058-prompt same-window e2e A/B (rows off→on, radix on): prefill
+  **52,134.3→50,905.1 ms** (−1.23 s, −2.4 %), decode **30.1→29.4 ms**, both
+  `" The capital"` (single pair; default stays off pending 4096 A/B).
+  `qwen4_batch_mtp_assessment.md`: prefill still GEMV/token; all dense
+  types have `gemm_*` except BF16 (~68 MiB); GDN kernels already accept count=m;
+  main gap grouped IQ MoE for Qwen4's expert types; B=16 natural; target 2058
+  **12–20 s** (20–30 s conservative), 2–3 weeks. MTP `blk.40` = **30 tensors /
+  464.24 MiB** (Q4_K routed experts 432 MiB; `nextn_predict_layers=1`, loader
+  excludes it); draft ~3.5–5 ms/k=3 11–15 ms → expected **1.05–1.35× (realistic
+  1.1–1.3×)**; needs batched verify + 41st-layer engine/acceptance. DFlash2
+  **fits memory** (~0.8–0.9 GiB with rollback vs ~1.37 GiB headroom) — MTP
+  first, DFlash2 conditional (0.8 GB external, 5-layer Q8 drafter; acceptance
+  unmeasured). Recommendation: batched B=16 → verify/rollback → MTP → DFlash2.
+- **L3 serving:** OpenAI `tools` / `tool_choice` pass-through + tool message
+  history rendering + non-streaming tool-call parsing: Qwen3 JSON
+  `<tool_call>{"name":…,"arguments":{…}}</tool_call>` and Qwen4/Qwen3.5 XML
+  `<tool_call><function=…><parameter=…>…</parameter></function></tool_call>`
+  both parsed to `message.tool_calls` + `content:null` + `finish_reason:
+  "tool_calls"`; malformed/extra text falls back to plain content.
+  Live Qwen3-0.6B Q4: weather → `get_weather` Paris tool_call; tool-result
+  follow-up → `"The weather in Paris is cloudy with a temperature of 15°C."`;
+  `tool_choice:none` plain; no-tools unchanged; stream+tools and
+  json_object+tools 400; invalid tool defs/choices 400; logprobs+tools 200.
+  Limits: no streaming tool deltas, `required`/named choice not enforced,
+  emitted names not validated, no `json_schema`. JSON grammar fuzz: 9 new
+  tests, exhaustive length ≤5 structural (2.61M), value fragments (1.43M),
+  131k unicode escapes, random 40k, 300 generated objects prefix/chunking,
+  3.6k mutations, 5k random streams — **no FSM bug**; three documented
+  value-layer gaps (raw non-UTF-8 strings, unpaired `\uXXXX`, f64 overflow).
+- **L4 P7:** Magnitude prefetch offline replay: `INF_MOE_ROUTE_TRACE=<path>`
+  JSONL (experts/hit/resident per token×layer; default off, trace-off vs on
+  byte-identical ids/text/hits); Qwen3-30B trace 52 tokens ×48 layers (29
+  prefill+23 decode), 19,968 decisions, 86.5% hit, 42.35 misses/tok decode,
+  75.9 MiB/tok; replay with resident filtering + LOO quantile calibration:
+  cross-layer top-8 useful precision 41.0% (5.6% of misses, 2.39 correct +
+  3.43 wrong/tok), temporal 66.7% but 0.39 pred/tok (all at first decode token),
+  hot 15.5%; default gate (p*≥0.5) realized **−0.15 ms/tok** (oracle all-miss
+  upper bound 11.18 ms/tok); half/zero-contention sensitivity +0.20/+0.65
+  ms/tok → **TUNE / do not wire yet**; need longer traces + better
+  non-resident predictors/cache tuning. Femto phase-2 slice: `ptq1_0_gemv.comp`
+  (type-143 block 28 B, map/scale, `w_word_off` expert slices), `fwht32.comp`,
+  `fwht_block.comp`, `femto_gpu.rs`; real femto weights: GPU fold+GEMV max_abs
+  3.099e-6/rel 1.534e-6 vs CPU, FWHT bit-exact; bench ptq1_0 batched gate_up
+  0.0262–0.0266 ms (44–45 GB/s), down 0.0246 ms, chained fold→GEMV 0.0335/
+  0.0264 ms/expert, FWHT 0.24–0.28 µs batched; engine wiring/cache/other ops
+  remain.
+- **Tests:** `cargo test --release --workspace` green: engine **61 passed + 19
+  ignored**, gguf 10, kernels 0, model 3, **serve 30**, **tokenizer 7**, total
+  **111 passed / 19 ignored**; release rebuilt. Docs: qwen4/femto/qwen3/
+  OPERATIONS/ARCHITECTURE/PLAN/PRIOR_ART/STATUS/README/ROUNDS/tools README/
+  handoff + reports `qwen4_batch_mtp_assessment.md`, `prefetch_replay.{py,md}`;
+  links 0.

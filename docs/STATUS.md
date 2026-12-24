@@ -35,7 +35,7 @@ unimplemented-architecture assessments.
 | Capability | Status |
 |---|---|
 | `info`, `m0`, `gguf`, `tok`, `q4`, `flow`, `run`, `chat`, `bench`/`profile`, `calibrate`, `serve` | Implemented; per-arch availability below |
-| OpenAI-compatible serve: `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, diagnostics `/slots` + `/metrics` (round 119), SSE streaming, non-streaming `logprobs`/`top_logprobs` (round 121), `response_format: json_object` constrained decoding (round 123), sampling, `usage.cached_tokens`, stop strings/ids | Yes; single-flight worker, no auth, no tools/`json_schema`, one model per process |
+| OpenAI-compatible serve: `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, diagnostics `/slots` + `/metrics` (round 119), SSE streaming, non-streaming `logprobs`/`top_logprobs` (round 121), `response_format: json_object` constrained decoding (round 123), OpenAI `tools`/`tool_choice` pass-through + `<tool_call>` parsing into `tool_calls`/tool round-trips (round 126), sampling, `usage.cached_tokens`, stop strings/ids | Yes; single-flight worker, no auth, no `json_schema`/streaming tool-call deltas, one model per process |
 | Chat templates | GGUF Jinja (Qwen3/Qwen35/ERNIE/Muse/Qwen4) + Inkling template; Qwen4 real template renders since round 114 (generic `.get` rewrite), Muse effort fixed round 113, Inkling effort `0.9` only for `inkling2`; tool branches approximate; fallback Qwen3 template |
 | Speculative decoding | `--spec prompt` (n-gram lookup: Muse, dense/Qwen3), `--spec draft` (dense draft; Muse DFlash2 `dflash` GGUF), `--spec mtp` (qwen35 dense + qwen35moe where block present; greedy; snapshots disabled; qwen35moe verify sequential = exact but no speedup yet). Not supported for Qwen4. |
 | Prefix reuse / snapshots | Legacy KV rollback for Qwen3/30B; full-state snapshots for Qwen35/Qwen35-MoE/Muse; **Qwen4** `Q4SN` snapshots (GDN conv/delta, PLE hist, QSA K/V+pool, tokens; save ~40 ms, restore ~15 ms). Identical prompts: full reuse; multi-turn: LCP/assistant-header boundary. Round 114/115 with the real Qwen4 template: identical prompt 1548 → 297 ms (`cached_tokens=28`); short turn-2 `cached_tokens=35/53` (971 vs 2430 ms); long-prefix turn `cached_tokens=77/95` (989 vs 3864 ms). **Round 118:** multi-track self-keyed snapshot pool (LRU `INF_SNAP_CACHE_MIB` 2048 / `INF_SNAP_MAX` 48) — tracks coexist and restore across switches (A 28/28 298 ms; B 16/28 704 ms; A turn-2 35/53 873 ms; B turn-2 35/52 715 ms). **Round 120:** optional `INF_SNAP_DIR` persists prefill/end snapshots (4 files / ~270 MB for A+B) and reloads them after restart (A 28/28, B 28/28, A turn-2 35/53 cached). Round-111 17/17, 13/40, 64/90 used the earlier ChatML fallback prompt. |
@@ -56,7 +56,10 @@ unimplemented-architecture assessments.
   37.4 ms (no split for f16); host f32 QSA 127.3 s / 96.5 ms. 4096-token prompt
   (ctx 8192): prefill **110.4 s** (113.7 s radix-off), decode **31.3 ms/step**
   (34.8 radix-off), output `" is Paris"` identical (round-125 A/B, full GPU QSA;
-  2058 radix off/on 52.77→52.56 s, 32.7→32.3 ms, `" The capital"`). Cold serve request
+  2058 radix off/on 52.77→52.56 s, 32.7→32.3 ms, `" The capital"`). 8000-token
+  prompt (ctx 8192, round 126, radix on): prefill **299.2 s** (26.7 tok/s),
+  decode 32.9 ms/step, output `" The capital"`; 16k/32k prompt runs not run
+  (measured scaling implies ~15 / ~45–50 min per run). Cold serve request
   (17-token chat + 8 gen) ≈ 1.0 s; repeat identical prompt (snapshot reuse) ≈
   0.3 s. Multi-track (round 118): switching back to a
   previous conversation restores its snapshots (A 28/28 298 ms; B 16/28 704 ms;
@@ -160,7 +163,7 @@ unimplemented-architecture assessments.
    `tools/ref/round*_handoff.md`; some historical links point to old paths
    (mapping in [INDEX.md](INDEX.md)).
 
-## Recent milestones (rounds 108–125)
+## Recent milestones (rounds 108–126)
 
 - **108:** QSA K/V history f16 (660→340 MiB @16k, cache 76→83; ids exact,
   logits ~1.3e-4).
@@ -342,39 +345,78 @@ unimplemented-architecture assessments.
   engine 60+14 ignored, gguf 10, model 3, serve 15, tokenizer 4. Docs:
   qwen4/STATUS/OPERATIONS/PLAN/P7/PRIOR_ART §6/README/ROUNDS/handoff +
   round124 addendum.
+- **126 — four-lane sprint (see round126 handoff for details):**
+  - **Long-context radix:** 8000-token prompt ctx 8192 radix-on e2e = **299.2 s**
+    prefill / 32.9 ms decode / `" The capital"` (full GPU QSA, 100 MiB state).
+    16k/32k runs skipped: 4k→8k scaling (110→299 s) implies ~15 / ~45–50 min
+    per run; 32k select bench still 3.3 ms/layer.
+  - **Qwen4 attention/spec:** `qsa_attend_rows` + merge (8 query heads/KV head,
+    split-K, shared q8 K/V in LDS) validated (maxdiff ≤5.2e-7 vs 16-WG) and
+    benched at device-local K/V: pos 2040 **198.1 vs 253.1 µs split4 / 525.8
+    16-WG** (1.28×/2.65×), pos 2100 sparse 201.4 vs 262.4 µs; pos 1000 146.6 vs
+    163.8 µs; **default OFF** (`INF_QWEN4_QSA_ROWS=1`; splits auto 8/12 or
+    `INF_QWEN4_QSA_ROWS_SPLITS`); 2058-prompt same-window e2e off→on:
+    **52,134→50,905 ms prefill (−2.4 %), 30.1→29.4 ms decode**, output
+    `" The capital"` identical (single pair; default still off pending 4096
+    A/B). Batched-prefill + MTP/DFlash2
+    assessment: batched B=16 natural (all dense types except BF16 have existing
+    `gemm_*`; main gap grouped IQ MoE); target 12–20 s for 2058; MTP `blk.40`
+    actually **30 tensors / 464 MiB**, expected 1.1–1.3×, DFlash2 **fits memory**
+    (~0.8–0.9 GiB with rollback) — MTP first, DFlash2 conditional; see
+    `tools/ref/qwen4_batch_mtp_assessment.md`.
+  - **Serving:** OpenAI `tools`/`tool_choice` pass-through + tool history
+    rendering + Qwen3 JSON/Qwen4 XML `<tool_call>` parsing into
+    `message.tool_calls`/`finish_reason:"tool_calls"` (non-streaming; 400 for
+    stream+tools, json_object+tools; Qwen3-0.6B live weather tool + tool-result
+    follow-up). JSON grammar **fuzz/property tests**: 9 tests, ~4.4M exhaustive
+    cases + random/mutation/chunking, no FSM bug; 3 documented value-layer gaps
+    (raw non-UTF8 strings, unpaired `\uXXXX` surrogates, f64 overflow) which
+    syntax-only mode intentionally accepts. Tests now engine **61 passed + 19
+    ignored**, gguf 10, model 3, **serve 30**, **tokenizer 7** (111 passed total).
+  - **P7:** Magnitude-style **prefetch offline replay**: env `INF_MOE_ROUTE_TRACE`
+    + Qwen3-30B trace (52 tok × 48 layers) + replay; verdict **TUNE / don't wire
+    now** — best calibrated predictor 41% useful precision on non-resident
+    experts, realized −0.15 ms/tok (oracle bound 11.18 ms/tok); precision on
+    non-resident misses is the blocker. Femto phase-2 first slice: Vulkan
+    **PTQ1_0 GEMV + 32-wide FWHT** kernels validated on real femto weights
+    (GEMV vs CPU fold+dequant max_abs 3.1e-6; FWHT bit-exact), bench gate_up
+    0.0335 ms/expert batched down 0.0264; remaining engine wiring/cache/other
+    ops. Artifacts: `tools/ref/prefetch_replay.{py,md}`,
+    `tools/ref/qwen4_batch_mtp_assessment.md`, `femto_gpu.rs` + shaders.
 
 Full round index: [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md). Handoffs for these
-rounds: `tools/ref/round108_handoff.md` … `round125_handoff.md`; details for
-114–125: `tools/ref/round114_handoff.md` … `round125_handoff.md`; research:
+rounds: `tools/ref/round108_handoff.md` … `round126_handoff.md`; details for
+114–126: `tools/ref/round114_handoff.md` … `round126_handoff.md`; research:
 [PRIOR_ART.md](PRIOR_ART.md) §6 + `tools/ref/engine_list_scan.md` + round-117
 verified deep reads `tools/ref/scan_{qwen4_prefill_spec,magnitude_llama,femto_prior}.md`.
 
 ## Next steps (ranked; details in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md))
 
-1. **femto-mini phase 2:** Vulkan PTQ1_0 GEMV + expert cache, serve/bench,
-   long-context SWA validation, Inkling chat/tool parser, vision (`inkling2v`);
-   `flow femto` already names these as phase-2 gaps.
-2. **Qwen4 long-context quality/perf:** decide f16 default for >1k contexts or
-   hot f32/f16 ring; sparse-path near-tie validation; **batched Qwen4 prefill**
-   (B=8..32 on existing 16-token GEMMs + grouped expert loads; headless prefill
-   r117 + split-K QSA r122: 52.6 s), further QSA row-oriented geometry;
-   tiled scorer + radix top-k `qsa_select` **done round 124** for sparse
-   `n_pool >= 512`, **validated round 125** (4096-token A/B radix off→on:
-   prefill 113.7→110.4 s, decode 34.8→31.3 ms, output identical; bench
-   0.64→0.33 ms/layer at 1024 pools, 4.89→0.79 at 4096); remaining 8k/32k e2e
-   runs; then MTP/DFlash2 batched verify (MTP first
-   unless ≥0.3 GiB VRAM free; DFlash2 needs ~272+242.5 MiB resident).
-3. **Qwen4 serving usability:** multi-track prefix cache **done round 118**,
-   `/slots`+`/metrics` diagnostics **done round 119**, snapshot persistence
-   **done round 120**, non-streaming `logprobs` **done round 121**, JSON-object
-   constrained decoding **done round 123**; next: token-id history for better
-   multi-turn `cached_tokens`, trim GDN snapshot cost, optional OpenAI tools /`json_schema` mode.
+1. **femto-mini phase 2:** PTQ1_0 GEMV + 32-wide FWHT **done round 126** as
+   standalone validated Vulkan kernels (`femto_gpu.rs`; real-weight GEMV
+   max_abs 3.1e-6; FWHT bit-exact; batched gate_up 0.0335 ms/expert). Next:
+   wire engine forward (norms/attention/shortconv/loop MLPs/router/SiTU/head;
+   dense Q3_K/F32/BF16 via existing kernels), expert cache/pool, batched visit
+   scheduling, GPU vs CPU oracle gate (`flow femto` gaps).
+2. **Qwen4 long-context quality/perf:** 8k prompt e2e done round 126 (299.2 s,
+   32.9 ms decode); 16k/32k e2e still unrun (est. 15 / 45–50 min each).
+   **Batched prefill B=16 is the top perf item** (assessment: target 12–20 s
+   for 2058; dense types covered except BF16; grouped IQ MoE is main gap);
+   row-oriented `qsa_attend_rows` done behind env (1.1–1.3× attention dispatch,
+   e2e A/B pending); `qsa_select` radix done r124/125; MTP first (blk.40 30
+   tensors/464 MiB, est. 1.1–1.3×), DFlash2 memory fits (~0.8–0.9 GiB with
+   rollback) but is second; see `tools/ref/qwen4_batch_mtp_assessment.md`.
+3. **Qwen4 serving usability:** tools/function-calling **done round 126**
+   (non-streaming `tools`/`tool_choice`, tool history, Qwen3 JSON + Qwen4 XML
+   `<tool_call>` parsing, tool-result round-trip; 400 for stream+tools);
+   JSON-object mode + FSM fuzz done r123/126; remaining: `json_schema`/tool-call
+   grammar, streaming tool-call deltas, token-id history, GDN snapshot cost.
 4. **Muse:** GPU prompt/DFlash verify (1–2 weeks) to move DFlash clearly ahead
    of CPU-only; long-context KV q8 only if ≥16k matters.
 5. **Docs/goal 6:** keep active docs current; archive round notes as they land.
 6. **Prior-art follow-ups (round 116 scan, verified round 117; [PRIOR_ART §6](PRIOR_ART.md), PLAN P7):**
-   Qwen4 prefill: headless + split-K QSA done (52.6 s), next batched prefill + row-oriented QSA
-   attention / tiled-radix select; Qwen4 speculation: DFlash2 assets real but
-   8 GB fit is the blocker → MTP first; Magnitude economic prefetch gate → offline
-   replay then wire; multi-track prefix (llama #32358 donor sharing); femto
-   phase 2: PrismML Vulkan PTQ1_0 shader pair + 32-wide FWHT; small serving wins.
+   Qwen4 prefill: headless/split-K/8k e2e done, next batched prefill + rows e2e
+   + MTP verify; Magnitude prefetch offline replay **done round 126 → TUNE/do
+   not wire yet** (41% useful precision; need longer traces/better predictors);
+   femto phase 2 first slice done (PTQ1_0 GEMV + FWHT), engine wiring next;
+   multi-track prefix donor sharing/small serving wins remain.

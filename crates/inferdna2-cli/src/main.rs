@@ -543,6 +543,7 @@ fn cmd_tok(args: &[String]) -> Result<(), String> {
                 role: "user".into(),
                 content: text.clone(),
                 images: 0,
+                ..Default::default()
             }],
             think,
         )?
@@ -694,6 +695,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 role: "user".into(),
                 content: text,
                 images: image_paths.len(),
+                ..Default::default()
             }],
             think,
         )?;
@@ -710,6 +712,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                     role: "user".into(),
                     content: text,
                     images: 0,
+                    ..Default::default()
                 }],
                 think,
             )?
@@ -973,6 +976,7 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
             } else {
                 0
             },
+            ..Default::default()
         });
         let prompt_ids = match sess.encode_messages(&history, think) {
             Ok(base) => {
@@ -1069,6 +1073,7 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
                     role: "assistant".into(),
                     content: res.text,
                     images: 0,
+                    ..Default::default()
                 });
             }
             Err(e) => {
@@ -1171,6 +1176,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                     role: "user".into(),
                     content: text.clone(),
                     images: 0,
+                    ..Default::default()
                 }],
                 think,
             )?
