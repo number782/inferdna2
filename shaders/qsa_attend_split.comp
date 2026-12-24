@@ -1,0 +1,120 @@
+#version 460
+// Split-K QSA GQA attention (round 122): q8_0 K/V history, same math as
+// qsa_attend but the selected cells are split across `n_splits` workgroups per
+// query head. Each WG writes partial (max, sum, V-accum[256]) to Part; the
+// merge kernel combines splits and applies the output gate.
+// One WG per (query head, split): grid = [16, n_splits].
+// q8_0 block = 9 u32: word0 f32 scale, words1..8 = 32 signed int8 (LE bytes).
+// Bindings: Tmp(q_n at 512), KHist, VHist, Sel, Part.
+// Push 20 B: slot, ctx, n_cells, n_sel, n_splits.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer TP { float tmp[]; };
+layout(set = 0, binding = 1) readonly buffer KH { uint khist[]; };
+layout(set = 0, binding = 2) readonly buffer VH { uint vhist[]; };
+layout(set = 0, binding = 3) readonly buffer SL { uint sel[]; };
+layout(set = 0, binding = 4) writeonly buffer PT { float part[]; };
+layout(push_constant) uniform PC {
+    uint slot;
+    uint ctx;
+    uint n_cells;
+    uint n_sel;
+    uint n_splits;
+};
+const uint HD = 256u;
+const uint HDW = 72u;   // q8 words per KV head row: 8 blocks * 9 words
+const uint KVW = 144u;  // q8 words per cell: 2 KV heads * 72
+const uint QN = 512u;
+const uint PS = 258u;   // partial stride: bmax, sum, 256 V accum
+const uint MAX_CHUNK = 1030u; // supports n_splits >= 2 (ceil(2051/2) = 1026)
+const float SCALE = 0.0625;
+shared uint s_sel[MAX_CHUNK];
+shared float s_scores[MAX_CHUNK];
+shared float s_q[HD];
+shared float s_red[256];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint sp = gl_WorkGroupID.y;
+    uint kh = h >> 3u;
+    uint chunk = (n_sel + n_splits - 1u) / n_splits;
+    uint start = sp * chunk;
+    uint cnt = start < n_sel ? min(chunk, n_sel - start) : 0u;
+    for (uint d = tid; d < HD; d += 256u) s_q[d] = tmp[QN + h * HD + d];
+    for (uint j = tid; j < cnt; j += 256u) s_sel[j] = sel[start + j];
+    barrier();
+    float best = -3.4028234e38;
+    for (uint j = tid; j < cnt; j += 256u) {
+        uint c = s_sel[j];
+        float score = -3.4028234e38;
+        if (c < n_cells) {
+            uint ko = slot * ctx * KVW + c * KVW + kh * HDW;
+            float dot = 0.0;
+            for (uint blk = 0u; blk < 8u; blk++) {
+                uint bo = ko + blk * 9u;
+                float bscale = uintBitsToFloat(khist[bo]);
+                float acc = 0.0;
+                uint qb = blk * 32u;
+                for (uint w = 0u; w < 8u; w++) {
+                    uint word = khist[bo + 1u + w];
+                    for (uint k = 0u; k < 4u; k++) {
+                        int q = int((word >> (8u * k)) & 0xFFu);
+                        q = (q ^ 128) - 128;
+                        acc += float(q) * s_q[qb + w * 4u + k];
+                    }
+                }
+                dot += acc * bscale;
+            }
+            score = dot * SCALE;
+            if (score > best) best = score;
+        }
+        s_scores[j] = score;
+    }
+    s_red[tid] = best;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u) {
+        if (tid < st) s_red[tid] = max(s_red[tid], s_red[tid + st]);
+        barrier();
+    }
+    float bmax = s_red[0];
+    barrier();
+    float lsum = 0.0;
+    for (uint j = tid; j < cnt; j += 256u) {
+        uint c = s_sel[j];
+        float e = 0.0;
+        if (c < n_cells) e = exp(s_scores[j] - bmax);
+        lsum += e;
+        s_scores[j] = e;
+    }
+    s_red[tid] = lsum;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u) {
+        if (tid < st) s_red[tid] += s_red[tid + st];
+        barrier();
+    }
+    float sum = s_red[0];
+    uint vb0 = slot * ctx * KVW + kh * HDW;
+    uint base = (h * n_splits + sp) * PS;
+    for (uint d = tid; d < HD; d += 256u) {
+        uint blk = d >> 5u;
+        uint wi = (d & 31u) >> 2u;
+        uint ki = d & 3u;
+        uint boff = blk * 9u + 1u + wi;
+        float acc = 0.0;
+        for (uint j = 0u; j < cnt; j++) {
+            uint c = s_sel[j];
+            if (c < n_cells) {
+                uint cell = vb0 + c * KVW;
+                float bscale = uintBitsToFloat(vhist[cell + blk * 9u]);
+                uint word = vhist[cell + boff];
+                int q = int((word >> (8u * ki)) & 0xFFu);
+                q = (q ^ 128) - 128;
+                acc += s_scores[j] * (float(q) * bscale);
+            }
+        }
+        part[base + 2u + d] = acc;
+    }
+    if (tid == 0u) {
+        part[base] = bmax;
+        part[base + 1u] = sum;
+    }
+}

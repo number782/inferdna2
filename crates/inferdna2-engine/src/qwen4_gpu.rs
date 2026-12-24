@@ -71,6 +71,13 @@ const QSA_KVW: usize = QSA_NKV * QSA_HDW;
 /// 16-workgroup per-head kernel is faster on RX 6600M at every tested cell
 /// count (the GQA-shared kernel is latency-bound with only 2 workgroups).
 const QSA_GQA_MIN_CELLS: usize = 512;
+/// Split-K QSA attention (round 122): min selected cells to use the split
+/// kernel (below it the extra merge submit costs more than it saves).
+const QSA_SPLIT_MIN_SEL: usize = 64;
+/// Max splits accepted from `INF_QWEN4_QSA_SPLITS` (matches merge shader).
+const QSA_MAX_SPLITS: usize = 8;
+/// Partial record stride: bmax, sum, HD V accumulators.
+const QSA_PART_STRIDE: usize = QSA_HD + 2;
 /// Free-VRAM baseline assumed when auto-sizing the expert cache alongside a
 /// GPU QSA history (MiB): with 90 slots the 4 GiB u32 cap leaves ~160-200 MiB
 /// of the 7.21 GiB device-local budget free on the 8 GB card.
@@ -94,6 +101,26 @@ fn qsa_use_gqa(n_cells: usize) -> bool {
         Some("auto") => n_cells >= QSA_GQA_MIN_CELLS,
         _ => false,
     }
+}
+
+fn qsa_split_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("INF_QWEN4_QSA_SPLIT")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+fn qsa_split_count() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("INF_QWEN4_QSA_SPLITS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(2, QSA_MAX_SPLITS)
+    })
 }
 
 /// QSA geometry passed from the model config (validated against the shader
@@ -124,6 +151,10 @@ struct QsaGpu {
     select_set: vk::DescriptorSet,
     attend_set: vk::DescriptorSet,
     gqa_set: vk::DescriptorSet,
+    /// Split-K partials (16 heads × MAX_SPLITS × 258 floats) + descriptor sets.
+    _part: Buffer,
+    split_set: vk::DescriptorSet,
+    merge_set: vk::DescriptorSet,
 }
 /// Batch slots: X slots hold input vectors (`X_SLOT` f32 each; slot 0 shared
 /// by gate/up batches, slots 0..8 the selected experts' h for down, slot 8
@@ -3726,6 +3757,34 @@ impl Qwen4Gpu {
                 (&self.qsa_attn, 0),
             ],
         );
+        let part = match alloc_f32(
+            &self.vk,
+            (QSA_NH * QSA_MAX_SPLITS * QSA_PART_STRIDE) as u64,
+            false,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[qwen4-gpu] QSA split scratch alloc failed ({e}); using host QSA attention");
+                self.qsa_on.set(false);
+                return;
+            }
+        };
+        let split_set = mk_set(
+            &self.vk,
+            &self.kernels.qsa_attend_split,
+            &[
+                (&self.qsa_tmp, 0),
+                (&khist, 0),
+                (&vhist, 0),
+                (&self.qsa_sel, 0),
+                (&part, 0),
+            ],
+        );
+        let merge_set = mk_set(
+            &self.vk,
+            &self.kernels.qsa_attend_merge,
+            &[(&self.qsa_tmp, 0), (&part, 0), (&self.qsa_attn, 0)],
+        );
         *self.qsa_state.borrow_mut() = Some(QsaGpu {
             ctx,
             maxpools,
@@ -3737,6 +3796,9 @@ impl Qwen4Gpu {
             select_set,
             attend_set,
             gqa_set,
+            _part: part,
+            split_set,
+            merge_set,
         });
         self.qsa_ctx.set(ctx);
         self.qsa_on.set(true);
@@ -4293,6 +4355,29 @@ impl Qwen4Gpu {
                 q.gqa_set,
                 &push,
                 [QSA_NKV as u32, 1, 1],
+            );
+        } else if q.fmt == 0 && qsa_split_on() && n_sel >= QSA_SPLIT_MIN_SEL {
+            let splits = qsa_split_count();
+            self.kernels.qsa_attend_split.dispatch(
+                &self.vk,
+                cmd,
+                q.split_set,
+                &push_u32s(&[
+                    slot as u32,
+                    ctx as u32,
+                    n_cells as u32,
+                    n_sel as u32,
+                    splits as u32,
+                ]),
+                [QSA_NH as u32, splits as u32, 1],
+            );
+            barrier(&self.vk, cmd);
+            self.kernels.qsa_attend_merge.dispatch(
+                &self.vk,
+                cmd,
+                q.merge_set,
+                &push_u32s(&[splits as u32, 0, 0, 0]),
+                [QSA_NH as u32, 1, 1],
             );
         } else {
             attend_kernel.dispatch(&self.vk, cmd, q.attend_set, &push, [QSA_NH as u32, 1, 1]);
@@ -5321,6 +5406,23 @@ mod qsa_gpu_bench {
             &kernels.qsa_attend_gqa,
             &[(&tmp, 0), (&khist, 0), (&vhist, 0), (&sel, 0), (&attn, 0)],
         );
+        let part = alloc_f32(&vk, (NH * QSA_MAX_SPLITS * QSA_PART_STRIDE) as u64, true).unwrap();
+        let split_set = mk_set(
+            &vk,
+            &kernels.qsa_attend_split,
+            &[
+                (&tmp, 0),
+                (&khist, 0),
+                (&vhist, 0),
+                (&sel, 0),
+                (&part, 0),
+            ],
+        );
+        let merge_set = mk_set(
+            &vk,
+            &kernels.qsa_attend_merge,
+            &[(&tmp, 0), (&part, 0), (&attn, 0)],
+        );
         let scale_bits = (1.0f32 / (ID as f32).sqrt()).to_bits();
         let theta_bits = theta.to_bits();
         let eps_bits = eps.to_bits();
@@ -5596,6 +5698,34 @@ mod qsa_gpu_bench {
             vk.end_cmd(cmd);
             vk.submit_wait(vk.compute.handle, cmd, fence);
         };
+        let run_split = |pos: usize, splits: usize| -> Vec<f32> {
+            let n_cells = pos + 1;
+            let n_pool = n_cells / KPOOL;
+            vk.reset_cmd(cmd);
+            vk.begin_cmd(cmd);
+            kernels.qsa_prep.dispatch(&vk, cmd, prep_set, &push_u32s(&[0, 0, pos as u32, CTX as u32, 0, theta_bits, eps_bits, 1]), [1, 1, 1]);
+            barrier(&vk, cmd);
+            kernels.qsa_select.dispatch(&vk, cmd, select_set, &push_u32s(&[n_cells as u32, n_pool as u32, n_cells as u32, 0, scale_bits]), [1, 1, 1]);
+            barrier(&vk, cmd);
+            kernels.qsa_attend_split.dispatch(
+                &vk,
+                cmd,
+                split_set,
+                &push_u32s(&[0, CTX as u32, n_cells as u32, n_cells as u32, splits as u32]),
+                [NH as u32, splits as u32, 1],
+            );
+            barrier(&vk, cmd);
+            kernels.qsa_attend_merge.dispatch(&vk, cmd, merge_set, &push_u32s(&[splits as u32, 0, 0, 0]), [NH as u32, 1, 1]);
+            vk.end_cmd(cmd);
+            vk.submit_wait(vk.compute.handle, cmd, fence);
+            let mut v = vec![0f32; NH * HD];
+            unsafe {
+                let q = vk.map_raw(&attn) as *const f32;
+                std::ptr::copy_nonoverlapping(q, v.as_mut_ptr(), NH * HD);
+                vk.unmap(&attn);
+            }
+            v
+        };
         for pos in [50usize, 200, 1000, 2040] {
             let reps = if pos > 500 { 4 } else { 8 };
             let mut vals = Vec::new();
@@ -5613,6 +5743,24 @@ mod qsa_gpu_bench {
                 vals[0],
                 vals[1]
             );
+            let base = run_gpu(pos, false, &vk, &mut st);
+            for splits in [2usize, 4, 8] {
+                let v = run_split(pos, splits);
+                let mut dd = 0f32;
+                for i in 0..NH * HD {
+                    dd = dd.max((base[i] - v[i]).abs());
+                }
+                let t = std::time::Instant::now();
+                for _ in 0..reps {
+                    let _ = run_split(pos, splits);
+                }
+                let per = t.elapsed().as_secs_f64() / reps as f64;
+                println!(
+                    "  split={splits}: {:.1} us/token (maxdiff vs 16wg={dd:e})",
+                    per * 1e6
+                );
+                assert!(dd < 2e-3, "split qsa attention diff too large: {dd}");
+            }
         }
     }
 }

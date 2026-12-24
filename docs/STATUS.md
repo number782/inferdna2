@@ -42,7 +42,7 @@ unimplemented-architecture assessments.
 | KV formats | `q8` default (16K / Muse), `f16`, `q4` (128K path for Qwen3-30B); Qwen35/Muse use f32 KV only (`--kv` not wired); Qwen4 uses its own QSA history (q8 default, f16 via `INF_QWEN4_QSA_KV=f16`); YaRN auto when `--ctx` > native for Qwen3 dense/MoE only (not wired for Qwen35/Qwen4/Muse). |
 | MoE | Expert streaming from host arena, per-layer LRU VRAM cache, calibration hot-expert profile, CPU-share of missed experts (`--cpu-share`), grouped/chunked prefill, Qwen4 GPU-decided top-8/LRU/cache-fill + deferred GDN/QSA/ffn ring. |
 | Vision | Muse-Glimmer only: CLIP tower + injection via `--mmproj`/`--image`/serve `image_url` (data/file/local; no HTTP fetch). |
-| Qwen4 | GPU QSA attention (prep/RoPE/pool/select/attend), GDN/mHC/PLE/head on GPU, prompt-prefix snapshots, q8/f16 QSA K/V, host fallbacks (`INF_QWEN4_HOST_QSA=1`, `INF_QWEN4_HOST_MOE=1`). Prompt non-final tokens skip the head/readback (headless prefill, round 117); decode keeps one host wait per token. |
+| Qwen4 | GPU QSA attention (prep/RoPE/pool/select/attend; split-K q8 attention round 122), GDN/mHC/PLE/head on GPU, prompt-prefix snapshots, q8/f16 QSA K/V, host fallbacks (`INF_QWEN4_HOST_QSA=1`, `INF_QWEN4_HOST_MOE=1`). Prompt non-final tokens skip the head/readback (headless prefill, round 117); decode keeps one host wait per token. |
 | femto-mini | Phase 1 CPU reference: PTQ1_0 (type 143) loader/dequant, Inkling2/Prism config, tokenizer `inkling2`+`ignore_merges`, Hadamard folding, full f32 forward, snapshots ≤256 positions. No Vulkan/serve/bench/vision/--spec. |
 | `flow` capability table | Updated round 114: Qwen4 GPU paths (engine/QSA/GDN/PLE/MoE/snapshots fast; gaps = grouped/batched prefill + MTP), Qwen35-MoE grouped fast (only MTP-generic), femto CPU reference (loop/shortconv/prism/rel-bias features; generic CPU pieces + phase-2 gaps), Muse unchanged. `Generic`/`Partial`/`Missing` rows appear under `gaps`; still a wiring diagnostic, not a speed report (e.g. femto CPU reference is `generic`). |
 
@@ -50,11 +50,12 @@ unimplemented-architecture assessments.
 
 - **Qwen4:** 48-gen `run` (prompt "The capital of France is"): q8 K/V
   32.5–33.2 ms/step, prompt 284–289 ms; f16 K/V 32.8–32.9 ms; host-QSA
-  reference 34.2–34.5 ms. 2058-token prompt (ctx 4096): GPU q8 prefill **57.2 s**
-  (round-117 headless non-final tokens; 60.5 s before) / 35.5 ms/step; 512-token
-  prompt 13.54 s (14.79 s before); f16 62.6 s / 37.4 ms; host f32 QSA 127.3 s /
-  96.5 ms. Cold serve request (17-token chat + 8 gen) ≈ 1.0 s; repeat identical
-  prompt (snapshot reuse) ≈ 0.3 s. Multi-track (round 118): switching back to a
+  reference 34.2–34.5 ms. 2058-token prompt (ctx 4096): GPU q8 prefill **52.6 s**
+  (r122 split-K QSA; 56.9 s split-off, 60.5 s pre-r117) / decode **32.7 ms/step**
+  (36.7 split-off); 512-token prompt 13.16 s (13.46 split-off); f16 62.6 s /
+  37.4 ms (no split for f16); host f32 QSA 127.3 s / 96.5 ms. Cold serve request
+  (17-token chat + 8 gen) ≈ 1.0 s; repeat identical prompt (snapshot reuse) ≈
+  0.3 s. Multi-track (round 118): switching back to a
   previous conversation restores its snapshots (A 28/28 298 ms; B 16/28 704 ms;
   A turn-2 35/53 873 ms; B turn-2 35/52 715 ms).
 - **Qwen3-30B-A3B IQ3_XXS:** 8-gen 29.9 tok/s (33.4 ms/step) with profile;
@@ -155,7 +156,7 @@ unimplemented-architecture assessments.
    `tools/ref/round*_handoff.md`; some historical links point to old paths
    (mapping in [INDEX.md](INDEX.md)).
 
-## Recent milestones (rounds 108–121)
+## Recent milestones (rounds 108–122)
 
 - **108:** QSA K/V history f16 (660→340 MiB @16k, cache 76→83; ids exact,
   logits ~1.3e-4).
@@ -283,10 +284,23 @@ unimplemented-architecture assessments.
   prompt); stream+logprobs 400. Unit test for `log_softmax_topk` (ordering,
   logprob = logit − lse, probabilities sum 1, top_n=0/overflow). Tests: engine
   60+13 ignored, gguf 10, model 3, **serve 11**, tokenizer 4.
+- **122:** **split-K QSA attention** (q8 default): `qsa_attend_split.comp`
+  splits selected cells across 4 WGs/head (64 WGs) with partial
+  `(bmax, sum, V[256])` records; `qsa_attend_merge.comp` combines + gates.
+  Enabled when q8, not GQA, `n_sel >= 64`; `INF_QWEN4_QSA_SPLIT=0` disables,
+  `INF_QWEN4_QSA_SPLITS=2..8` picks splits. `qsa_gpu_bench`: pos 1000
+  1226.8→505.4 µs, pos 2040 2402.8→889.5 µs per layer; maxdiff vs 16-WG
+  1.6–3.0e-7. Production A/B (same window): 2058 prefill **56.94→52.56 s**
+  (−4.38 s, −7.7 %), decode at 2058 **36.7→32.7 ms/step** (−10.9 %); 512
+  prompt 13.46→13.16 s; outputs identical (8-gen + 2058 2-gen). f16/GQA
+  paths unchanged. Tests unchanged/green: engine 60+13 ignored, gguf 10,
+  model 3, serve 11, tokenizer 4 (ignored `qsa_gpu_bench` now also validates
+  split vs 16-WG and times split=2/4/8). Docs: qwen4/STATUS/OPERATIONS/PLAN
+  P2+P7/PRIOR_ART §6/ROUNDS/handoff.
 
 Full round index: [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md). Handoffs for these
-rounds: `tools/ref/round108_handoff.md` … `round121_handoff.md`; details for
-114–121: `tools/ref/round114_handoff.md` … `round121_handoff.md`; research:
+rounds: `tools/ref/round108_handoff.md` … `round122_handoff.md`; details for
+114–122: `tools/ref/round114_handoff.md` … `round122_handoff.md`; research:
 [PRIOR_ART.md](PRIOR_ART.md) §6 + `tools/ref/engine_list_scan.md` + round-117
 verified deep reads `tools/ref/scan_{qwen4_prefill_spec,magnitude_llama,femto_prior}.md`.
 
@@ -298,9 +312,9 @@ verified deep reads `tools/ref/scan_{qwen4_prefill_spec,magnitude_llama,femto_pr
 2. **Qwen4 long-context quality/perf:** decide f16 default for >1k contexts or
    hot f32/f16 ring; sparse-path near-tie validation; **batched Qwen4 prefill**
    (B=8..32 on existing 16-token GEMMs + grouped expert loads; headless prefill
-   landed round 117: 57.2 s), row-oriented QSA attention; then MTP/DFlash2
-   batched verify (MTP first unless ≥0.3 GiB VRAM free; DFlash2 needs ~272+
-   242.5 MiB resident).
+   r117 + split-K QSA r122: 52.6 s), further QSA row-oriented geometry and
+   tiled/radix `qsa_select` for ≥4k; then MTP/DFlash2 batched verify (MTP first
+   unless ≥0.3 GiB VRAM free; DFlash2 needs ~272+242.5 MiB resident).
 3. **Qwen4 serving usability:** multi-track prefix cache **done round 118**,
    `/slots`+`/metrics` diagnostics **done round 119**, snapshot persistence
    **done round 120**, non-streaming `logprobs` **done round 121**; next:
@@ -310,7 +324,7 @@ verified deep reads `tools/ref/scan_{qwen4_prefill_spec,magnitude_llama,femto_pr
    of CPU-only; long-context KV q8 only if ≥16k matters.
 5. **Docs/goal 6:** keep active docs current; archive round notes as they land.
 6. **Prior-art follow-ups (round 116 scan, verified round 117; [PRIOR_ART §6](PRIOR_ART.md), PLAN P7):**
-   Qwen4 prefill: headless done (57.2 s), next batched prefill + row-oriented QSA
+   Qwen4 prefill: headless + split-K QSA done (52.6 s), next batched prefill + row-oriented QSA
    attention / tiled-radix select; Qwen4 speculation: DFlash2 assets real but
    8 GB fit is the blocker → MTP first; Magnitude economic prefetch gate → offline
    replay then wire; multi-track prefix (llama #32358 donor sharing); femto

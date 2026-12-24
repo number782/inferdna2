@@ -206,6 +206,9 @@ with `cached_tokens=35/53` vs 2430 ms fresh; long-prefix turn-2 (95 tokens)
 prefill (non-final tokens skip head/readback): 2058 prompt tokens 57.2 s (62.36 s
 before; decode 35.5 ms/step), 512 tokens 13.54 s (14.79 s), 8-gen output identical;
 serve snapshot reuse revalidated (repeat 28/28 294 ms, turn-2 35/53 893 ms).
+Round-122 split-K q8 QSA attention (default on for n_sel>=64): 2058 prompt
+56.94→52.56 s (decode 36.7→32.7 ms/step), 512 prompt 13.46→13.16 s, outputs
+identical.
 Round-111 fallback-prompt equivalents: 17-token 1.0 s cold / 0.64 s warm, 90-token
 turn-2 with 64 cached ≈ 1.06 s vs 3.40 s fresh. First Muse request after a cold boot can be
 dominated by mmap/disk reads (~9.6 s prompt).
@@ -236,6 +239,9 @@ The full set is large; the ones worth knowing (defaults in parentheses):
   K/V history (340 MiB @16k, 83 cache slots; 680/75 @32k) instead of q8 (200
   MiB, 87 slots / 400/82). `INF_QWEN4_QSA_GQA=1|auto` — opt-in GQA-shared
   long-context attention (validated, slower on RX 6600M; default 16-WG).
+  `INF_QWEN4_QSA_SPLIT=0` disables split-K q8 QSA attention (round 122; default
+  on, used when `n_sel >= 64` && not GQA/f16); `INF_QWEN4_QSA_SPLITS=2..8`
+  (default 4) selects the split count.
 - `INF_QWEN4_MODEL <path>` — model path for the ignored Qwen4 oracle tests
   (`cargo test --release -p inferdna2-engine qwen4_ -- --ignored`).
 - `INF_QWEN4_CACHE_SLOTS <n>` — explicit expert-cache slots (overrides the

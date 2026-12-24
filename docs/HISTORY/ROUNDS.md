@@ -1,4 +1,4 @@
-# Round index — rounds 1–112 + follow-ups 113–121
+# Round index — rounds 1–112 + follow-ups 113–122
 
 > **Historical index.** Current state lives in [STATUS.md](../STATUS.md) and
 > [MODELS/](../MODELS/); the map of all docs is [INDEX.md](../INDEX.md). This
@@ -513,3 +513,26 @@ startup log no longer says "no prompt-prefix reuse yet".
   next steps, PLAN P3, tools/ref README, handoff `round121_handoff.md`.
   Tests: engine 60+13 ignored, gguf 10, model 3, serve 11, tokenizer 4;
   links 0.
+
+## Round 122 — split-K QSA attention (q8 default)
+
+- **Code:** new shaders `qsa_attend_split.comp` (one WG per query head × split;
+  partial `(bmax, sum, V[256])` records, q8 history) and `qsa_attend_merge.comp`
+  (combine partials + output gate). Registered in `inferdna2-kernels`; Qwen4Gpu
+  allocates a 16×8×258-float scratch buffer + descriptor sets in `prepare_qsa`;
+  `record_qsa_attn` uses the split path when q8 && not GQA && `n_sel >= 64`
+  (env `INF_QWEN4_QSA_SPLIT=0` disables; `INF_QWEN4_QSA_SPLITS=2..8`, default 4).
+  f16 and GQA paths unchanged. `qsa_gpu_bench` extended to validate split vs
+  16-WG at dense 50/200/1000/2040 and time split=2/4/8.
+- **Bench (per QSA layer incl. prep+select+attend+readback):** pos 1000
+  1226.8→505.4 µs (split=4), pos 2040 2402.8→889.5 µs (split=2 762.6/1373.4,
+  split=8 537.2/880.9); maxdiff vs 16-WG 1.6–3.0e-7; bench passes.
+- **Production A/B (same window):** 2058-token prefill **56.94→52.56 s**
+  (−4.38 s, −7.7 %); decode at 2058 **36.7→32.7 ms/step** (−10.9 %); 512-token
+  prefill 13.46→13.16 s (−2.3 %); outputs identical (512 8-gen `" Paris. The
+  capital of France is Paris"`, 2058 2-gen `" The capital"`). Default on;
+  threshold 64; q8 only (f16 path unaffected).
+- **Docs:** qwen4 (perf table/split bullet/env/limits/source map), STATUS
+  milestone/row/perf/next steps, OPERATIONS env, PLAN P2/P7, PRIOR_ART §6,
+  README rounds 1–122, tools/ref README, handoff `round122_handoff.md`.
+  Tests: engine 60+13 ignored, gguf 10, model 3, serve 11, tokenizer 4; links 0.

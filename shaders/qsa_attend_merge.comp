@@ -1,0 +1,45 @@
+#version 460
+// Merge split-K QSA partials (round 122): one WG per query head.
+// Bindings: Tmp(gate at 4608), Part, Attn.
+// Push 16 B: n_splits (pad to 16).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer TP { float tmp[]; };
+layout(set = 0, binding = 1) readonly buffer PT { float part[]; };
+layout(set = 0, binding = 2) writeonly buffer AT { float attn[]; };
+layout(push_constant) uniform PC {
+    uint n_splits;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+const uint HD = 256u;
+const uint GATE = 4608u;
+const uint PS = 258u;
+const uint MAX_SPLITS = 8u;
+shared float s_w[MAX_SPLITS];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    float gmax = -3.4028234e38;
+    for (uint sp = 0u; sp < n_splits; sp++) {
+        float m = part[(h * n_splits + sp) * PS];
+        if (m > gmax) gmax = m;
+    }
+    if (tid < n_splits) {
+        float m = part[(h * n_splits + tid) * PS];
+        s_w[tid] = (m > -3.0e38) ? exp(m - gmax) : 0.0;
+    }
+    barrier();
+    float ssum = 0.0;
+    for (uint sp = 0u; sp < n_splits; sp++) {
+        ssum += s_w[sp] * part[(h * n_splits + sp) * PS + 1u];
+    }
+    for (uint d = tid; d < HD; d += 256u) {
+        float acc = 0.0;
+        for (uint sp = 0u; sp < n_splits; sp++) {
+            float w = s_w[sp];
+            if (w > 0.0) acc += w * part[(h * n_splits + sp) * PS + 2u + d];
+        }
+        attn[h * HD + d] = (ssum > 0.0 ? acc / ssum : 0.0) * tmp[GATE + h * HD + d];
+    }
+}

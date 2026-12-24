@@ -432,11 +432,14 @@ and the resulting follow-ups (ranked; no experiments run yet):
    prompt tokens skip the 248,320-logit head + readback + wait (deferred queue
    drained before next host upload): 512-token A/B 14.79→13.54 s; 2058-token
    62.36→57.20 s (−8.3 %, 5.2 s), greedy ids identical; decode unchanged.
-   *Next:* batched Qwen4 prefill B=8..32 on the existing 16-token GEMMs (only
-   BF16 GEMM is missing) + grouped token-expert loads (2058-token estimate
-   ~12–20 s); row-oriented QSA attention (8 query heads/KV head, 16 cells ×
-   16 channel residues, ~8 KiB LDS, split-K partials + merge) to attack
-   decode-at-2k (35.5 ms) and verify rows; tiled/radix `qsa_select` for ≥4k.
+   *Done round 122 (own kernel, not from prior code):* split-K QSA attention
+   (4 splits/head, 64 WGs, partials + merge, q8, `n_sel>=64`) — per-layer
+   bench 2.40→0.89 ms at 2040 cells; 2058 prefill 56.9→52.6 s, decode
+   36.7→32.7 ms; outputs identical. *Next:* batched Qwen4 prefill B=8..32 on
+   the existing 16-token GEMMs (only BF16 GEMM is missing) + grouped
+   token-expert loads (2058-token estimate ~12–20 s); row-oriented 8-head QSA
+   geometry (16 cells × 16 residues, ~8 KiB LDS) for the remaining attention
+   + verify rows; tiled/radix `qsa_select` for ≥4k.
 4. **Qwen4 speculation alternatives are moving outside `blk.40` MTP.** DFlash2
    for Qwen4 is real: RadixArk `Qwen4-35B-A3B-Dflash2` 0.8 GB (Apache-2.0, pin
    `162f0a55…`, config/LICENSE verified), gufo-org GGUF conversion
