@@ -187,8 +187,9 @@ headless prefill started. Ranked status:
    11.18 ms/tok oracle bound; precision on non-resident experts is the blocker
    (see [prefetch_replay.md](../tools/ref/prefetch_replay.md)). Next: longer
    multi-prompt traces, token/bigram/span predictors, cache/hot-set tuning.
-   Round-127 longer-trace follow-up was blocked by GPU/VRAM contention; r126
-   verdict stands.
+   Round-127 reduced-cache 160-decode traces gave +0.09–0.18 ms/tok at full
+   contention (sign flip vs r126 −0.15) but below the ≥2 correct/tok and
+   +0.5 ms/tok go/no-go; held-out rewrite unverified/reverted; TUNE stands.
    Original notes: verified economic gate
    `saving = p·s_demand − w_net` (admit iff `p ≥ w_net/s_demand`; `None` rejects
    even p=1.0), interest-ledger predictors (front-ring ahead rows, token/

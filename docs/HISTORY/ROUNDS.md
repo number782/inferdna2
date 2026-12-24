@@ -729,11 +729,21 @@ startup log no longer says "no prompt-prefix reuse yet".
   ignored**, gguf 10, model 3, **serve 37** (30+5 streaming +2 logit_bias),
   tokenizer 7; **118 passed / 19 ignored**; release rebuilt. Logs
   `tools/ref/r127_tests.txt`, `r127_build.txt`.
+- **Prefetch longer-trace salvage:** the held-out script rewrite stayed
+  unverified and was reverted (patch under `scan_work/`); the 64-slot cache
+  failed alloc under VRAM pressure and auto-shrank to 52/51 slots/layer. Three
+  **160-decode-token** traces (sky/Python/train prompts) were replayed with
+  the verified r126 script: xlayer_all/N8 gate at full contention admits
+  2.25–2.56 / 1.73–1.94 / 3.08–3.34 per tok at 61.9–63.0 / 61.6–62.0 /
+  55.6–56.0% precision → **+0.146–0.179 / +0.109–0.129 / +0.094–0.118 ms/tok**
+  (0.23–0.38% of step; half-contention +0.23–0.40; zero +0.76–1.29); raw
+  xlayer_all/N8 useful precision 42.1/36.0/35.5%. Sign flip vs r126 −0.15
+  ms/tok, but correct/tok 1.1–1.9 (<2) and realized <+0.5 ms/tok, reduced
+  cache + LOO only → **TUNE still, do not wire** (`prefetch_replay.md` §11).
 - **Blocked / not done:** Qwen4 rows 4096/8k A/B and 16k/32k e2e could not run:
   Qwen4 GPU init failed `vkAllocateMemory` even at `--ctx 512` (desktop/game
-  held VRAM); row kernel stays default off, 16k/32k pending. Longer prefetch
-  trace/held-out follow-up did not complete (GPU contention); r126 TUNE verdict
-  stands. No prefetch/rows code changes this round.
+  held VRAM); row kernel stays default off, 16k/32k pending. No
+  prefetch/rows production code changes this round (prefetch script reverted).
 - **Files:** `crates/inferdna2-serve/src/server.rs` (buffered tool SSE +
   `logit_bias` parse/build; +5 tests from streaming tools, +1 test),\n  `crates/inferdna2-serve/src/session.rs` (`GenParams.logit_bias`,
   `apply_logit_bias`, spec rejection, +1 test); docs README/STATUS/OPERATIONS/

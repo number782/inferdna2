@@ -85,9 +85,17 @@ Live Qwen3-0.6B Q4 (own server child; `gpu_lock.py 600`):
   desktop Chrome/Steam/Guild Wars 2 were holding VRAM. Row kernel remains
   default OFF; 2058 A/B from r126 stands (52,134→50,905 ms, decode
   30.1→29.4 ms).
-- **Prefetch longer-trace/held-out follow-up:** launched (`prefetch-long`) but
-  no new trace/replay artifact was produced (GPU contention; agent stalled);
-  r126 TUNE/do-not-wire verdict stands. No prefetch files changed.
+- **Prefetch longer-trace/held-out follow-up (partial salvage):** 64-slot
+  cache failed allocation under VRAM pressure and auto-shrank; three
+  **160-decode-token** traces at 52/51 slots/layer were captured and replayed
+  with the verified r126 script (the unverified rewrite was reverted; WIP
+  patch saved under `scan_work/`). At default full contention, xlayer_all/N8
+  admits 2.25–2.56 / 1.73–1.94 / 3.08–3.34 per tok at 61.9–63.0 / 61.6–62.0 /
+  55.6–56.0% precision → **+0.146–0.179 / +0.109–0.129 / +0.094–0.118 ms/tok**
+  (half-contention +0.23–0.40; zero +0.76–1.29; raw useful precision
+  42.1/36.0/35.5%). Sign flips vs r126 (−0.15), but correct/tok 1.1–1.9 (<2)
+  and realized <+0.5 ms/tok, LOO + reduced cache → **still TUNE / do not
+  wire** (`tools/ref/prefetch_replay.md` §11).
 - No new Qwen4 `dsh web`/process-kill issues: this round only touched own
   server child PIDs via `Popen.terminate()`.
 

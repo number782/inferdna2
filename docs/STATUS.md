@@ -402,9 +402,14 @@ unimplemented-architecture assessments.
   - **Qwen4 rows A/B and 16k/32k e2e not run:** Qwen4 GPU init failed
     `vkAllocateMemory` even at `--ctx 512` (desktop/game apps held VRAM); the
     row kernel remains default OFF and 16k/32k remain pending.
-  - **Prefetch follow-up not delivered:** the longer multi-prompt trace /
-    held-out replay teammate did not produce a new trace (GPU contention);
-    round-126 TUNE/do-not-wire verdict stands.
+  - **Prefetch longer-trace follow-up (partially salvaged):** planned 64-slot
+    multi-prompt trace + held-out rewrite was blocked by VRAM pressure (64
+    slots failed allocation; auto-shrank to 52/51). Three 160-decode traces at
+    reduced cache were replayed with the verified r126 script: xlayer_all/N8
+    admits 1.7–3.3/tok at 56–63% calibrated precision → **+0.09–0.18 ms/tok**
+    full contention (+0.23–0.40 half), sign flip vs r126's −0.15 but still
+    below ≥2 correct/tok and +0.5 ms/tok go/no-go; **TUNE stands**. WIP rewrite
+    reverted (patch under scan_work); see `prefetch_replay.md` §11.
   - Tests now engine **61+19 ignored**, gguf 10, model 3, **serve 37**,
     tokenizer 7 (**118 passed total**); release rebuilt.
 
@@ -444,6 +449,7 @@ verified deep reads `tools/ref/scan_{qwen4_prefill_spec,magnitude_llama,femto_pr
    Qwen4 prefill: headless/split-K/8k e2e done, next batched prefill + rows e2e
    + MTP verify; Magnitude prefetch offline replay **done round 126 → TUNE/do
    not wire yet** (41% useful precision; need longer traces/better predictors;
-   round-127 longer-trace follow-up blocked by GPU contention, verdict unchanged);
+   round-127 reduced-cache 160-decode traces gave +0.09–0.18 ms/tok at full
+   contention — sign flip but still below go/no-go; TUNE stands);
    femto phase 2 first slice done (PTQ1_0 GEMV + FWHT), engine wiring next;
    multi-track prefix donor sharing/small serving wins remain.

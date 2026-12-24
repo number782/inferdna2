@@ -4,6 +4,8 @@
 
 **Verdict: TUNE / do not wire next-layer prefetch now.** Under the default Magnitude gate (`s_demand = w_wrong = one expert copy`, break-even `p* = 0.50`) the trace shows **no material positive saving**: the best calibrated predictor (cross-layer co-activation over all 8 source experts, top-8 non-resident candidates) has 41% useful precision; the calibrated gate's model expectation is only **+0.02 ms/tok** and the realized result is **−0.15 ms/tok**, and only a 9-candidate temporal artifact at the prompt→decode boundary is 67% precise but worth ≤0.05 ms/tok. Even with half the wrong-copy contention it is only **+0.20 ms/tok (0.55% of a 36.6 ms step)**, and with zero contention **+0.65 ms/tok (1.8%)** — while the oracle upper bound is **11.2 ms/tok** (all reachable miss copies hidden). The bottleneck is predictor precision/coverage for *non-resident* experts, not the gate. Re-run on a longer/multi-prompt trace before spending the 1–2 wk integration; meanwhile hot-set/protect/cache tuning is a cheaper lever.
 
+**Round-127 update (reduced-cache longer traces; see §11): TUNE still.** Three 160-decode-token traces at 52/51 slots per layer (reduced from 64 under VRAM pressure) replayed with the verified r126 script give a **positive but sub-threshold** signal: xlayer_all/N8 admits 1.7–3.3/tok at 56–63% calibrated precision, realized **+0.09–0.18 ms/tok (0.2–0.4%)** under full contention and +0.23–0.40 ms/tok at half contention; correct misses/tok 1.1–1.9 (<2) and realized gain <+0.5 ms/tok go/no-go threshold. Longer steady-state decode + smaller cache flipped the r126 sign (−0.15 ms/tok) but production 64-slot traces and held-out evaluation are still needed before wiring.
+
 ## 1. Trace instrumentation (`moe.rs`)
 
 - Env var **`INF_MOE_ROUTE_TRACE=<path>`** (unset/empty = no file, no extra work beyond an `Option` check; default behavior unchanged). Opened in `MoeEngine::new`; a header line records engine geometry (`layers`, `experts`, `topk`, `slots_per_layer`, `slots`, `slot_bytes`, `chunk`, `expert_cache_mib`).
@@ -166,4 +168,39 @@ python tools\ref\prefetch_replay.py --trace tools\ref\scan_work\qwen30_prefetch_
   --run-log tools\ref\scan_work\qwen30_trace_on.log --baseline-log tools\ref\scan_work\qwen30_trace_off.log `
   --json-out tools\ref\scan_work\qwen30_prefetch_replay.json
 python tools\ref\prefetch_replay.py --self-test
+```
+
+## 11. Round-127 update — longer traces under reduced cache (partially salvaged)
+
+**Status.** The planned 64-slot multi-prompt trace + held-out predictor rewrite was blocked: the 64-slot cache failed allocation under VRAM pressure (Guild Wars 2/Steam/desktop held the card) and auto-shrank to 52/51 slots/layer. Three **160-decode-token** traces were still captured at the reduced cache and replayed with the **verified round-126 script** (`prefetch_replay.py` unchanged; LOO calibration, no train/test split and no new predictors). An unverified WIP rewrite of the script was reverted; its patch is kept only in ignored `tools/ref/scan_work/prefetch_replay_r127_wip.patch`.
+
+**Traces** (Qwen3-30B-A3B-IQ3_XXS, `--expert-cache-mib 5250`, ctx 512, `--raw --token-ids --temp 0`, 160 decode tokens each):
+
+| trace | prompt | prompt tok | slots/layer | hit all / decode | decode misses/tok | MiB/tok | decode ms/step |
+|---|---|---:|---:|---|---:|---:|---:|
+| `r127_p1` | sky-scattering science | 29 | 52 | 88.3% / 90.7% | 35.86 | 64.3 | 46.8 |
+| `r127_p2` | Python questions | 23 | 52 | 91.0% / 91.8% | 31.32 | 56.2 | 36.7 |
+| `r127_p3` | Paris/Lyon train math | 46 | 51 | 85.1% / 89.9% | 38.67 | 69.3 | 40.5 |
+
+**Replay (r126 model, `t_copy=0.272 ms`, default full-contention gate `p*>=0.5`, xlayer_all/N8):**
+
+| trace | admitted/tok | precision | correct misses/tok | realized ms/tok | % step | half-contention ms/tok | zero-contention ms/tok |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| p1 | 2.25–2.56 | 61.9–63.0% | 1.4–1.6 | +0.146…+0.179 | 0.31–0.38% | +0.385 | +1.177 |
+| p2 | 1.73–1.94 | 61.6–62.0% | 1.1–1.2 | +0.109…+0.129 | 0.30–0.35% | +0.229 | +0.760 |
+| p3 | 3.08–3.34 | 55.6–56.0% | 1.7–1.9 | +0.094…+0.118 | 0.23–0.29% | +0.401 | +1.291 |
+
+Ranges are Gate A lo/hi vs the sensitivity-table cap (see `r127_p*_replay.txt`). Raw xlayer_all/N8 useful precision over **all** candidates is 42.1 / 36.0 / 35.5% (p1/p2/p3); the gate's 56–63% precision is among the admitted high-calibrated subset. Under half-hidden/full-contention (`p*=0.667`) nothing is admitted (all calibrated p ≤ 0.63).
+
+**Interpretation.** Longer steady-state decode plus the smaller cache (higher miss churn, 31–39 misses/tok) flips the sign from r126's **−0.15 ms/tok** (64-slot, 23 decode, one prompt) to **+0.09–0.18 ms/tok** at full contention and **+0.23–0.40 ms/tok** at half contention, with 56–63% calibrated precision. It is still small in relative terms (0.2–0.4% of a 36–47 ms step at default contention) and the full-contention gate does not reach the r126 go/no-go bar (held-out precision ≥0.55, **≥2 correct misses/tok**, **≥+0.5 ms/tok** incl. eviction cost): correct/tok is 1.1–1.9, realized +0.09–0.18, LOO rather than held-out, cache 52/51 not production 64 slots, and eviction feedback/host overhead are unmodelled. **Verdict remains TUNE / do not wire now.** Next: production-cache (64-slot) longer multi-prompt traces + debugged held-out/LOPO train/test evaluation and token/bigram predictors (the reverted WIP patch is a starting point), or the cheaper hot-set/cache tuning first.
+
+**Artifacts (ignored under `tools/ref/scan_work/`):** `r127_p{1,2,3}_trace.jsonl` (~2.5–2.8 MB), `r127_p{1,2,3}_on.{log,out}`, `r127_p{1,2,3}_replay.{txt,json}`, `r127_run.py`, `prefetch_replay_r127_wip.patch`.
+
+```powershell
+$env:R127_CACHE_MIB='5250'
+python tools\ref\scan_work\gpu_lock.py 600 -- python tools\ref\scan_work\r127_run.py `
+  tools\ref\scan_work\r127_p1_trace.jsonl tools\ref\scan_work\r127_p1_on.log `
+  tools\ref\scan_work\r127_p1_on.out "<prompt>" 160
+python tools\ref\prefetch_replay.py --trace tools\ref\scan_work\r127_p1_trace.jsonl `
+  --run-log tools\ref\scan_work\r127_p1_on.log --json-out tools\ref\scan_work\r127_p1_replay.json
 ```
