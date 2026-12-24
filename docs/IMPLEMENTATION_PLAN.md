@@ -19,7 +19,7 @@ current state: [STATUS.md](STATUS.md); round history:
 | **M6** | Optimisation rounds 1–112 + model-family extensions (ERNIE, Qwen35, Muse, Qwen4, femto-mini) + docs restructure (goal 6) | **Ongoing** | [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md), [M6_ROUNDS.md](HISTORY/M6_ROUNDS.md) |
 
 Round highlights by era are in [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md); the
-recent rounds (108–122) are summarised in [STATUS.md](STATUS.md#recent-milestones-rounds-108122).
+recent rounds (108–123) are summarised in [STATUS.md](STATUS.md#recent-milestones-rounds-108123).
 
 ## 2. Current roadmap (ranked)
 
@@ -101,9 +101,11 @@ loader/config/oracle already done.
   donor-slot sharing remains prior art only.
 - **Optional OpenAI API surface:** **non-streaming `logprobs`/`top_logprobs`
   done round 121** (chat + completions, raw-logit log-softmax, rejects
-  stream/spec combinations); remaining: tools/function-calling messages
-  pass-through, JSON mode / constrained decoding; keep single-flight contract
-  documented.
+  stream/spec combinations); **`response_format: json_object` constrained
+  decoding done round 123** (byte FSM + per-state allowed-token mask; streaming;
+  syntax-only; rejects `json_schema`, logprobs/stop combos, spec); remaining:
+  tools/function-calling messages pass-through, `json_schema`/tool-call
+  grammar, token-id history; keep single-flight contract documented.
 - **One model per process** stays the design; document model routing absence.
 
 ### P4 — Muse

@@ -19,6 +19,8 @@ use inferdna2_model::ModelConfig;
 use inferdna2_tokenizer::{ChatMessage, Tokenizer};
 use inferdna2_vulkan::Vulkan;
 
+use crate::json_grammar::JsonConstraint;
+
 /// Maximum number of MTP-drafted tokens after the target's own next token
 /// (verify block = 1 + this <= BATCH_MAX = 16 for dense qwen35).
 const MTP_MAX_DRAFTS: usize = 15;
@@ -139,6 +141,8 @@ pub struct GenParams {
     pub logprobs: bool,
     /// Number of top alternatives per token (0 = chosen token only, max 20).
     pub top_logprobs: usize,
+    /// Constrain generation to a JSON object (`response_format: json_object`).
+    pub json_object: bool,
 }
 
 impl Default for GenParams {
@@ -151,6 +155,7 @@ impl Default for GenParams {
             stop_on_eos: true,
             logprobs: false,
             top_logprobs: 0,
+            json_object: false,
         }
     }
 }
@@ -729,6 +734,9 @@ pub struct Session {
     pub runner: Runner<'static>,
     pub cfg: ModelConfig,
     pub tok: Arc<Tokenizer>,
+    /// Cached raw bytes per token id for JSON grammar masking (built on the
+    /// first `response_format: json_object` request; round 123).
+    json_token_bytes: Option<Arc<Vec<Vec<u8>>>>,
     pub kv: KvFormat,
     pub ctx: u32,
     pub yarn: RopeScale,
@@ -821,6 +829,7 @@ impl Session {
             spec_k,
             spec_k_cur: spec_k,
             spec_ngram: o.spec_ngram.max(1),
+            json_token_bytes: None,
         };
         s.load_persisted_snapshots();
         Ok(s)
@@ -871,6 +880,7 @@ impl Session {
             spec_k,
             spec_k_cur: spec_k,
             spec_ngram: o.spec_ngram.max(1),
+            json_token_bytes: None,
         };
         s.load_persisted_snapshots();
         Ok(s)
@@ -1180,6 +1190,7 @@ impl Session {
             spec_k: o.spec_k.max(1).min(spec_k_cap),
             spec_k_cur: o.spec_k.max(1).min(spec_k_cap),
             spec_ngram: o.spec_ngram.max(1),
+            json_token_bytes: None,
         };
         s.load_persisted_snapshots();
         Ok(s)
@@ -1432,6 +1443,28 @@ impl Session {
                 "logprobs are not supported with speculative decoding; run with --spec off".into(),
             );
         }
+        if params.json_object {
+            if spec_active {
+                return Err(
+                    "response_format json_object is not supported with speculative decoding; run with --spec off"
+                        .into(),
+                );
+            }
+            if params.logprobs {
+                return Err(
+                    "response_format json_object is not supported together with logprobs".into(),
+                );
+            }
+            if !params.stop_on_eos
+                || !params.stop_strings.is_empty()
+                || !params.stop_token_ids.is_empty()
+            {
+                return Err(
+                    "response_format json_object does not support stop strings, stop token ids or stop_on_eos=false"
+                        .into(),
+                );
+            }
+        }
         let mut token_logprobs: Vec<TokenLogprob> = Vec::new();
         let dflash = self.muse_draft.is_some();
         if dflash {
@@ -1640,16 +1673,56 @@ impl Session {
         let mut spec_drafted = 0usize;
         let mut spec_accepted = 0usize;
         let t1 = Instant::now();
+        let mut json_constraint: Option<JsonConstraint> = if params.json_object {
+            if tokz.is_spm() {
+                return Err(
+                    "response_format json_object is not supported for SPM tokenizers (BPE only)"
+                        .into(),
+                );
+            }
+            let bytes = match &self.json_token_bytes {
+                Some(b) => b.clone(),
+                None => {
+                    let b = Arc::new(JsonConstraint::build_token_bytes(&tokz));
+                    self.json_token_bytes = Some(b.clone());
+                    b
+                }
+            };
+            Some(JsonConstraint::new(tokz.clone(), bytes)?)
+        } else {
+            None
+        };
 
         if !spec_active {
             // ---- baseline loop (non-spec / non-greedy) ----
             for _ in 0..params.max_new {
+                let mut constrained: Option<Vec<f32>> = None;
+                if let Some(c) = json_constraint.as_mut() {
+                    let ids = c.current_allowed();
+                    if ids.is_empty() {
+                        self.reset_state();
+                        return Err(
+                            "response_format json_object: no token satisfies the JSON grammar".into(),
+                        );
+                    }
+                    let mut l = vec![f32::NEG_INFINITY; logits.len()];
+                    for &id in ids {
+                        if let Some(&v) = logits.get(id as usize) {
+                            l[id as usize] = v;
+                        }
+                    }
+                    constrained = Some(l);
+                }
                 let lp = if params.logprobs {
                     Some(log_softmax_topk(&logits, params.top_logprobs))
                 } else {
                     None
                 };
-                let tok = sampler.sample(&logits, &history, &params.sampling);
+                let tok = sampler.sample(
+                    constrained.as_deref().unwrap_or(&logits),
+                    &history,
+                    &params.sampling,
+                );
                 let gen_before = generated.len();
                 let stop = matches!(
                     emit_candidate(
@@ -1674,6 +1747,14 @@ impl Session {
                             logprob: (v as f64 - lse) as f32,
                             top,
                         });
+                    }
+                }
+                if let Some(c) = json_constraint.as_mut() {
+                    if generated.len() > gen_before {
+                        if let Err(e) = c.push_token(tok) {
+                            self.reset_state();
+                            return Err(e);
+                        }
                     }
                 }
                 if stop {

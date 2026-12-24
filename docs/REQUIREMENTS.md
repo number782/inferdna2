@@ -53,7 +53,9 @@ numbers: [STATUS.md](STATUS.md).
   CPU reference). Speculative decoding, vision and long-context q4/YaRN moved
   from "later" to implemented; see [STATUS.md](STATUS.md) for exact paths.
 - **Out of scope at v1:** LoRA adapters, training/quantisation tools, HTTP
-  image fetch for vision, tools/JSON-mode/logprobs server API (still open).
+  image fetch for vision, tools/`json_schema`/grammar server API (still open;
+  non-streaming logprobs and `json_object` constrained decoding landed in
+  rounds 121/123).
 
 ## 4. Memory and context policy
 
@@ -79,8 +81,9 @@ numbers: [STATUS.md](STATUS.md).
   (`profile`), `calibrate`, `serve`.
 - **HTTP server:** OpenAI-compatible `/v1/models`, `/v1/chat/completions`
   (SSE + non-streaming), `/v1/completions`; single-flight worker; `usage` with
-  `cached_tokens`; sampling/stop/penalties; vision `image_url` for Muse;
-  templates from GGUF. No tools/JSON-mode/logprobs; no auth.
+  `cached_tokens`; sampling/stop/penalties; non-streaming `logprobs`;
+  `response_format: json_object` constrained decoding (syntax-only); vision
+  `image_url` for Muse; templates from GGUF. No tools/`json_schema`; no auth.
 - **Chat template:** GGUF Jinja (Qwen3 ChatML/thinking, Qwen35, ERNIE, Muse,
   Qwen4) + Inkling template; `enable_thinking` / `--think`.
 - **Batching:** single stream; KV/cache layout designed so continuous batching

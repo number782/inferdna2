@@ -137,8 +137,34 @@ Endpoints:
   published state even while a job is running.
 - `POST /v1/chat/completions` — `messages` (OpenAI roles; Muse `image_url`
   content parts when `--mmproj`), `max_tokens`, sampling fields, `stop`,
-  `stop_token_ids`, `stream`, `enable_thinking` / `chat_template_kwargs`.
-- `POST /v1/completions` — `prompt`, same sampling/stop/stream fields.
+  `stop_token_ids`, `stream`, `enable_thinking` / `chat_template_kwargs`,
+  `response_format` (`{"type":"json_object"}` or `{"type":"text"}`; see below).
+- `POST /v1/completions` — `prompt`, same sampling/stop/stream fields; also
+  accepts `response_format`.
+- **Constrained JSON object (round 123):** `response_format: {"type":
+  "json_object"}` (or `{"type":"text"}` = normal) makes the server decode by a
+  byte-level JSON grammar (`json_grammar.rs`): each step only vocabulary tokens
+  whose raw bytes keep the output a valid prefix of some JSON **object** are
+  allowed; all other logits are masked to `-∞` before sampling. The root must
+  be an object (`{}`), nested objects/arrays/strings/numbers/booleans/null and
+  escapes are supported; EOS/EOT are allowed only after the root object closes
+  (trailing whitespace is fine). Streaming works (SSE deltas assemble the JSON
+  text). Works on chat and completions; BPE tokenizers only (SPM rejected),
+  `--spec off` required. Rejected with **400**: `json_schema`/unknown
+  `response_format.type`; `logprobs` + `json_object`; `stop`/`stop_token_ids` +
+  `json_object`. It validates JSON **syntax only** (no schema/keys), and hitting
+  `max_tokens` before the root closes yields truncated (invalid) JSON with
+  `finish_reason: "length"`. Allowed-token sets are cached per distinct parser
+  state; raw token bytes are cached per process after the first JSON request.
+  Live Qwen3-0.6B Q4 (0.13–0.35 s/request): `{"name": "Alice", "age": 25,
+  "city": "New York"}`; `{\n  "capital": "Paris"\n}`; nested array + numbers
+  (`count/ratio/ok/nothing`); Japanese `"greeting": "こんにちは"`; streaming
+  `{"answer": "4", "confidence": 0.95}`; 400s for json_schema/yaml/
+  json+logprobs/json+stop; plain chat unchanged. Qwen4 GPU live run at test
+  time hit `vkAllocateMemory` failures (host fallback 0.7 tok/s); its first
+  CPU-fallback request still returned valid `{"capital": "Paris", "country":
+  "France"}` (72 s), so 248k-vocab behaviour is covered by unit tests + Qwen3
+  live rather than a healthy Qwen4 GPU run.
 - SSE (`stream: true`): `data: {chunk}` events, ends with `data: [DONE]`.
 - `usage` includes `prompt_tokens`, `completion_tokens`, `total_tokens`,
   `prompt_tokens_details.cached_tokens`; `finish_reason` is `stop` or `length`.
@@ -195,7 +221,9 @@ Behaviour and limits:
 - **Vision:** Muse only; `image_url` accepts `data:image/...;base64,`,
   `file://`, or a local path; **no HTTP fetch** server-side.
 - **Not implemented:** tools/function-calling API (`tools`/`tool_calls`),
-  `response_format`/JSON mode, streaming logprobs, multi-user auth/rate limiting.
+  `response_format: json_schema` / arbitrary grammar / tool-call grammar,
+  streaming logprobs, multi-user auth/rate limiting. `json_object` object mode
+  is supported since round 123 (see above).
 
 Typical timings on the dev box (loaded desktop): Qwen3-0.6B 17-token chat +
 8 gen ≈ 0.10 s (repeat ≈ 0.096 s, 16/17 cached); Qwen3-30B IQ3 8-gen ≈ 0.4 s

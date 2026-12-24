@@ -309,6 +309,36 @@ impl Tokenizer {
         self.tokens.get(id as usize).map(|s| s.as_str())
     }
 
+    /// True for SentencePiece tokenizers (JSON grammar decoding is BPE-only).
+    pub fn is_spm(&self) -> bool {
+        self.spm
+    }
+
+    /// Raw byte expansion of one token id (inverse byte-encoder for normal
+    /// tokens; literal UTF-8 bytes for control/user-defined tokens). Used by
+    /// the constrained-decoding byte grammar (round 123).
+    pub fn token_bytes(&self, id: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        let Some(tok) = self.tokens.get(id as usize) else {
+            return out;
+        };
+        let ty = self
+            .token_types
+            .get(id as usize)
+            .copied()
+            .unwrap_or(TOKEN_TYPE_NORMAL);
+        if ty == TOKEN_TYPE_CONTROL || ty == TOKEN_TYPE_USER_DEFINED {
+            out.extend_from_slice(tok.as_bytes());
+            return out;
+        }
+        for c in tok.chars() {
+            if let Some(&b) = self.byte_decoder.get(&c) {
+                out.push(b);
+            }
+        }
+        out
+    }
+
     pub fn is_special(&self, id: u32) -> bool {
         matches!(
             self.token_types.get(id as usize).copied().unwrap_or(TOKEN_TYPE_NORMAL),

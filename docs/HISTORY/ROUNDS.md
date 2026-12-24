@@ -1,4 +1,4 @@
-# Round index — rounds 1–112 + follow-ups 113–122
+# Round index — rounds 1–112 + follow-ups 113–123
 
 > **Historical index.** Current state lives in [STATUS.md](../STATUS.md) and
 > [MODELS/](../MODELS/); the map of all docs is [INDEX.md](../INDEX.md). This
@@ -536,3 +536,39 @@ startup log no longer says "no prompt-prefix reuse yet".
   milestone/row/perf/next steps, OPERATIONS env, PLAN P2/P7, PRIOR_ART §6,
   README rounds 1–122, tools/ref README, handoff `round122_handoff.md`.
   Tests: engine 60+13 ignored, gguf 10, model 3, serve 11, tokenizer 4; links 0.
+
+## Round 123 — constrained JSON-object decoding (`response_format: json_object`)
+
+- **New module `crates/inferdna2-serve/src/json_grammar.rs`:** byte-level FSM
+  for JSON **objects** (root `{}` only; nested objects/arrays, strings with
+  `\" \\ \/ \b \f \n \r \t \uXXXX`, number grammar
+  `-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?`, `true`/`false`/`null`,
+  whitespace); every token must keep the text a valid prefix; `is_complete()`
+  only after root `}`. `JsonConstraint` caches allowed token ids per distinct
+  state, scans raw token bytes, skips specials, adds EOS/EOT only when
+  complete. `Tokenizer::token_bytes(id)` added (inverse byte encoder; literal
+  bytes for control/user-defined; BPE only, `is_spm()` rejects).
+- **Session:** `GenParams.json_object`; `json_token_bytes` cached per Session;
+  baseline loop masks non-allowed logits to `-inf` before `sampler.sample`,
+  restricts EOS/EOT to complete root, validates emitted token via `push_token`;
+  rejects spec + json, json + logprobs, json + stop strings/token ids /
+  `stop_on_eos=false`; works with streaming (SSE deltas assemble valid JSON).
+- **Server:** `parse_response_format` (absent/`text` = off; `json_object`; any
+  other/`json_schema` → 400); `build_params` carries flag; chat + completions
+  validate json+logprobs / json+stop → 400.
+- **Live Qwen3-0.6B Q4** (0.13–0.35 s/request): person keys; capital; nested
+  tags array; `count/ratio/ok/nothing` types; Japanese `こんにちは`; streaming
+  `{"answer": "4", "confidence": 0.95}`; json_schema/yaml/json+logprobs/
+  json+stop all 400; plain chat unchanged; completions JSON valid. Qwen4 GPU
+  live run at test time hit `vkAllocateMemory` failures (host fallback
+  0.7 tok/s); first CPU-fallback request still produced valid
+  `{"capital": "Paris", "country": "France"}` (72 s) — 248k vocab covered by
+  unit tests + Qwen3 live, not a healthy Qwen4 GPU run.
+- **Tests:** 4 grammar unit tests (`accepts_valid_json_objects`,
+  `rejects_invalid_and_incomplete`, `prefixes_are_extendable`,
+  `string_escape_state_machine`); serve **11 → 15**; overall engine 60+13
+  ignored, gguf 10, model 3, tokenizer 4.
+- **Docs:** OPERATIONS (request/response semantics, rejects, limits, live
+  evidence, not-implemented list), README, ARCHITECTURE, qwen4, STATUS
+  milestone/row/next steps, PLAN P3, PRIOR_ART §6, tools/ref README, handoff
+  `round123_handoff.md`; links 0.

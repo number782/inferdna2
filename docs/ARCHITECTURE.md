@@ -900,14 +900,18 @@ attention head_dim 256 + partial RoPE, IQ2_S MoE, MTP; see M6_ROUNDS 2.30).
   and diagnostics `/slots` (snapshot pool + counters, JSON) / `/metrics`
   (Prometheus text; last published worker state, no queue round-trip); `usage`
   with prompt/completion token counts; non-streaming `logprobs`/`top_logprobs`
-  (raw-logit log-softmax; streaming logprobs unsupported); `usage`
-  with prompt/completion token counts; SSE `data:` chunks + `data: [DONE]`; sampling
+  (raw-logit log-softmax; streaming logprobs unsupported); constrained JSON
+  object mode (`response_format: json_object`; `json_grammar.rs` byte FSM +
+  per-state allowed-token cache masks logits before sampling; EOS/EOT only after
+  the root object closes; streaming supported; no `json_schema`/tools); SSE
+  `data:` chunks + `data: [DONE]`; sampling
   and stop options (`temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`,
   `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `stop_token_ids`,
   `max_tokens`, `stream`);
   `Connection: close` per response; 400/404 JSON errors. v1 limits: single loaded model
   (no hot-swap), no keep-alive/chunked encoding, no client-disconnect cancellation
-  (a dropped client's worker still finishes its token loop), `n=1`, no grammar.
+  (a dropped client's worker still finishes its token loop), `n=1`, no tools or
+  `json_schema`/arbitrary grammar (only `json_object`/`text`).
 - **CLI (`inferdna2-cli`, implemented):**
   - `inferdna2 info` — device/features/queues/heap; `inferdna2 m0` — M0 microbenchmarks.
   - `inferdna2 gguf <model>` / `inferdna2 tok <model> <text...> [--chat] [--think]`.

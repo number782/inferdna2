@@ -435,11 +435,14 @@ and the resulting follow-ups (ranked; no experiments run yet):
    *Done round 122 (own kernel, not from prior code):* split-K QSA attention
    (4 splits/head, 64 WGs, partials + merge, q8, `n_sel>=64`) — per-layer
    bench 2.40→0.89 ms at 2040 cells; 2058 prefill 56.9→52.6 s, decode
-   36.7→32.7 ms; outputs identical. *Next:* batched Qwen4 prefill B=8..32 on
+   36.7→32.7 ms; outputs identical. *Also round 123:* `response_format:
+   json_object` constrained decoding (own byte FSM + per-state allowed-token
+   mask; root object only; streaming; syntax-only; no schema/tools; Qwen3-0.6B
+   live). *Next:* batched Qwen4 prefill B=8..32 on
    the existing 16-token GEMMs (only BF16 GEMM is missing) + grouped
    token-expert loads (2058-token estimate ~12–20 s); row-oriented 8-head QSA
    geometry (16 cells × 16 residues, ~8 KiB LDS) for the remaining attention
-   + verify rows; tiled/radix `qsa_select` for ≥4k.
+   + verify rows; tiled/radix `qsa_select` for ≥4k; tools/JSON-schema.
 4. **Qwen4 speculation alternatives are moving outside `blk.40` MTP.** DFlash2
    for Qwen4 is real: RadixArk `Qwen4-35B-A3B-Dflash2` 0.8 GB (Apache-2.0, pin
    `162f0a55…`, config/LICENSE verified), gufo-org GGUF conversion

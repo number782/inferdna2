@@ -630,7 +630,33 @@ fn parse_stop_ids(v: &Value) -> Vec<u32> {
         .unwrap_or_default()
 }
 
-fn build_params(v: &Value, sh: &Shared) -> GenParams {
+/// Parse `response_format`: absent/`text` = off; `json_object` = constrained
+/// JSON object (round 123); anything else (incl. `json_schema`) is rejected.
+fn parse_response_format(v: &Value) -> Result<bool, String> {
+    let Some(rf) = v.get("response_format") else {
+        return Ok(false);
+    };
+    if rf.is_null() {
+        return Ok(false);
+    }
+    let ty = rf
+        .get("type")
+        .and_then(|t| t.as_str())
+        .ok_or("response_format.type is required")?;
+    match ty {
+        "text" => Ok(false),
+        "json_object" => Ok(true),
+        "json_schema" => Err(
+            "response_format type 'json_schema' is not supported (use 'json_object' or 'text')"
+                .into(),
+        ),
+        other => Err(format!(
+            "unsupported response_format.type '{other}' (use 'json_object' or 'text')"
+        )),
+    }
+}
+
+fn build_params(v: &Value, sh: &Shared, json_object: bool) -> GenParams {
     let max_new = parse_max_tokens(v, sh.default_max_tokens);
     let sampling = parse_sampling(v);
     // Chat: `logprobs: true` + optional `top_logprobs: N` (0..20).
@@ -658,6 +684,7 @@ fn build_params(v: &Value, sh: &Shared) -> GenParams {
         stop_on_eos: true,
         logprobs,
         top_logprobs,
+        json_object,
     }
 }
 
@@ -844,6 +871,10 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
         Ok(v) => v,
         Err(e) => return send_error(stream, 400, &format!("invalid JSON body: {e}")),
     };
+    let json_object = match parse_response_format(&v) {
+        Ok(b) => b,
+        Err(e) => return send_error(stream, 400, &e),
+    };
     let msgs_v = match v.get("messages").and_then(|m| m.as_array()) {
         Some(a) if !a.is_empty() => a,
         _ => return send_error(stream, 400, "'messages' must be a non-empty array"),
@@ -918,7 +949,21 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
             Err(e) => return send_error(stream, 400, &e),
         }
     };
-    let params = build_params(&v, sh);
+    let params = build_params(&v, sh, json_object);
+    if json_object && params.logprobs {
+        return send_error(
+            stream,
+            400,
+            "logprobs is not supported with response_format json_object",
+        );
+    }
+    if json_object && (!params.stop_strings.is_empty() || !params.stop_token_ids.is_empty()) {
+        return send_error(
+            stream,
+            400,
+            "stop strings/token ids are not supported with response_format json_object",
+        );
+    }
     let stream_mode = get_bool(&v, "stream").unwrap_or(false);
     if params.logprobs && stream_mode {
         return send_error(
@@ -1175,6 +1220,10 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
         Ok(v) => v,
         Err(e) => return send_error(stream, 400, &format!("invalid JSON body: {e}")),
     };
+    let json_object = match parse_response_format(&v) {
+        Ok(b) => b,
+        Err(e) => return send_error(stream, 400, &e),
+    };
     // Prompt: string | token-id array | string array (first string).
     let prompt_ids: Vec<u32> = match v.get("prompt") {
         Some(Value::String(s)) => sh.tok.encode(s),
@@ -1197,7 +1246,21 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
     if prompt_ids.is_empty() {
         return send_error(stream, 400, "prompt produced zero tokens");
     }
-    let params = build_params(&v, sh);
+    let params = build_params(&v, sh, json_object);
+    if json_object && params.logprobs {
+        return send_error(
+            stream,
+            400,
+            "logprobs is not supported with response_format json_object",
+        );
+    }
+    if json_object && (!params.stop_strings.is_empty() || !params.stop_token_ids.is_empty()) {
+        return send_error(
+            stream,
+            400,
+            "stop strings/token ids are not supported with response_format json_object",
+        );
+    }
     let stream_mode = get_bool(&v, "stream").unwrap_or(false);
     if params.logprobs && stream_mode {
         return send_error(
