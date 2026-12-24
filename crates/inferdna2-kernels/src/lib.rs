@@ -54,6 +54,11 @@ pub struct FwdKernels {
     /// indexer top-k pool selection, GQA attention over selected cells.
     pub qsa_prep: Kernel,
     pub qsa_select: Kernel,
+    /// Tiled QSA indexer scoring + radix top-k selection (round 124): score
+    /// writes ordered f32 keys (one thread per pool), topk runs 4-pass 8-bit
+    /// MSD radix select over them.
+    pub qsa_select_score: Kernel,
+    pub qsa_select_topk: Kernel,
     pub qsa_attend: Kernel,
     /// Split-K QSA attention (round 122): partials per (head, split) + merge;
     /// q8_0 history, replaces qsa_attend when n_sel is large enough.
@@ -269,7 +274,9 @@ impl FwdKernels {
         gemv_iq_down8_dev: vk.create_kernel(shaders::GEMV_IQ_DOWN8_DEV, Some(32), 4, 36)?,
         gemv_iq_extra_batch_dev: vk.create_kernel(shaders::GEMV_IQ_EXTRA_BATCH_DEV, Some(32), 5, 36)?,
         qsa_prep: vk.create_kernel(shaders::QSA_PREP, None, 7, 32)?,
-        qsa_select: vk.create_kernel(shaders::QSA_SELECT, None, 3, 20)?,
+    qsa_select: vk.create_kernel(shaders::QSA_SELECT, None, 3, 20)?,
+    qsa_select_score: vk.create_kernel(shaders::QSA_SELECT_SCORE, None, 3, 16)?,
+    qsa_select_topk: vk.create_kernel(shaders::QSA_SELECT_TOPK, None, 2, 16)?,
     qsa_attend: vk.create_kernel(shaders::QSA_ATTEND, None, 5, 16)?,
     qsa_attend_split: vk.create_kernel(shaders::QSA_ATTEND_SPLIT, None, 5, 20)?,
     qsa_attend_merge: vk.create_kernel(shaders::QSA_ATTEND_MERGE, None, 3, 16)?,

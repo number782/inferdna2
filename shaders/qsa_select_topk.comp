@@ -1,0 +1,80 @@
+#version 460
+// Radix top-k QSA selection over the ordered keys written by
+// qsa_select_score (round 124): 4-pass 8-bit MSD radix select of the top 512
+// pools, ties broken by lower pool index (matches qsa_select's (score desc,
+// index asc) rule). Sparse only (n_pool >= 513); emits top pools' 4 cells in
+// ascending pool order, then the incomplete tail cells + sentinels.
+// Bindings: Keys, Sel.
+// Push 16 B: n_cells, n_pool, n_sel, pad.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer KY { uint keys[]; };
+layout(set = 0, binding = 1) writeonly buffer SL { uint sel[]; };
+layout(push_constant) uniform PC {
+    uint n_cells;
+    uint n_pool;
+    uint n_sel;
+    uint pad;
+};
+const uint KPOOL = 4u;
+const uint NTOPPOOL = 512u;
+shared uint s_hist[256];
+shared uint s_sel_pool[NTOPPOOL];
+shared uint s_prefix;
+shared uint s_remaining;
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint prefix = 0u;
+    uint remaining = NTOPPOOL;
+    for (uint pass = 0u; pass < 4u; pass++) {
+        uint shift = 24u - 8u * pass;
+        if (tid < 256u) s_hist[tid] = 0u;
+        barrier();
+        uint highmask = (pass == 0u) ? 0u : (0xFFFFFFFFu << (shift + 8u));
+        for (uint p = tid; p < n_pool; p += 256u) {
+            uint k = keys[p];
+            if ((k & highmask) == prefix) atomicAdd(s_hist[(k >> shift) & 0xFFu], 1u);
+        }
+        barrier();
+        if (tid == 0u) {
+            uint rem = remaining;
+            uint chosen = 0u;
+            for (int b = 255; b >= 0; b--) {
+                uint c = s_hist[uint(b)];
+                if (c < rem) {
+                    rem -= c;
+                } else {
+                    chosen = uint(b);
+                    break;
+                }
+            }
+            s_prefix = prefix | (chosen << shift);
+            s_remaining = rem;
+        }
+        barrier();
+        prefix = s_prefix;
+        remaining = s_remaining;
+    }
+    // prefix = 512th key; `remaining` ties at that key are taken by index.
+    if (tid == 0u) {
+        uint cnt = 0u;
+        uint ties = 0u;
+        for (uint p = 0u; p < n_pool; p++) {
+            uint k = keys[p];
+            if (k > prefix || (k == prefix && ties < remaining)) {
+                s_sel_pool[cnt++] = p;
+                if (k == prefix) ties++;
+            }
+        }
+    }
+    barrier();
+    for (uint i = tid; i < n_sel; i += 256u) {
+        if (i < NTOPPOOL * KPOOL) {
+            sel[i] = s_sel_pool[i >> 2] * KPOOL + (i & 3u);
+        } else {
+            uint t = i - NTOPPOOL * KPOOL;
+            uint rem = n_cells - n_pool * KPOOL;
+            uint tstart = n_cells - rem;
+            sel[i] = (t < rem) ? (tstart + t) : n_cells;
+        }
+    }
+}

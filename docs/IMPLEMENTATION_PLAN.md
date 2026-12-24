@@ -19,7 +19,7 @@ current state: [STATUS.md](STATUS.md); round history:
 | **M6** | Optimisation rounds 1–112 + model-family extensions (ERNIE, Qwen35, Muse, Qwen4, femto-mini) + docs restructure (goal 6) | **Ongoing** | [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md), [M6_ROUNDS.md](HISTORY/M6_ROUNDS.md) |
 
 Round highlights by era are in [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md); the
-recent rounds (108–123) are summarised in [STATUS.md](STATUS.md#recent-milestones-rounds-108123).
+recent rounds (108–124) are summarised in [STATUS.md](STATUS.md#recent-milestones-rounds-108124).
 
 ## 2. Current roadmap (ranked)
 
@@ -61,20 +61,28 @@ loader/config/oracle already done.
 - **Attention speed:** **split-K q8 attention done round 122**
   (`qsa_attend_split`/`qsa_attend_merge`: 4 splits/head, 64 WGs, partials +
   merge; per-layer bench 2.40→0.89 ms at 2040 cells; 2058 prefill 56.9→52.6 s,
-  decode 36.7→32.7 ms; maxdiff ≤3e-7). Remaining: row-oriented 8-heads/KV
-  geometry (16 cells × 16 residues) for more K/V reuse; f16 path still 16-WG.
-  GQA-shared 2-WG remains slower (opt-in only).
+  decode 36.7→32.7 ms; maxdiff ≤3e-7). **Tiled scorer + radix top-k
+  `qsa_select` done round 124** (`qsa_select_score` one thread/pool over a WG
+  grid + `qsa_select_topk` 4-pass 8-bit MSD radix; default for sparse
+  `n_pool >= 512`; bench old→new 0.64→0.33 ms/layer at 1024 pools, 1.58→0.62 at
+  2048, 4.89→0.79 at 4096, 15.28→3.32 at 8192; host-visible bench pool, sets
+  CPU-validated; production 4k A/B blocked by `vkAllocateMemory` at test
+  time). Remaining: row-oriented 8-heads/KV geometry (16 cells × 16 residues)
+  for more K/V reuse; f16 path still 16-WG. GQA-shared 2-WG remains slower
+  (opt-in only).
 - **MTP (`blk.40`) + prompt batching:** assessed at ~2–4 weeks (needs batched
   k=3–4 verify + GDN/QSA state rollback; potential 1.2–1.35× decode). DLD
   stays opt-in diagnostic. Round 117: **headless prefill done** (non-final
   prompt tokens skip head/readback; 2058 tokens 62.36→57.20 s, 512 tokens
   14.79→13.54 s, ids identical). Round 122: **split-K q8 QSA attention done**
   (2058 prefill 56.94→52.56 s, decode 36.7→32.7 ms; bench 2.40→0.89 ms/layer
-  at 2040 cells). Next: batch B=8..32 on existing 16-token GEMMs (only BF16
-  GEMM missing) + grouped token-expert loads (estimate ~12–20 s); row-oriented
-  8-heads/KV QSA geometry (16 cells × 16 residues, ~8 KiB LDS) for the
-  remaining attention/verify work; tiled FP32 + radix top-k `qsa_select` for
-  ≥4k (PolyStrata: +27.4 % prompt on RDNA1 8 GB at 157k). Speculation: DFlash2-for-Qwen4 is real (RadixArk 0.8 GB) but needs
+  at 2040 cells). Round 124: **tiled scorer + radix top-k `qsa_select` done**
+  for sparse `n_pool >= 512` (bench 4.89→0.79 ms/layer at 4096 pools; 2058
+  prompt last ~7 sparse tokens; 4k e2e pending GPU availability). Next: batch
+  B=8..32 on existing 16-token GEMMs (only BF16 GEMM missing) + grouped
+  token-expert loads (estimate ~12–20 s); row-oriented 8-heads/KV QSA geometry
+  (16 cells × 16 residues, ~8 KiB LDS) for the remaining attention/verify
+  work. Speculation: DFlash2-for-Qwen4 is real (RadixArk 0.8 GB) but needs
   ~272 MiB drafter + 242.5 MiB selector tables resident → **MTP first unless
   ≥0.3 GiB VRAM free at ctx 4096; DFlash2 second**; deferred prefix-restore
   scheduling is a 1–3 d verifier trick.
@@ -148,11 +156,13 @@ headless prefill started. Ranked status:
 1. **Qwen4 prefill/attention** (P2): headless prefill **done round 117**
    (57.2 s for 2058 tokens; 13.54 s for 512); split-K q8 QSA attention **done
    round 122** (2058 prefill 52.6 s, decode 32.7 ms; bench 2.40→0.89 ms/layer
-   at 2040 cells). Next: batched prefill B=8..32 on existing 16-token GEMMs
-   (only BF16 GEMM missing) + grouped expert loads (estimate ~12–20 s);
-   row-oriented 8-heads/KV QSA geometry for further attention/verify gains;
-   tiled FP32 scorer + radix top-k `qsa_select` for ≥4k (PolyStrata +27.4 % on
-   RDNA1 at 157k; gfx103x tiling +15 % at 128K on RX 6900 XT).
+   at 2040 cells); tiled scorer + radix top-k `qsa_select` **done round 124**
+   for sparse `n_pool >= 512` (bench 0.64→0.33 ms/layer at 1024 pools,
+   4.89→0.79 at 4096, 15.28→3.32 at 8192; host-visible bench pool; 4k e2e
+   pending GPU availability). Next: batched prefill B=8..32 on existing
+   16-token GEMMs (only BF16 GEMM missing) + grouped expert loads (estimate
+   ~12–20 s); row-oriented 8-heads/KV QSA geometry for further
+   attention/verify gains.
 2. **Qwen4 speculation** (P2): DFlash2 assets verified (RadixArk 0.8 GB,
    Apache-2.0; Talus/Citri run it) but 8 GB fit is the blocker (272 MiB Q8
    drafter + 242.5 MiB host selector tables; streaming ≈42 ms/round not

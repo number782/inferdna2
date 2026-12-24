@@ -1,4 +1,4 @@
-# Round index — rounds 1–112 + follow-ups 113–123
+# Round index — rounds 1–112 + follow-ups 113–124
 
 > **Historical index.** Current state lives in [STATUS.md](../STATUS.md) and
 > [MODELS/](../MODELS/); the map of all docs is [INDEX.md](../INDEX.md). This
@@ -572,3 +572,35 @@ startup log no longer says "no prompt-prefix reuse yet".
   evidence, not-implemented list), README, ARCHITECTURE, qwen4, STATUS
   milestone/row/next steps, PLAN P3, PRIOR_ART §6, tools/ref README, handoff
   `round123_handoff.md`; links 0.
+
+## Round 124 — tiled scorer + radix top-k `qsa_select`
+
+- **Problem:** old `qsa_select` ranked pools with an O(n_pool²) shared-memory
+  loop in one WG and scored all pools in that same WG; at 4k–32k contexts
+  selection dominates sparse prompt/decode.
+- **New shaders:** `qsa_select_score.comp` (grid over pools, one thread/pool,
+  reuses the pool row across 4 indexer heads, writes order-preserving u32 f32
+  keys) and `qsa_select_topk.comp` (4-pass 8-bit MSD radix select of top 512
+  pools over keys; ties by lower pool index; emits cells then tail sentinels).
+  Kernels registered as `qsa_select_score`/`qsa_select_topk`; `Qwen4Gpu`
+  allocates an 8192-u32 keys buffer + score/topk descriptor sets; sparse
+  selection uses them when `n_pool >= 512` (`INF_QWEN4_QSA_RADIX=0` disables);
+  dense fill + fallback stay `qsa_select`. Selected pool order is now ascending
+  index (same set; attention order-insensitive; tiny f32 sum-order difference
+  expected).
+- **Ignored bench `qsa_select_bench`:** compares both kernels against CPU
+  ranking on random scores at `n_pool` 513/525/1024/2048/4096/8192 and the
+  all-equal tie case (pools 0..511); all sets equal. Per-call µs old→new:
+  350.7→232.6 / 418.8→232.4 / 643.1→333.4 / 1582.6→623.1 / 4894.1→787.0 /
+  15281.7→3323.1 (bench pool/keys host-visible — conservative; production
+  pool device-local). 1.5–1.9× at 2k–4k pools, 2.5× at 8k ctx, 6.2× at 16k
+  ctx, 4.6× at 32k pools.
+- **Validation caveat:** Qwen4 `vkAllocateMemory` failed for the whole round
+  on the dev box (host CPU fallback 0.7 tok/s) for both `serve` (JSON retest)
+  and `run` (2058 prompt); production end-to-end A/B at 4k+ was therefore not
+  run. Kernel output is CPU-validated and `qsa_gpu_bench` remains green; the
+  2058 prompt is unaffected except the last ~7 sparse tokens. Retry when VRAM
+  is free.
+- **Tests:** engine 60 passed + **14 ignored** (new `qsa_select_bench`), gguf
+  10, model 3, serve 15, tokenizer 4. Docs: qwen4/STATUS/OPERATIONS/PLAN
+  P2/P7/PRIOR_ART §6/README/ROUNDS/handoff; links 0.

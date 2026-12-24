@@ -78,6 +78,9 @@ const QSA_SPLIT_MIN_SEL: usize = 64;
 const QSA_MAX_SPLITS: usize = 8;
 /// Partial record stride: bmax, sum, HD V accumulators.
 const QSA_PART_STRIDE: usize = QSA_HD + 2;
+/// Sparse QSA selection switches from the O(n_pool^2) rank kernel to the
+/// radix top-k kernel from this many pools (8192 pools = 32k context).
+const QSA_RADIX_MIN_POOL: usize = 512;
 /// Free-VRAM baseline assumed when auto-sizing the expert cache alongside a
 /// GPU QSA history (MiB): with 90 slots the 4 GiB u32 cap leaves ~160-200 MiB
 /// of the 7.21 GiB device-local budget free on the 8 GB card.
@@ -123,6 +126,15 @@ fn qsa_split_count() -> usize {
     })
 }
 
+fn qsa_radix_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("INF_QWEN4_QSA_RADIX")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
 /// QSA geometry passed from the model config (validated against the shader
 /// constants in `prepare_qsa`).
 #[derive(Clone, Copy)]
@@ -151,6 +163,9 @@ struct QsaGpu {
     select_set: vk::DescriptorSet,
     attend_set: vk::DescriptorSet,
     gqa_set: vk::DescriptorSet,
+    score_set: vk::DescriptorSet,
+    topk_set: vk::DescriptorSet,
+    _keys: Buffer,
     /// Split-K partials (16 heads × MAX_SPLITS × 258 floats) + descriptor sets.
     _part: Buffer,
     split_set: vk::DescriptorSet,
@@ -3730,6 +3745,24 @@ impl Qwen4Gpu {
             &self.kernels.qsa_select,
             &[(&self.qsa_tmp, 0), (&pool, 0), (&self.qsa_sel, 0)],
         );
+        let keys = match alloc_f32(&self.vk, 8192, false) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[qwen4-gpu] QSA radix keys alloc failed ({e}); using 16-WG QSA attention");
+                self.qsa_on.set(false);
+                return;
+            }
+        };
+        let score_set = mk_set(
+            &self.vk,
+            &self.kernels.qsa_select_score,
+            &[(&self.qsa_tmp, 0), (&pool, 0), (&keys, 0)],
+        );
+        let topk_set = mk_set(
+            &self.vk,
+            &self.kernels.qsa_select_topk,
+            &[(&keys, 0), (&self.qsa_sel, 0)],
+        );
         let attend_kernel = if f16 {
             &self.kernels.qsa_attend_f16
         } else {
@@ -3794,6 +3827,9 @@ impl Qwen4Gpu {
             pool,
             prep_set,
             select_set,
+            score_set,
+            topk_set,
+            _keys: keys,
             attend_set,
             gqa_set,
             _part: part,
@@ -4333,19 +4369,37 @@ impl Qwen4Gpu {
             [1, 1, 1],
         );
         barrier(&self.vk, cmd);
-        self.kernels.qsa_select.dispatch(
-            &self.vk,
-            cmd,
-            q.select_set,
-            &push_u32s(&[
-                n_cells as u32,
-                n_pool as u32,
-                n_sel as u32,
-                pooled_off as u32,
-                idx_scale,
-            ]),
-            [1, 1, 1],
-        );
+        if qsa_radix_on() && !dense && n_pool >= QSA_RADIX_MIN_POOL {
+            self.kernels.qsa_select_score.dispatch(
+                &self.vk,
+                cmd,
+                q.score_set,
+                &push_u32s(&[n_pool as u32, pooled_off as u32, idx_scale, 0]),
+                [((n_pool + 255) / 256) as u32, 1, 1],
+            );
+            barrier(&self.vk, cmd);
+            self.kernels.qsa_select_topk.dispatch(
+                &self.vk,
+                cmd,
+                q.topk_set,
+                &push_u32s(&[n_cells as u32, n_pool as u32, n_sel as u32, 0]),
+                [1, 1, 1],
+            );
+        } else {
+            self.kernels.qsa_select.dispatch(
+                &self.vk,
+                cmd,
+                q.select_set,
+                &push_u32s(&[
+                    n_cells as u32,
+                    n_pool as u32,
+                    n_sel as u32,
+                    pooled_off as u32,
+                    idx_scale,
+                ]),
+                [1, 1, 1],
+            );
+        }
         barrier(&self.vk, cmd);
         let push = push_u32s(&[slot as u32, ctx as u32, n_cells as u32, n_sel as u32]);
         if q.fmt == 0 && qsa_use_gqa(n_cells) {
@@ -5762,5 +5816,203 @@ mod qsa_gpu_bench {
                 assert!(dd < 2e-3, "split qsa attention diff too large: {dd}");
             }
         }
+    }
+
+    /// Validate the radix top-k QSA selector against a CPU ranking and time
+    /// it against the O(n_pool^2) rank kernel for 513..8192 pools (round 124).
+    #[test]
+    #[ignore]
+    fn qsa_select_bench() {
+        let vk = Vulkan::new().expect("vk");
+        let kernels = FwdKernels::new(&vk).expect("kernels");
+        let pool_cmd = vk.create_command_pool(vk.compute.family);
+        let cmd = vk.allocate_command_buffers(pool_cmd, 1)[0];
+        let fence = vk.create_fence();
+
+        const ID: usize = 128;
+        const IH: usize = 4;
+        const MAXPOOL: usize = 8192;
+        const NTOPPOOL: usize = 512;
+        let qrows = alloc_f32(&vk, (IH * ID) as u64, true).unwrap();
+        let pool = alloc_f32(&vk, (MAXPOOL * ID) as u64, true).unwrap();
+        let sel = alloc_f32(&vk, 2060, true).unwrap();
+        let keys = alloc_f32(&vk, 8192, true).unwrap();
+        let scale = 1.0f32 / (ID as f32).sqrt();
+        let scale_bits = scale.to_bits();
+
+        let mut st = 0x1234_5678_9abc_def0u64;
+        let qv: Vec<f32> = (0..IH * ID).map(|_| lcg(&mut st)).collect();
+        let pv: Vec<f32> = (0..MAXPOOL * ID).map(|_| lcg(&mut st)).collect();
+        unsafe {
+            let p = vk.map_raw(&qrows) as *mut f32;
+            for i in 0..qv.len() {
+                *p.add(i) = qv[i];
+            }
+            vk.unmap(&qrows);
+            let p = vk.map_raw(&pool) as *mut f32;
+            for i in 0..pv.len() {
+                *p.add(i) = pv[i];
+            }
+            vk.unmap(&pool);
+        }
+        let set_old = mk_set(
+            &vk,
+            &kernels.qsa_select,
+            &[(&qrows, 0), (&pool, 0), (&sel, 0)],
+        );
+        let score_set = mk_set(
+            &vk,
+            &kernels.qsa_select_score,
+            &[(&qrows, 0), (&pool, 0), (&keys, 0)],
+        );
+        let topk_set = mk_set(
+            &vk,
+            &kernels.qsa_select_topk,
+            &[(&keys, 0), (&sel, 0)],
+        );
+
+        let ordered_key = |sc: f32| -> u32 {
+            let bits = sc.to_bits();
+            if bits & 0x8000_0000 != 0 {
+                !bits
+            } else {
+                bits | 0x8000_0000
+            }
+        };
+        let cpu_ref = |n_pool: usize, pv: &[f32]| -> Vec<u32> {
+            let n_cells = n_pool * 4 + 1;
+            let mut keys: Vec<(u32, u32)> = Vec::with_capacity(n_pool);
+            for p in 0..n_pool {
+                let mut acc = 0.0f32;
+                for h in 0..IH {
+                    let mut dot = 0.0f32;
+                    for d in 0..ID {
+                        dot += qv[h * ID + d] * pv[p * ID + d];
+                    }
+                    acc += dot.max(0.0);
+                }
+                keys.push((ordered_key(acc * scale), p as u32));
+            }
+            keys.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            let mut out = Vec::with_capacity(2051);
+            for &(_, p) in keys.iter().take(NTOPPOOL) {
+                for k in 0..4 {
+                    out.push(p * 4 + k);
+                }
+            }
+            // n_cells = n_pool*4 + 1 => rem = 1 tail cell + 2 sentinels.
+            out.push((n_cells - 1) as u32);
+            out.push(n_cells as u32);
+            out.push(n_cells as u32);
+            out
+        };
+
+        let run = |radix: bool, n_cells: usize| -> Vec<u32> {
+            let n_pool = n_cells / 4;
+            let n_sel = 2051usize;
+            vk.reset_cmd(cmd);
+            vk.begin_cmd(cmd);
+            if radix {
+                kernels.qsa_select_score.dispatch(
+                    &vk,
+                    cmd,
+                    score_set,
+                    &push_u32s(&[n_pool as u32, 0, scale_bits, 0]),
+                    [((n_pool + 255) / 256) as u32, 1, 1],
+                );
+                barrier(&vk, cmd);
+                kernels.qsa_select_topk.dispatch(
+                    &vk,
+                    cmd,
+                    topk_set,
+                    &push_u32s(&[n_cells as u32, n_pool as u32, n_sel as u32, 0]),
+                    [1, 1, 1],
+                );
+            } else {
+                kernels.qsa_select.dispatch(
+                    &vk,
+                    cmd,
+                    set_old,
+                    &push_u32s(&[
+                        n_cells as u32,
+                        n_pool as u32,
+                        n_sel as u32,
+                        0,
+                        scale_bits,
+                    ]),
+                    [1, 1, 1],
+                );
+            }
+            vk.end_cmd(cmd);
+            vk.submit_wait(vk.compute.handle, cmd, fence);
+            let out: Vec<u32> = unsafe {
+                let p = vk.map_raw(&sel) as *const u32;
+                let v: Vec<u32> = (0..n_sel).map(|i| *p.add(i)).collect();
+                vk.unmap(&sel);
+                v
+            };
+            out
+        };
+        let sorted = |v: &[u32]| -> Vec<u32> {
+            let mut x = v.to_vec();
+            x.sort_unstable();
+            x
+        };
+
+        for n_pool in [513usize, 525, 1024, 2048, 4096, 8192] {
+            let n_cells = n_pool * 4 + 1;
+            let expect = cpu_ref(n_pool, &pv);
+            let old = run(false, n_cells);
+            let rad = run(true, n_cells);
+            assert_eq!(
+                sorted(&old),
+                sorted(&expect),
+                "old select set mismatch at n_pool={n_pool}"
+            );
+            assert_eq!(
+                sorted(&rad),
+                sorted(&expect),
+                "radix select set mismatch at n_pool={n_pool}"
+            );
+            let reps = if n_pool >= 4096 {
+                2
+            } else if n_pool >= 2048 {
+                4
+            } else {
+                10
+            };
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                let _ = run(false, n_cells);
+            }
+            let old_us = t.elapsed().as_secs_f64() * 1e6 / reps as f64;
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                let _ = run(true, n_cells);
+            }
+            let rad_us = t.elapsed().as_secs_f64() * 1e6 / reps as f64;
+            println!(
+                "select n_pool={n_pool}: old={old_us:.1} us radix={rad_us:.1} us ({:.2}x)",
+                old_us / rad_us
+            );
+        }
+
+        // All-equal scores: tie-break must pick the lowest pool indices.
+        unsafe {
+            let p = vk.map_raw(&pool) as *mut f32;
+            for i in 0..MAXPOOL * ID {
+                *p.add(i) = 0.0;
+            }
+            vk.unmap(&pool);
+        }
+        let zeros = vec![0f32; MAXPOOL * ID];
+        let n_pool = 2048usize;
+        let n_cells = n_pool * 4 + 1;
+        let expect = cpu_ref(n_pool, &zeros);
+        let old = run(false, n_cells);
+        let rad = run(true, n_cells);
+        assert_eq!(sorted(&old), sorted(&expect), "old tie set mismatch");
+        assert_eq!(sorted(&rad), sorted(&expect), "radix tie set mismatch");
+        println!("tie case n_pool={n_pool}: both select pools 0..511");
     }
 }

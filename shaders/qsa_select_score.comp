@@ -1,0 +1,34 @@
+#version 460
+// Tiled QSA indexer scoring for sparse selection (round 124).
+// One thread computes one pool's score (reusing its 128-float pooled row for
+// all 4 indexer heads), writing an order-preserving u32 key:
+//   score[p] = (1/sqrt(128)) * sum_{h<4} max(qrows[h] . pooled[p], 0)
+// Bindings: Tmp(qrows at 0), Pool(pooled at pooled_off), Keys.
+// Push 16 B: n_pool, pooled_off, idx_scale_bits, pad.
+// Grid x = ceil(n_pool / 256); local 256.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer TP { float tmp[]; };
+layout(set = 0, binding = 1) readonly buffer PL { float pool[]; };
+layout(set = 0, binding = 2) writeonly buffer KY { uint keys[]; };
+layout(push_constant) uniform PC {
+    uint n_pool;
+    uint pooled_off;
+    uint idx_scale_bits;
+    uint pad;
+};
+const uint ID = 128u;
+const uint IH = 4u;
+void main() {
+    uint p = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (p >= n_pool) return;
+    float acc = 0.0;
+    uint poff = pooled_off + p * ID;
+    for (uint h = 0u; h < IH; h++) {
+        float dot = 0.0;
+        uint qoff = h * ID;
+        for (uint d = 0u; d < ID; d++) dot += tmp[qoff + d] * pool[poff + d];
+        acc += max(dot, 0.0);
+    }
+    uint bits = floatBitsToUint(acc * uintBitsToFloat(idx_scale_bits));
+    keys[p] = (bits & 0x80000000u) != 0u ? ~bits : (bits | 0x80000000u);
+}

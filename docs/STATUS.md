@@ -42,7 +42,7 @@ unimplemented-architecture assessments.
 | KV formats | `q8` default (16K / Muse), `f16`, `q4` (128K path for Qwen3-30B); Qwen35/Muse use f32 KV only (`--kv` not wired); Qwen4 uses its own QSA history (q8 default, f16 via `INF_QWEN4_QSA_KV=f16`); YaRN auto when `--ctx` > native for Qwen3 dense/MoE only (not wired for Qwen35/Qwen4/Muse). |
 | MoE | Expert streaming from host arena, per-layer LRU VRAM cache, calibration hot-expert profile, CPU-share of missed experts (`--cpu-share`), grouped/chunked prefill, Qwen4 GPU-decided top-8/LRU/cache-fill + deferred GDN/QSA/ffn ring. |
 | Vision | Muse-Glimmer only: CLIP tower + injection via `--mmproj`/`--image`/serve `image_url` (data/file/local; no HTTP fetch). |
-| Qwen4 | GPU QSA attention (prep/RoPE/pool/select/attend; split-K q8 attention round 122), GDN/mHC/PLE/head on GPU, prompt-prefix snapshots, q8/f16 QSA K/V, host fallbacks (`INF_QWEN4_HOST_QSA=1`, `INF_QWEN4_HOST_MOE=1`). Prompt non-final tokens skip the head/readback (headless prefill, round 117); decode keeps one host wait per token. |
+| Qwen4 | GPU QSA attention (prep/RoPE/pool/select/attend; split-K q8 attention round 122; tiled scorer + radix top-k select round 124), GDN/mHC/PLE/head on GPU, prompt-prefix snapshots, q8/f16 QSA K/V, host fallbacks (`INF_QWEN4_HOST_QSA=1`, `INF_QWEN4_HOST_MOE=1`). Prompt non-final tokens skip the head/readback (headless prefill, round 117); decode keeps one host wait per token. |
 | femto-mini | Phase 1 CPU reference: PTQ1_0 (type 143) loader/dequant, Inkling2/Prism config, tokenizer `inkling2`+`ignore_merges`, Hadamard folding, full f32 forward, snapshots ≤256 positions. No Vulkan/serve/bench/vision/--spec. |
 | `flow` capability table | Updated round 114: Qwen4 GPU paths (engine/QSA/GDN/PLE/MoE/snapshots fast; gaps = grouped/batched prefill + MTP), Qwen35-MoE grouped fast (only MTP-generic), femto CPU reference (loop/shortconv/prism/rel-bias features; generic CPU pieces + phase-2 gaps), Muse unchanged. `Generic`/`Partial`/`Missing` rows appear under `gaps`; still a wiring diagnostic, not a speed report (e.g. femto CPU reference is `generic`). |
 
@@ -157,7 +157,7 @@ unimplemented-architecture assessments.
    `tools/ref/round*_handoff.md`; some historical links point to old paths
    (mapping in [INDEX.md](INDEX.md)).
 
-## Recent milestones (rounds 108–123)
+## Recent milestones (rounds 108–124)
 
 - **108:** QSA K/V history f16 (660→340 MiB @16k, cache 76→83; ids exact,
   logits ~1.3e-4).
@@ -313,10 +313,24 @@ unimplemented-architecture assessments.
   "country":"France"}` (72 s). Tests: 4 new JSON grammar unit tests; serve
   **11 → 15**; engine 60+13 ignored, gguf 10, model 3, tokenizer 4. Docs:
   OPERATIONS/README/ARCHITECTURE/qwen4/STATUS/PLAN/PRIOR_ART/ROUNDS/handoff.
+- **124:** **tiled scorer + radix top-k `qsa_select`** (new
+  `qsa_select_score.comp`: one thread per pool over a grid of WGs, ordered f32
+  keys; `qsa_select_topk.comp`: 4-pass 8-bit MSD radix select of top 512 pools,
+  ties by lower index, ascending-index output). Default on for sparse
+  selection with `n_pool >= 512` (`INF_QWEN4_QSA_RADIX=0` disables); dense
+  path stays `qsa_select`. New ignored `qsa_select_bench`: CPU-validated sets
+  at 513/525/1024/2048/4096/8192 pools + all-equal tie case (pools 0..511);
+  per-call µs old→new: 350.7→232.6 / 418.8→232.4 / 643.1→333.4 / 1582.6→623.1
+  / 4894.1→787.0 / 15281.7→3323.1 (host-visible bench pool, conservative;
+  production device-local). **Production e2e A/B at 4k+ not run:** Qwen4
+  `vkAllocateMemory` failed at test time (CPU fallback 0.7 tok/s) for both
+  serve and run; 2058 path unaffected except last ~7 sparse tokens. Tests:
+  engine 60 passed + **14 ignored**, gguf 10, model 3, serve 15, tokenizer 4.
+  Docs: qwen4/STATUS/OPERATIONS/PLAN/P7/PRIOR_ART §6/README/ROUNDS/handoff.
 
 Full round index: [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md). Handoffs for these
-rounds: `tools/ref/round108_handoff.md` … `round123_handoff.md`; details for
-114–123: `tools/ref/round114_handoff.md` … `round123_handoff.md`; research:
+rounds: `tools/ref/round108_handoff.md` … `round124_handoff.md`; details for
+114–124: `tools/ref/round114_handoff.md` … `round124_handoff.md`; research:
 [PRIOR_ART.md](PRIOR_ART.md) §6 + `tools/ref/engine_list_scan.md` + round-117
 verified deep reads `tools/ref/scan_{qwen4_prefill_spec,magnitude_llama,femto_prior}.md`.
 
@@ -328,8 +342,10 @@ verified deep reads `tools/ref/scan_{qwen4_prefill_spec,magnitude_llama,femto_pr
 2. **Qwen4 long-context quality/perf:** decide f16 default for >1k contexts or
    hot f32/f16 ring; sparse-path near-tie validation; **batched Qwen4 prefill**
    (B=8..32 on existing 16-token GEMMs + grouped expert loads; headless prefill
-   r117 + split-K QSA r122: 52.6 s), further QSA row-oriented geometry and
-   tiled/radix `qsa_select` for ≥4k; then MTP/DFlash2 batched verify (MTP first
+   r117 + split-K QSA r122: 52.6 s), further QSA row-oriented geometry;
+   tiled scorer + radix top-k `qsa_select` **done round 124** for sparse
+   `n_pool >= 512` (bench 0.64→0.33 ms/layer at 1024 pools, 4.89→0.79 at 4096;
+   4k e2e A/B pending healthy GPU); then MTP/DFlash2 batched verify (MTP first
    unless ≥0.3 GiB VRAM free; DFlash2 needs ~272+242.5 MiB resident).
 3. **Qwen4 serving usability:** multi-track prefix cache **done round 118**,
    `/slots`+`/metrics` diagnostics **done round 119**, snapshot persistence

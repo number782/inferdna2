@@ -269,7 +269,10 @@ The full set is large; the ones worth knowing (defaults in parentheses):
   long-context attention (validated, slower on RX 6600M; default 16-WG).
   `INF_QWEN4_QSA_SPLIT=0` disables split-K q8 QSA attention (round 122; default
   on, used when `n_sel >= 64` && not GQA/f16); `INF_QWEN4_QSA_SPLITS=2..8`
-  (default 4) selects the split count.
+  (default 4) selects the split count. `INF_QWEN4_QSA_RADIX=0` disables the
+  round-124 tiled scorer + radix top-k sparse selection (default on for
+  `n_pool >= 512`, i.e. contexts above 2048 cells; bench 0.64→0.33 ms/layer at
+  1024 pools and 4.89→0.79 ms at 4096 pools, host-visible bench pool).
 - `INF_QWEN4_MODEL <path>` — model path for the ignored Qwen4 oracle tests
   (`cargo test --release -p inferdna2-engine qwen4_ -- --ignored`).
 - `INF_QWEN4_CACHE_SLOTS <n>` — explicit expert-cache slots (overrides the
