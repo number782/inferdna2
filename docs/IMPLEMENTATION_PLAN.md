@@ -19,7 +19,7 @@ current state: [STATUS.md](STATUS.md); round history:
 | **M6** | Optimisation rounds 1–112 + model-family extensions (ERNIE, Qwen35, Muse, Qwen4, femto-mini) + docs restructure (goal 6) | **Ongoing** | [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md), [M6_ROUNDS.md](HISTORY/M6_ROUNDS.md) |
 
 Round highlights by era are in [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md); the
-recent rounds (108–124) are summarised in [STATUS.md](STATUS.md#recent-milestones-rounds-108124).
+recent rounds (108–125) are summarised in [STATUS.md](STATUS.md#recent-milestones-rounds-108125).
 
 ## 2. Current roadmap (ranked)
 
@@ -66,8 +66,9 @@ loader/config/oracle already done.
   grid + `qsa_select_topk` 4-pass 8-bit MSD radix; default for sparse
   `n_pool >= 512`; bench old→new 0.64→0.33 ms/layer at 1024 pools, 1.58→0.62 at
   2048, 4.89→0.79 at 4096, 15.28→3.32 at 8192; host-visible bench pool, sets
-  CPU-validated; production 4k A/B blocked by `vkAllocateMemory` at test
-  time). Remaining: row-oriented 8-heads/KV geometry (16 cells × 16 residues)
+  CPU-validated; round-125 4096-token A/B radix off→on: prefill 113.68→
+  110.36 s (−2.9 %), decode 34.8→31.3 ms (−10.1 %), output identical; 2058:
+  52.77→52.56 s). Remaining: row-oriented 8-heads/KV geometry (16 cells × 16 residues)
   for more K/V reuse; f16 path still 16-WG. GQA-shared 2-WG remains slower
   (opt-in only).
 - **MTP (`blk.40`) + prompt batching:** assessed at ~2–4 weeks (needs batched
@@ -77,8 +78,9 @@ loader/config/oracle already done.
   14.79→13.54 s, ids identical). Round 122: **split-K q8 QSA attention done**
   (2058 prefill 56.94→52.56 s, decode 36.7→32.7 ms; bench 2.40→0.89 ms/layer
   at 2040 cells). Round 124: **tiled scorer + radix top-k `qsa_select` done**
-  for sparse `n_pool >= 512` (bench 4.89→0.79 ms/layer at 4096 pools; 2058
-  prompt last ~7 sparse tokens; 4k e2e pending GPU availability). Next: batch
+  for sparse `n_pool >= 512` (bench 4.89→0.79 ms/layer at 4096 pools; r125
+  4096-token A/B prefill 113.7→110.4 s, decode 34.8→31.3 ms, same output).
+  Next: batch
   B=8..32 on existing 16-token GEMMs (only BF16 GEMM missing) + grouped
   token-expert loads (estimate ~12–20 s); row-oriented 8-heads/KV QSA geometry
   (16 cells × 16 residues, ~8 KiB LDS) for the remaining attention/verify
@@ -158,8 +160,9 @@ headless prefill started. Ranked status:
    round 122** (2058 prefill 52.6 s, decode 32.7 ms; bench 2.40→0.89 ms/layer
    at 2040 cells); tiled scorer + radix top-k `qsa_select` **done round 124**
    for sparse `n_pool >= 512` (bench 0.64→0.33 ms/layer at 1024 pools,
-   4.89→0.79 at 4096, 15.28→3.32 at 8192; host-visible bench pool; 4k e2e
-   pending GPU availability). Next: batched prefill B=8..32 on existing
+   4.89→0.79 at 4096, 15.28→3.32 at 8192; host-visible bench pool; r125
+   4096-token A/B: prefill 113.7→110.4 s, decode 34.8→31.3 ms, same output).
+   Next: batched prefill B=8..32 on existing
    16-token GEMMs (only BF16 GEMM missing) + grouped expert loads (estimate
    ~12–20 s); row-oriented 8-heads/KV QSA geometry for further
    attention/verify gains.

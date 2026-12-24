@@ -53,7 +53,10 @@ unimplemented-architecture assessments.
   reference 34.2–34.5 ms. 2058-token prompt (ctx 4096): GPU q8 prefill **52.6 s**
   (r122 split-K QSA; 56.9 s split-off, 60.5 s pre-r117) / decode **32.7 ms/step**
   (36.7 split-off); 512-token prompt 13.16 s (13.46 split-off); f16 62.6 s /
-  37.4 ms (no split for f16); host f32 QSA 127.3 s / 96.5 ms. Cold serve request
+  37.4 ms (no split for f16); host f32 QSA 127.3 s / 96.5 ms. 4096-token prompt
+  (ctx 8192): prefill **110.4 s** (113.7 s radix-off), decode **31.3 ms/step**
+  (34.8 radix-off), output `" is Paris"` identical (round-125 A/B, full GPU QSA;
+  2058 radix off/on 52.77→52.56 s, 32.7→32.3 ms, `" The capital"`). Cold serve request
   (17-token chat + 8 gen) ≈ 1.0 s; repeat identical prompt (snapshot reuse) ≈
   0.3 s. Multi-track (round 118): switching back to a
   previous conversation restores its snapshots (A 28/28 298 ms; B 16/28 704 ms;
@@ -157,7 +160,7 @@ unimplemented-architecture assessments.
    `tools/ref/round*_handoff.md`; some historical links point to old paths
    (mapping in [INDEX.md](INDEX.md)).
 
-## Recent milestones (rounds 108–124)
+## Recent milestones (rounds 108–125)
 
 - **108:** QSA K/V history f16 (660→340 MiB @16k, cache 76→83; ids exact,
   logits ~1.3e-4).
@@ -327,10 +330,22 @@ unimplemented-architecture assessments.
   serve and run; 2058 path unaffected except last ~7 sparse tokens. Tests:
   engine 60 passed + **14 ignored**, gguf 10, model 3, serve 15, tokenizer 4.
   Docs: qwen4/STATUS/OPERATIONS/PLAN/P7/PRIOR_ART §6/README/ROUNDS/handoff.
+- **125:** **round-124 radix select validated end-to-end + Qwen4 JSON retest**
+  (GPU allocation recovered; transient `vkAllocateMemory`/CPU/host-QSA attempts
+  discarded, final runs full GPU QSA): 2058 prompt radix off→on **52,766.3 →
+  52,558.1 ms**, decode 32.7→32.3 ms, both `" The capital"`; **4096-token prompt
+  ctx 8192: prefill 113,675.3 → 110,364.3 ms (−3.31 s, −2.9 %), decode 34.8 →
+  31.3 ms (−10.1 %), both `" is Paris"`**. Qwen4 `response_format: json_object`
+  live on full GPU (248k vocab): capital `{"capital":"Paris","country":
+  "France"}` 2.19 s; Japanese `{"city":"東京","country":"日本","greeting":
+  "こんにちは"}` 1.80 s; nested 3-item price array 3.94 s. Tests unchanged/green:
+  engine 60+14 ignored, gguf 10, model 3, serve 15, tokenizer 4. Docs:
+  qwen4/STATUS/OPERATIONS/PLAN/P7/PRIOR_ART §6/README/ROUNDS/handoff +
+  round124 addendum.
 
 Full round index: [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md). Handoffs for these
-rounds: `tools/ref/round108_handoff.md` … `round124_handoff.md`; details for
-114–124: `tools/ref/round114_handoff.md` … `round124_handoff.md`; research:
+rounds: `tools/ref/round108_handoff.md` … `round125_handoff.md`; details for
+114–125: `tools/ref/round114_handoff.md` … `round125_handoff.md`; research:
 [PRIOR_ART.md](PRIOR_ART.md) §6 + `tools/ref/engine_list_scan.md` + round-117
 verified deep reads `tools/ref/scan_{qwen4_prefill_spec,magnitude_llama,femto_prior}.md`.
 
@@ -344,8 +359,10 @@ verified deep reads `tools/ref/scan_{qwen4_prefill_spec,magnitude_llama,femto_pr
    (B=8..32 on existing 16-token GEMMs + grouped expert loads; headless prefill
    r117 + split-K QSA r122: 52.6 s), further QSA row-oriented geometry;
    tiled scorer + radix top-k `qsa_select` **done round 124** for sparse
-   `n_pool >= 512` (bench 0.64→0.33 ms/layer at 1024 pools, 4.89→0.79 at 4096;
-   4k e2e A/B pending healthy GPU); then MTP/DFlash2 batched verify (MTP first
+   `n_pool >= 512`, **validated round 125** (4096-token A/B radix off→on:
+   prefill 113.7→110.4 s, decode 34.8→31.3 ms, output identical; bench
+   0.64→0.33 ms/layer at 1024 pools, 4.89→0.79 at 4096); remaining 8k/32k e2e
+   runs; then MTP/DFlash2 batched verify (MTP first
    unless ≥0.3 GiB VRAM free; DFlash2 needs ~272+242.5 MiB resident).
 3. **Qwen4 serving usability:** multi-track prefix cache **done round 118**,
    `/slots`+`/metrics` diagnostics **done round 119**, snapshot persistence

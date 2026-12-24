@@ -26,7 +26,7 @@ Rounds 1–23 are covered by `docs/HISTORY/M6_ROUNDS.md` + `M6_VALIDATION.txt`
 | 80–94 | `round80_handoff.md` … `round94_handoff.md` | Muse tiled prompt/parity, Qwen4 bring-up/CPU/GPU |
 | 95–107 | `round95_handoff.md` … `round107_handoff.md` | Muse layer offload + Qwen4 GPU optimisation |
 | 108–112 | `round108_handoff.md` … `round112_handoff.md` | QSA K/V f16/q8, GQA experiment + sparse validation, Qwen4 prefix snapshots, femto-mini phase 1 |
-| 113–124 | `round113_handoff.md` … `round124_handoff.md` | docs restructure (goal 6); flow registry (Qwen4/Qwen35-MoE/femto), Qwen4 real chat template, template tests, long-prefix reuse validation, cross-model smoke, engine-list prior-art scan, verified deep reads, Qwen4 headless prefill, multi-track prefix cache, `/slots`+`/metrics` diagnostics, persisted snapshots, logprobs, split-K QSA attention, JSON-object constrained decoding, tiled scorer + radix top-k `qsa_select` |
+| 113–125 | `round113_handoff.md` … `round125_handoff.md` | docs restructure (goal 6); flow registry (Qwen4/Qwen35-MoE/femto), Qwen4 real chat template, template tests, long-prefix reuse validation, cross-model smoke, engine-list prior-art scan, verified deep reads, Qwen4 headless prefill, multi-track prefix cache, `/slots`+`/metrics` diagnostics, persisted snapshots, logprobs, split-K QSA attention, JSON-object constrained decoding, tiled scorer + radix top-k `qsa_select`, end-to-end radix validation + Qwen4 JSON retest |
 
 Each handoff states: what changed, exact commands/results (ids/logits/perf),
 tests, files touched and limits. For rounds 1–79 the detailed record is

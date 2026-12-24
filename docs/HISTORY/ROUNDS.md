@@ -1,4 +1,4 @@
-# Round index — rounds 1–112 + follow-ups 113–124
+# Round index — rounds 1–112 + follow-ups 113–125
 
 > **Historical index.** Current state lives in [STATUS.md](../STATUS.md) and
 > [MODELS/](../MODELS/); the map of all docs is [INDEX.md](../INDEX.md). This
@@ -604,3 +604,28 @@ startup log no longer says "no prompt-prefix reuse yet".
 - **Tests:** engine 60 passed + **14 ignored** (new `qsa_select_bench`), gguf
   10, model 3, serve 15, tokenizer 4. Docs: qwen4/STATUS/OPERATIONS/PLAN
   P2/P7/PRIOR_ART §6/README/ROUNDS/handoff; links 0.
+
+## Round 125 — radix-select end-to-end validation + Qwen4 JSON retest
+
+- **Context:** round 124 could not run Qwen4 end-to-end because
+  `vkAllocateMemory` failed; round 123's Qwen4 JSON live test hit the same.
+  GPU allocations recovered during this round (transient failures still
+  occurred on individual attempts: `state alloc failed` → host QSA, or CPU
+  fallback; those attempts were detected/aborted and discarded; final runs are
+  full `GPU dense+MoE+head` + `QSA GPU attention`).
+- **2058-token prompt, ctx 4096, greedy 2-gen:** radix off prefill 52,766.3 ms,
+  decode 32.7 ms/step; radix on **52,558.1 ms** (−208 ms, −0.4 %), decode
+  32.3 ms; both output `" The capital"`. Only the last ~7 sparse tokens take
+  the new select path.
+- **4096-token prompt, ctx 8192, greedy 2-gen:** radix off prefill 113,675.3 ms,
+  decode 34.8 ms/step; radix on **110,364.3 ms** (−3.31 s, **−2.9 %**), decode
+  **31.3 ms/step** (**−10.1 %**); both output `" is Paris"`. Full GPU QSA state
+  (`ctx=8192, 100 MiB`) in both final runs.
+- **Qwen4 JSON retest (full GPU, 248k vocab, ctx 1024):** `capital` 2.19 s
+  `{"capital": "Paris", "country": "France"}`; `unicode` 1.80 s
+  `{"city": "東京", "country": "日本", "greeting": "こんにちは"}`; `nested` 3.94 s
+  `{"items": [{"name": "Widget", "price": 9.99}, ...]}`; all valid, finish stop.
+  Closes the round-123 caveat in docs.
+- **Tests:** unchanged/green — engine 60 passed + 14 ignored, gguf 10, model 3,
+  serve 15, tokenizer 4. Docs: qwen4/STATUS/OPERATIONS/PLAN P2/P7/PRIOR_ART §6/
+  README/ROUNDS/tools README/handoff + round-124 addendum; links 0.

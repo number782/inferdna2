@@ -425,8 +425,9 @@ and the resulting follow-ups (ranked; no experiments run yet):
    at 513/525/1024/2048/4096/8192 pools; per-call bench 0.64→0.33 ms/layer at
    1024 pools, 1.58→0.62 at 2048, 4.89→0.79 at 4096, 15.28→3.32 at 8192
    (host-visible bench pool; production pool device-local); default for sparse
-   `n_pool >= 512`; end-to-end 4k+ A/B pending a healthy GPU (Qwen4 alloc
-   failed at test time). Strix "QSA
+   `n_pool >= 512`; **round-125 e2e:** 4096-token prompt prefill 113.68→
+   110.36 s (−2.9 %), decode 34.8→31.3 ms, output identical; 2058
+   52.77→52.56 s, identical. Strix "QSA
    FP32 strip budgets" = key-chunk byte budget (16 query rows × 64-key strips;
    BF16 pool runs `clamp(strips/64,1,4)`, FP32 pool half the strips; 35 KiB
    LDS/241 VGPR on RDNA3.5, so concept only for 32 KiB LDS). "Looped Qwen4" is
@@ -447,8 +448,8 @@ and the resulting follow-ups (ranked; no experiments run yet):
    mask; root object only; streaming; syntax-only; no schema/tools; Qwen3-0.6B
    live). *Also round 124:* tiled-scoring + 4-pass radix top-k
    `qsa_select` (sparse `n_pool >= 512`; bench 0.64→0.33 ms/layer at 1024,
-   4.89→0.79 at 4096, 15.28→3.32 at 8192; sets CPU-validated; 4k e2e pending
-   GPU). *Next:* batched Qwen4 prefill B=8..32 on
+   4.89→0.79 at 4096, 15.28→3.32 at 8192; sets CPU-validated; r125 4096 e2e
+   prefill 113.7→110.4 s, decode 34.8→31.3 ms, same output). *Next:* batched Qwen4 prefill B=8..32 on
    the existing 16-token GEMMs (only BF16 GEMM is missing) + grouped
    token-expert loads (2058-token estimate ~12–20 s); row-oriented 8-head QSA
    geometry (16 cells × 16 residues, ~8 KiB LDS) for the remaining attention

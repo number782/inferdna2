@@ -160,11 +160,13 @@ Endpoints:
   "city": "New York"}`; `{\n  "capital": "Paris"\n}`; nested array + numbers
   (`count/ratio/ok/nothing`); Japanese `"greeting": "こんにちは"`; streaming
   `{"answer": "4", "confidence": 0.95}`; 400s for json_schema/yaml/
-  json+logprobs/json+stop; plain chat unchanged. Qwen4 GPU live run at test
-  time hit `vkAllocateMemory` failures (host fallback 0.7 tok/s); its first
-  CPU-fallback request still returned valid `{"capital": "Paris", "country":
-  "France"}` (72 s), so 248k-vocab behaviour is covered by unit tests + Qwen3
-  live rather than a healthy Qwen4 GPU run.
+  json+logprobs/json+stop; plain chat unchanged. Qwen4 live retested round 125
+  on the full GPU path (248,320 vocab): `{"capital": "Paris", "country":
+  "France"}` (2.19 s), `{"city": "東京", "country": "日本", "greeting":
+  "こんにちは"}` (1.80 s), nested `items` of 3 `{name, price}` objects (3.94 s)
+  — all valid JSON, finish `stop` (the round-123 attempt had hit transient
+  `vkAllocateMemory`; retries that fall back to CPU/host QSA are not valid
+  measurements).
 - SSE (`stream: true`): `data: {chunk}` events, ends with `data: [DONE]`.
 - `usage` includes `prompt_tokens`, `completion_tokens`, `total_tokens`,
   `prompt_tokens_details.cached_tokens`; `finish_reason` is `stop` or `length`.
@@ -236,7 +238,11 @@ before; decode 35.5 ms/step), 512 tokens 13.54 s (14.79 s), 8-gen output identic
 serve snapshot reuse revalidated (repeat 28/28 294 ms, turn-2 35/53 893 ms).
 Round-122 split-K q8 QSA attention (default on for n_sel>=64): 2058 prompt
 56.94→52.56 s (decode 36.7→32.7 ms/step), 512 prompt 13.46→13.16 s, outputs
-identical.
+identical. Round-124/125 tiled scorer + radix select (sparse n_pool>=512):
+4096-token prompt (ctx 8192) 113.68→110.36 s prefill, decode 34.8→31.3 ms,
+both `" is Paris"`; 2058 prompt radix off→on 52.77→52.56 s, decode 32.7→32.3 ms,
+both `" The capital"` (final runs full GPU QSA; transient alloc fallbacks
+discarded).
 Round-111 fallback-prompt equivalents: 17-token 1.0 s cold / 0.64 s warm, 90-token
 turn-2 with 64 cached ≈ 1.06 s vs 3.40 s fresh. First Muse request after a cold boot can be
 dominated by mmap/disk reads (~9.6 s prompt).
@@ -272,7 +278,9 @@ The full set is large; the ones worth knowing (defaults in parentheses):
   (default 4) selects the split count. `INF_QWEN4_QSA_RADIX=0` disables the
   round-124 tiled scorer + radix top-k sparse selection (default on for
   `n_pool >= 512`, i.e. contexts above 2048 cells; bench 0.64→0.33 ms/layer at
-  1024 pools and 4.89→0.79 ms at 4096 pools, host-visible bench pool).
+  1024 pools and 4.89→0.79 ms at 4096 pools, host-visible bench pool; round-125
+  4096-token prompt A/B: prefill 113.68→110.36 s, decode 34.8→31.3 ms, output
+  identical; 2058: 52.77→52.56 s).
 - `INF_QWEN4_MODEL <path>` — model path for the ignored Qwen4 oracle tests
   (`cargo test --release -p inferdna2-engine qwen4_ -- --ignored`).
 - `INF_QWEN4_CACHE_SLOTS <n>` — explicit expert-cache slots (overrides the

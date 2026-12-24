@@ -109,3 +109,15 @@ Release binary rebuilt. `qsa_select_bench` run separately (`--ignored
   test against serde_json prefixes; Qwen4 JSON live retest.
 - P7: Magnitude-style prefetch offline replay; femto phase-2 Vulkan PTQ1_0 +
   FWHT.
+
+## Addendum (round 125) — end-to-end validation done
+
+GPU allocations recovered; transient `vkAllocateMemory`/CPU/host-QSA attempts
+were discarded and final runs used full GPU QSA:
+
+- 2058-token prompt ctx 4096: radix off 52,766.3 ms → on **52,558.1 ms**
+  (−0.4 %), decode 32.7→32.3 ms, both `" The capital"`.
+- 4096-token prompt ctx 8192: radix off 113,675.3 ms → on **110,364.3 ms**
+  (−3.31 s, −2.9 %), decode 34.8→31.3 ms (−10.1 %), both `" is Paris"`.
+
+No code change in round 125; see `round125_handoff.md`.
