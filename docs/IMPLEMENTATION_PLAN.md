@@ -118,9 +118,11 @@ loader/config/oracle already done.
   syntax-only; round-126 differential fuzz: 9 tests/~4.4M cases, no FSM bug,
   3 documented value-layer gaps); **tools/function-calling pass-through done
   round 126** (non-streaming `tools`/`tool_choice`, Qwen3 JSON + Qwen4 XML
-  `<tool_call>` parsing, tool-result round-trip; 400 stream+tools/json_object+
-  tools); remaining: `json_schema`, streaming tool-call deltas, `tool_choice`
-  enforcement, token-id history; keep single-flight contract documented.
+  `<tool_call>` parsing, tool-result round-trip; buffered `stream:true`+tools
+  SSE `delta.tool_calls`, round 127; 400 json_object+tools); `logit_bias`
+  added round 127; remaining: `json_schema`, incremental tool-call deltas,
+  `tool_choice` enforcement, token-id history; keep single-flight contract
+  documented.
 - **One model per process** stays the design; document model routing absence.
 
 ### P4 — Muse
@@ -185,6 +187,8 @@ headless prefill started. Ranked status:
    11.18 ms/tok oracle bound; precision on non-resident experts is the blocker
    (see [prefetch_replay.md](../tools/ref/prefetch_replay.md)). Next: longer
    multi-prompt traces, token/bigram/span predictors, cache/hot-set tuning.
+   Round-127 longer-trace follow-up was blocked by GPU/VRAM contention; r126
+   verdict stands.
    Original notes: verified economic gate
    `saving = p·s_demand − w_net` (admit iff `p ≥ w_net/s_demand`; `None` rejects
    even p=1.0), interest-ledger predictors (front-ring ahead rows, token/

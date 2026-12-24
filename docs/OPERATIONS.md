@@ -138,7 +138,7 @@ Endpoints:
 - `POST /v1/chat/completions` — `messages` (OpenAI roles; Muse `image_url`
   content parts when `--mmproj`), `max_tokens`, sampling fields, `stop`,
   `stop_token_ids`, `stream`, `enable_thinking` / `chat_template_kwargs`,
-  `response_format` (`{"type":"json_object"}` or `{"type":"text"}`; see below).
+  `response_format` (`{"type":"json_object"}` or `{"type":"text"}`; see below), `tools`/`tool_choice` and `logit_bias` (below).
 - `POST /v1/completions` — `prompt`, same sampling/stop/stream fields; also
   accepts `response_format`.
 - **Constrained JSON object (round 123):** `response_format: {"type":
@@ -170,25 +170,47 @@ Endpoints:
   random/mutation/chunking) found no FSM bug; three **value-layer gaps** are
   intentional syntax-only behaviour: raw non-UTF-8 bytes in strings (partial
   UTF-8 tokens), unpaired `\uXXXX` surrogates, and f64-overflowing numbers.
-- **Tools / function calling (round 126):** chat accepts OpenAI `tools`
+- **Logit bias (round 127):** chat and completions accept `logit_bias`: a JSON
+  object mapping token-id strings to additive biases in `-100..100` (e.g.
+  `{"59604": -100}`). Entries are added to the raw logits before logprobs /
+  JSON-constraint masking / sampling; unknown token ids are ignored; invalid
+  keys (non-u32), non-numeric values or out-of-range values return **400**.
+  Works with streaming, `json_object`, `tools` and non-streaming `logprobs`;
+  rejected when speculative decoding is active (500; use `--spec off`). Live
+  Qwen3-0.6B: baseline `"The capital of France is **Paris**"`; banning both
+  `"Paris"` (59604) and `" Paris"` (12095) -> `"The capital of France is
+  **Borde"`; boosting 59604 +100 -> `"ParisParisParis..."`; completions ban ->
+  `"...? A) Rome B) Rome"`; stream+ban and logprobs+ban (`logprobs` count 8)
+  consistent; bad shapes/values 400.
+- **Tools / function calling (round 126, streaming round 127):** chat accepts OpenAI `tools`
   (array of `{"type":"function","function":{"name":…,"parameters":{…}}}`) and
   `tool_choice` (`"auto"`/`"none"`/`"required"` or `{"type":"function",
   "function":{"name":…}}`), passed to the GGUF Jinja template (`tools` var);
   messages may carry assistant `tool_calls` (with `content:null`/absent) and
   `role:"tool"` (`tool_call_id`, optional `name`, string or text-parts content).
-  Non-streaming responses with tools parse model output in both forms:
+  Responses with tools parse model output in both forms:
   JSON `<tool_call>{"name":…,"arguments":{…}}</tool_call>` (Qwen3) and XML
   `<tool_call><function=…><parameter=…>…</parameter></function></tool_call>`
   (Qwen4/Qwen3.5 template) into `choices[0].message = {"role":"assistant",
   "content":null,"tool_calls":[{"id":"call_<hex>","type":"function",
   "function":{"name":…,"arguments":"<json string>"}}]}` with
   `finish_reason:"tool_calls"`; text outside/malformed markup falls back to
-  plain content. **400:** `stream:true`+tools, `json_object`+tools (unless
+  plain content. **Streaming with tools (round 127):** `stream:true` + active
+  tools is supported; generation is buffered (markup is only parseable at end)
+  and then emitted as SSE: role chunk (`delta:{"role":"assistant",
+  "content":null}`), one `delta.tool_calls` chunk per call (`index`, `id`,
+  `type`, `function:{name,arguments}`), finish chunk (`finish_reason:
+  "tool_calls"` + `usage`), then `[DONE]`; no raw markup is emitted. Plain
+  content is emitted as one content delta + original finish reason; errors while
+  buffering become SSE error events + `[DONE]`; `tool_choice:"none"` takes the
+  normal real-token stream path. **400:** `json_object`+tools (unless
   `tool_choice:"none"`), invalid tools/tool_choice, `required`/named choice
   without tools. Live Qwen3-0.6B: weather question → `get_weather`/Paris
   `tool_calls`; tool-result follow-up → `"The weather in Paris is cloudy with a
   temperature of 15°C."`; `tool_choice:"none"` plain; no-tools unchanged.
-  **Limits:** no streaming tool-call deltas; `required`/named tool_choice not
+  **Limits:** streaming tool calls are **buffered** (no incremental tool-call
+  deltas; first chunk arrives only after full generation; plain tools+stream is
+  one content delta); `required`/named tool_choice not
   enforced; emitted names not validated; no `json_schema`; a template failure
   with tools errors (500) instead of falling back.
 - SSE (`stream: true`): `data: {chunk}` events, ends with `data: [DONE]`.
@@ -247,10 +269,10 @@ Behaviour and limits:
 - **Vision:** Muse only; `image_url` accepts `data:image/...;base64,`,
   `file://`, or a local path; **no HTTP fetch** server-side.
 - **Not implemented:** `response_format: json_schema` / arbitrary grammar /
-  tool-call grammar, streaming tool-call deltas, `tool_choice` enforcement,
+  tool-call grammar, incremental tool-call deltas, `tool_choice` enforcement,
   streaming logprobs, multi-user auth/rate limiting. `json_object` object mode
-  (round 123) and non-streaming `tools`/`tool_calls` (round 126) are supported
-  (see above).
+  (round 123), `tools`/`tool_calls` non-stream + buffered stream (rounds
+  126/127) and `logit_bias` (round 127) are supported (see above).
 
 Typical timings on the dev box (loaded desktop): Qwen3-0.6B 17-token chat +
 8 gen ≈ 0.10 s (repeat ≈ 0.096 s, 16/17 cached); Qwen3-30B IQ3 8-gen ≈ 0.4 s

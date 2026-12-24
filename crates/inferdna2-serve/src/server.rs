@@ -656,7 +656,43 @@ fn parse_response_format(v: &Value) -> Result<bool, String> {
     }
 }
 
-fn build_params(v: &Value, sh: &Shared, json_object: bool) -> GenParams {
+/// Parse OpenAI `logit_bias`: object mapping token-id strings to additive
+/// biases in `-100..=100`. Absent/null => empty; values outside range or
+/// non-numeric keys/values are rejected 400. Sorted by token id for
+/// deterministic application/tests.
+fn parse_logit_bias(v: &Value) -> Result<Vec<(u32, f32)>, String> {
+    let Some(lb) = v.get("logit_bias") else {
+        return Ok(Vec::new());
+    };
+    if lb.is_null() {
+        return Ok(Vec::new());
+    }
+    let obj = lb
+        .as_object()
+        .ok_or("logit_bias must be an object mapping token id to bias")?;
+    let mut out = Vec::with_capacity(obj.len());
+    for (k, val) in obj {
+        let id: u32 = k
+            .parse()
+            .map_err(|_| format!("logit_bias key '{k}' must be a token id (u32)"))?;
+        let b = val
+            .as_f64()
+            .ok_or_else(|| format!("logit_bias['{k}'] must be a number"))?;
+        if !b.is_finite() || !(-100.0..=100.0).contains(&b) {
+            return Err(format!("logit_bias['{k}'] must be within -100..100"));
+        }
+        out.push((id, b as f32));
+    }
+    out.sort_by_key(|(id, _)| *id);
+    Ok(out)
+}
+
+fn build_params(
+    v: &Value,
+    sh: &Shared,
+    json_object: bool,
+    logit_bias: Vec<(u32, f32)>,
+) -> GenParams {
     let max_new = parse_max_tokens(v, sh.default_max_tokens);
     let sampling = parse_sampling(v);
     // Chat: `logprobs: true` + optional `top_logprobs: N` (0..20).
@@ -685,6 +721,7 @@ fn build_params(v: &Value, sh: &Shared, json_object: bool) -> GenParams {
         logprobs,
         top_logprobs,
         json_object,
+        logit_bias,
     }
 }
 
@@ -1253,12 +1290,184 @@ fn tool_calls_json(calls: &[ParsedToolCall], stamp_us: u128) -> Vec<Value> {
         .collect()
 }
 
+/// Envelope shared by every streamed chat chunk.
+fn chat_chunk_base(id: &str, created: u64, model: &str) -> Value {
+    json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model
+    })
+}
+
+/// SSE error event payload (existing convention: `data: {"error":{...}}`).
+fn sse_error_event(message: &str) -> Value {
+    json!({"error": {"message": message, "type": "server_error"}})
+}
+
+/// Build the `chat.completion.chunk` sequence for a buffered `stream:true`
+/// request with active tools. Tool-call markup is only parseable once
+/// generation ends, so the caller buffers the response and then writes these
+/// chunks in order followed by the `data: [DONE]` sentinel.
+///
+/// * `parsed_calls = Some(calls)`: role chunk with `content: null`, one
+///   `delta.tool_calls` chunk per call, then a finish chunk with
+///   `finish_reason: "tool_calls"` and `usage`. The raw generation text
+///   (`<tool_call>` markup) is never emitted as content.
+/// * `parsed_calls = None`: role chunk, one content chunk carrying the whole
+///   `r.text` (identical to the non-stream `message.content`), then a finish
+///   chunk with `r.finish_reason` and `usage`.
+fn chat_buffered_stream_chunks(
+    id: &str,
+    created: u64,
+    model: &str,
+    r: &GenResult,
+    parsed_calls: Option<&[ParsedToolCall]>,
+    stamp_us: u128,
+) -> Vec<Value> {
+    let base = chat_chunk_base(id, created, model);
+    let mut chunks = Vec::new();
+    match parsed_calls {
+        Some(calls) => {
+            let mut first = base.clone();
+            first["choices"] = json!([{
+                "index": 0,
+                "delta": {"role": "assistant", "content": Value::Null},
+                "finish_reason": null
+            }]);
+            chunks.push(first);
+            for (i, tc) in tool_calls_json(calls, stamp_us).iter().enumerate() {
+                let mut chunk = base.clone();
+                chunk["choices"] = json!([{
+                    "index": 0,
+                    "delta": {"tool_calls": [{
+                        "index": i,
+                        "id": tc["id"].clone(),
+                        "type": "function",
+                        "function": {
+                            "name": tc["function"]["name"].clone(),
+                            "arguments": tc["function"]["arguments"].clone()
+                        }
+                    }]},
+                    "finish_reason": null
+                }]);
+                chunks.push(chunk);
+            }
+            let mut fin = base.clone();
+            fin["choices"] = json!([{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "tool_calls"
+            }]);
+            fin["usage"] = usage_of(r);
+            chunks.push(fin);
+        }
+        None => {
+            let mut first = base.clone();
+            first["choices"] = json!([{
+                "index": 0,
+                "delta": {"role": "assistant"},
+                "finish_reason": null
+            }]);
+            chunks.push(first);
+            let mut content = base.clone();
+            content["choices"] = json!([{
+                "index": 0,
+                "delta": {"content": r.text.clone()},
+                "finish_reason": null
+            }]);
+            chunks.push(content);
+            let mut fin = base.clone();
+            fin["choices"] = json!([{
+                "index": 0,
+                "delta": {},
+                "finish_reason": r.finish_reason
+            }]);
+            fin["usage"] = usage_of(r);
+            chunks.push(fin);
+        }
+    }
+    chunks
+}
+
+/// Buffer a `stream:true` chat completion with active tools and emit the
+/// buffered SSE response: token deltas are discarded until `Done(r)`, then
+/// [`parse_tool_calls`] decides between tool-call chunks and a single content
+/// delta. Errors use the existing SSE error event followed by `[DONE]`.
+fn handle_chat_tool_stream(
+    stream: &mut TcpStream,
+    rx: Receiver<Event>,
+    id: &str,
+    created: u64,
+    model: &str,
+    quiet: bool,
+) -> Result<(), String> {
+    let mut err: Option<String> = None;
+    let mut done: Option<GenResult> = None;
+    for ev in rx {
+        match ev {
+            Event::Token { .. } => {}
+            Event::Done(r) => {
+                done = Some(r);
+                break;
+            }
+            Event::Error(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    if let Some(e) = err {
+        let _ = write_sse(stream, &sse_error_event(&e));
+    } else if let Some(r) = done {
+        let parsed_calls = parse_tool_calls(&r.text);
+        if !quiet {
+            let tool_note = match &parsed_calls {
+                Some(c) => format!(" [tool_calls={}]", c.len()),
+                None => String::new(),
+            };
+            eprintln!(
+                "[serve] chat {} (stream, buffered): {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s){}{}",
+                id,
+                r.prompt_tokens,
+                r.cached_tokens,
+                r.prefill_tokens,
+                r.tokens.len(),
+                r.prefill_ms,
+                r.decode_ms,
+                r.tokens.len() as f64 / (r.decode_ms / 1000.0).max(1e-9),
+                if r.finish_reason == "length" { " [length]" } else { "" },
+                tool_note
+            );
+        }
+        let chunks = chat_buffered_stream_chunks(
+            id,
+            created,
+            model,
+            &r,
+            parsed_calls.as_deref(),
+            unix_us(),
+        );
+        for chunk in &chunks {
+            write_sse(stream, chunk)?;
+        }
+    }
+    stream
+        .write_all(b"data: [DONE]\n\n")
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("write: {e}"))
+}
+
 fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), String> {
     let v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return send_error(stream, 400, &format!("invalid JSON body: {e}")),
     };
     let json_object = match parse_response_format(&v) {
+        Ok(b) => b,
+        Err(e) => return send_error(stream, 400, &e),
+    };
+    let logit_bias = match parse_logit_bias(&v) {
         Ok(b) => b,
         Err(e) => return send_error(stream, 400, &e),
     };
@@ -1272,21 +1481,14 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
     };
     let tools_on = tools_enabled(&tools, &tool_choice);
     let stream_mode = get_bool(&v, "stream").unwrap_or(false);
-    // Tool-call markup is incompatible with constrained JSON-object decoding,
-    // and streaming tool-call deltas are not implemented: reject both clearly
-    // before rendering/submitting.
+    // Tool-call markup is incompatible with constrained JSON-object decoding:
+    // reject before rendering/submitting. `stream:true` + active tools is
+    // supported by buffering the generation (see `handle_chat_tool_stream`).
     if json_object && tools_on {
         return send_error(
             stream,
             400,
             "response_format json_object is not supported with tools (omit tools or use response_format text)",
-        );
-    }
-    if stream_mode && tools_on {
-        return send_error(
-            stream,
-            400,
-            "stream=true is not supported with tools (use a non-streaming request)",
         );
     }
     let msgs_v = match v.get("messages").and_then(|m| m.as_array()) {
@@ -1415,7 +1617,7 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
             Err(e) => return send_error(stream, 400, &e),
         }
     };
-    let params = build_params(&v, sh, json_object);
+    let params = build_params(&v, sh, json_object, logit_bias);
     if json_object && params.logprobs {
         return send_error(
             stream,
@@ -1522,6 +1724,9 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
     }
     // ---------- streaming ----------
     write_sse_head(stream)?;
+    if tools_on {
+        return handle_chat_tool_stream(stream, rx, &id, created, &model, sh.quiet);
+    }
     let base = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model});
     let mut first = base.clone();
     first["choices"] = json!([{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]);
@@ -1557,7 +1762,7 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
         }
     }
     if let Some(e) = err {
-        let _ = write_sse(stream, &json!({"error": {"message": e, "type": "server_error"}}));
+        let _ = write_sse(stream, &sse_error_event(&e));
     }
     if let Some(r) = done {
         if !sh.quiet {
@@ -1971,6 +2176,293 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("function.name"), "{err}");
     }
+
+    // ----- streaming with active tools (buffered SSE emission) -----
+
+    fn buffered_gen_result(text: &str, finish_reason: &str) -> GenResult {
+        GenResult {
+            tokens: vec![11, 22, 33],
+            text: text.to_string(),
+            prompt_tokens: 10,
+            cached_tokens: 4,
+            prefill_tokens: 6,
+            prefill_ms: 12.0,
+            decode_ms: 34.0,
+            finish_reason: finish_reason.to_string(),
+            spec_drafted: 0,
+            spec_accepted: 0,
+            logprobs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn buffered_stream_tool_calls_chunks_shape() {
+        // Qwen3 JSON tool-call markup (what the model emits as raw text).
+        let r = buffered_gen_result(
+            "  <tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\n",
+            "stop",
+        );
+        let calls = parse_tool_calls(&r.text).unwrap();
+        let chunks = chat_buffered_stream_chunks(
+            "chatcmpl-test",
+            1_700_000_000,
+            "Qwen3-0.6B",
+            &r,
+            Some(&calls),
+            0x1234,
+        );
+        assert_eq!(chunks.len(), 3); // role + one tool call + finish
+        // Chunk 1: role chunk with explicit null content; no markup as content.
+        let first = &chunks[0];
+        assert_eq!(first["id"], "chatcmpl-test");
+        assert_eq!(first["object"], "chat.completion.chunk");
+        assert_eq!(first["created"], 1_700_000_000u64);
+        assert_eq!(first["model"], "Qwen3-0.6B");
+        assert_eq!(
+            first["choices"][0],
+            json!({"index": 0, "delta": {"role": "assistant", "content": null}, "finish_reason": null})
+        );
+        // Chunk 2: one indexed tool_call delta.
+        let tc_chunk = &chunks[1];
+        assert_eq!(tc_chunk["choices"][0]["finish_reason"], Value::Null);
+        let d = &tc_chunk["choices"][0]["delta"];
+        assert!(d.get("content").is_none(), "{d}");
+        assert!(d.get("role").is_none(), "{d}");
+        let tc = &d["tool_calls"][0];
+        assert_eq!(tc["index"], 0);
+        assert_eq!(tc["type"], "function");
+        let id = tc["id"].as_str().unwrap();
+        assert!(id.starts_with("call_"), "{id}");
+        assert_eq!(tc["function"]["name"], "get_weather");
+        assert_eq!(tc["function"]["arguments"], "{\"city\":\"Paris\"}");
+        // Finish chunk: tool_calls + usage matching the non-stream shape.
+        let fin = &chunks[2];
+        assert_eq!(
+            fin["choices"][0],
+            json!({"index": 0, "delta": {}, "finish_reason": "tool_calls"})
+        );
+        assert_eq!(
+            fin["usage"],
+            json!({
+                "prompt_tokens": 10,
+                "completion_tokens": 3,
+                "total_tokens": 13,
+                "prompt_tokens_details": {"cached_tokens": 4}
+            })
+        );
+        // No content delta anywhere carries raw `<tool_call>` markup.
+        for c in &chunks {
+            if let Some(s) = c["choices"][0]["delta"].get("content").and_then(|x| x.as_str()) {
+                assert!(!s.contains("<tool_call>"), "leaked markup: {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn buffered_stream_tool_calls_multiple_and_xml() {
+        // Qwen3.5 / Qwen4 XML markup with two calls -> two indexed tool_call
+        // chunks with distinct ids; finish_reason is always tool_calls.
+        let r = buffered_gen_result(
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>\n</tool_call>",
+            "length",
+        );
+        let calls = parse_tool_calls(&r.text).unwrap();
+        assert_eq!(calls.len(), 2);
+        let chunks = chat_buffered_stream_chunks("id", 1, "m", &r, Some(&calls), 7);
+        assert_eq!(chunks.len(), 4); // role + 2 calls + finish
+        let tc0 = &chunks[1]["choices"][0]["delta"]["tool_calls"][0];
+        let tc1 = &chunks[2]["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(tc0["index"], 0);
+        assert_eq!(tc0["function"]["name"], "get_weather");
+        assert_eq!(tc0["function"]["arguments"], "{\"city\":\"Paris\"}");
+        assert_eq!(tc1["index"], 1);
+        assert_eq!(tc1["function"]["name"], "get_time");
+        assert_eq!(tc1["function"]["arguments"], "{\"tz\":\"UTC\"}");
+        assert_ne!(tc0["id"], tc1["id"]);
+        assert_eq!(chunks[3]["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(chunks[3]["usage"]["completion_tokens"], 3);
+    }
+
+    #[test]
+    fn buffered_stream_plain_content_matches_nonstream() {
+        let text = "hello";
+        let r = buffered_gen_result(text, "stop");
+        assert!(parse_tool_calls(&r.text).is_none());
+        let chunks = chat_buffered_stream_chunks("chatcmpl-p", 42, "m", &r, None, 99);
+        assert_eq!(chunks.len(), 3); // role + content + finish
+        assert_eq!(chunks[0]["choices"][0]["delta"], json!({"role": "assistant"}));
+        assert_eq!(chunks[1]["choices"][0]["delta"], json!({"content": "hello"}));
+        assert_eq!(chunks[1]["choices"][0]["finish_reason"], Value::Null);
+        assert_eq!(
+            chunks[2]["choices"][0],
+            json!({"index": 0, "delta": {}, "finish_reason": "stop"})
+        );
+        assert_eq!(chunks[2]["usage"]["prompt_tokens"], 10);
+        assert_eq!(chunks[2]["usage"]["completion_tokens"], 3);
+        assert_eq!(chunks[2]["usage"]["total_tokens"], 13);
+        assert_eq!(chunks[2]["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
+        // Concatenated content deltas equal the non-streaming message.content.
+        let joined: String = chunks
+            .iter()
+            .filter_map(|c| {
+                c["choices"][0]["delta"]
+                    .get("content")
+                    .and_then(|x| x.as_str())
+            })
+            .collect();
+        assert_eq!(joined, text);
+        for c in &chunks {
+            assert!(c["choices"][0]["delta"].get("tool_calls").is_none(), "{c}");
+        }
+        // Empty plain generation (e.g. length stop before any text): one empty
+        // content delta still keeps concatenation == non-stream content.
+        let r = buffered_gen_result("", "length");
+        let chunks = chat_buffered_stream_chunks("x", 0, "m", &r, None, 0);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[1]["choices"][0]["delta"], json!({"content": ""}));
+        assert_eq!(
+            chunks[2]["choices"][0],
+            json!({"index": 0, "delta": {}, "finish_reason": "length"})
+        );
+    }
+
+    #[test]
+    fn buffered_stream_error_event_matches_sse_convention() {
+        assert_eq!(
+            sse_error_event("worker exploded"),
+            json!({"error": {"message": "worker exploded", "type": "server_error"}})
+        );
+    }
+
+    /// Feed `events` through `handle_chat_tool_stream` over a loopback socket
+    /// and return `(handler result, raw SSE body)`.
+    fn run_buffered_tool_stream(events: Vec<Event>) -> (Result<(), String>, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let (tx, rx) = mpsc::channel::<Event>();
+        for ev in events {
+            tx.send(ev).unwrap();
+        }
+        drop(tx);
+        let res = handle_chat_tool_stream(&mut server, rx, "chatcmpl-test", 123, "m", true);
+        drop(server);
+        let mut body = String::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match client.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => body.push_str(std::str::from_utf8(&buf[..n]).unwrap()),
+                Err(e) => panic!("read SSE body: {e}"),
+            }
+        }
+        (res, body)
+    }
+
+    #[test]
+    fn buffered_stream_handler_emits_tool_calls_plain_and_error() {
+        fn parsed_sse(body: &str) -> Vec<Value> {
+            assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+            let mut out = Vec::new();
+            for line in body.lines() {
+                if line.is_empty() {
+                    continue;
+                }
+                let p = line
+                    .strip_prefix("data: ")
+                    .unwrap_or_else(|| panic!("unexpected SSE line: {line:?}"));
+                if p == "[DONE]" {
+                    continue;
+                }
+                out.push(serde_json::from_str::<Value>(p).unwrap());
+            }
+            out
+        }
+
+        // Tool-call generation: raw markup arrives as token deltas and r.text,
+        // but only structured tool_calls reach the wire (no markup leak).
+        let markup = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\n";
+        let (res, body) = run_buffered_tool_stream(vec![
+            Event::Token { text: "<tool_call>".into() },
+            Event::Token { text: "\n{\"name\": \"get_weather\"}".into() },
+            Event::Token { text: " markup ignored until Done".into() },
+            Event::Done(buffered_gen_result(markup, "stop")),
+        ]);
+        assert!(res.is_ok(), "{res:?}");
+        assert!(!body.contains("<tool_call>"), "leaked markup: {body}");
+        let chunks = parsed_sse(&body);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(
+            chunks[0]["choices"][0]["delta"],
+            json!({"role": "assistant", "content": null})
+        );
+        assert_eq!(
+            chunks[1]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
+            "get_weather"
+        );
+        assert_eq!(chunks[2]["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(chunks[2]["usage"]["prompt_tokens"], 10);
+
+        // Plain buffered generation: token deltas discarded, whole r.text sent
+        // once as content, then finish + usage + [DONE].
+        let (res, body) = run_buffered_tool_stream(vec![
+            Event::Token { text: "hel".into() },
+            Event::Token { text: "lo".into() },
+            Event::Done(buffered_gen_result("hello", "stop")),
+        ]);
+        assert!(res.is_ok(), "{res:?}");
+        let chunks = parsed_sse(&body);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0]["choices"][0]["delta"], json!({"role": "assistant"}));
+        assert_eq!(chunks[1]["choices"][0]["delta"], json!({"content": "hello"}));
+        assert_eq!(chunks[2]["choices"][0]["finish_reason"], "stop");
+        assert_eq!(chunks[2]["usage"]["total_tokens"], 13);
+
+        // Worker error while buffering: SSE error event + [DONE], no finish
+        // chunk and no leaked generation text.
+        let (res, body) = run_buffered_tool_stream(vec![
+            Event::Token { text: "<tool_call>".into() },
+            Event::Error("worker exploded".into()),
+        ]);
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(
+            body,
+            "data: {\"error\":{\"message\":\"worker exploded\",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n"
+        );
+    }
+
+    #[test]
+    fn parse_logit_bias_accepts_and_validates() {
+        assert_eq!(parse_logit_bias(&json!({})).unwrap(), vec![]);
+        assert_eq!(
+            parse_logit_bias(&json!({"logit_bias": null})).unwrap(),
+            vec![]
+        );
+        assert_eq!(
+            parse_logit_bias(&json!({"logit_bias": {}})).unwrap(),
+            vec![]
+        );
+        // Sorted by id; range edges and fractional values accepted.
+        let b = parse_logit_bias(&json!({
+            "logit_bias": {"10": 1.5, "2": -100, "5": 0, "7": 100}
+        }))
+        .unwrap();
+        assert_eq!(b, vec![(2, -100.0), (5, 0.0), (7, 100.0), (10, 1.5)]);
+        for bad in [
+            json!({"logit_bias": []}),
+            json!({"logit_bias": "x"}),
+            json!({"logit_bias": 3}),
+            json!({"logit_bias": {"abc": 1}}),
+            json!({"logit_bias": {"-1": 1}}),
+            json!({"logit_bias": {"1": "2"}}),
+            json!({"logit_bias": {"1": null}}),
+            json!({"logit_bias": {"1": 100.1}}),
+            json!({"logit_bias": {"1": -101}}),
+        ] {
+            assert!(parse_logit_bias(&bad).is_err(), "should reject {bad}");
+        }
+    }
 }
 
 fn unix_us() -> u128 {
@@ -1988,6 +2480,10 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
         Err(e) => return send_error(stream, 400, &format!("invalid JSON body: {e}")),
     };
     let json_object = match parse_response_format(&v) {
+        Ok(b) => b,
+        Err(e) => return send_error(stream, 400, &e),
+    };
+    let logit_bias = match parse_logit_bias(&v) {
         Ok(b) => b,
         Err(e) => return send_error(stream, 400, &e),
     };
@@ -2013,7 +2509,7 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
     if prompt_ids.is_empty() {
         return send_error(stream, 400, "prompt produced zero tokens");
     }
-    let params = build_params(&v, sh, json_object);
+    let params = build_params(&v, sh, json_object, logit_bias);
     if json_object && params.logprobs {
         return send_error(
             stream,
@@ -2119,7 +2615,7 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
         }
     }
     if let Some(e) = err {
-        let _ = write_sse(stream, &json!({"error": {"message": e, "type": "server_error"}}));
+        let _ = write_sse(stream, &sse_error_event(&e));
     }
     if let Some(r) = done {
         let mut fin = base.clone();

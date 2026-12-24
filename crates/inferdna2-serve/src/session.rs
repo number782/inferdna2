@@ -143,6 +143,10 @@ pub struct GenParams {
     pub top_logprobs: usize,
     /// Constrain generation to a JSON object (`response_format: json_object`).
     pub json_object: bool,
+    /// Additive logit bias `(token_id, bias)` (`logit_bias` request field);
+    /// applied to raw logits before logprobs/JSON masking/sampling (baseline
+    /// loop only; rejected with speculative decoding).
+    pub logit_bias: Vec<(u32, f32)>,
 }
 
 impl Default for GenParams {
@@ -156,6 +160,7 @@ impl Default for GenParams {
             logprobs: false,
             top_logprobs: 0,
             json_object: false,
+            logit_bias: Vec::new(),
         }
     }
 }
@@ -204,6 +209,16 @@ fn log_softmax_topk(logits: &[f32], top_n: usize) -> (f64, Vec<(u32, f32)>) {
         .map(|(v, i)| (i, (v as f64 - lse) as f32))
         .collect();
     (lse, top)
+}
+
+/// Additive `logit_bias`: add each `(token_id, bias)` to the raw logits in
+/// place. Unknown token ids are ignored (validated at the API boundary).
+pub fn apply_logit_bias(logits: &mut [f32], bias: &[(u32, f32)]) {
+    for &(id, b) in bias {
+        if let Some(v) = logits.get_mut(id as usize) {
+            *v += b;
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1443,6 +1458,12 @@ impl Session {
                 "logprobs are not supported with speculative decoding; run with --spec off".into(),
             );
         }
+        if !params.logit_bias.is_empty() && spec_active {
+            return Err(
+                "logit_bias is not supported with speculative decoding; run with --spec off"
+                    .into(),
+            );
+        }
         if params.json_object {
             if spec_active {
                 return Err(
@@ -1696,6 +1717,9 @@ impl Session {
         if !spec_active {
             // ---- baseline loop (non-spec / non-greedy) ----
             for _ in 0..params.max_new {
+                if !params.logit_bias.is_empty() {
+                    apply_logit_bias(&mut logits, &params.logit_bias);
+                }
                 let mut constrained: Option<Vec<f32>> = None;
                 if let Some(c) = json_constraint.as_mut() {
                     let ids = c.current_allowed();
@@ -2469,6 +2493,7 @@ pub fn profile_to_json(
 #[cfg(test)]
 mod spec_tests {
 use super::{
+    apply_logit_bias,
     decode_snapshot_file, encode_snapshot_file, pick_spread, prompt_lookup_draft, prune_snapshots,
     log_softmax_topk, select_snapshot_points, snap_file_name, snapshot_candidates, SnapKind,
     SpecMode, StateSnapshot,
@@ -2679,5 +2704,24 @@ fn snap_entry(pos: usize, tokens: &[u32], kind: SnapKind, last_used: u64, bytes:
         assert!(none.is_empty());
         let (_, all) = log_softmax_topk(&logits, 99);
         assert_eq!(all.len(), logits.len());
+    }
+
+    #[test]
+    fn logit_bias_adds_in_place_and_ignores_unknown_ids() {
+        let mut logits = vec![0.5f32, 1.0, -2.0];
+        apply_logit_bias(&mut logits, &[(1, 2.5), (99, -100.0), (2, -0.5)]);
+        assert_eq!(logits, vec![0.5, 3.5, -2.5]);
+        apply_logit_bias(&mut logits, &[]);
+        assert_eq!(logits, vec![0.5, 3.5, -2.5]);
+        // -100 bias on the top logit changes the argmax deterministically.
+        let mut blocked = vec![10.0f32, 5.0, 1.0];
+        apply_logit_bias(&mut blocked, &[(0, -100.0)]);
+        let best = blocked
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0;
+        assert_eq!(best, 1);
     }
 }

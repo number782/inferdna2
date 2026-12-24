@@ -906,7 +906,8 @@ attention head_dim 256 + partial RoPE, IQ2_S MoE, MTP; see M6_ROUNDS 2.30).
   the root object closes; streaming supported); OpenAI `tools`/`tool_choice`
   pass-through to the GGUF template, tool-message history, and non-streaming
   `<tool_call>` (Qwen3 JSON / Qwen4 XML) parsing into `message.tool_calls`
-  (round 126; no `json_schema`/streaming deltas); SSE
+  (round 126; `stream:true`+tools buffers generation then emits SSE
+  `delta.tool_calls` chunks, round 127); SSE
   `data:` chunks + `data: [DONE]`; sampling
   and stop options (`temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`,
   `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `stop_token_ids`,
@@ -914,7 +915,10 @@ attention head_dim 256 + partial RoPE, IQ2_S MoE, MTP; see M6_ROUNDS 2.30).
   `Connection: close` per response; 400/404 JSON errors. v1 limits: single loaded model
   (no hot-swap), no keep-alive/chunked encoding, no client-disconnect cancellation
   (a dropped client's worker still finishes its token loop), `n=1`, no `json_schema`/
-  arbitrary grammar (only `json_object`/`text`), no streaming tool-call deltas.
+  arbitrary grammar (only `json_object`/`text`), no incremental tool-call deltas
+  (streaming tools are buffered). Sampling also accepts `logit_bias` (added to
+  raw logits before logprobs/masking/sampling; baseline loop only, rejected with
+  speculation).
 - **CLI (`inferdna2-cli`, implemented):**
   - `inferdna2 info` — device/features/queues/heap; `inferdna2 m0` — M0 microbenchmarks.
   - `inferdna2 gguf <model>` / `inferdna2 tok <model> <text...> [--chat] [--think]`.
