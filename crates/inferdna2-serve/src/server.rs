@@ -24,6 +24,7 @@ use inferdna2_tokenizer::{ChatMessage, FunctionCall, Tokenizer, ToolCall};
 use serde_json::{Value, json};
 
 use crate::session::{GenParams, GenResult, ModelConfigOpts, SendSession, Session, SnapshotSlot};
+use crate::json_grammar::{JsonSchema, ResponseFormat};
 
 #[derive(Clone, Debug)]
 pub struct ServerOpts {
@@ -630,28 +631,27 @@ fn parse_stop_ids(v: &Value) -> Vec<u32> {
         .unwrap_or_default()
 }
 
-/// Parse `response_format`: absent/`text` = off; `json_object` = constrained
-/// JSON object (round 123); anything else (incl. `json_schema`) is rejected.
-fn parse_response_format(v: &Value) -> Result<bool, String> {
+/// Parse `response_format`: absent/`text` = no constraint; `json_object` =
+/// syntax-only JSON object (round 123); `json_schema` = schema-constrained
+/// decoding (round 129, subset; compiled from the raw body so property
+/// declaration order is preserved). Anything else is rejected 400.
+fn parse_response_format(v: &Value, body: &[u8]) -> Result<ResponseFormat, String> {
     let Some(rf) = v.get("response_format") else {
-        return Ok(false);
+        return Ok(ResponseFormat::Text);
     };
     if rf.is_null() {
-        return Ok(false);
+        return Ok(ResponseFormat::Text);
     }
     let ty = rf
         .get("type")
         .and_then(|t| t.as_str())
         .ok_or("response_format.type is required")?;
     match ty {
-        "text" => Ok(false),
-        "json_object" => Ok(true),
-        "json_schema" => Err(
-            "response_format type 'json_schema' is not supported (use 'json_object' or 'text')"
-                .into(),
-        ),
+        "text" => Ok(ResponseFormat::Text),
+        "json_object" => Ok(ResponseFormat::JsonObject),
+        "json_schema" => crate::json_grammar::parse_json_schema_format(body),
         other => Err(format!(
-            "unsupported response_format.type '{other}' (use 'json_object' or 'text')"
+            "unsupported response_format.type '{other}' (use 'text', 'json_object' or 'json_schema')"
         )),
     }
 }
@@ -691,6 +691,7 @@ fn build_params(
     v: &Value,
     sh: &Shared,
     json_object: bool,
+    json_schema: Option<Arc<JsonSchema>>,
     logit_bias: Vec<(u32, f32)>,
 ) -> GenParams {
     let max_new = parse_max_tokens(v, sh.default_max_tokens);
@@ -721,6 +722,7 @@ fn build_params(
         logprobs,
         top_logprobs,
         json_object,
+        json_schema,
         logit_bias,
     }
 }
@@ -918,6 +920,16 @@ impl ParsedToolCall {
     fn arguments_string(&self) -> String {
         serde_json::to_string(&self.arguments).unwrap_or_else(|_| "{}".into())
     }
+}
+
+/// A generated assistant response that contains tool-call markup: the parsed
+/// calls plus any non-empty prose outside the `<tool_call>` blocks (trimmed,
+/// pieces joined with `\n`). The raw markup is never part of `content`; pure
+/// markup gives `content: None` (wire `content: null`).
+#[derive(Debug, Clone, PartialEq)]
+struct ParsedToolCalls {
+    calls: Vec<ParsedToolCall>,
+    content: Option<String>,
 }
 
 /// Validated request `tool_choice` values (OpenAI: `"auto"`, `"none"`,
@@ -1129,36 +1141,63 @@ fn parse_message_tool_calls(m: &Value, i: usize) -> Result<Vec<ToolCall>, String
 ///    (one or more `<function=...>` blocks; object/array parameter values are
 ///    parsed as JSON, other values stay strings).
 ///
-/// Multiple `<tool_call>` blocks are supported. Everything outside the blocks
-/// must be whitespace (an optional leading `...` block is ignored); otherwise
-/// parsing fails (`None`) and the caller leaves the text as plain content.
-fn parse_tool_calls(text: &str) -> Option<Vec<ParsedToolCall>> {
+/// Multiple `<tool_call>` blocks are supported. Text outside the blocks is
+/// prose: non-empty trimmed pieces are preserved as
+/// [`ParsedToolCalls::content`] and the blocks themselves are removed. An
+/// optional leading `...` block is ignored (as before). If any
+/// `<tool_call>` block is malformed (or no block parses) the whole parse fails
+/// (`None`) and the caller leaves the raw generation as plain content.
+fn parse_tool_response(text: &str) -> Option<ParsedToolCalls> {
     let mut scan = text.trim();
     // Thinking-enabled Qwen3 generations may end reasoning with `</think>`
-    // right before the tool call; drop that prefix in this case only.
+    // before the tool-call section; drop the reasoning prefix in that case
+    // only (the prose after `</think>` before the first block is kept).
     if let Some(pos) = scan.rfind("</think>") {
         let after = scan[pos + "</think>".len()..].trim();
-        if after.starts_with("<tool_call>") {
+        if after.contains("<tool_call>") {
             scan = after;
         }
     }
     let mut rest = scan;
-    let mut out = Vec::new();
+    let mut calls = Vec::new();
+    let mut prose: Vec<&str> = Vec::new();
     loop {
-        rest = rest.trim_start();
-        if rest.is_empty() {
-            break;
+        match rest.find("<tool_call>") {
+            None => {
+                prose.push(rest);
+                break;
+            }
+            Some(open) => {
+                prose.push(&rest[..open]);
+                let after_open = &rest[open + "<tool_call>".len()..];
+                let (body, after_close) = after_open.split_once("</tool_call>")?;
+                calls.extend(parse_tool_call_body(body.trim())?);
+                rest = after_close;
+            }
         }
-        let after_open = rest.strip_prefix("<tool_call>")?;
-        let (body, after_close) = after_open.split_once("</tool_call>")?;
-        out.extend(parse_tool_call_body(body.trim())?);
-        rest = after_close;
     }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
+    if calls.is_empty() {
+        return None;
     }
+    let content = {
+        let pieces: Vec<&str> = prose
+            .iter()
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if pieces.is_empty() {
+            None
+        } else {
+            Some(pieces.join("\n"))
+        }
+    };
+    Some(ParsedToolCalls { calls, content })
+}
+
+/// Parsed tool calls only (prose ignored); thin wrapper over
+/// [`parse_tool_response`] kept for the call-parsing tests.
+fn parse_tool_calls(text: &str) -> Option<Vec<ParsedToolCall>> {
+    parse_tool_response(text).map(|p| p.calls)
 }
 
 /// Body of one `<tool_call>...</tool_call>` block: JSON (object/array) or the
@@ -1310,11 +1349,12 @@ fn sse_error_event(message: &str) -> Value {
 /// generation ends, so the caller buffers the response and then writes these
 /// chunks in order followed by the `data: [DONE]` sentinel.
 ///
-/// * `parsed_calls = Some(calls)`: role chunk with `content: null`, one
-///   `delta.tool_calls` chunk per call, then a finish chunk with
-///   `finish_reason: "tool_calls"` and `usage`. The raw generation text
-///   (`<tool_call>` markup) is never emitted as content.
-/// * `parsed_calls = None`: role chunk, one content chunk carrying the whole
+/// * `parsed = Some(p)`: role chunk with `content: null`, then (only when
+///   `p.content` is non-empty prose) one `delta.content` chunk with that
+///   prose, then one `delta.tool_calls` chunk per call, then a finish chunk
+///   with `finish_reason: "tool_calls"` and `usage`. The raw `<tool_call>`
+///   markup is never emitted as content.
+/// * `parsed = None`: role chunk, one content chunk carrying the whole
 ///   `r.text` (identical to the non-stream `message.content`), then a finish
 ///   chunk with `r.finish_reason` and `usage`.
 fn chat_buffered_stream_chunks(
@@ -1322,13 +1362,13 @@ fn chat_buffered_stream_chunks(
     created: u64,
     model: &str,
     r: &GenResult,
-    parsed_calls: Option<&[ParsedToolCall]>,
+    parsed: Option<&ParsedToolCalls>,
     stamp_us: u128,
 ) -> Vec<Value> {
     let base = chat_chunk_base(id, created, model);
     let mut chunks = Vec::new();
-    match parsed_calls {
-        Some(calls) => {
+    match parsed {
+        Some(p) => {
             let mut first = base.clone();
             first["choices"] = json!([{
                 "index": 0,
@@ -1336,7 +1376,18 @@ fn chat_buffered_stream_chunks(
                 "finish_reason": null
             }]);
             chunks.push(first);
-            for (i, tc) in tool_calls_json(calls, stamp_us).iter().enumerate() {
+            // Prose outside the tool-call blocks goes out as a content delta
+            // before the tool-call deltas (never the raw markup).
+            if let Some(prose) = &p.content {
+                let mut c = base.clone();
+                c["choices"] = json!([{
+                    "index": 0,
+                    "delta": {"content": prose},
+                    "finish_reason": null
+                }]);
+                chunks.push(c);
+            }
+            for (i, tc) in tool_calls_json(&p.calls, stamp_us).iter().enumerate() {
                 let mut chunk = base.clone();
                 chunk["choices"] = json!([{
                     "index": 0,
@@ -1420,10 +1471,10 @@ fn handle_chat_tool_stream(
     if let Some(e) = err {
         let _ = write_sse(stream, &sse_error_event(&e));
     } else if let Some(r) = done {
-        let parsed_calls = parse_tool_calls(&r.text);
+        let parsed = parse_tool_response(&r.text);
         if !quiet {
-            let tool_note = match &parsed_calls {
-                Some(c) => format!(" [tool_calls={}]", c.len()),
+            let tool_note = match &parsed {
+                Some(p) => format!(" [tool_calls={}]", p.calls.len()),
                 None => String::new(),
             };
             eprintln!(
@@ -1445,7 +1496,7 @@ fn handle_chat_tool_stream(
             created,
             model,
             &r,
-            parsed_calls.as_deref(),
+            parsed.as_ref(),
             unix_us(),
         );
         for chunk in &chunks {
@@ -1463,10 +1514,14 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
         Ok(v) => v,
         Err(e) => return send_error(stream, 400, &format!("invalid JSON body: {e}")),
     };
-    let json_object = match parse_response_format(&v) {
-        Ok(b) => b,
+    let rf = match parse_response_format(&v, body) {
+        Ok(rf) => rf,
         Err(e) => return send_error(stream, 400, &e),
     };
+    let json_object = rf.is_json_object();
+    let json_schema = rf.schema().cloned();
+    let constrained = rf.is_constrained();
+    let rf_what = rf.what();
     let logit_bias = match parse_logit_bias(&v) {
         Ok(b) => b,
         Err(e) => return send_error(stream, 400, &e),
@@ -1484,11 +1539,13 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
     // Tool-call markup is incompatible with constrained JSON-object decoding:
     // reject before rendering/submitting. `stream:true` + active tools is
     // supported by buffering the generation (see `handle_chat_tool_stream`).
-    if json_object && tools_on {
+    if constrained && tools_on {
         return send_error(
             stream,
             400,
-            "response_format json_object is not supported with tools (omit tools or use response_format text)",
+            &format!(
+                "response_format {rf_what} is not supported with tools (omit tools or use response_format text)"
+            ),
         );
     }
     let msgs_v = match v.get("messages").and_then(|m| m.as_array()) {
@@ -1617,19 +1674,21 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
             Err(e) => return send_error(stream, 400, &e),
         }
     };
-    let params = build_params(&v, sh, json_object, logit_bias);
-    if json_object && params.logprobs {
+    let params = build_params(&v, sh, json_object, json_schema, logit_bias);
+    if constrained && params.logprobs {
         return send_error(
             stream,
             400,
-            "logprobs is not supported with response_format json_object",
+            &format!("logprobs is not supported with response_format {rf_what}"),
         );
     }
-    if json_object && (!params.stop_strings.is_empty() || !params.stop_token_ids.is_empty()) {
+    if constrained && (!params.stop_strings.is_empty() || !params.stop_token_ids.is_empty()) {
         return send_error(
             stream,
             400,
-            "stop strings/token ids are not supported with response_format json_object",
+            &format!(
+                "stop strings/token ids are not supported with response_format {rf_what}"
+            ),
         );
     }
     if params.logprobs && stream_mode {
@@ -1669,13 +1728,13 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
         // When tools were supplied, try to lift `<tool_call>` markup into
         // structured `message.tool_calls` (non-streaming only). On parse
         // failure the plain generated text is returned unchanged.
-        let parsed_calls = if tools_on {
-            parse_tool_calls(&r.text)
+        let parsed = if tools_on {
+            parse_tool_response(&r.text)
         } else {
             None
         };
-        let tool_note = match &parsed_calls {
-            Some(c) => format!(" [tool_calls={}]", c.len()),
+        let tool_note = match &parsed {
+            Some(p) => format!(" [tool_calls={}]", p.calls.len()),
             None => String::new(),
         };
         if !sh.quiet {
@@ -1693,12 +1752,12 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
                 tool_note
             );
         }
-        let (message, finish_reason) = match &parsed_calls {
-            Some(calls) => (
+        let (message, finish_reason) = match &parsed {
+            Some(p) => (
                 json!({
                     "role": "assistant",
-                    "content": Value::Null,
-                    "tool_calls": tool_calls_json(calls, unix_us()),
+                    "content": p.content.clone().map(Value::String).unwrap_or(Value::Null),
+                    "tool_calls": tool_calls_json(&p.calls, unix_us()),
                 }),
                 "tool_calls".to_string(),
             ),
@@ -2046,11 +2105,27 @@ mod tests {
         .unwrap();
         assert_eq!(calls[0].name, "ping");
         assert_eq!(calls[0].arguments, json!({"x": 1}));
-        // Non-whitespace text outside the blocks: leave plain content.
-        assert!(parse_tool_calls(
-            "Sure! <tool_call>{\"name\": \"get_weather\", \"arguments\": {}}</tool_call>"
+        // Non-whitespace text outside the blocks is prose: the call still
+        // parses and the prose is preserved (markup removed from content).
+        let p = parse_tool_response(
+            "Sure! <tool_call>{\"name\": \"get_weather\", \"arguments\": {}}</tool_call>",
         )
-        .is_none());
+        .unwrap();
+        assert_eq!(
+            p.calls,
+            vec![ParsedToolCall {
+                name: "get_weather".into(),
+                arguments: json!({}),
+            }]
+        );
+        assert_eq!(p.content.as_deref(), Some("Sure!"));
+        // Whitespace-only text outside the blocks is not prose.
+        let p = parse_tool_response(
+            "  \n<tool_call>{\"name\": \"ping\"}</tool_call>\n\t ",
+        )
+        .unwrap();
+        assert_eq!(p.calls.len(), 1);
+        assert_eq!(p.content, None);
         // Malformed JSON / missing name / bare JSON / no markup.
         assert!(parse_tool_calls(
             "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}</tool_call>"
@@ -2110,11 +2185,77 @@ mod tests {
                 arguments: json!({"x": "1"}),
             }
         );
-        // Trailing non-whitespace text / empty function name fail.
-        assert!(
-            parse_tool_calls("<tool_call><function=a></function></tool_call> and more").is_none()
-        );
+        // Trailing non-whitespace text is preserved as prose (new round-129
+        // behavior); an empty function name still fails the whole parse.
+        let p = parse_tool_response("<tool_call><function=a></function></tool_call> and more")
+            .unwrap();
+        assert_eq!(p.calls.len(), 1);
+        assert_eq!(p.calls[0].name, "a");
+        assert_eq!(p.content.as_deref(), Some("and more"));
         assert!(parse_tool_calls("<tool_call><function=>x</function></tool_call>").is_none());
+    }
+
+    #[test]
+    fn parse_tool_response_preserves_prose_around_tool_calls() {
+        // Live Qwen4 shape: a prose preamble before the XML tool call.
+        let text = "I'll check the weather in Paris for you right away.<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+        let p = parse_tool_response(text).unwrap();
+        assert_eq!(
+            p.calls,
+            vec![ParsedToolCall {
+                name: "get_weather".into(),
+                arguments: json!({"city": "Paris"}),
+            }]
+        );
+        assert_eq!(
+            p.content.as_deref(),
+            Some("I'll check the weather in Paris for you right away.")
+        );
+        // Trailing whitespace after the block is not prose.
+        let p = parse_tool_response(&format!("{text}\n\n")).unwrap();
+        assert_eq!(p.content.as_deref(), Some("I'll check the weather in Paris for you right away."));
+
+        // Prose before, between and after multiple blocks is kept in order.
+        let text = "First I'll look it up.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>\nThen I'll answer.\n<tool_call>\n<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>\n</tool_call>\nDone.";
+        let p = parse_tool_response(text).unwrap();
+        assert_eq!(p.calls.len(), 2);
+        assert_eq!(p.calls[0].name, "get_weather");
+        assert_eq!(p.calls[1].name, "get_time");
+        assert_eq!(
+            p.content.as_deref(),
+            Some("First I'll look it up.\nThen I'll answer.\nDone.")
+        );
+        let content = p.content.clone().unwrap_or_default();
+        for needle in ["<tool_call>", "</tool_call>", "<function=", "<parameter="] {
+            assert!(!content.contains(needle), "markup leaked into content: {content}");
+        }
+
+        // Prose before a JSON-form call, and prose after a think close tag.
+        let p = parse_tool_response(
+            "Sure! <tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}</tool_call>",
+        )
+        .unwrap();
+        assert_eq!(p.calls[0].name, "get_weather");
+        assert_eq!(p.content.as_deref(), Some("Sure!"));
+        let text = "Let me check.\u{3c}/think\u{3e}Checking now.<tool_call>{\"name\": \"ping\"}</tool_call>";
+        let p = parse_tool_response(text).unwrap();
+        assert_eq!(p.calls[0].name, "ping");
+        assert_eq!(p.content.as_deref(), Some("Checking now."));
+
+        // Pure markup (only whitespace around the blocks) => no prose.
+        let p = parse_tool_response(
+            " \n<tool_call>\n<function=a></function>\n</tool_call>\n<tool_call>\n<function=b></function>\n</tool_call>\n ",
+        )
+        .unwrap();
+        assert_eq!(p.calls.len(), 2);
+        assert_eq!(p.content, None);
+
+        // A malformed block still fails the whole parse even with prose, so
+        // the caller falls back to plain content (existing behavior).
+        assert!(parse_tool_response("Sure. <tool_call>{\"arguments\": {}}</tool_call>").is_none());
+        assert!(parse_tool_response("Use <tool_call> for calls.").is_none());
+        assert!(parse_tool_response("just prose").is_none());
+        assert!(parse_tool_response("").is_none());
     }
 
     #[test]
@@ -2202,13 +2343,15 @@ mod tests {
             "  <tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\n",
             "stop",
         );
-        let calls = parse_tool_calls(&r.text).unwrap();
+        let parsed = parse_tool_response(&r.text).unwrap();
+        assert_eq!(parsed.calls.len(), 1);
+        assert_eq!(parsed.content, None);
         let chunks = chat_buffered_stream_chunks(
             "chatcmpl-test",
             1_700_000_000,
             "Qwen3-0.6B",
             &r,
-            Some(&calls),
+            Some(&parsed),
             0x1234,
         );
         assert_eq!(chunks.len(), 3); // role + one tool call + finish
@@ -2266,9 +2409,10 @@ mod tests {
             "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>\n</tool_call>",
             "length",
         );
-        let calls = parse_tool_calls(&r.text).unwrap();
-        assert_eq!(calls.len(), 2);
-        let chunks = chat_buffered_stream_chunks("id", 1, "m", &r, Some(&calls), 7);
+        let parsed = parse_tool_response(&r.text).unwrap();
+        assert_eq!(parsed.calls.len(), 2);
+        assert_eq!(parsed.content, None);
+        let chunks = chat_buffered_stream_chunks("id", 1, "m", &r, Some(&parsed), 7);
         assert_eq!(chunks.len(), 4); // role + 2 calls + finish
         let tc0 = &chunks[1]["choices"][0]["delta"]["tool_calls"][0];
         let tc1 = &chunks[2]["choices"][0]["delta"]["tool_calls"][0];
@@ -2281,6 +2425,52 @@ mod tests {
         assert_ne!(tc0["id"], tc1["id"]);
         assert_eq!(chunks[3]["choices"][0]["finish_reason"], "tool_calls");
         assert_eq!(chunks[3]["usage"]["completion_tokens"], 3);
+    }
+
+    #[test]
+    fn buffered_stream_prose_then_tool_call_keeps_prose_drops_markup() {
+        let prose = "I'll check the weather in Paris for you right away.";
+        let markup = format!(
+            "{prose}<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
+        );
+        let r = buffered_gen_result(&markup, "stop");
+        let parsed = parse_tool_response(&r.text).unwrap();
+        assert_eq!(parsed.content.as_deref(), Some(prose));
+        assert_eq!(parsed.calls.len(), 1);
+        let chunks = chat_buffered_stream_chunks("chatcmpl-prose", 5, "m", &r, Some(&parsed), 11);
+        // role + prose content delta + tool_call delta + finish
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(
+            chunks[0]["choices"][0]["delta"],
+            json!({"role": "assistant", "content": null})
+        );
+        assert_eq!(chunks[1]["choices"][0]["delta"], json!({"content": prose}));
+        let tc = &chunks[2]["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(tc["function"]["name"], "get_weather");
+        assert_eq!(tc["function"]["arguments"], "{\"city\":\"Paris\"}");
+        assert_eq!(
+            chunks[3]["choices"][0],
+            json!({"index": 0, "delta": {}, "finish_reason": "tool_calls"})
+        );
+        assert_eq!(chunks[3]["usage"]["prompt_tokens"], 10);
+        // Concatenated content deltas equal the non-stream message.content
+        // and never carry raw markup.
+        let joined: String = chunks
+            .iter()
+            .filter_map(|c| {
+                c["choices"][0]["delta"]
+                    .get("content")
+                    .and_then(|x| x.as_str())
+            })
+            .collect();
+        assert_eq!(joined, prose);
+        for c in &chunks {
+            if let Some(s) = c["choices"][0]["delta"].get("content").and_then(|x| x.as_str()) {
+                for needle in ["<tool_call>", "</tool_call>", "<function=", "<parameter="] {
+                    assert!(!s.contains(needle), "markup leaked in delta: {s}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2463,6 +2653,143 @@ mod tests {
             assert!(parse_logit_bias(&bad).is_err(), "should reject {bad}");
         }
     }
+
+    #[test]
+    fn buffered_stream_handler_prose_before_xml_tool_call() {
+        let prose = "I'll check the weather in Paris for you right away.";
+        let markup = format!(
+            "{prose}<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
+        );
+        let (res, body) = run_buffered_tool_stream(vec![
+            Event::Token { text: prose.into() },
+            Event::Token { text: "<tool_call>".into() },
+            Event::Done(buffered_gen_result(&markup, "stop")),
+        ]);
+        assert!(res.is_ok(), "{res:?}");
+        // Raw tool-call XML never reaches the SSE wire.
+        for needle in ["<tool_call>", "</tool_call>", "<function=", "<parameter="] {
+            assert!(!body.contains(needle), "leaked {needle:?} in SSE body: {body}");
+        }
+        assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+        let chunks: Vec<Value> = body
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter(|p| *p != "[DONE]")
+            .map(|p| serde_json::from_str::<Value>(p).unwrap())
+            .collect();
+        // role + prose content + tool_call + finish
+        assert_eq!(chunks.len(), 4, "{body}");
+        assert_eq!(
+            chunks[0]["choices"][0]["delta"],
+            json!({"role": "assistant", "content": null})
+        );
+        assert_eq!(chunks[1]["choices"][0]["delta"], json!({"content": prose}));
+        let tc = &chunks[2]["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(tc["index"], 0);
+        assert_eq!(tc["type"], "function");
+        assert_eq!(tc["function"]["name"], "get_weather");
+        assert_eq!(tc["function"]["arguments"], "{\"city\":\"Paris\"}");
+        assert_eq!(
+            chunks[3]["choices"][0],
+            json!({"index": 0, "delta": {}, "finish_reason": "tool_calls"})
+        );
+        assert_eq!(chunks[3]["usage"]["prompt_tokens"], 10);
+        let streamed: String = chunks
+            .iter()
+            .filter_map(|c| {
+                c["choices"][0]["delta"]
+                    .get("content")
+                    .and_then(|x| x.as_str())
+            })
+            .collect();
+        assert_eq!(streamed, prose);
+    }
+
+    #[test]
+    fn parse_response_format_modes_and_errors() {
+        let rf_body = |rf: &str| {
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"response_format":{rf}}}"#
+            )
+        };
+        let parse = |rf: &str| -> Result<ResponseFormat, String> {
+            let body = rf_body(rf);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            parse_response_format(&v, body.as_bytes())
+        };
+        // Absent / null / text => unconstrained (unchanged behavior).
+        let no_rf: Value = serde_json::from_str(r#"{"messages":[]}"#).unwrap();
+        let text = parse_response_format(&no_rf, br#"{"messages":[]}"#).unwrap();
+        assert!(matches!(text, ResponseFormat::Text));
+        assert!(!text.is_constrained());
+        for rf in ["null", r#"{"type":"text"}"#] {
+            let r = parse(rf).unwrap_or_else(|e| panic!("{rf}: {e}"));
+            assert!(matches!(r, ResponseFormat::Text), "{rf}");
+            assert!(!r.is_constrained());
+        }
+        // json_object unchanged, including ignoring unrelated fields.
+        for rf in [
+            r#"{"type":"json_object"}"#,
+            r#"{"type":"json_object","json_schema":{"bad":true}}"#,
+        ] {
+            let r = parse(rf).unwrap_or_else(|e| panic!("{rf}: {e}"));
+            assert!(r.is_json_object(), "{rf}");
+            assert!(r.is_constrained());
+            assert_eq!(r.what(), "json_object");
+            assert!(r.schema().is_none());
+        }
+        // json_schema wrapper compiles from the raw body.
+        let rf = r#"{"type":"json_schema","json_schema":{"name":"rec","schema":{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"integer"}},"required":["z","a"]},"strict":true}}"#;
+        let r = parse(rf).unwrap_or_else(|e| panic!("{rf}: {e}"));
+        assert!(r.is_constrained());
+        assert!(!r.is_json_object());
+        assert_eq!(r.what(), "json_schema");
+        assert!(r.schema().is_some());
+        // strict false / absent accepted with the same (enforced) behavior.
+        for variant in [
+            r#"{"type":"json_schema","json_schema":{"schema":{"type":"string"}}}"#,
+            r#"{"type":"json_schema","json_schema":{"schema":{"type":"string"},"strict":false}}"#,
+        ] {
+            assert!(parse(variant).unwrap().schema().is_some(), "{variant}");
+        }
+        // Errors (400 paths): type, wrapper, schema subset.
+        for (rf, needle) in [
+            (r#"{"json_schema":{"schema":{"type":"string"}}}"#, "type is required"),
+            (r#""x""#, "type is required"),
+            (r#"{"type":"yaml"}"#, "unsupported response_format.type"),
+            (r#"{"type":"json_schema"}"#, "json_schema is required"),
+            (r#"{"type":"json_schema","json_schema":[]}"#, "must be an object"),
+            (
+                r#"{"type":"json_schema","json_schema":{"name":"n"}}"#,
+                "schema is required",
+            ),
+            (
+                r#"{"type":"json_schema","json_schema":{"schema":{"oneOf":[]}}}"#,
+                "unsupported schema keyword 'oneOf'",
+            ),
+            (
+                r#"{"type":"json_schema","json_schema":{"schema":{"type":"object","additionalProperties":{"type":"string"}}}}"#,
+                "additionalProperties must be a boolean",
+            ),
+            (
+                r#"{"type":"json_schema","json_schema":{"schema":{"type":"array","items":[{"type":"integer"}]}}}"#,
+                "tuple/array items",
+            ),
+            (
+                r#"{"type":"json_schema","json_schema":{"schema":{"type":"string"},"unknown":1}}"#,
+                "unsupported response_format.json_schema field",
+            ),
+        ] {
+            let e = parse(rf).expect_err(&format!("should reject {rf}"));
+            assert!(
+                e.contains(needle),
+                "case {rf}: expected {needle:?} in error, got {e:?}"
+            );
+        }
+        // The unknown-type error mentions json_schema now that it is supported.
+        let e = parse(r#"{"type":"yaml"}"#).unwrap_err();
+        assert!(e.contains("json_schema"), "{e}");
+    }
 }
 
 fn unix_us() -> u128 {
@@ -2479,10 +2806,14 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
         Ok(v) => v,
         Err(e) => return send_error(stream, 400, &format!("invalid JSON body: {e}")),
     };
-    let json_object = match parse_response_format(&v) {
-        Ok(b) => b,
+    let rf = match parse_response_format(&v, body) {
+        Ok(rf) => rf,
         Err(e) => return send_error(stream, 400, &e),
     };
+    let json_object = rf.is_json_object();
+    let json_schema = rf.schema().cloned();
+    let constrained = rf.is_constrained();
+    let rf_what = rf.what();
     let logit_bias = match parse_logit_bias(&v) {
         Ok(b) => b,
         Err(e) => return send_error(stream, 400, &e),
@@ -2509,19 +2840,21 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
     if prompt_ids.is_empty() {
         return send_error(stream, 400, "prompt produced zero tokens");
     }
-    let params = build_params(&v, sh, json_object, logit_bias);
-    if json_object && params.logprobs {
+    let params = build_params(&v, sh, json_object, json_schema, logit_bias);
+    if constrained && params.logprobs {
         return send_error(
             stream,
             400,
-            "logprobs is not supported with response_format json_object",
+            &format!("logprobs is not supported with response_format {rf_what}"),
         );
     }
-    if json_object && (!params.stop_strings.is_empty() || !params.stop_token_ids.is_empty()) {
+    if constrained && (!params.stop_strings.is_empty() || !params.stop_token_ids.is_empty()) {
         return send_error(
             stream,
             400,
-            "stop strings/token ids are not supported with response_format json_object",
+            &format!(
+                "stop strings/token ids are not supported with response_format {rf_what}"
+            ),
         );
     }
     let stream_mode = get_bool(&v, "stream").unwrap_or(false);

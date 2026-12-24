@@ -35,7 +35,7 @@ unimplemented-architecture assessments.
 | Capability | Status |
 |---|---|
 | `info`, `m0`, `gguf`, `tok`, `q4`, `flow`, `run`, `chat`, `bench`/`profile`, `calibrate`, `serve` | Implemented; per-arch availability below |
-| OpenAI-compatible serve: `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, diagnostics `/slots` + `/metrics` (round 119), SSE streaming, non-streaming `logprobs`/`top_logprobs` (round 121), `response_format: json_object` constrained decoding (round 123), OpenAI `tools`/`tool_choice` pass-through + `<tool_call>` parsing into `tool_calls`/tool round-trips + buffered streaming `delta.tool_calls` (rounds 126/127), `logit_bias` (round 127), sampling, `usage.cached_tokens`, stop strings/ids | Yes; single-flight worker, no auth, no `json_schema`/incremental tool-call deltas, one model per process |
+| OpenAI-compatible serve: `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, diagnostics `/slots` + `/metrics` (round 119), SSE streaming, non-streaming `logprobs`/`top_logprobs` (round 121), `response_format: json_object` constrained decoding (round 123), `json_schema` subset (round 129), OpenAI `tools`/`tool_choice` pass-through + `<tool_call>` parsing into `tool_calls` (prose around calls kept as `content` since round 129) + tool round-trips + buffered streaming `delta.tool_calls` (rounds 126/127), `logit_bias` (round 127), sampling, `usage.cached_tokens`, stop strings/ids | Yes; single-flight worker, no auth, no `json_schema`/incremental tool-call deltas, one model per process |
 | Chat templates | GGUF Jinja (Qwen3/Qwen35/ERNIE/Muse/Qwen4) + Inkling template; Qwen4 real template renders since round 114 (generic `.get` rewrite), Muse effort fixed round 113, Inkling effort `0.9` only for `inkling2`; tool branches approximate; fallback Qwen3 template |
 | Speculative decoding | `--spec prompt` (n-gram lookup: Muse, dense/Qwen3), `--spec draft` (dense draft; Muse DFlash2 `dflash` GGUF), `--spec mtp` (qwen35 dense + qwen35moe where block present; greedy; snapshots disabled; qwen35moe verify sequential = exact but no speedup yet). Not supported for Qwen4. |
 | Prefix reuse / snapshots | Legacy KV rollback for Qwen3/30B; full-state snapshots for Qwen35/Qwen35-MoE/Muse; **Qwen4** `Q4SN` snapshots (GDN conv/delta, PLE hist, QSA K/V+pool, tokens; save ~40 ms, restore ~15 ms). Identical prompts: full reuse; multi-turn: LCP/assistant-header boundary. Round 114/115 with the real Qwen4 template: identical prompt 1548 → 297 ms (`cached_tokens=28`); short turn-2 `cached_tokens=35/53` (971 vs 2430 ms); long-prefix turn `cached_tokens=77/95` (989 vs 3864 ms). **Round 118:** multi-track self-keyed snapshot pool (LRU `INF_SNAP_CACHE_MIB` 2048 / `INF_SNAP_MAX` 48) — tracks coexist and restore across switches (A 28/28 298 ms; B 16/28 704 ms; A turn-2 35/53 873 ms; B turn-2 35/52 715 ms). **Round 120:** optional `INF_SNAP_DIR` persists prefill/end snapshots (4 files / ~270 MB for A+B) and reloads them after restart (A 28/28, B 28/28, A turn-2 35/53 cached). Round-111 17/17, 13/40, 64/90 used the earlier ChatML fallback prompt. |
@@ -425,10 +425,51 @@ unimplemented-architecture assessments.
     reverted (patch under scan_work); see `prefetch_replay.md` §11.
   - Tests now engine **61+19 ignored**, gguf 10, model 3, **serve 37**,
     tokenizer 7 (**118 passed total**); release rebuilt.
+- **129 — batch primitive, json_schema subset, Qwen4 tools live, prefetch held-out:**
+  - **Batched Qwen4 prefill (primitive only, no e2e path):** `batch_gemm` +
+    shape-aware `batch_project` (`BatchGemm` Q4_K/IQ/mHC-up/shared, Q5_K n32;
+    `PackedGemv` mHC-down/BF16/F32) validated vs per-row GEMV on real weights
+    (max_abs ≤1.31e-5, rel ≤3.75e-6). Fair m=16 dense cases: packed 16×GEMV
+    9.40 ms → hybrid **6.92 ms (1.36×; pure GEMM 10.15 ms 0.93×)**; qkv 2.19×,
+    wq 2.10×, wo 1.50×, mHC-up 1.50×. **Not wired:** layer-major batch still
+    blocked by per-token `record_moe_gpu` fixed buffers/host syncs (~480/chunk),
+    per-row QSA (~160 syncs/chunk) and unbatched mHC/PLE; dense-only ~2.3 ms/tok
+    (~9 %) would be eaten by syncs. No `INF_QWEN4_BATCH`; old path unchanged.
+    Report `tools/ref/qwen4_batch_prefill_r129.md`.
+  - **`json_schema` subset constrained decoding:** order-preserving schema
+    compiler/NFA for objects (declaration-order properties, `required`,
+    `additionalProperties`), nested objects/arrays (`items`, `minItems`/
+    `maxItems`), string/number/integer/boolean/null, scalar `enum`; unsupported
+    keywords 400; no trailing whitespace in schema mode; streaming chat+
+    completions; tools/logprobs/stop 400; greedy spec 500 `--spec off`;
+    non-greedy spec works. Live Qwen3-0.6B: `{"capital": "Paris", "country":
+    "France", "population": 67000000}` (order/types), nested+array+enum+optional,
+    completions+stream finish stop; 20 bad-schema 400s; `json_object`/text
+    regressions pass. Limits: fixed order, canonical keys/enums, no
+    `format`/`pattern`/numeric/length; `json_grammar` 26 tests, serve 54 total.
+  - **Qwen4 tools live + prose:** parser now keeps non-whitespace prose around
+    `<tool_call>` blocks as `content` (pure markup still null; stream emits
+    prose content delta then tool deltas). Live Qwen4-35B: content `"I'll check
+    the weather in Paris for you right away."` + `get_weather` `{"city":
+    "Paris"}` finish `tool_calls` (192 prompt/37 gen); tool-result follow-up
+    `"The weather in Paris is currently 15°C with cloudy conditions."` (192/53
+    cached); stream 4 events (role, prose, tool_call, finish)`; no-tools
+    `"The capital of France is **Paris**."`.
+  - **Prefetch held-out (kills r127 positive):** production 64-slot still
+    failed alloc (65/64/63 slots; WDDM 5.4–6.0 GiB), so 5×160-decode traces at
+    52/51 slots (r127 p1–p3 + new civics/palindrome). Held-out calibration:
+    xlayer_all/N8 within-trace admits 5.43/tok at 41.7% prec (2.27 correct/tok)
+    → **−0.245 ms/tok** (p1 +0.11, p2 −0.94, p3 −0.21, p4b −0.07, p5b −0.12);
+    LOPO admits 0 (cross-prompt useful precision 16.3%). Token/bigram lead:
+    pooled +0.19/+0.14 ms/tok, one trace +0.50, but LOPO 0 and eviction negative
+    (token −0.18, bigram −0.21). **TUNE / do not wire**; r127 +0.09–0.18 was
+    LOO optimism. Report `prefetch_replay.md` §12.
+  - Tests: engine **61+20 ignored** (new ignored `batch_gemm_bench`), gguf 10,
+    model 3, **serve 54**, tokenizer 7 → **135 passed / 20 ignored**.
 
 Full round index: [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md). Handoffs for these
-rounds: `tools/ref/round108_handoff.md` … `round128_handoff.md`; details for
-114–128: `tools/ref/round114_handoff.md` … `round128_handoff.md`; research:
+rounds: `tools/ref/round108_handoff.md` … `round129_handoff.md`; details for
+114–129: `tools/ref/round114_handoff.md` … `round129_handoff.md`; research:
 [PRIOR_ART.md](PRIOR_ART.md) §6 + `tools/ref/engine_list_scan.md` + round-117
 verified deep reads `tools/ref/scan_{qwen4_prefill_spec,magnitude_llama,femto_prior}.md`.
 
@@ -443,26 +484,29 @@ verified deep reads `tools/ref/scan_{qwen4_prefill_spec,magnitude_llama,femto_pr
 2. **Qwen4 long-context quality/perf:** long prompts done r128: 8k quiet
    213.3 s / 32.2 ms, 16k **451.8 s** / 34.5 ms, 32k **1,026.5 s** / 41.2 ms
    (rows+radix on; 8k/16k `" The capital"`, 32k `" is Paris"`); 4096 104.8 s /
-   30.2 ms. **Batched prefill B=16
-   is the top perf item** (assessment: target 12–20 s for 2058; dense types
-   covered except BF16; grouped IQ MoE is main gap); `qsa_attend_rows` **default
-   on r128** (−2.4/−4.0/−4.8 % prefill at 2058/4096/8000, identical); `qsa_select`
-   radix done r124/125; MTP first (blk.40 30
+      **Batched prefill B=16 is the top perf item** (assessment target 12–20 s
+   for 2058); r129 landed the dense projection primitive (`batch_project`
+   1.36× fair m=16 hybrid, validated) but **no e2e path**: next is grouped MoE
+   + batched mHC/QSA (or async per-row MoE with per-row buffers); `qsa_attend_rows`
+   **default on r128** (−2.4/−4.0/−4.8 % prefill at 2058/4096/8000, identical);
+   `qsa_select` radix done r124/125; MTP first (blk.40 30
    tensors/464 MiB, est. 1.1–1.3×), DFlash2 memory fits (~0.8–0.9 GiB with
    rollback) but is second; see `tools/ref/qwen4_batch_mtp_assessment.md`.
-3. **Qwen4 serving usability:** tools/function-calling **done r126**, **buffered
-   streaming tool deltas + `logit_bias` done r127**; JSON-object mode + FSM
-   fuzz done r123/126; remaining: `json_schema`/tool-call grammar, incremental
+3. **Qwen4 serving usability:** tools **done r126**, buffered streaming deltas
+   + `logit_bias` r127, **json_schema subset + Qwen4 live tool calls + prose
+   around `<tool_call>` done r129**; JSON-object/FSM fuzz r123/126; remaining:
+   general JSON Schema features (order/format/pattern/etc.), incremental
    (non-buffered) tool deltas, `tool_choice` enforcement, token-id history,
    GDN snapshot cost.
 4. **Muse:** GPU prompt/DFlash verify (1–2 weeks) to move DFlash clearly ahead
    of CPU-only; long-context KV q8 only if ≥16k matters.
 5. **Docs/goal 6:** keep active docs current; archive round notes as they land.
 6. **Prior-art follow-ups (round 116 scan, verified round 117; [PRIOR_ART §6](PRIOR_ART.md), PLAN P7):**
-   Qwen4 prefill: headless/split-K/rows(default on)/4k–32k e2e done, next batched
-   prefill + MTP verify; Magnitude prefetch offline replay **done round 126 → TUNE/do
-   not wire yet** (41% useful precision; need longer traces/better predictors;
-   round-127 reduced-cache 160-decode traces gave +0.09–0.18 ms/tok at full
-   contention — sign flip but still below go/no-go; TUNE stands);
+   Qwen4 prefill: headless/split-K/rows(default on)/4k–32k e2e done, r129 dense
+   batch primitive (1.36× fair, not wired), next grouped MoE/QSA/mHC batching +
+   MTP verify; Magnitude prefetch **held-out round 129 disproves r127 positive
+   (xlayer_all −0.245 ms/tok within-trace, LOPO admits 0; token/bigram +0.19/
+   +0.14 but eviction negative) → TUNE / do not wire**; hot-set/cache tuning
+   first;
    femto phase 2 first slice done (PTQ1_0 GEMV + FWHT), engine wiring next;
    multi-track prefix donor sharing/small serving wins remain.

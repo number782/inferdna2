@@ -7,7 +7,7 @@ GGUF-compatible quantization, expert streaming for MoE models, and a
 measured, documented performance story on one machine (Ryzen 7 5700X + RX
 6600M 8 GiB + 96 GB RAM, Windows/Adrenalin).
 
-**Status: M0–M5 functionally complete; optimization rounds 1–128 done; docs restructured (goal 6).** It runs
+**Status: M0–M5 functionally complete; optimization rounds 1–129 done; docs restructured (goal 6).** It runs
 Qwen3 dense/MoE, ERNIE-4.5-MoE, Qwen35 dense/MoE, Muse-Glimmer-1.5-30B (text +
 vision + DFlash2/prompt-lookup speculation), Qwen4-35B-A3B (GDN/QSA/mHC/PLE/MoE
 on GPU) and femto-mini-1.0_26B (`inkling2_loop`, CPU reference). See
@@ -74,16 +74,21 @@ exposes `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`,
 `POST /v1/completions`, diagnostics `GET /slots` (prefix-snapshot pool and
 request counters, JSON) and `GET /metrics` (Prometheus text), SSE streaming,
 non-streaming `logprobs`/`top_logprobs` (chat; `logprobs: N` for completions),
-`response_format: {"type":"json_object"}` constrained JSON-object decoding
-(byte grammar + token mask; streaming supported; syntax-only, no `json_schema`),
+`response_format: {"type":"json_object"}` constrained JSON-object decoding and
+`response_format: {"type":"json_schema"}` schema-constrained decoding for a
+documented subset (round 129; byte/NFA grammar + token mask; streaming;
+order-preserving properties; syntax/schema-constrained, no general JSON Schema),
+
 sampling (`temperature`, `top_p`, `top_k`, `min_p`, penalties, `seed`, `stop`,
 `stop_token_ids`), `logit_bias` (round 127), `usage` with `cached_tokens`, GGUF Jinja chat templates (`enable_thinking`), OpenAI `tools` /
 `tool_choice` pass-through with `<tool_call>` parsing into `message.tool_calls`
 + tool-result round-trips (non-streaming; round-127 streaming tools buffered
-into SSE `delta.tool_calls` chunks), and Muse vision
+into SSE `delta.tool_calls` chunks; round-129 prose around `<tool_call>` kept as
+`content`), and Muse vision
 `image_url` (data/file/local; no HTTP fetch). It is a
 **single-flight worker** (one request at a time) with no auth, no
-`json_schema`/incremental tool-call deltas (streaming tools are buffered) and no batching; one model per process. Qwen3/30B/Qwen35/Muse reuse prompt prefixes
+general JSON Schema beyond the documented subset/incremental tool-call deltas
+(streaming tools are buffered) and no batching; one model per process. Qwen3/30B/Qwen35/Muse reuse prompt prefixes
 automatically; Qwen4 does so via full-state snapshots since round 111 and a
 multi-track self-keyed snapshot pool since round 118 (identical prompts get
 100% reuse; switching between conversation tracks restores each; multi-turn

@@ -19,7 +19,7 @@ use inferdna2_model::ModelConfig;
 use inferdna2_tokenizer::{ChatMessage, Tokenizer};
 use inferdna2_vulkan::Vulkan;
 
-use crate::json_grammar::JsonConstraint;
+use crate::json_grammar::{Constraint, JsonConstraint, JsonSchema, SchemaConstraint};
 
 /// Maximum number of MTP-drafted tokens after the target's own next token
 /// (verify block = 1 + this <= BATCH_MAX = 16 for dense qwen35).
@@ -143,6 +143,9 @@ pub struct GenParams {
     pub top_logprobs: usize,
     /// Constrain generation to a JSON object (`response_format: json_object`).
     pub json_object: bool,
+    /// Constrain generation to a value satisfying this schema
+    /// (`response_format: json_schema`; round 129).
+    pub json_schema: Option<Arc<JsonSchema>>,
     /// Additive logit bias `(token_id, bias)` (`logit_bias` request field);
     /// applied to raw logits before logprobs/JSON masking/sampling (baseline
     /// loop only; rejected with speculative decoding).
@@ -160,6 +163,7 @@ impl Default for GenParams {
             logprobs: false,
             top_logprobs: 0,
             json_object: false,
+            json_schema: None,
             logit_bias: Vec::new(),
         }
     }
@@ -1464,26 +1468,29 @@ impl Session {
                     .into(),
             );
         }
-        if params.json_object {
+        if params.json_object || params.json_schema.is_some() {
+            let what = if params.json_schema.is_some() {
+                "json_schema"
+            } else {
+                "json_object"
+            };
             if spec_active {
-                return Err(
-                    "response_format json_object is not supported with speculative decoding; run with --spec off"
-                        .into(),
-                );
+                return Err(format!(
+                    "response_format {what} is not supported with speculative decoding; run with --spec off"
+                ));
             }
             if params.logprobs {
-                return Err(
-                    "response_format json_object is not supported together with logprobs".into(),
-                );
+                return Err(format!(
+                    "response_format {what} is not supported together with logprobs"
+                ));
             }
             if !params.stop_on_eos
                 || !params.stop_strings.is_empty()
                 || !params.stop_token_ids.is_empty()
             {
-                return Err(
-                    "response_format json_object does not support stop strings, stop token ids or stop_on_eos=false"
-                        .into(),
-                );
+                return Err(format!(
+                    "response_format {what} does not support stop strings, stop token ids or stop_on_eos=false"
+                ));
             }
         }
         let mut token_logprobs: Vec<TokenLogprob> = Vec::new();
@@ -1694,25 +1701,41 @@ impl Session {
         let mut spec_drafted = 0usize;
         let mut spec_accepted = 0usize;
         let t1 = Instant::now();
-        let mut json_constraint: Option<JsonConstraint> = if params.json_object {
-            if tokz.is_spm() {
-                return Err(
-                    "response_format json_object is not supported for SPM tokenizers (BPE only)"
-                        .into(),
-                );
-            }
-            let bytes = match &self.json_token_bytes {
-                Some(b) => b.clone(),
-                None => {
-                    let b = Arc::new(JsonConstraint::build_token_bytes(&tokz));
-                    self.json_token_bytes = Some(b.clone());
-                    b
-                }
-            };
-            Some(JsonConstraint::new(tokz.clone(), bytes)?)
+        let rf_what = if params.json_schema.is_some() {
+            "json_schema"
         } else {
-            None
+            "json_object"
         };
+        let mut json_constraint: Option<Constraint> =
+            if params.json_object || params.json_schema.is_some() {
+                if tokz.is_spm() {
+                    return Err(format!(
+                        "response_format {rf_what} is not supported for SPM tokenizers (BPE only)"
+                    ));
+                }
+                let bytes = match &self.json_token_bytes {
+                    Some(b) => b.clone(),
+                    None => {
+                        let b = Arc::new(JsonConstraint::build_token_bytes(&tokz));
+                        self.json_token_bytes = Some(b.clone());
+                        b
+                    }
+                };
+                if let Some(schema) = params.json_schema.clone() {
+                    Some(Constraint::Schema(SchemaConstraint::new(
+                        tokz.clone(),
+                        bytes,
+                        schema,
+                    )?))
+                } else {
+                    Some(Constraint::Object(JsonConstraint::new(
+                        tokz.clone(),
+                        bytes,
+                    )?))
+                }
+            } else {
+                None
+            };
 
         if !spec_active {
             // ---- baseline loop (non-spec / non-greedy) ----
@@ -1725,9 +1748,13 @@ impl Session {
                     let ids = c.current_allowed();
                     if ids.is_empty() {
                         self.reset_state();
-                        return Err(
-                            "response_format json_object: no token satisfies the JSON grammar".into(),
-                        );
+                        return Err(if params.json_schema.is_some() {
+                            "response_format json_schema: no token satisfies the JSON schema grammar"
+                                .into()
+                        } else {
+                            "response_format json_object: no token satisfies the JSON grammar"
+                                .into()
+                        });
                     }
                     let mut l = vec![f32::NEG_INFINITY; logits.len()];
                     for &id in ids {

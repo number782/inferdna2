@@ -865,6 +865,12 @@ impl Qwen4Cpu {
         self.gpu.is_some()
     }
 
+    /// Test/bench access to the GPU offload layer (round-129 batch GEMM).
+    #[cfg(test)]
+    pub(crate) fn gpu_ref(&self) -> Option<&crate::qwen4_gpu::Qwen4Gpu> {
+        self.gpu.as_ref()
+    }
+
     /// Clear position/state for a new sequence.
     pub fn reset(&mut self) {
         self.tokens.clear();

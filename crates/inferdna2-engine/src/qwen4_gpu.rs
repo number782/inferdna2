@@ -24,8 +24,8 @@ use crate::qwen4exp::f32_to_bf16;
 
 use super::{
     MatRef, alloc_bytes, alloc_f32, barrier, dispatch_gemv, dispatch_gemv_extra,
-    dispatch_gemv_extra_batch, dispatch_gemv_iq_batch, extra_iq_table_bytes, gemv_r4_on,
-    iq_extra_ty_code, iq_ty_code, mk_set, upload_bytes, upload_bytes_at,
+    dispatch_gemv_extra_batch, dispatch_gemv_iq_batch, dispatch_gemm, extra_iq_table_bytes,
+    gemv_r4_on, iq_extra_ty_code, iq_ty_code, mk_set, upload_bytes, upload_bytes_at,
     snap_fence_barrier, snap_read_regions, snap_write_regions,
 };
 
@@ -216,6 +216,11 @@ const X_SLOT: usize = 8192;
 const N_XSLOT: usize = 9;
 const O_SLOT: usize = 12288;
 const N_OSLOT: usize = 20;
+/// Batched dense GEMM scratch (round 129): up to 16 rows of X (`BATCH_X_CAP`
+/// f32/row) and O (`BATCH_O_CAP` f32/row), host-visible for upload/readback.
+const BATCH_M: usize = 16;
+const BATCH_X_CAP: usize = 8192;
+const BATCH_O_CAP: usize = 12288;
 /// Per-layer VRAM expert cache slots (selected experts are copied here from
 /// the host arena on misses; LRU eviction). Round 102 sizes the slot count
 /// from the free device-local budget at open (bounded by `CACHE_SLOTS_MAX`),
@@ -297,12 +302,19 @@ impl KSets {
 }
 
 #[derive(Clone, Copy)]
-enum WKind {
+pub(crate) enum WKind {
     Head,
     Shared,
     Scratch,
     Dense,
     Cache,
+}
+
+/// Shape-aware projection strategy for the round-129 batch primitive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchProjectPolicy {
+    BatchGemm,
+    PackedGemv,
 }
 
 impl WKind {
@@ -470,6 +482,11 @@ pub struct Qwen4Gpu {
     o_cap: usize,
     batch_sets:
         std::cell::RefCell<std::collections::HashMap<(u8, u8, u16, u16), vk::DescriptorSet>>,
+    /// Round-129 batched dense projection buffers and descriptor-set cache
+    /// keyed `(WKind id, gemm kernel id)`.
+    batch_x: Buffer,
+    batch_o: Buffer,
+    batch_gemm_sets: std::cell::RefCell<std::collections::HashMap<(u8, u8), vk::DescriptorSet>>,
     /// Fixed `silu_mul` sets for the fused MoE submit: O slot 2k (gate) and
     /// O slot 2k+1 (up) -> X slot k (h); k=0..8 (8 experts + shared at k=8).
     silu_sets: Vec<vk::DescriptorSet>,
@@ -707,6 +724,8 @@ impl Qwen4Gpu {
         let o_cap = vocab.max(O_SLOT * N_OSLOT);
         let x_buf = alloc_f32(&vk, (X_SLOT * N_XSLOT) as u64, true)?;
         let o_buf = alloc_f32(&vk, o_cap as u64, true)?;
+        let batch_x = alloc_f32(&vk, (BATCH_M * BATCH_X_CAP) as u64, true)?;
+        let batch_o = alloc_f32(&vk, (BATCH_M * BATCH_O_CAP) as u64, true)?;
         let mut silu_sets = Vec::with_capacity(9);
         for k in 0..9usize {
             let g_off = (2 * k * O_SLOT * 4) as u64;
@@ -1723,6 +1742,9 @@ impl Qwen4Gpu {
             wo_qsa_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
             x_buf,
             o_buf,
+            batch_x,
+            batch_o,
+            batch_gemm_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
             extra_tab,
             x_cap,
             o_cap,
@@ -2077,6 +2099,254 @@ impl Qwen4Gpu {
         let gjobs: Vec<(WKind, MatRef, usize, usize)> =
             jobs.iter().map(|&(m, xs, os)| (WKind::Dense, m, xs, os)).collect();
         self.run_jobs(&gjobs)
+    }
+
+    /// Select the GEMM kernel `dispatch_gemm` will use for `ty`, returning
+    /// `(kernel, n64_tile, tag)`; `tag` keys the descriptor-set cache.
+    fn gemm_batch_kernel_mode(
+        &self,
+        ty: GgmlType,
+        force_n32: bool,
+    ) -> Result<(&Kernel, bool, u8), String> {
+        if let Some(code) = iq_ty_code(ty) {
+            let n64 = (code == 4 || code == 5)
+                || std::env::var("INF_IQ_GEMM64").map(|v| v != "0").unwrap_or(true);
+            let k = if n64 {
+                match code {
+                    2 => &self.kernels.gemm_iq3x_n64,
+                    3 => &self.kernels.gemm_iq3s_n64,
+                    1 => &self.kernels.gemm_iq2s_n64,
+                    4 => &self.kernels.gemm_iq4xs_n64,
+                    5 => &self.kernels.gemm_iq4nl_n64,
+                    _ => &self.kernels.gemm_iq_n64,
+                }
+            } else {
+                &self.kernels.gemm_iq
+            };
+            return Ok((k, n64, (0x80u32 | (code << 1) | n64 as u32) as u8));
+        }
+        let n64_on = std::env::var("INF_GEMM64").map(|v| v != "0").unwrap_or(true);
+        let use_n64 =
+            matches!(ty, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q8_0) && n64_on && !force_n32;
+        let (k, tag) = match ty {
+            GgmlType::Q4_K if use_n64 => (&self.kernels.gemm_q4k_n64, 0x10u8),
+            GgmlType::Q4_K => (&self.kernels.gemm_q4k, 0x11),
+            GgmlType::Q5_K if use_n64 => (&self.kernels.gemm_q5k_n64, 0x12),
+            GgmlType::Q5_K => (&self.kernels.gemm_q5k, 0x13),
+            GgmlType::Q6_K => (&self.kernels.gemm_q6k, 0x14),
+            GgmlType::Q8_0 if use_n64 => (&self.kernels.gemm_q8k0_n64, 0x15),
+            GgmlType::Q8_0 => (&self.kernels.gemm_q8k0, 0x16),
+            t => {
+                return Err(format!(
+                    "batch_gemm: unsupported type {} (Q4_K/Q5_K/Q6_K/Q8_0/IQ2_S/IQ3_XXS/IQ3_S/IQ4_XS; BF16/F32 fall back per-row)",
+                    t.name()
+                ));
+            }
+        };
+        Ok((k, use_n64, tag))
+    }
+
+    fn gemm_batch_kernel(&self, ty: GgmlType) -> Result<(&Kernel, bool, u8), String> {
+        self.gemm_batch_kernel_mode(ty, false)
+    }
+
+    fn gemm_batch_set(
+        &self,
+        kind: WKind,
+        ty: GgmlType,
+        force_n32: bool,
+    ) -> Result<vk::DescriptorSet, String> {
+        let (kern, _, tag) = self.gemm_batch_kernel_mode(ty, force_n32)?;
+        let key = (kind.id(), tag);
+        if let Some(&s) = self.batch_gemm_sets.borrow().get(&key) {
+            return Ok(s);
+        }
+        let wb = self.wbuf(kind);
+        let set = mk_set(
+            &self.vk,
+            kern,
+            &[(&wb.buf, 0), (&self.batch_x, 0), (&self.batch_o, 0)],
+        );
+        self.batch_gemm_sets.borrow_mut().insert(key, set);
+        Ok(set)
+    }
+
+    /// Round-129 batched dense projection: `C[m, out] = X[m, in] @ W^T` for
+    /// `m <= 16`, using the existing `gemm_*` kernels on the resident weights
+    /// buffer `kind` (Dense/Shared). `x` is row-major `[m, in_dim]`; returns
+    /// row-major `[m, out_dim]`. This is the projection primitive for a future
+    /// layer-major batch prefill; it does not touch model state.
+    fn batch_gemm_impl(
+        &self,
+        kind: WKind,
+        mat: &MatRef,
+        x: &[f32],
+        m: usize,
+        force_n32: bool,
+    ) -> Result<Vec<f32>, String> {
+        let ind = mat.in_dim as usize;
+        let outd = mat.out_dim as usize;
+        if m == 0 || m > BATCH_M {
+            return Err(format!("batch_gemm: m={m} not in 1..={BATCH_M}"));
+        }
+        if ind > BATCH_X_CAP || outd > BATCH_O_CAP {
+            return Err(format!(
+                "batch_gemm: shape {m}x{ind}->{outd} exceeds scratch caps {BATCH_X_CAP}/{BATCH_O_CAP}"
+            ));
+        }
+        if x.len() != m * ind {
+            return Err(format!(
+                "batch_gemm: x len {} != m*in_dim {}",
+                x.len(),
+                m * ind
+            ));
+        }
+        let wb = self.wbuf(kind);
+        let set = self.gemm_batch_set(kind, mat.ty, force_n32)?;
+        unsafe {
+            let p = self.vk.map_raw(&self.batch_x) as *mut f32;
+            std::ptr::copy_nonoverlapping(x.as_ptr(), p, m * ind);
+            self.vk.unmap(&self.batch_x);
+        }
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        if force_n32 && iq_ty_code(mat.ty).is_none() {
+            // Local n32 dispatch for kernels whose n64 tile loses (Q5_K wo).
+            let k = match mat.ty {
+                GgmlType::Q4_K => &self.kernels.gemm_q4k,
+                GgmlType::Q5_K => &self.kernels.gemm_q5k,
+                GgmlType::Q6_K => &self.kernels.gemm_q6k,
+                GgmlType::Q8_0 => &self.kernels.gemm_q8k0,
+                t => return Err(format!("n32 GEMM: unsupported type {}", t.name())),
+            };
+            let gx = mat.out_dim.div_ceil(32).max(1);
+            let gy = (m as u32).div_ceil(16).max(1);
+            k.dispatch(
+                &self.vk,
+                self.cmd,
+                set,
+                &push_u32s(&[mat.off, mat.in_dim, mat.out_dim, m as u32]),
+                [gx, gy, 1],
+            );
+        } else {
+            // `dispatch_gemm` selects the same kernel/geometry as `gemm_batch_kernel`.
+            dispatch_gemm(
+                &self.vk,
+                &self.kernels,
+                self.cmd,
+                set,
+                mat,
+                m as u32,
+                wb.tab_word,
+            )?;
+        }
+        self.poll.finish(&self.vk, self.cmd, self.fence);
+        let mut out = vec![0f32; m * outd];
+        unsafe {
+            let p = self.vk.map_raw(&self.batch_o) as *const f32;
+            std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), m * outd);
+            self.vk.unmap(&self.batch_o);
+        }
+        self.calls.set(self.calls.get() + 1);
+        Ok(out)
+    }
+
+    /// Validated batched dense projection using existing GEMMs; see
+    /// `batch_project` for the shape-aware policy.
+    pub fn batch_gemm(
+        &self,
+        kind: WKind,
+        mat: &MatRef,
+        x: &[f32],
+        m: usize,
+    ) -> Result<Vec<f32>, String> {
+        self.batch_gemm_impl(kind, mat, x, m, false)
+    }
+
+    /// Shape-aware projection policy (round 129): batch GEMM where it wins,
+    /// packed per-row GEMVs where the GEMM tile loses (mHC down N=260; BF16/F32
+    /// without GEMM kernels). Q5_K uses n32 tiles.
+    pub fn batch_projection_policy(&self, kind: WKind, mat: &MatRef) -> BatchProjectPolicy {
+        if self.gemm_batch_kernel_mode(mat.ty, false).is_err() {
+            return BatchProjectPolicy::PackedGemv;
+        }
+        // Q8_0 [8192->260] mHC down: 5 n64 WGs on 28 CUs -> slower than GEMV.
+        if kind.id() == WKind::Dense.id()
+            && mat.ty == GgmlType::Q8_0
+            && mat.out_dim <= 320
+        {
+            return BatchProjectPolicy::PackedGemv;
+        }
+        BatchProjectPolicy::BatchGemm
+    }
+
+    /// Packed per-row GEMV fallback (`m <= 16`, 8 rows per submit with X/O
+    /// slots), used for BF16/F32 and mHC-down projections.
+    fn packed_gemv_project(
+        &self,
+        kind: WKind,
+        mat: &MatRef,
+        x: &[f32],
+        m: usize,
+    ) -> Result<Vec<f32>, String> {
+        let ind = mat.in_dim as usize;
+        let outd = mat.out_dim as usize;
+        let mut out = vec![0f32; m * outd];
+        let mut base = 0usize;
+        while base < m {
+            let n = (m - base).min(8);
+            let mut xs = Vec::with_capacity(n);
+            for r in 0..n {
+                let row = &x[(base + r) * ind..(base + r + 1) * ind];
+                self.put_x(r, row)?;
+                xs.push(row);
+            }
+            let _ = xs;
+            let jobs: Vec<(WKind, MatRef, usize, usize)> =
+                (0..n).map(|r| (kind, *mat, r, r)).collect();
+            let outs = self.run_jobs(&jobs)?;
+            for r in 0..n {
+                out[(base + r) * outd..(base + r + 1) * outd].copy_from_slice(&outs[r]);
+            }
+            base += n;
+        }
+        Ok(out)
+    }
+
+    /// Shape-aware batched projection: batch GEMM where faster, packed
+    /// per-row GEMV otherwise. All dense/shared/F32/BF16 projections are
+    /// covered; `x` row-major `[m, in_dim]`.
+    pub fn batch_project(
+        &self,
+        kind: WKind,
+        mat: &MatRef,
+        x: &[f32],
+        m: usize,
+    ) -> Result<Vec<f32>, String> {
+        let ind = mat.in_dim as usize;
+        let outd = mat.out_dim as usize;
+        if m == 0 || m > BATCH_M {
+            return Err(format!("batch_project: m={m} not in 1..={BATCH_M}"));
+        }
+        if ind > BATCH_X_CAP || outd > BATCH_O_CAP {
+            return Err(format!(
+                "batch_project: shape {m}x{ind}->{outd} exceeds scratch caps"
+            ));
+        }
+        if x.len() != m * ind {
+            return Err(format!(
+                "batch_project: x len {} != m*in_dim {}",
+                x.len(),
+                m * ind
+            ));
+        }
+        match self.batch_projection_policy(kind, mat) {
+            BatchProjectPolicy::BatchGemm => {
+                let force_n32 = mat.ty == GgmlType::Q5_K;
+                self.batch_gemm_impl(kind, mat, x, m, force_n32)
+            }
+            BatchProjectPolicy::PackedGemv => self.packed_gemv_project(kind, mat, x, m),
+        }
     }
 
     /// Zero the GDN recurrent conv/delta state on device.
@@ -6410,5 +6680,185 @@ mod qsa_gpu_bench {
         assert_eq!(sorted(&old), sorted(&expect), "old tie set mismatch");
         assert_eq!(sorted(&rad), sorted(&expect), "radix tie set mismatch");
         println!("tie case n_pool={n_pool}: both select pools 0..511");
+    }
+}
+
+/// Round-129 batch-GEMM validation/bench on real Qwen4 dense/shared weights:
+/// compare `Qwen4Gpu::batch_gemm` (m=16 rows, one GEMM) against 16 per-row
+/// `gemv`s and time both. Ignored: needs the Qwen4 model + GPU.
+#[cfg(test)]
+mod batch_gemm_bench {
+    use super::*;
+    use crate::qwen4_cpu::Qwen4Cpu;
+
+    fn model_path() -> String {
+        std::env::var("INF_QWEN4_MODEL").unwrap_or_else(|_| {
+            r"S:\qwen4\qwen4-35b-iq3\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf".into()
+        })
+    }
+
+    fn gen_rows(m: usize, ind: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed;
+        let mut next = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((s >> 33) as f32 / (1u64 << 31) as f32) - 0.5
+        };
+        (0..m * ind).map(|_| next() * 0.4).collect()
+    }
+
+    #[test]
+    #[ignore]
+    fn qwen4_batch_gemm_bench() {
+        let e = Qwen4Cpu::open_gpu(&model_path()).expect("open Qwen4 GPU");
+        let gpu = e.gpu_ref().expect("GPU offload");
+        let (mut lg, mut lq) = (None, None);
+        for l in 0..gpu.gdn.len() {
+            if lg.is_none() && gpu.gdn_mats(l).is_some() {
+                lg = Some(l);
+            }
+            if lq.is_none() && gpu.qsa_mats(l).is_some() {
+                lq = Some(l);
+            }
+        }
+        let mut cases: Vec<(String, WKind, MatRef)> = Vec::new();
+        if let Some(l) = lg {
+            let gm = gpu.gdn_mats(l).unwrap();
+            cases.push((format!("l{l}.gdn.qkv_gate"), WKind::Dense, gm[0]));
+            cases.push((format!("l{l}.gdn.beta_alpha(BF16)"), WKind::Dense, gm[1]));
+            cases.push((format!("l{l}.gdn.ssm_out"), WKind::Dense, gm[2]));
+        }
+        if let Some(l) = lq {
+            let qm = gpu.qsa_mats(l).unwrap();
+            let names = ["idx_q", "idx_k", "wq", "wk", "wv", "wo"];
+            for (i, n) in names.iter().enumerate() {
+                cases.push((format!("l{l}.qsa.{n}"), WKind::Dense, qm[i]));
+            }
+        }
+        for l in [0usize, 1, 2] {
+            let (d, u) = gpu.mhc_mats(l, true);
+            let (df, uf) = gpu.mhc_mats(l, false);
+            cases.push((format!("l{l}.mhc.attn.down"), WKind::Dense, d));
+            cases.push((format!("l{l}.mhc.attn.up"), WKind::Dense, u));
+            cases.push((format!("l{l}.mhc.ffn.down"), WKind::Dense, df));
+            cases.push((format!("l{l}.mhc.ffn.up"), WKind::Dense, uf));
+        }
+        for (i, n) in ["shexp.gate", "shexp.up", "shexp.down"].iter().enumerate() {
+            cases.push((format!("l0.{n}"), WKind::Shared, gpu.shared_mats[0][i]));
+        }
+        let m = 16usize;
+        let mut total_ref_us = 0f64;
+        let mut total_batch_us = 0f64;
+        let mut fair8_ref_us = 0f64;
+        let mut fair8_batch_us = 0f64;
+        let mut fair8_proj_us = 0f64;
+        for (name, kind, mat) in cases {
+            if gpu.gemm_batch_kernel(mat.ty).is_err() {
+                println!(
+                    "SKIP {name}: type {} (per-row GEMV fallback in first cut)",
+                    mat.ty.name()
+                );
+                continue;
+            }
+            let ind = mat.in_dim as usize;
+            let outd = mat.out_dim as usize;
+            let x = gen_rows(m, ind, 0x1234_5678 + ind as u64 + outd as u64);
+            let mut refs: Vec<Vec<f32>> = Vec::with_capacity(m);
+            for r in 0..m {
+                refs.push(
+                    gpu.gemv(kind, &mat, &x[r * ind..(r + 1) * ind])
+                        .expect("gemv"),
+                );
+            }
+            let got = gpu.batch_gemm(kind, &mat, &x, m).expect("batch_gemm");
+            let mut max_abs = 0f32;
+            let mut max_rel = 0f32;
+            let mut max_ref = 0f32;
+            for r in 0..m {
+                for j in 0..outd {
+                    let a = got[r * outd + j];
+                    let b = refs[r][j];
+                    max_abs = max_abs.max((a - b).abs());
+                    max_ref = max_ref.max(b.abs());
+                }
+            }
+            if max_ref > 0.0 {
+                max_rel = max_abs / max_ref;
+            }
+            let reps = 3usize;
+            let t0 = Instant::now();
+            for _ in 0..reps {
+                for r in 0..m {
+                    let _ = gpu.gemv(kind, &mat, &x[r * ind..(r + 1) * ind]);
+                }
+            }
+            let ref_us = t0.elapsed().as_secs_f64() * 1e6 / reps as f64;
+            let t0 = Instant::now();
+            for _ in 0..reps {
+                let _ = gpu.batch_gemm(kind, &mat, &x, m);
+            }
+            let batch_us = t0.elapsed().as_secs_f64() * 1e6 / reps as f64;
+            total_ref_us += ref_us;
+            total_batch_us += batch_us;
+            // Fair kernel-only reference for dense cases: 8 row-GEMVs in ONE
+            // submit (X/O slots 0..7, as the layer path does per submit), vs
+            // batch_gemm m=8 in one submit. Excludes per-row submit overhead.
+            if matches!(kind, WKind::Dense) {
+                // 16 row-GEMVs in two submits of 8 (X/O slot limit) vs
+                // batch_gemm m=16 in one submit: fair kernel-throughput test.
+                let jobs: Vec<(MatRef, usize, usize)> = (0..8).map(|r| (mat, r, r)).collect();
+                let t0 = Instant::now();
+                for _ in 0..reps {
+                    for half in 0..2 {
+                        let off = half * 8;
+                        let xs: Vec<(usize, &[f32])> = (0..8)
+                            .map(|r| (r, &x[(off + r) * ind..(off + r + 1) * ind]))
+                            .collect();
+                        let _ = gpu.dense_batch(&jobs, &xs).expect("dense_batch");
+                    }
+                }
+                let r16 = t0.elapsed().as_secs_f64() * 1e6 / reps as f64;
+                let t0 = Instant::now();
+                for _ in 0..reps {
+                    let _ = gpu.batch_gemm(kind, &mat, &x, m).expect("batch m16");
+                }
+                let b16 = t0.elapsed().as_secs_f64() * 1e6 / reps as f64;
+                let pol = gpu.batch_projection_policy(kind, &mat);
+                let t0 = Instant::now();
+                for _ in 0..reps {
+                    let _ = gpu.batch_project(kind, &mat, &x, m).expect("batch_project");
+                }
+                let p16 = t0.elapsed().as_secs_f64() * 1e6 / reps as f64;
+                fair8_ref_us += r16;
+                fair8_batch_us += b16;
+                fair8_proj_us += p16;
+                println!(
+                    "  FAIR {name:22} m=16: 16xGEMV(2x8)={r16:7.1}us batchGEMM={b16:7.1}us hybrid({pol:?})={p16:7.1}us speedup={:.2}x",
+                    r16 / p16.max(1e-9)
+                );
+            }
+            let tol = 3e-4 + 3e-5 * max_ref;
+            println!(
+                "{name:24} {} [{ind}->{outd}] m={m}: max_abs={max_abs:.3e} rel={max_rel:.3e} | 16 gemv={ref_us:8.1}us batch={batch_us:8.1}us speedup={:.2}x",
+                mat.ty.name(),
+                ref_us / batch_us.max(1e-9),
+            );
+            assert!(max_abs <= tol, "{name}: max_abs {max_abs} > tol {tol}");
+        }
+        println!(
+            "TOTAL dense+shared cases (16 rows, per-row submits): 16xGEMV={:.2} ms, batchGEMM={:.2} ms, sum speedup={:.2}x",
+            total_ref_us / 1000.0,
+            total_batch_us / 1000.0,
+            total_ref_us / total_batch_us.max(1e-9)
+        );
+        println!(
+            "TOTAL dense cases FAIR m=16: 16xGEMV(2x8)={:.2} ms, batchGEMM={:.2} ms, hybrid(project)={:.2} ms; speedup batch={:.2}x hybrid={:.2}x",
+            fair8_ref_us / 1000.0,
+            fair8_batch_us / 1000.0,
+            fair8_proj_us / 1000.0,
+            fair8_ref_us / fair8_batch_us.max(1e-9),
+            fair8_ref_us / fair8_proj_us.max(1e-9)
+        );
     }
 }

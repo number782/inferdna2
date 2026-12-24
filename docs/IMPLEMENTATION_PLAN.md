@@ -121,9 +121,12 @@ loader/config/oracle already done.
   round 126** (non-streaming `tools`/`tool_choice`, Qwen3 JSON + Qwen4 XML
   `<tool_call>` parsing, tool-result round-trip; buffered `stream:true`+tools
   SSE `delta.tool_calls`, round 127; 400 json_object+tools); `logit_bias`
-  added round 127; remaining: `json_schema`, incremental tool-call deltas,
-  `tool_choice` enforcement, token-id history; keep single-flight contract
-  documented.
+  added round 127; **`json_schema` subset done round 129** (order-preserving
+  object/array/type/enum compiler+NFA; unsupported keywords 400; streaming;
+  live Qwen3; prose around `<tool_call>` kept as content, Qwen4 live tool call
+  verified); remaining: general JSON Schema features (order/format/pattern/
+  numeric/length/etc.), incremental tool-call deltas, `tool_choice`
+  enforcement, token-id history; keep single-flight contract documented.
 - **One model per process** stays the design; document model routing absence.
 
 ### P4 — Muse
@@ -170,10 +173,11 @@ headless prefill started. Ranked status:
    for sparse `n_pool >= 512` (bench 0.64→0.33 ms/layer at 1024 pools,
    4.89→0.79 at 4096, 15.28→3.32 at 8192; host-visible bench pool; r125
    4096-token A/B: prefill 113.7→110.4 s, decode 34.8→31.3 ms, same output).
-   Next: batched prefill B=8..32 on existing
-   16-token GEMMs (only BF16 GEMM missing) + grouped expert loads (estimate
-   ~12–20 s); row-oriented 8-heads/KV QSA geometry for further
-   attention/verify gains.
+   Next: batched prefill B=8..32: **round-129 dense `batch_project` primitive**
+   (hybrid 1.36× fair m=16, validated; not wired) — layer-major still blocked by
+   per-token `record_moe_gpu` syncs + per-row QSA + unbatched mHC/PLE; next
+   grouped MoE + batched QSA/mHC or async per-row MoE; row kernel default on
+   r128; estimate ~12–20 s for 2058 once wired; MTP verify next.
 2. **Qwen4 speculation** (P2): DFlash2 assets verified (RadixArk 0.8 GB,
    Apache-2.0; Talus/Citri run it) but 8 GB fit is the blocker (272 MiB Q8
    drafter + 242.5 MiB host selector tables; streaming ≈42 ms/round not
@@ -190,7 +194,9 @@ headless prefill started. Ranked status:
    multi-prompt traces, token/bigram/span predictors, cache/hot-set tuning.
    Round-127 reduced-cache 160-decode traces gave +0.09–0.18 ms/tok at full
    contention (sign flip vs r126 −0.15) but below the ≥2 correct/tok and
-   +0.5 ms/tok go/no-go; held-out rewrite unverified/reverted; TUNE stands.
+   +0.5 ms/tok go/no-go; r129 held-out calibration (5 traces) removes the r127
+   positive: xlayer_all −0.245 ms/tok within-trace, LOPO admits 0; token/bigram
+   +0.19/+0.14 but eviction negative; TUNE / do not wire stands (§12).
    Original notes: verified economic gate
    `saving = p·s_demand − w_net` (admit iff `p ≥ w_net/s_demand`; `None` rejects
    even p=1.0), interest-ledger predictors (front-ring ahead rows, token/

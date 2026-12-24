@@ -903,19 +903,22 @@ attention head_dim 256 + partial RoPE, IQ2_S MoE, MTP; see M6_ROUNDS 2.30).
   (raw-logit log-softmax; streaming logprobs unsupported); constrained JSON
   object mode (`response_format: json_object`; `json_grammar.rs` byte FSM +
   per-state allowed-token cache masks logits before sampling; EOS/EOT only after
-  the root object closes; streaming supported); OpenAI `tools`/`tool_choice`
+  the root object closes; streaming supported); round-129 schema mode compiles
+  `json_schema` subset to an order-preserving byte NFA (required/optional
+  props, types, enums, arrays) sharing the same allowed-token mask cache; OpenAI `tools`/`tool_choice`
   pass-through to the GGUF template, tool-message history, and non-streaming
   `<tool_call>` (Qwen3 JSON / Qwen4 XML) parsing into `message.tool_calls`
   (round 126; `stream:true`+tools buffers generation then emits SSE
-  `delta.tool_calls` chunks, round 127); SSE
+  `delta.tool_calls` chunks, round 127; round-129 prose outside blocks kept as
+  `content`, emitted as a content delta before tool deltas); SSE
   `data:` chunks + `data: [DONE]`; sampling
   and stop options (`temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`,
   `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `stop_token_ids`,
   `max_tokens`, `stream`);
   `Connection: close` per response; 400/404 JSON errors. v1 limits: single loaded model
   (no hot-swap), no keep-alive/chunked encoding, no client-disconnect cancellation
-  (a dropped client's worker still finishes its token loop), `n=1`, no `json_schema`/
-  arbitrary grammar (only `json_object`/`text`), no incremental tool-call deltas
+  (a dropped client's worker still finishes its token loop), `n=1`, no arbitrary JSON Schema beyond the documented subset (only
+  `json_object`/`text` or schema subset), no incremental tool-call deltas
   (streaming tools are buffered). Sampling also accepts `logit_bias` (added to
   raw logits before logprobs/masking/sampling; baseline loop only, rejected with
   speculation).

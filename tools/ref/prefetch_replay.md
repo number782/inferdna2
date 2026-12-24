@@ -6,6 +6,8 @@
 
 **Round-127 update (reduced-cache longer traces; see §11): TUNE still.** Three 160-decode-token traces at 52/51 slots per layer (reduced from 64 under VRAM pressure) replayed with the verified r126 script give a **positive but sub-threshold** signal: xlayer_all/N8 admits 1.7–3.3/tok at 56–63% calibrated precision, realized **+0.09–0.18 ms/tok (0.2–0.4%)** under full contention and +0.23–0.40 ms/tok at half contention; correct misses/tok 1.1–1.9 (<2) and realized gain <+0.5 ms/tok go/no-go threshold. Longer steady-state decode + smaller cache flipped the r126 sign (−0.15 ms/tok) but production 64-slot traces and held-out evaluation are still needed before wiring.
 
+**Round-129 update (production 64-slot trace still blocked by VRAM; 5-prompt reduced-cache traces + held-out calibration; see §12): TUNE / do not wire — the r127 positive signal does not survive held-out calibration.** Two production-cache attempts (`--expert-cache-mib 5600`) failed allocation at 65/64/63 slots/layer (WDDM budget 5.4–6.0 GiB vs the 6.32 GiB r126 needed for 64 slots), so replay uses five 160-decode reduced-cache traces (52/51 slots/layer: r127 p1–p3 + new r129 p4b/p5b). With calibration fitted on train tokens only, `xlayer_all/N8` (r126-compatible R policy) admits 5.43/tok at held-out calibrated precision **41.7%**, 2.27 correct misses/tok, and realizes **−0.245 ms/tok** on within-trace held-out tokens (p1 +0.11, p2 −0.94, p3 −0.21, p4b −0.07, p5b −0.12); leave-one-prompt-out admits **0/tok** because cross-prompt useful precision is only 16.3%. The r127 +0.09–0.18 ms/tok came from leave-one-token-out calibration (r126's −0.15 was also LOO): first-half xlayer_all R precision is 43–61% but second-half is 24–41% (p2 56.7→27.6%, p3 49.3→24.5%), so the early-token calibration over-admits late tokens. Token/bigram predictors are the only honest held-out signal (within pooled token R +0.19 ms/tok at 55.1% precision / 3.71 correct/tok; bigram R +0.14 at 53.4%; one trace p4b bigram +0.504 at 76.8%), but pooled realized is below +0.5 ms/tok, LOPO admits 0, and the 1× eviction-cost sensitivity leaves F-policy token/bigram negative (token −0.18, bigram −0.21 ms/tok) with R-policy top buckets at ≤+0.06 ms/tok and xlayer_all ≈−0.06. No predictor meets the go/no-go (held-out calibrated precision ≥0.55, ≥2 correct misses/tok, realized ≥+0.5 ms/tok incl. eviction); **TUNE / do not wire** stands. Token/bigram + online calibration is the only lead worth revisiting; the cheaper hot-set/cache tuning remains first.
+
 ## 1. Trace instrumentation (`moe.rs`)
 
 - Env var **`INF_MOE_ROUTE_TRACE=<path>`** (unset/empty = no file, no extra work beyond an `Option` check; default behavior unchanged). Opened in `MoeEngine::new`; a header line records engine geometry (`layers`, `experts`, `topk`, `slots_per_layer`, `slots`, `slot_bytes`, `chunk`, `expert_cache_mib`).
@@ -203,4 +205,134 @@ python tools\ref\scan_work\gpu_lock.py 600 -- python tools\ref\scan_work\r127_ru
   tools\ref\scan_work\r127_p1_on.out "<prompt>" 160
 python tools\ref\prefetch_replay.py --trace tools\ref\scan_work\r127_p1_trace.jsonl `
   --run-log tools\ref\scan_work\r127_p1_on.log --json-out tools\ref\scan_work\r127_p1_replay.json
+```
+
+## 12. Round-129 update — production 64-slot still blocked; 5-prompt reduced-cache held-out replay
+
+**Status.** The production-cache trace was attempted twice (`R127_CACHE_MIB=5600`, i.e. 65 slots requested then auto-reduced). Both `r129_p1_on.log` and `r129_p1b_on.log` fail VRAM allocation at **65, 64 and 63 slots/layer** (`vkAllocateMemory failed` for 366.6 / 361.0 / 355.3 MB, followed by a final 11,408 B type=1 allocation failure). The WDDM device-local budget in this session was **5.40–5.97 GiB** (r127 logs: 5.40–5.61 GiB; p4b/p5b: 5.96–5.97 GiB), while the r126 64-slot trace needed **6.32 GiB** (5,508 MiB cache + 845 MiB resident + 13 MiB KV; used 6.29, free 0.03). At `--ctx 512` (26 MiB KV) 64 slots needs ≈6.3 GiB, so production 64 slots cannot fit until VRAM is freed. Per the fallback rule the replay uses **reduced-cache traces only**: the three r127 160-decode traces (52/52/51 slots) plus two new 160-decode prompts run at **52 slots/layer** (`--expert-cache-mib 4500` = 52 slots; no production claim). No prefetch was wired; routing/engine/serve code is untouched.
+
+**Traces** (Qwen3-30B-A3B-IQ3_XXS, `--raw --ctx 512 --max-new 161 --token-ids --temp 0`; 161 generated tokens = 160 decode input tokens). All five traces are complete, hit flags agree with `resident`, and engine `moe_hits/moe_uses` match the trace exactly.
+
+| trace | prompt (token count) | slots/layer | hit all / decode | decode misses/tok | decode copy MB/tok | decode ms/tok | token ids (unique; repeats; bigram repeats) |
+|---|---|---:|---|---:|---:|---:|---|
+| `r127_p1` | sky-scattering science (29; same as r126) | 52 | 88.3% / 90.7% | 35.86 | 67.4 (64.3 MiB) | 46.8 | 160 (85; 75; 35) |
+| `r127_p2` | Python list/tuple/max/vowels/class (23; exact prompt not logged) | 52 | 91.0% / 91.8% | 31.32 | 58.9 (56.2 MiB) | 36.7 | 160 (82; 78; 28) |
+| `r127_p3` | Paris/Lyon train meeting (46; exact prompt not logged) | 51 | 85.1% / 89.9% | 38.67 | 72.7 (69.3 MiB) | 40.5 | 160 (79; 81; 29) |
+| `r129_p4b` | "Explain how a bill becomes a law in the United States. Then describe three checks and balances that prevent one branch from becoming too powerful." (28) | 52 | 92.1% / 94.9% | 19.44 | 36.6 (34.9 MiB) | 41.5 | 160 (72; 88; 42) |
+| `r129_p5b` | "Write a Python function that returns the longest palindromic substring of a string. Explain the algorithm and its time complexity." (25) | 52 | 84.8% / 88.2% | 45.34 | 85.2 (81.3 MiB) | 38.7 | 160 (103; 57; 8) |
+
+Totals: 5 prompts × 160 decode = **800 decode tokens** (45,648 route lines / 365,184 expert decisions), pooled decode step **40.84 ms/tok** (weighted by trace), 52/51 slots/layer, `slot_bytes=1,880,064` (1.793 MiB), `t_copy=0.2725 ms` at 6.9 GB/s. Exact prompts for r127_p2/p3 were not saved in the r127 logs; their descriptions come from the generated output under `scan_work/`.
+
+**Script fixes (`tools/ref/prefetch_replay.py`).** The reverted WIP patch was reviewed and repaired rather than adopted blindly. Bugs fixed: (1) syntax error in the summary-strip dict (`"]}"`); (2) `run["layers"]` is a list and was passed where an integer layer count was required (`range`, `Tables`); (3) sensitivity threshold keys compared raw floats (`2/3` vs `0.6666666666666667`) and raised `KeyError`; (4) target/oracle/miss totals were accumulated once **per predictor** (9× inflation of misses/tok and recall denominators); (5) train/test regimes were inconsistent — train candidates came from causally updated tables but test predictions used tables frozen at the split; the test walk now keeps tables causal/online after each evaluated token exactly like the r126 `History` (only calibration maps are frozen; `--freeze-tables` restores the strict static variant); (6) r126's timing fallback to `--baseline-log` when the trace-on log lacks decode timing was restored. Candidate policy **R** (top-8 raw then drop residents) was validated against the verified r126 script on the held-out half of all five traces: **76,800 (token, layer) transitions, 0 raw-top-8 and 0 R-useful mismatches** for `xlayer_top1`/`xlayer_top2`/`xlayer_all`/`temporal` (`hot` was not candidate-compared: its sort tie-break differs from `Counter.most_common`; hot is low-value/shortlist-only here). All r126 CLI flags are retained; new flags are `--ids-out`, `--split-frac`, `--min-train`, `--freeze-tables`. `python tools/ref/prefetch_replay.py --self-test` passes (2 synthetic prompts, within + LOPO, token predictor, calibration bounds, gate arithmetic, target counts).
+
+**Held-out protocol.** Two modes, both with calibration fitted on train candidates only (4-quantile raw→P(correct), Laplace-smoothed per bin, per predictor and policy; F = filter-first primary, R = r126-compatible):
+- **within**: train on prompt routes + first 80 decode tokens of each trace; calibrate on those train candidates; evaluate the last 80 decode tokens (400 test tokens pooled).
+- **LOPO**: for each prompt, train tables + calibration on the other four traces (all routes), add the held-out prompt's prefill routes (observed before decode), evaluate its 160 decode tokens (800 test tokens pooled).
+Test-time tables update causally online; a test token never informs its own prediction. Rounds 126/127 calibrated leave-one-token-out over all decode labels; that is the optimism removed here.
+
+### 12.1 Within-trace held-out (last 80 decode tokens per trace)
+
+`xlayer_all/N8` (F filter-first / R r126-compatible); R pool = non-resident among top-8 raw, F pool = top-8 non-resident:
+
+| test set | step ms | misses/tok | R cand/tok | R uP | R uR | R rawP | R gate adm/tok | R gate prec | R corr/tok | R wrong/tok | R realized ms/tok | F adm/tok |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| r127_p1 | 46.8 | 29.51 | 9.50 | 40.9% | 13.2% | 60.0% | 3.56 | 55.8% | 1.99 | 1.57 | **+0.112** | 0 |
+| r127_p2 | 36.7 | 30.01 | 11.04 | 27.6% | 10.2% | 55.7% | 8.88 | 30.6% | 2.71 | 6.16 | **−0.940** | 0 |
+| r127_p3 | 40.5 | 31.26 | 14.88 | 24.5% | 11.7% | 55.1% | 5.06 | 42.5% | 2.15 | 2.91 | **−0.208** | 0 |
+| r129_p4b | 41.5 | 21.91 | 3.26 | 41.0% | 6.1% | 58.8% | 2.67 | 45.3% | 1.21 | 1.46 | **−0.068** | 0 |
+| r129_p5b | 38.7 | 42.74 | 14.71 | 35.8% | 12.3% | 55.1% | 7.00 | 46.8% | 3.27 | 3.73 | **−0.123** | 0 |
+| **pooled** | **40.84** | **31.09** | **10.68** | **32.2%** | **11.1%** | **57.0%** | **5.43** | **41.7%** | **2.27** | **3.17** | **−0.245 (−0.60%)** | **0** |
+
+- **F policy never admits an `xlayer_all` candidate**: its raw pool is 343–375 candidates/tok at only 3.2–6.3% useful precision (11–24 correct/tok, pooled 16.4), so first-half calibration maps every raw score to p_cal < 0.25. The filter-first policy has plenty of correct misses but cannot identify them.
+- The R policy's positive result on r127_p1 (+0.112) is not reproducible across prompts: p2/p3/p4b/p5b are negative, pooled **−0.245 ms/tok**.
+- Calibration over-admission explains it. Within pooled `xlayer_all` R: test mean p_cal 0.491 vs empirical 0.322; buckets [0.25,0.5) p=0.357/emp 0.223 (n=2084), [0.5,0.75) p=0.595/emp 0.399 (1934), [0.75,1] p=0.803/emp 0.553 (253). First-half R useful precision was 43.2 / 56.7 / 49.3 / 60.7 / 44.4% (p1/p2/p3/p4b/p5b) but second-half was 40.9 / 27.6 / 24.5 / 41.0 / 35.8%; the first-half calibration maps p2's top three train quantiles (≈75% of candidates) to p_cal 0.516–0.769, and the gate then admits 8.88/tok at only 30.6% late-token precision (p3: 5.06/tok at 42.5%). The r126/r127 LOO calibration saw all tokens' labels and avoided this; held-out calibration does not.
+
+Predictor comparison, within pooled, N=8 (gate at default p*=0.5, full contention):
+
+| predictor | policy | cand/tok | uP | uR | rawP | adm/tok | gate prec | corr/tok | wrong/tok | realized ms/tok |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| xlayer_all | F | 364.13 | 4.5% | 53.0% | 57.0% | 0.00 | — | 0.00 | 0.00 | 0.000 |
+| xlayer_all | R | 10.68 | 32.2% | 11.1% | 57.0% | 5.43 | 41.7% | 2.27 | 3.17 | −0.245 |
+| temporal | F/R | 0.00 | — | — | 43.1% | 0.00 | — | 0.00 | 0.00 | 0.000 |
+| hot | F | 378.40 | 3.1% | 38.2% | 32.6% | 0.00 | — | 0.00 | 0.00 | 0.000 |
+| token | F | 38.81 | 18.9% | 23.6% | 61.2% | 6.94 | 54.1% | 3.76 | 3.19 | **+0.156** |
+| token | R | 16.54 | 35.6% | 19.0% | 61.2% | 6.73 | 55.1% | 3.71 | 3.02 | **+0.187** |
+| bigram | F | 33.99 | 20.8% | 22.8% | 61.8% | 7.73 | 52.3% | 4.04 | 3.69 | **+0.097** |
+| bigram | R | 17.00 | 35.4% | 19.3% | 61.8% | 7.49 | 53.4% | 4.00 | 3.49 | **+0.140** |
+| combined | R | 51.97 | 17.8% | 29.8% | 56.9% | 9.48 | 36.9% | 3.50 | 5.99 | −0.677 |
+| combined_cal | R | 51.97 | 17.8% | 29.8% | 4.7% | 8.86 | 50.8% | 4.50 | 4.36 | +0.037 |
+
+Temporal useful candidates are zero on the held-out half (previous-token experts are already resident except at the prompt→decode boundary); hot is resident by preload. Token/bigram are the only predictors with positive pooled realized, but both stay below +0.5 ms/tok. Their calibration is better at the top: token F top bucket [0.75,1] p=0.849/emp 0.785 (n=237), bigram F p=0.815/emp 0.768 (n=276), which is why one trace can show a strong skewed result (below).
+
+### 12.2 LOPO cross-prompt held-out (5 folds × 160 decode = 800 test tokens)
+
+| predictor | policy | cand/tok | uP | uR | rawP | adm/tok | gate prec | corr/tok | realized ms/tok |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| xlayer_all | F | 376.00 | 4.6% | 51.0% | 54.0% | 0.00 | — | 0.00 | 0.000 |
+| xlayer_all | R | 39.39 | 16.3% | 18.9% | 54.0% | 0.00 | — | 0.00 | 0.000 |
+| temporal | F/R | 0.13 | 41.2% | 0.2% | 42.6% | 0.04 | 41.4% | 0.01 | −0.002 |
+| token | F | 161.39 | 7.4% | 34.9% | 51.3% | 0.00 | — | 0.00 | 0.000 |
+| token | R | 56.27 | 16.3% | 26.9% | 51.3% | 0.00 | — | 0.00 | 0.000 |
+| bigram | F | 124.75 | 9.3% | 34.1% | 54.6% | 0.00 | — | 0.00 | 0.000 |
+| bigram | R | 52.83 | 18.2% | 28.1% | 54.6% | 0.00 | — | 0.00 | 0.000 |
+| combined_cal | R | 204.18 | 7.4% | 44.3% | 5.3% | 0.00 | — | 0.00 | 0.000 |
+
+Per-fold `xlayer_all` R useful precision: r127_p1 15.6%, p2 24.1%, p3 14.6%, p4b 8.5%, p5b 21.8% (vs 32.2% within pooled). Calibration is well-behaved on average but low: `xlayer_all` R train empirical precision 13.9–17.6% across folds, held-out mean p_cal 0.145 vs empirical 0.163; the highest test bucket is [0.25,0.5) (p=0.282/emp 0.369), so **no candidate passes p* = 0.5** and the gate correctly admits 0/tok for every predictor except temporal's 0.04/tok at 41.4% (realized −0.002). Token R test mean p 0.153/emp 0.163; bigram R 0.181/0.182. Cross-prompt co-activation (and token/bigram) priors are prompt-specific at these sample sizes; LOPO gives no positive signal.
+
+### 12.3 Contention and eviction sensitivity
+
+Pooled within-trace, N=8, F policy (primary); R is shown for `xlayer_all` in the table above. `s=alpha*t_copy`, `w=beta*t_copy`; `eviction_1x` sets `w=2*t_copy` (lost copy + one evicted hot copy), p*=0.667:
+
+| scenario | p* | xlayer_all | temporal | token | bigram | combined | combined_cal |
+|---|---:|---|---|---|---|---|---|
+| full hide, full contention (default) | 0.500 | 0.00/—/0.000 | 0/—/0.000 | 6.94/54%/+0.156 | 7.73/52%/+0.097 | 0/—/0.000 | 0/—/0.000 |
+| half hide, full contention | 0.667 | 0/—/0.000 | 0/—/0.000 | 2.22/57%/−0.089 | 2.45/56%/−0.104 | 0/—/0.000 | 0/—/0.000 |
+| half hide, half contention | 0.500 | 0/—/0.000 | 0/—/0.000 | 6.94/54%/+0.078 | 7.73/52%/+0.049 | 0/—/0.000 | 0/—/0.000 |
+| full hide, half contention | 0.333 | 0/—/0.000 | 0/—/0.000 | 16.86/34%/+0.016 | 10.76/48%/+0.647 | 0/—/0.000 | 0/—/0.000 |
+| full hide, no contention | 0.000 | 364.13/5%/+4.488 | 0/—/0.000 | 38.81/19%/+2.001 | 33.99/21%/+1.929 | 378.40/5%/+5.031 | 378.40/5%/+4.823 |
+| eviction 1×, full contention | 0.667 | 0/—/0.000 | 0/—/0.000 | 2.22/57%/−0.178 | 2.45/56%/−0.207 | 0/—/0.000 | 0/—/0.000 |
+
+Cells are `adm/tok / precision / realized ms/tok` for the **F (filter-first) policy**; R-policy results are in §12.1–12.2. With no contention everything is admitted and the upper bound is +4.5 to +5.0 ms/tok (the all-candidate pool); with half contention only bigram on the F pool clears +0.5 (+0.647 at 48% precision) and token sits at +0.016. Under the default full-contention gate the best is token F +0.156. Under the 1× eviction-cost scenario F-policy token/bigram turn negative: 2.22/tok at 57% → −0.178 and 2.45/tok at 56% → −0.207 (the admitted set is ~56–57% precision, below the 66.7% eviction break-even), and `xlayer_all` F admits 0. R policy is not in the sensitivity table, but its eviction result can be bounded from the held-out calibration buckets: token R's only bucket above 0.667 is [0.75,1] (p_cal 0.93, empirical 0.785, 0.59/tok) → (0.785−2×0.215)×0.59×0.2725 ≈ **+0.06 ms/tok**; bigram R's is [0.75,1] (0.815, empirical 0.768, 0.69/tok) → **≈ +0.06 ms/tok**; any admitted [0.5,0.75) candidates have ≤52.8% empirical precision and only lose at `w=2t`. `xlayer_all` R's only bucket above 0.667 is [0.75,1] (0.803, empirical 0.553, 0.63/tok) → **≈ −0.06 ms/tok**. Thus no policy clears +0.5 ms/tok under eviction. LOPO sensitivity (F policy): full contention only temporal −0.002; half hide/half contention temporal +0.004, bigram 5.80/tok at 15% −0.432; zero contention xlayer_all F +4.740, token +3.241, bigram +3.171, combined +5.604; eviction all 0. So no realistic-contention cell in LOPO is positive.
+
+### 12.4 Single-trace outlier and the only lead
+
+`r129_p4b` (civics; high hit 92.1%, only 19.44 misses/tok, repetitive output with 88 token repeats / 42 bigram repeats) is the one trace where a predictor clears the full-contention bars on held-out tokens: token F gate 2.96/tok at **78.5%** calibrated precision, 2.33 correct/tok, **+0.460 ms/tok**; bigram F 3.45/tok at **76.8%**, 2.65 correct/tok, **+0.504 ms/tok**. This is a single 80-token trace and it is not robust: under 1× eviction cost both fall to **+0.286 ms/tok** (2.33−2×0.64 and 2.65−2×0.80 copies), pooled across the five traces token/bigram realize +0.19/+0.14 at 55/53% precision, and LOPO admits 0 for token/bigram. It does suggest token/bigram-conditioned routing can be highly predictable on repetitive/high-hit outputs; a real test needs held-out prompts with more repetition and online calibration updates.
+
+### 12.5 Verdict vs go/no-go (Round-129)
+
+Go/no-go bar: held-out calibrated precision ≥0.55, ≥2 correct misses/tok, realized ≥+0.5 ms/tok **including eviction**, on held-out tokens/prompts.
+
+| bar | best held-out evidence | result |
+|---|---|---|
+| calibrated precision ≥0.55 | within pooled token R 55.1% (F 54.1%), bigram R 53.4%, xlayer_all R 41.7%; LOPO temporal 41.4%, all others admit 0; p4b bigram 76.8% outlier | **fail** pooled/LOPO; only the p4b outlier passes |
+| ≥2 correct misses/tok | within pooled token R 3.71, bigram R 4.00, xlayer_all R 2.27; LOPO temporal 0.01, others 0 | passes within pooled for token/bigram/xlayer_all; **fails LOPO** (0) |
+| realized ≥+0.5 ms/tok incl. eviction | within pooled best default full-contention token R +0.187, bigram R +0.140, xlayer_all R −0.245; 1× eviction: F-policy token −0.178, bigram −0.207; R-policy bounds token/bigram ≈+0.06, xlayer_all ≈−0.06; LOPO ≤+0.002; p4b bigram +0.504 full but +0.286 eviction | **fail** (no robust cell) |
+
+**Verdict: TUNE / do not wire next-layer prefetch now.** Held-out calibration removes the r127 positive signal: the `xlayer_all` cross-layer predictor over-admits late decode tokens and loses −0.245 ms/tok pooled within-trace and admits nothing cross-prompt. Token/bigram predictors are the only held-out lead (pooled +0.19/+0.14 ms/tok, one repetitive trace +0.50) but fail the +0.5 ms/tok bar, eviction cost, and LOPO. Cheapest next steps remain (1) hot-set/preload/eviction tuning (5 fewer misses/tok = 1.36 ms/tok, larger than anything the gate realizes here), (2) a token/bigram-focused predictor with **online calibration updates** and held-out prompts/64-slot traces when VRAM allows, (3) before any wiring, reproduce held-out tokens + LOPO on a production 64-slot trace and simulate cache feedback/eviction. Do not wire on r126/r127 LOO numbers.
+
+**Limitations specific to Round-129.** Reduced cache 52/51 slots/layer, not production 64 (production allocation failed twice; see above); current WDDM budget 5.4–6.0 GiB. Five prompts, 800 decode tokens total (400 within-test, 800 LOPO-test); 3/5 prompts are from r127 with p2/p3 exact prompt strings unlogged; one model/quant/timing regime (Qwen3-30B IQ3_XXS); `t_copy` still the 6.9 GB/s doc figure, not re-measured; step ms from each trace's own `decode_step avg`; eviction modelled crudely as +1 copy, no actual prefetch/cache-feedback simulation and no transfer-queue/host overhead; tables update causally online while calibration is frozen from train (the optional `--freeze-tables` strict variant is more pessimistic still). Trace-on/off parity was not repeated this round; r127's parity checks (hits/ids identical, trace-on stderr matching engine counters) were confirmed again by trace consistency checks on all five traces.
+
+**Artifacts (ignored `tools/ref/scan_work/`).** `r129_prefetch_replay.json` (full per-trace/per-fold metrics, calibrations, sweeps), `r129_prefetch_replay.txt` (report), `r129_prefetch_replay.err`; new traces `r129_p4b_{trace.jsonl,on.log,on.out}`, `r129_p5b_{trace.jsonl,on.log,on.out}`; failed production attempts `r129_p1_on.log`, `r129_p1b_on.log`; r126-trace CLI checks `r129_r126trace_check.{json,txt,err}` (run-log timing + baseline print) and `r129_r126trace_baseonly.{json,txt,err}` (baseline-log timing fallback, 38.5 ms/tok); working dir `r129_try/` (r126 reference `r126_ref.py`, candidate-validation scripts, frozen-table pilot `r129_wip_r127_eval.*`, WIP patch copies).
+
+```powershell
+# production attempts (failed VRAM alloc at 65/64/63 slots/layer; 5600 MiB requested)
+$env:R127_CACHE_MIB='5600'
+python tools\ref\scan_work\gpu_lock.py 900 -- python tools\ref\scan_work\r127_run.py `
+  tools\ref\scan_work\r129_p1b_trace.jsonl tools\ref\scan_work\r129_p1b_on.log `
+  tools\ref\scan_work\r129_p1b_on.out "<prompt>" 161
+# reduced-cache new prompts (52 slots; 160 decode tokens each)
+$env:R127_CACHE_MIB='4500'
+python tools\ref\scan_work\gpu_lock.py 900 -- python tools\ref\scan_work\r127_run.py `
+  tools\ref\scan_work\r129_p4b_trace.jsonl tools\ref\scan_work\r129_p4b_on.log `
+  tools\ref\scan_work\r129_p4b_on.out "Explain how a bill becomes a law in the United States. Then describe three checks and balances that prevent one branch from becoming too powerful." 161
+python tools\ref\scan_work\gpu_lock.py 900 -- python tools\ref\scan_work\r127_run.py `
+  tools\ref\scan_work\r129_p5b_trace.jsonl tools\ref\scan_work\r129_p5b_on.log `
+  tools\ref\scan_work\r129_p5b_on.out "Write a Python function that returns the longest palindromic substring of a string. Explain the algorithm and its time complexity." 161
+# replay (within + LOPO; ~4 min on 5 traces)
+python tools\ref\prefetch_replay.py `
+  --trace "tools\ref\scan_work\r127_p1_trace.jsonl,tools\ref\scan_work\r127_p2_trace.jsonl,tools\ref\scan_work\r127_p3_trace.jsonl,tools\ref\scan_work\r129_p4b_trace.jsonl,tools\ref\scan_work\r129_p5b_trace.jsonl" `
+  --run-log "tools\ref\scan_work\r127_p1_on.log,tools\ref\scan_work\r127_p2_on.log,tools\ref\scan_work\r127_p3_on.log,tools\ref\scan_work\r129_p4b_on.log,tools\ref\scan_work\r129_p5b_on.log" `
+  --ids-out "tools\ref\scan_work\r127_p1_on.out,tools\ref\scan_work\r127_p2_on.out,tools\ref\scan_work\r127_p3_on.out,tools\ref\scan_work\r129_p4b_on.out,tools\ref\scan_work\r129_p5b_on.out" `
+  --json-out tools\ref\scan_work\r129_prefetch_replay.json > tools\ref\scan_work\r129_prefetch_replay.txt 2> tools\ref\scan_work\r129_prefetch_replay.err
+python tools\ref\prefetch_replay.py --self-test
 ```

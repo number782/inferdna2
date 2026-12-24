@@ -138,7 +138,7 @@ Endpoints:
 - `POST /v1/chat/completions` — `messages` (OpenAI roles; Muse `image_url`
   content parts when `--mmproj`), `max_tokens`, sampling fields, `stop`,
   `stop_token_ids`, `stream`, `enable_thinking` / `chat_template_kwargs`,
-  `response_format` (`{"type":"json_object"}` or `{"type":"text"}`; see below), `tools`/`tool_choice` and `logit_bias` (below).
+  `response_format` (`{"type":"json_object"}`, `{"type":"json_schema",...}` or `{"type":"text"}`; see below), `tools`/`tool_choice` and `logit_bias` (below).
 - `POST /v1/completions` — `prompt`, same sampling/stop/stream fields; also
   accepts `response_format`.
 - **Constrained JSON object (round 123):** `response_format: {"type":
@@ -150,9 +150,9 @@ Endpoints:
   escapes are supported; EOS/EOT are allowed only after the root object closes
   (trailing whitespace is fine). Streaming works (SSE deltas assemble the JSON
   text). Works on chat and completions; BPE tokenizers only (SPM rejected),
-  `--spec off` required. Rejected with **400**: `json_schema`/unknown
-  `response_format.type`; `logprobs` + `json_object`; `stop`/`stop_token_ids` +
-  `json_object`. It validates JSON **syntax only** (no schema/keys), and hitting
+  `--spec off` required. Rejected with **400**: unknown `response_format.type`;
+  `logprobs` + `json_object`; `stop`/`stop_token_ids` + `json_object`
+  (`json_schema` is supported for a subset; see round-129 bullet below). It validates JSON **syntax only** (no schema/keys), and hitting
   `max_tokens` before the root closes yields truncated (invalid) JSON with
   `finish_reason: "length"`. Allowed-token sets are cached per distinct parser
   state; raw token bytes are cached per process after the first JSON request.
@@ -170,6 +170,35 @@ Endpoints:
   random/mutation/chunking) found no FSM bug; three **value-layer gaps** are
   intentional syntax-only behaviour: raw non-UTF-8 bytes in strings (partial
   UTF-8 tokens), unpaired `\uXXXX` surrogates, and f64-overflowing numbers.
+- **Schema-constrained JSON (round 129):** `response_format: {"type":
+  "json_schema","json_schema":{"name":str?,"schema":{...},"strict":bool?}}`
+  decodes only bytes allowed by a schema-compiled NFA over JSON (same token
+  mask loop as `json_object`; streaming chat+completions). Supported subset:
+  root/nested `object` or `array`/`string`/`number`/`integer`/`boolean`/`null`;
+  object `properties` (ALWAYS emitted in schema declaration order),
+  `required`, boolean `additionalProperties` (extras never emitted); array
+  single `items`, `minItems`/`maxItems` (unbounded if absent); `enum` of
+  scalar string/number/bool/null values (canonical JSON; escape-equivalent keys
+  or enum values rejected); `title`/`description` ignored. `required` absent =>
+  all declared props are mandatory (documented deviation); optional props under
+  `required` may be skipped in order. Rejected **400** (clear
+  `response_format.json_schema.schema:` message): `oneOf`/`anyOf`/`allOf`/
+  `not`/`$ref`/`$defs`/`format`/`pattern`/numeric/length/`uniqueItems`/`const`/
+  `nullable`/tuple items/schema-valued `additionalProperties`/unknown keywords;
+  missing `type`; array without `items`; enum+object/array; nesting >32;
+  missing/null/invalid wrapper. Also 400: `tools`+json_schema,
+  `logprobs`+json_schema, `stop`/`stop_token_ids`+json_schema; greedy
+  `--spec`+schema => 500 `--spec off` error (same convention as `json_object`;
+  non-greedy `--spec prompt` works). No trailing whitespace after the completed
+  root in schema mode (EOS/EOT only; avoids completions looping), leading
+  whitespace between tokens allowed. Live Qwen3-0.6B Q4: basic
+  `{\n  "capital": "Paris",\n  "country": "France",\n  "population": 67000000\n}`;
+  order `country,capital,population`; nested array/enum/optional object; enum
+  `{"sentiment":"positive","confidence":1}`; optional skip; completions and
+  streaming finish `stop`; 20 bad-schema/wrapper 400s; regressions
+  `json_object`/text unchanged. Limits: fixed declaration order, canonical
+  keys/enums, no `format`/`pattern`/numeric/length etc.; same value-layer gaps
+  as `json_object` (raw UTF-8/surrogates/f64 overflow not validated).
 - **Logit bias (round 127):** chat and completions accept `logit_bias`: a JSON
   object mapping token-id strings to additive biases in `-100..100` (e.g.
   `{"59604": -100}`). Entries are added to the raw logits before logprobs /
@@ -192,13 +221,22 @@ Endpoints:
   JSON `<tool_call>{"name":…,"arguments":{…}}</tool_call>` (Qwen3) and XML
   `<tool_call><function=…><parameter=…>…</parameter></function></tool_call>`
   (Qwen4/Qwen3.5 template) into `choices[0].message = {"role":"assistant",
-  "content":null,"tool_calls":[{"id":"call_<hex>","type":"function",
+  "content":prose_or_null,"tool_calls":[{"id":"call_<hex>","type":"function",
   "function":{"name":…,"arguments":"<json string>"}}]}` with
-  `finish_reason:"tool_calls"`; text outside/malformed markup falls back to
-  plain content. **Streaming with tools (round 127):** `stream:true` + active
+  `finish_reason:"tool_calls"`. **Round 129 prose:** non-whitespace text
+  outside `<tool_call>` blocks is preserved as `content` (trimmed pieces joined
+  with `
+`; pure markup => `content:null`; never raw markup in content);
+  malformed block/no parsable block falls back to plain content. Qwen4 emits
+  leading prose (`"I'll check the weather in Paris for you right away."`) before
+  its XML call; live Qwen4 now returns `tool_calls` `get_weather`/`{"city":"Paris"}` + that prose; tool-result follow-up -> `"The weather in Paris is
+  currently 15°C with cloudy conditions."` (192/53 prompt cached); buffered
+  stream = role + prose content delta + `delta.tool_calls` + finish; no-tools
+  chat `"The capital of France is **Paris**."`. **Streaming with tools (round 127):** `stream:true` + active
   tools is supported; generation is buffered (markup is only parseable at end)
   and then emitted as SSE: role chunk (`delta:{"role":"assistant",
-  "content":null}`), one `delta.tool_calls` chunk per call (`index`, `id`,
+  "content":null}`), optional one content delta with prose (round 129), one
+  `delta.tool_calls` chunk per call (`index`, `id`,
   `type`, `function:{name,arguments}`), finish chunk (`finish_reason:
   "tool_calls"` + `usage`), then `[DONE]`; no raw markup is emitted. Plain
   content is emitted as one content delta + original finish reason; errors while
@@ -210,9 +248,9 @@ Endpoints:
   temperature of 15°C."`; `tool_choice:"none"` plain; no-tools unchanged.
   **Limits:** streaming tool calls are **buffered** (no incremental tool-call
   deltas; first chunk arrives only after full generation; plain tools+stream is
-  one content delta); `required`/named tool_choice not
-  enforced; emitted names not validated; no `json_schema`; a template failure
-  with tools errors (500) instead of falling back.
+  one content delta); `required`/named tool_choice not enforced; emitted names
+  not validated; `json_schema`+tools 400; a template failure with tools errors
+  (500) instead of falling back.
 - SSE (`stream: true`): `data: {chunk}` events, ends with `data: [DONE]`.
 - `usage` includes `prompt_tokens`, `completion_tokens`, `total_tokens`,
   `prompt_tokens_details.cached_tokens`; `finish_reason` is `stop` or `length`.
@@ -268,11 +306,13 @@ Behaviour and limits:
   disables prefix reuse; prompt-lookup reuses; `--spec mtp` qwen35 only.
 - **Vision:** Muse only; `image_url` accepts `data:image/...;base64,`,
   `file://`, or a local path; **no HTTP fetch** server-side.
-- **Not implemented:** `response_format: json_schema` / arbitrary grammar /
-  tool-call grammar, incremental tool-call deltas, `tool_choice` enforcement,
-  streaming logprobs, multi-user auth/rate limiting. `json_object` object mode
-  (round 123), `tools`/`tool_calls` non-stream + buffered stream (rounds
-  126/127) and `logit_bias` (round 127) are supported (see above).
+- **Not implemented:** general JSON Schema beyond the documented subset
+  (arbitrary property order, regex/numeric/length constraints, `$ref`, unions),
+  arbitrary grammar / tool-call grammar, incremental tool-call deltas,
+  `tool_choice` enforcement, streaming logprobs, multi-user auth/rate limiting.
+  `json_object` (round 123), `json_schema` subset (round 129), `tools`/
+  `tool_calls` non-stream + buffered stream (rounds 126/127) and `logit_bias`
+  (round 127) are supported (see above).
 
 Typical timings on the dev box (loaded desktop): Qwen3-0.6B 17-token chat +
 8 gen ≈ 0.10 s (repeat ≈ 0.096 s, 16/17 cached); Qwen3-30B IQ3 8-gen ≈ 0.4 s
