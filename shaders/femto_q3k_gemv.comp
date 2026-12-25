@@ -1,0 +1,75 @@
+#version 460
+// Q3_K (ggml type 11) GEMV for femto dense/head tensors:
+//   out[row] = dot(dequant(W_row), x), W raw Q3_K blocks (256 weights / 110 B),
+//   x f32 row-major. Row-major W [out_dim, in_dim]; `w_byte_off` byte offset of
+//   row 0 in W (any byte alignment; W is bound as u32 words).
+//
+// Block layout mirrors inferdna2_gguf::dequant_q3_k: d f16 at bytes 108..109;
+// 16 signed scales (i8, used as scale-32) shuffled out of bytes 96..107; the
+// 256 elements are 16 groups of 16: group g = n128*8 + 2j + part, element
+// y = g*16 + l; value = d_all*(scales[g]-32) * (q - (hm bit ? 0 : 4)), where
+// q = (qbyte >> 2j) & 3, hm bit = 1 << (n128*4 + j), qbyte at block+32+n128*32+part*16+l,
+// hm byte at block+part*16+l.
+//
+// One wave32 workgroup per output row. Lanes 0..15 own groups g=0..15 of even
+// blocks, lanes 16..31 own groups of odd blocks (b = lane>>4, += 2). Grid is 2-D
+// (row = gid.x + gid.y*NumWorkGroups.x) so the 200058-row head fits.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint in_dim;
+    uint out_dim;
+};
+uint rb(uint b) {
+    return (w[b >> 2u] >> ((b & 3u) * 8u)) & 0xFFu;
+}
+uint le32(uint off) {
+    return rb(off) | (rb(off + 1u) << 8u) | (rb(off + 2u) << 16u) | (rb(off + 3u) << 24u);
+}
+float f16v(uint h) {
+    return unpackHalf2x16(h).x;
+}
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (row >= out_dim) return;
+    uint nblocks = in_dim >> 8u;
+    uint rowbase = w_byte_off + row * (nblocks * 110u);
+    uint lane = gl_SubgroupInvocationID;
+    uint g = lane & 15u;
+    uint m = 1u << (g >> 1u);
+    uint shift = 2u * ((g >> 1u) & 3u);
+    uint hmoff = (g & 1u) * 16u;
+    uint qoff = 32u + (g >> 3u) * 32u + (g & 1u) * 16u;
+    float acc = 0.0;
+    for (uint b = (lane >> 4u); b < nblocks; b += 2u) {
+        uint bb = rowbase + b * 110u;
+        uint a0 = le32(bb + 96u);
+        uint a1 = le32(bb + 100u);
+        uint a2 = le32(bb + 104u);
+        const uint km1 = 0x03030303u;
+        const uint km2 = 0x0f0f0f0fu;
+        uint aux2 = ((a0 >> 4u) & km2) | (((a2 >> 4u) & km1) << 4u);
+        uint aux3 = ((a1 >> 4u) & km2) | (((a2 >> 6u) & km1) << 4u);
+        uint aux0 = (a0 & km2) | (((a2 >> 0u) & km1) << 4u);
+        uint aux1 = (a1 & km2) | (((a2 >> 2u) & km1) << 4u);
+        uint word = (g < 4u) ? aux0 : ((g < 8u) ? aux1 : ((g < 12u) ? aux2 : aux3));
+        int sb = int((word >> ((g & 3u) * 8u)) & 0xFFu);
+        if (sb >= 128) sb -= 256;
+        float dl = f16v(rb(bb + 108u) | (rb(bb + 109u) << 8u)) * float(sb - 32);
+        uint xbase = (b << 8u) + (g << 4u);
+        for (uint l = 0u; l < 16u; l++) {
+            uint qb = rb(bb + qoff + l);
+            uint hb = rb(bb + hmoff + l);
+            int xi = int((qb >> shift) & 3u);
+            if ((hb & m) == 0u) xi -= 4;
+            acc += dl * float(xi) * x[xbase + l];
+        }
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) o[row] = acc;
+}

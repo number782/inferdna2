@@ -1,0 +1,46 @@
+#version 460
+// femto head-wise channel prep: optional per-channel scale, L2 clip, tau
+// scaling (Q/R on full layers) or per-head RMSNorm (V).
+//   mode 0: x *= scale; clip L2 norm to t; x *= tau    (Q with attn_q_clip, R with attn_rel_clip)
+//   mode 1: clip L2 norm to t; x *= tau                (K; tau = 1)
+//   mode 2: x /= sqrt(mean(x^2) + eps)                 (V per-head RMSNorm)
+// One 128-thread workgroup per head; `dim` <= 128 (128 for Q/K/V, 16 for R).
+// Q/R scales are per-head channel scales: S[h*dim + d] (flat [dim, n_heads]).
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer S { float s[]; };
+layout(push_constant) uniform PC {
+    uint dim;
+    uint mode;
+    float t;
+    float tau;
+    float eps;
+    uint s_off; // element offset of the per-head scale table in S
+};
+shared float red[128];
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = h * dim;
+    float v = 0.0;
+    if (tid < dim) {
+        v = x[base + tid];
+        if (mode == 0u) v *= s[s_off + base + tid];
+    }
+    red[tid] = v * v;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    float sum = red[0];
+    if (mode == 2u) {
+        float scale = 1.0 / sqrt(sum / float(dim) + eps);
+        if (tid < dim) x[base + tid] = v * scale;
+    } else {
+        float norm = sqrt(sum);
+        float f = (norm > t) ? (t / norm) : 1.0;
+        v *= f * tau;
+        if (tid < dim) x[base + tid] = v;
+    }
+}

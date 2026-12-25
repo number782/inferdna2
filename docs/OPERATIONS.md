@@ -90,7 +90,16 @@ $env:INF_QWEN4_HOST_QSA='1'; .\target\release\inferdna2.exe run <qwen4> --prompt
   (defaults 128 / 512; 0 = token-by-token for MoE).
 - `--expert-cache-mib <n>` — Qwen3-family MoE VRAM expert-cache budget
   (default 5632, auto-capped to fit; qwen35moe uses `INF_Q35MOE_CACHE_MB`,
-  default 4096).
+  default 4096). **Round-130 tuning (Qwen3-30B IQ3_XXS):** 6144 MiB fits
+  69–70 slots/layer (vs 65 at 5632) and gives 36.2→34.8 ms/step at 24-gen
+  (40.9→36.0 misses/tok) and 31.3→30.4 ms/step at 128-gen (18.9→14.6
+  misses/tok), identical greedy ids; exact slot count depends on the live
+  budget (6144→69–70). Load time is ~0.4–0.9 s higher and very short runs can
+  be net slower in wall time; sustained decode/serve reuse benefits. Protect/
+  preload/prefill-scoring changes gave no gain (protect `slots/8` optimal;
+  full preload best). `INF_MOE_CACHE_FIT=1` raises the request to the current
+  budget fit (≤ one slot/expert) automatically — **opt-in, default off**
+  (untested on Q4_K_M/ERNIE; leaves little free VRAM under pressure).
 - `--yarn-factor`, `--yarn-orig-max`, `--yarn-beta-fast/slow`, `--yarn-mscale`,
   `--yarn-low/high/attn-factor`, `--no-yarn` — YaRN RoPE scaling (auto when
   `--ctx` > native; dense/Qwen3/Qwen35 only).
@@ -138,9 +147,9 @@ Endpoints:
 - `POST /v1/chat/completions` — `messages` (OpenAI roles; Muse `image_url`
   content parts when `--mmproj`), `max_tokens`, sampling fields, `stop`,
   `stop_token_ids`, `stream`, `enable_thinking` / `chat_template_kwargs`,
-  `response_format` (`{"type":"json_object"}`, `{"type":"json_schema",...}` or `{"type":"text"}`; see below), `tools`/`tool_choice` and `logit_bias` (below).
+  `response_format` (`{"type":"json_object"}`, `{"type":"json_schema",...}` or `{"type":"text"}`; see below), `tools`/`tool_choice`, `logit_bias` and `n` (below).
 - `POST /v1/completions` — `prompt`, same sampling/stop/stream fields; also
-  accepts `response_format`.
+  accepts `response_format` and `n`.
 - **Constrained JSON object (round 123):** `response_format: {"type":
   "json_object"}` (or `{"type":"text"}` = normal) makes the server decode by a
   byte-level JSON grammar (`json_grammar.rs`): each step only vocabulary tokens
@@ -199,6 +208,18 @@ Endpoints:
   `json_object`/text unchanged. Limits: fixed declaration order, canonical
   keys/enums, no `format`/`pattern`/numeric/length etc.; same value-layer gaps
   as `json_object` (raw UTF-8/surrogates/f64 overflow not validated).
+- **`n` choices (round 130):** non-streaming chat and completions accept
+  `n` in `1..=8` (default 1) and return `choices` with `index` `0..n-1`, each
+  with its own `message`/`text`, `logprobs` and `finish_reason`. Choices are
+  generated sequentially from the same prompt (prefix cache is reused);
+  `temperature > 0` seeds choices `seed`, `seed+1`, …; `temperature 0` yields
+  identical choices. Tools/JSON-constrained modes/`logit_bias` apply per choice.
+  `usage` counts `prompt_tokens` once, sums `completion_tokens` across choices,
+  and reports `prompt_tokens_details.cached_tokens` from the first choice.
+  `n>1` with `stream:true` returns **400** (non-streaming only); invalid `n`
+  (0, >8, non-integer) returns 400. Live Qwen3-0.6B: chat n=2 (indices 0/1;
+  temp 0.8 seed 42; usage 21 prompt + 2 completion), chat n=2+logprobs (per-
+  choice logprobs), completions n=2, n=1 unchanged, stream+n/invalid n 400.
 - **Logit bias (round 127):** chat and completions accept `logit_bias`: a JSON
   object mapping token-id strings to additive biases in `-100..100` (e.g.
   `{"59604": -100}`). Entries are added to the raw logits before logprobs /
@@ -385,6 +406,17 @@ The full set is large; the ones worth knowing (defaults in parentheses):
 - `INF_QWEN4_CACHE_SLOTS <n>` — explicit expert-cache slots (overrides the
   format/ctx auto-reserve; too high may make QSA state allocation fail →
   host QSA fallback).
+- `INF_QWEN4_BATCH=1` — round-130 layer-major batched prefill (B=16,
+  remainder m<B same path; default **off**; `0`/unset = token path). Batches
+  GDN `attn_qkv_gate` + `ssm_out` over rows in one ring command buffer per
+  layer/chunk with per-row mHC/beta_alpha/conv/delta/router/routed-MoE/combine;
+  QSA layers + PLE stay per row; snapshots clamp chunks to boundaries and
+  match token output. Greedy A/B identical: 32 ids 1,127.7→1,062.7 ms
+  (−5.8 %); 2058 50,600.1→46,631.7 ms (**−7.8 %** prefill, wall 62.15→58.02 s);
+  4096 ctx8192 103,975.5→96,628.3 ms (**−7.1 %**, wall 116.03→108.03 s);
+  decode unchanged. Requires GPU MoE+QSA+PLE, single PLE layer, `!trace`,
+  fits ctx; otherwise silently token path. `INF_QWEN4_BATCH_DEBUG=1` logs the
+  eligibility check.
 - `INF_QWEN4_HOST_QSA=1` — reference host QSA attention (+ GPU MoE; no
   snapshots); `INF_QWEN4_HOST_MOE=1` — r105 host top-k/cache path
   (bit-exact reference; no GPU QSA); `INF_QWEN4_GPU_TRACE=1` — old host path
@@ -404,6 +436,8 @@ The full set is large; the ones worth knowing (defaults in parentheses):
   `INF_MOE_PROF_ATTN`, `INF_MOE_PROF_DECODE`, `INF_GEMM64`, `INF_GEMV_R4`.
   `INF_MOE_ROUTE_TRACE=<path>` writes JSONL per-(token,layer) expert routes
   (experts/hit/resident; round 126; default off, behavior unchanged).
+  `INF_MOE_CACHE_FIT=1` auto-fits the expert cache to the device budget
+  (round 130; opt-in, default off; `0/off/false/no` disables).
 - `INF_CPU_SHARE_MIN` / `INF_CPU_SHARE_MAX` / `INF_CPU_SHARE_DEBUG=1` —
   CPU-share limits/timings.
 

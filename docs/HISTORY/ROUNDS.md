@@ -834,3 +834,48 @@ startup log no longer says "no prompt-prefix reuse yet".
   STATUS, OPERATIONS, ARCHITECTURE, qwen3, qwen4, PLAN, PRIOR_ART, ROUNDS,
   tools README, `tools/ref/qwen4_batch_prefill_r129.md`,
   `round129_handoff.md`.
+
+## Round 130 — Qwen4 batched prefill e2e, cache tuning, `n` choices, femto GPU forward
+
+- **Qwen4 batched prefill e2e (`INF_QWEN4_BATCH=1`, default off):** layer-major
+  B=16 path in `qwen4_cpu/gpu`; GDN `attn_qkv_gate` + `ssm_out` batched over
+  rows (`record_batch_proj`), per-row mHC/beta/conv/delta/router/routed-MoE/
+  combine inside one ring command buffer per layer; QSA layers + PLE per row;
+  snapshots clamp chunks to boundaries; final row mirrors token path. Greedy
+  A/B (identical outputs): 32 ids 1,127.7→1,062.7 ms (−5.8 %); **2058
+  50,600.1→46,631.7 ms (−7.8 %; wall 62.15→58.02 s)**; **4096 ctx8192
+  103,975.5→96,628.3 ms (−7.1 %; wall 116.03→108.03 s)**; decode unchanged.
+  Batched mHC correct but +15.7 % (32 KB row copies/barriers, 5-WG down GEMM)
+  → reverted. Remaining: mHC, QSA 5+wo, router, shared expert, `beta_alpha`
+  per row; routed MoE/QSA attention per row; PLE host syncs. Report
+  `tools/ref/qwen4_batch_e2e_r130.md`.
+- **Qwen3-30B cache tuning:** `--expert-cache-mib 6144` (69–70 slots/layer vs
+  65) → 24-gen 36.20→34.75 ms/step (40.87→36.00 misses/tok), 128-gen
+  31.30→30.4 ms/step (18.90→14.64), identical greedy ids on all recommended
+  runs; upload 5245→4112 MB. Protect/preload/prefill-scoring changes no gain;
+  `INF_MOE_CACHE_FIT=1` opt-in auto-fit (default off; load cost/VRAM pressure);
+  6144 load ~+0.4–0.9 s so one-shot wall can be slower while sustained decode
+  wins; 5/43 non-recommended 128-gen runs flipped a near-tie id. Code only
+  `moe.rs` (+29/−4); report `tools/ref/qwen3_cache_tune_r130.md`.
+- **OpenAI `n` choices (`server.rs`):** chat/completions non-streaming `n`
+  1..=8; choices 0..n-1 with own message/text/logprobs/finish; sequential from
+  same prompt; temp>0 seeds `seed+i`; prompt counted once, completion summed;
+  `stream:true`+`n>1` 400; invalid n 400; n=1 unchanged. Live Qwen3-0.6B
+  (chat n=2, logprobs, completions n=2, errors); serve 55 tests.
+- **femto GPU forward prototype (`FemtoGpuForward`):** full token forward on
+  gfx1032 (embedding+inverse FWHT → prelude → loop core ×3 incl. attention/
+  shortconv/depth mix/router → MoE 8 experts PTQ1_0+SiTU+FWHT → head Q3_K+
+  softcap); 48 slot visits on GPU, K/V+shortconv state device-resident, only
+  16-word router readback, expert slices streamed from mmap. Matches CPU
+  logits worst max_abs 4.86e-5 / r=1.0, argmax equal every step, greedy
+  `[152717,13,68014]`, reset bit-exact; **CPU 1442 vs GPU 287 ms/tok (5.0×)**;
+  expert-slice upload 4.5–6.5 ms/layer dominant. 12 new shaders; 7 ignored
+  femto tests pass; **not wired** to Runner/serve/snapshots; K/V fixed at open
+  (25 MB@ctx64), full-attn pos+1≤4096; no "Hello" 16/16 run yet.
+- **Tests/build:** `cargo test --release --workspace` green — engine **61
+  passed + 23 ignored**, gguf 10, model 3, **serve 55**, tokenizer 7 (**136
+  passed / 23 ignored**); release rebuilt. Logs `scan_work/r130_tests.log`,
+  `r130_build.log`.
+- **Docs/files:** README, OPERATIONS, ARCHITECTURE, qwen3, qwen4, femto,
+  STATUS, PLAN, PRIOR_ART, ROUNDS, tools README, `round130_handoff.md`,
+  `qwen4_batch_e2e_r130.md`, `qwen3_cache_tune_r130.md`.

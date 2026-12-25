@@ -436,8 +436,9 @@ and the resulting follow-ups (ranked; no experiments run yet):
    prompts rows+radix on: 8000 213.3 s/32.2 ms, 16000 451.8 s/34.5 ms (`" The
    capital"`), 32000 1026.5 s/41.2 ms (`" is Paris"`); batched-prefill + MTP/DFlash2 assessment
    written ([qwen4_batch_mtp_assessment.md](../tools/ref/qwen4_batch_mtp_assessment.md):
-   batch B=16 target 12–20 s; r129 dense `batch_project` primitive 1.36× fair
-   m=16, e2e blocked on MoE/QSA/mHC batching; MTP blk.40 30 tensors/464 MiB;
+   batch B=16 target 12–20 s; r129 dense `batch_project` primitive; r130 e2e
+   GDN-batch path 2058 46.6 s / 4096 96.6 s (−7.8/−7.1 %, identical), remaining
+   mHC/QSA/router/shared + grouped MoE; MTP blk.40 30 tensors/464 MiB;
    DFlash2 memory fits, MTP first). Strix "QSA
    FP32 strip budgets" = key-chunk byte budget (16 query rows × 64-key strips;
    BF16 pool runs `clamp(strips/64,1,4)`, FP32 pool half the strips; 35 KiB
@@ -464,12 +465,15 @@ and the resulting follow-ups (ranked; no experiments run yet):
    126:* 8k prompt e2e 299.2 s; `qsa_attend_rows` bench; batched/MTP/DFlash2
    assessment; prefetch replay verdict TUNE; femto PTQ1_0+FWHT slice; tools +
    FSM fuzz. *Round 128:* rows default on + quiet 4k/8k/16k/32k e2e. *Round 129:*
-   `batch_project` dense primitive (1.36× fair m=16, not wired; MoE/QSA syncs
-   block e2e); `json_schema` subset + Qwen4 live tools/prose; prefetch held-out
-   kills r127 positive (xlayer_all −0.245 ms/tok, LOPO 0; token/bigram +0.19/
-   +0.14, eviction negative) → TUNE. *Next:* grouped MoE + batched QSA/mHC
-   (or async per-row MoE) for `INF_QWEN4_BATCH`; MTP verify; incremental tool
-   deltas + general schema features.
+   `batch_project` dense primitive; `json_schema` subset + Qwen4 live tools/
+   prose; prefetch held-out kills r127 positive (xlayer_all −0.245 ms/tok,
+   LOPO 0; token/bigram +0.19/+0.14, eviction negative) → TUNE. *Round 130:*
+   Qwen4 batch e2e GDN path (`INF_QWEN4_BATCH=1`, 2058 −7.8 %, 4096 −7.1 %,
+   batched mHC slower/reverted); Qwen3 cache tuning (`--expert-cache-mib
+   6144`/auto-fit, 69–70 slots, −3–4 %, identical ids; policy tweaks no gain);
+   `n` choices; femto full GPU forward prototype (5× CPU, not wired). *Next:*
+   QSA/mHC/router/shared batching + grouped MoE; femto expert cache + Runner
+   wiring; incremental tool deltas + general schema features; MTP verify.
 4. **Qwen4 speculation alternatives are moving outside `blk.40` MTP.** DFlash2
    for Qwen4 is real: RadixArk `Qwen4-35B-A3B-Dflash2` 0.8 GB (Apache-2.0, pin
    `162f0a55…`, config/LICENSE verified), gufo-org GGUF conversion

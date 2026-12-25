@@ -1,0 +1,20 @@
+#version 460
+// O = alpha*X (init != 0) or O += alpha*X (init == 0). Used for expert
+// weighted accumulation, vector copies (alpha = 1, init != 0) and residual
+// adds (alpha = 1, init == 0).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint n;
+    float alpha;
+    uint init;
+    uint x_off;
+    uint o_off;
+};
+void main() {
+    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (i >= n) return;
+    float v = alpha * x[x_off + i];
+    o[o_off + i] = (init != 0u) ? v : (o[o_off + i] + v);
+}

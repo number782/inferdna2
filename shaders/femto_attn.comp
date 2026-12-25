@@ -1,0 +1,96 @@
+#version 460
+// femto attention for one query token: GQA, no RoPE, relative-position bias
+// table + per-query sink, causal (K/V history contains keys 0..pos; this
+// token's K/V is already at index pos), sliding-window handled by `first_key`.
+// Matches femto_cpu::attention:
+//   logit(kpos) = dot(q_h, k[kh])/sqrt(128) + rel(dist) - sink[h]
+//   rel(dist) = sum_r rel_bias[idx*n_rel + r] * r[h*n_rel + r], idx=min(dist,extent),
+//               and rel = 0 for dist >= extent (untabled zero row)
+//   p = softmax over allowed keys plus an extra sink logit 0:
+//       m = max(0, max_j logit_j); p_j = exp(logit_j - m) / (exp(-m) + sum_j exp(logit_j - m))
+//   out_h = sum_j p_j * v[kh]
+// One 128-thread workgroup per query head (grid.x = n_heads). Threads own keys
+// (stride 128) for the score/softmax passes, then one output dim each (d=tid).
+// K/V layout per slot: [pos+1, n_kv*128] head-major. n_rel <= 16, head_dim = 128,
+// and n_keys must fit in the shared weight tile (MAX_KEYS = 4096; checked on host).
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer K { float k[]; };
+layout(set = 0, binding = 2) readonly buffer V { float v[]; };
+layout(set = 0, binding = 3) readonly buffer R { float r[]; };
+layout(set = 0, binding = 4) readonly buffer SINK { float sink[]; };
+layout(set = 0, binding = 5) readonly buffer REL { float relb[]; };
+layout(set = 0, binding = 6) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint n_heads;
+    uint group;
+    uint n_rel;
+    uint extent;
+    uint first_key;
+    uint n_keys;
+    uint kv_dim;
+    float scale;
+    uint k_off;   // element offset of this slot's K history in K
+    uint v_off;   // element offset of this slot's V history in V
+    uint rel_off; // element offset of the [n_rel, extent] bias table in REL
+};
+shared float sq[128];
+shared float sr[16];
+shared float slog[4096];
+shared float red[128];
+void main() {
+    uint h = gl_WorkGroupID.x;
+    if (h >= n_heads) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint kh = h / group;
+    sq[tid] = q[h * 128u + tid];
+    if (tid < n_rel) sr[tid] = r[h * n_rel + tid];
+    barrier();
+    float sink_h = sink[h];
+    uint pos = n_keys - 1u;
+    float lmax = -3.4028234e38;
+    for (uint kp = first_key + tid; kp < n_keys; kp += 128u) {
+        uint j = kp - first_key;
+        uint kbase = k_off + kp * kv_dim + kh * 128u;
+        float d = 0.0;
+        for (uint i = 0u; i < 128u; i++) d += sq[i] * k[kbase + i];
+        uint dist = pos - kp;
+        uint idx = (dist < extent) ? dist : extent;
+        float rel = 0.0;
+        if (idx < extent) {
+            uint rb = rel_off + idx * n_rel;
+            for (uint rr = 0u; rr < n_rel; rr++) rel += relb[rb + rr] * sr[rr];
+        }
+        float l = d * scale + rel - sink_h;
+        slog[j] = l;
+        lmax = max(lmax, l);
+    }
+    red[tid] = lmax;
+    barrier();
+    for (uint st = 64u; st > 0u; st >>= 1u) {
+        if (tid < st) red[tid] = max(red[tid], red[tid + st]);
+        barrier();
+    }
+    float m = max(red[0], 0.0);
+    barrier();
+    float lsum = 0.0;
+    for (uint kp = first_key + tid; kp < n_keys; kp += 128u) {
+        uint j = kp - first_key;
+        float e = exp(slog[j] - m);
+        slog[j] = e;
+        lsum += e;
+    }
+    red[tid] = lsum;
+    barrier();
+    for (uint st = 64u; st > 0u; st >>= 1u) {
+        if (tid < st) red[tid] += red[tid + st];
+        barrier();
+    }
+    float inv = 1.0 / (exp(-m) + red[0]);
+    float acc = 0.0;
+    for (uint kp = first_key; kp < n_keys; kp++) {
+        uint j = kp - first_key;
+        acc += slog[j] * inv * v[v_off + kp * kv_dim + kh * 128u + tid];
+    }
+    o[h * 128u + tid] = acc;
+}

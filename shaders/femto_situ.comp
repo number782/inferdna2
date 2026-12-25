@@ -1,0 +1,21 @@
+#version 460
+// femto SiTU activation for one expert: h[j] = beta*tanh(g/beta)*sigmoid(g) * lb*tanh(u/lb)
+// with g = gate_up[j], u = gate_up[n_ff + j] (fused gate/up output). Matches
+// femto_cpu::situ; lb == 0 is the linear (unbounded) up path.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer G { float g[]; };
+layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint n;
+    float beta;
+    float lb;
+};
+void main() {
+    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (i >= n) return;
+    float gv = g[i];
+    float uv = g[n + i];
+    float a = beta * tanh(gv / beta) * (1.0 / (1.0 + exp(-gv)));
+    float b = (lb > 0.0) ? (lb * tanh(uv / lb)) : uv;
+    o[i] = a * b;
+}

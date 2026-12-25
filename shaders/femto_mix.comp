@@ -1,0 +1,83 @@
+#version 460
+// femto depth attention `mix(blocks, cur, queries)` (femto_cpu::mix):
+// states = [norm(blocks.last), ..., norm(blocks[0]), norm(cur)] with
+// unweighted RMSNorm (eps passed by host); score_j = dot(state_j, q)/sqrt(hidden);
+// out[q] = sum_j softmax(score)_j * state_j.
+// One 256-thread workgroup per query (grid.x = query). `blocks` holds n_blocks
+// vectors of `hidden` f32 in block order; `cur` is the final state.
+// Output: O[q*hidden + i].
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer BLOCKS { float blocks[]; };
+layout(set = 0, binding = 1) readonly buffer CUR { float cur[]; };
+layout(set = 0, binding = 2) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint n_blocks;
+    uint hidden;
+    float eps;
+    float inv_sqrt;
+    uint q_off; // element offset of query 0 in Q (queries are q_off + qi*hidden)
+};
+shared float norms[32];
+shared float sc[32];
+shared float red[256];
+void main() {
+    uint qi = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint nstates = n_blocks + 1u;
+    // 1. unweighted RMS norms of every state.
+    for (uint s = 0u; s < nstates; s++) {
+        uint bbase = (s < n_blocks) ? (n_blocks - 1u - s) * hidden : 0u;
+        float sum = 0.0;
+        for (uint i = tid; i < hidden; i += 256u) {
+            float v = (s < n_blocks) ? blocks[bbase + i] : cur[i];
+            sum += v * v;
+        }
+        red[tid] = sum;
+        barrier();
+        for (uint st = 128u; st > 0u; st >>= 1u) {
+            if (tid < st) red[tid] += red[tid + st];
+            barrier();
+        }
+        if (tid == 0u) norms[s] = 1.0 / sqrt(red[0] / float(hidden) + eps);
+        barrier();
+    }
+    // 2. query scores.
+    for (uint s = 0u; s < nstates; s++) {
+        uint bbase = (s < n_blocks) ? (n_blocks - 1u - s) * hidden : 0u;
+        float d = 0.0;
+        for (uint i = tid; i < hidden; i += 256u) {
+            float v = (s < n_blocks) ? blocks[bbase + i] : cur[i];
+            d += v * norms[s] * q[q_off + qi * hidden + i];
+        }
+        red[tid] = d;
+        barrier();
+        for (uint st = 128u; st > 0u; st >>= 1u) {
+            if (tid < st) red[tid] += red[tid + st];
+            barrier();
+        }
+        if (tid == 0u) sc[s] = red[0] * inv_sqrt;
+        barrier();
+    }
+    // 3. softmax over the states (nstates <= 32; every thread recomputes).
+    float m = -3.4028234e38;
+    for (uint s = 0u; s < nstates; s++) m = max(m, sc[s]);
+    float probs[32];
+    float den = 0.0;
+    for (uint s = 0u; s < nstates; s++) {
+        probs[s] = exp(sc[s] - m);
+        den += probs[s];
+    }
+    float invden = 1.0 / den;
+    // 4. weighted sum of the normalized states.
+    uint obase = qi * hidden;
+    for (uint i = tid; i < hidden; i += 256u) {
+        float acc = 0.0;
+        for (uint s = 0u; s < nstates; s++) {
+            uint bbase = (s < n_blocks) ? (n_blocks - 1u - s) * hidden : 0u;
+            float v = (s < n_blocks) ? blocks[bbase + i] : cur[i];
+            acc += probs[s] * invden * v * norms[s];
+        }
+        o[obase + i] = acc;
+    }
+}

@@ -14,7 +14,7 @@ use std::time::Instant;
 use inferdna2_gguf::{dequantize_row, GgufSet, TensorInfo};
 use inferdna2_model::{ModelConfig, Qwen4Config};
 
-use crate::qwen4_gpu::{QsaGpuCfg, Qwen4Gpu};
+use crate::qwen4_gpu::{BATCH_M, QsaGpuCfg, Qwen4Gpu};
 use crate::qwen4exp::{
     GdnShape, GdnState, GdnWeights, HcMix, PleShape, PleWeights, QsaAttnShape, QsaAttnWeights,
     QsaKeyPool, gdn_step, matvec_rows_par, mhc_combine, ple_embedding, ple_layer,
@@ -751,11 +751,203 @@ impl Qwen4Cpu {
         self.max_ctx.min(u32::MAX as usize) as u32
     }
 
+    /// Round-130 experimental layer-major batched prefill: `INF_QWEN4_BATCH`
+    /// (default off; `=0` forces off). Requires the GPU MoE + GPU QSA + GPU PLE
+    /// path and the single PLE layer; otherwise the token path is used.
+    fn batch_prefill_eligible(&mut self, ids: &[u32]) -> bool {
+        let on = match std::env::var("INF_QWEN4_BATCH") {
+            Ok(v) => v != "0" && !v.is_empty(),
+            Err(_) => false,
+        };
+        if !on || self.trace || ids.is_empty() {
+            if on && std::env::var_os("INF_QWEN4_BATCH_DEBUG").is_some() {
+                eprintln!(
+                    "[qwen4-batch] ineligible: trace={} ids={} ple_layers={:?}",
+                    self.trace,
+                    ids.len(),
+                    self.q4.ple_layers
+                );
+            }
+            return false;
+        }
+        if self.tokens.len() + ids.len() > self.max_ctx {
+            if std::env::var_os("INF_QWEN4_BATCH_DEBUG").is_some() {
+                eprintln!(
+                    "[qwen4-batch] ineligible: tokens {} + ids {} > max_ctx {}",
+                    self.tokens.len(),
+                    ids.len(),
+                    self.max_ctx
+                );
+            }
+            return false;
+        }
+        if self.q4.ple_layers.len() != 1 {
+            if std::env::var_os("INF_QWEN4_BATCH_DEBUG").is_some() {
+                eprintln!("[qwen4-batch] ineligible: ple_layers {:?}", self.q4.ple_layers);
+            }
+            return false;
+        }
+        let max_ctx = self.max_ctx;
+        let gpu = match self.gpu.as_mut() {
+            Some(g) => g,
+            None => return false,
+        };
+        if !gpu.gpu_moe_on() || !gpu.ple_ready() {
+            if std::env::var_os("INF_QWEN4_BATCH_DEBUG").is_some() {
+                eprintln!(
+                    "[qwen4-batch] ineligible: moe={} ple={}",
+                    gpu.gpu_moe_on(),
+                    gpu.ple_ready()
+                );
+            }
+            return false;
+        }
+        gpu.prepare_qsa(max_ctx);
+        if std::env::var_os("INF_QWEN4_BATCH_DEBUG").is_some() {
+            eprintln!(
+                "[qwen4-batch] eligible check: qsa_on={} batch_ready={}",
+                gpu.gpu_qsa_on(),
+                gpu.batch_ready()
+            );
+        }
+        gpu.gpu_qsa_on() && gpu.batch_ready()
+    }
+
+    /// Layer-major batched prefill: process up to `BATCH_M` tokens per chunk
+    /// through all layers (one ring submit per layer per chunk; existing
+    /// per-layer recorders replay rows in order on per-row residual buffers).
+    /// Chunks are clamped to snapshot boundaries so `snap_after` positions are
+    /// captured exactly like the token loop.
+    fn prefill_batch_snap(
+        &mut self,
+        ids: &[u32],
+        snap_after: &[usize],
+    ) -> Result<Vec<(u32, Vec<u8>)>, String> {
+        self.sync_gpu_before_host()?;
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            eprintln!(
+                "[qwen4-batch] layer-major batch prefill enabled (INF_QWEN4_BATCH, B={BATCH_M})"
+            );
+        });
+        let base = self.tokens.len();
+        let hc = self.q4.hc_count as usize;
+        let hidden = self.cfg.hidden as usize;
+        let eps = self.cfg.rms_eps;
+        let ff = self.cfg.moe_ffn as usize;
+        let n_layer = self.layers.len();
+        let n = ids.len();
+        let mut off = 0usize;
+        let mut si = 0usize;
+        let mut snaps: Vec<(u32, Vec<u8>)> = Vec::new();
+        while off < n {
+            let mut m = (n - off).min(BATCH_M);
+            // Clamp the chunk to the next snapshot boundary (relative to ids).
+            if let Some(&s) = snap_after.get(si) {
+                if s > off && s < off + m {
+                    m = s - off;
+                }
+            }
+            let final_chunk = off + m == n;
+            self.tokens.extend_from_slice(&ids[off..off + m]);
+            let mut rows: Vec<Vec<f32>> = Vec::with_capacity(m);
+            for r in 0..m {
+                let emb = self.embed_row(ids[off + r])?;
+                let mut row = vec![0f32; hc * hidden];
+                for s in 0..hc {
+                    row[s * hidden..(s + 1) * hidden].copy_from_slice(&emb);
+                }
+                rows.push(row);
+            }
+            self.gpu
+                .as_ref()
+                .ok_or("prefill_batch: GPU missing")?
+                .batch_write_residuals(&rows)?;
+            for l in 0..n_layer {
+                // PLE acts on the wide residual before this layer's attention
+                // mix; its conv history advances row by row in token order.
+                if self.q4.ple_layers.contains(&(l as u32)) {
+                    for r in 0..m {
+                        let prefix_end = base + off + r + 1;
+                        let prows = ple_rows_for_tokens(
+                            &self.tokens[..prefix_end],
+                            self.q4.ple_eos,
+                            &self.q4,
+                        )
+                        .last()
+                        .cloned()
+                        .unwrap_or_default();
+                        let emb_ng = ple_embedding(&self.g, &prows)?;
+                        self.gpu
+                            .as_ref()
+                            .ok_or("prefill_batch: GPU missing")?
+                            .ple_batch_row(r, &emb_ng)?;
+                    }
+                }
+                let head_last = final_chunk && l + 1 == n_layer;
+                let gpu = self.gpu.as_ref().ok_or("prefill_batch: GPU missing")?;
+                let mhc_mats = gpu.mhc_mats(l, true);
+                match &self.layers[l].mixer {
+                    MixerW::Gdn(_) => {
+                        gpu.gdn_layer_batch_gpu(
+                            l,
+                            mhc_mats,
+                            eps,
+                            Some(gpu.mhc_mats(l, false)),
+                            ff,
+                            m,
+                            head_last,
+                        )?;
+                    }
+                    MixerW::Qsa(_) => {
+                        let mats = gpu.qsa_mats(l).ok_or("GPU QSA projections missing")?;
+                        gpu.qsa_layer_batch_gpu(
+                            l,
+                            mats,
+                            mhc_mats,
+                            base + off,
+                            ff,
+                            m,
+                            head_last,
+                        )?;
+                    }
+                }
+            }
+            if final_chunk {
+                self.last_logits = self
+                    .gpu
+                    .as_ref()
+                    .ok_or("prefill_batch: GPU missing")?
+                    .finish_head()?;
+            } else {
+                self.gpu_dirty = true;
+            }
+            let done = off + m;
+            while si < snap_after.len() && snap_after[si] == done {
+                self.sync_gpu_before_host()?;
+                let data = self.snapshot_state()?;
+                snaps.push(((base + done) as u32, data));
+                si += 1;
+            }
+            off += m;
+        }
+        self.gpu_dirty = false;
+        Ok(snaps)
+    }
+
+    fn prefill_batch(&mut self, ids: &[u32]) -> Result<(), String> {
+        self.prefill_batch_snap(ids, &[])?;
+        Ok(())
+    }
+
     /// Prefill a prompt token sequence; leaves logits for the last token.
     /// Non-final prompt tokens skip the 248k-vocab head + device->host readback
     /// (and the MoE/head combine that only feeds it); the deferred queue is
     /// drained before the next token's host uploads.
     pub fn prefill(&mut self, ids: &[u32]) -> Result<(), String> {
+        if self.batch_prefill_eligible(ids) {
+            return self.prefill_batch(ids);
+        }
         if let Some((last, rest)) = ids.split_last() {
             for &t in rest {
                 self.step_inner(t, false)?;
@@ -817,6 +1009,11 @@ impl Qwen4Cpu {
         ids: &[u32],
         snap_after: &[usize],
     ) -> Result<Vec<(u32, Vec<u8>)>, String> {
+        // Round-130: layer-major batch prefill when eligible; snapshot
+        // boundaries are honoured by clamping chunks to them.
+        if self.batch_prefill_eligible(ids) {
+            return self.prefill_batch_snap(ids, snap_after);
+        }
         if !self.supports_state_snapshot() {
             self.prefill(ids)?;
             return Ok(Vec::new());

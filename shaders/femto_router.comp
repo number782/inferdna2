@@ -1,0 +1,76 @@
+#version 460
+// femto sigmoid router top-k (femto_cpu::moe_select):
+//   probs = sigmoid(logits); sel = probs + bias (selection only);
+//   top-k by sel descending, ties by lower expert id; weights = probs[e] /
+//   (sum + 1e-20) * route_scale (unbiased probs).
+// One 128-thread workgroup; n_experts <= 128, k_used <= 8.
+// META layout: [0..8) expert ids (u32), [8..16) weights (f32 bits);
+// unused slots are 0.
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer LOGITS { float logits[]; };
+layout(set = 0, binding = 1) readonly buffer BIAS { float bias[]; };
+layout(set = 0, binding = 2) writeonly buffer META { uint meta[]; };
+layout(push_constant) uniform PC {
+    uint n_experts;
+    uint k_used;
+    float route_scale;
+    uint b_off; // element offset of the [n_experts] bias in BIAS
+};
+shared float sv[128];
+shared uint si[128];
+shared uint sused[128];
+shared float sprob[128];
+shared uint sids[8];
+shared float sw[8];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float prob = 0.0;
+    float sel = -3.4028234e38;
+    if (tid < n_experts) {
+        prob = 1.0 / (1.0 + exp(-logits[tid]));
+        sel = prob + bias[b_off + tid];
+    }
+    sprob[tid] = prob;
+    sused[tid] = (tid < n_experts) ? 0u : 1u;
+    barrier();
+    uint k = k_used;
+    if (k > 8u) k = 8u;
+    for (uint t = 0u; t < k; t++) {
+        sv[tid] = (sused[tid] == 0u) ? sel : -3.4028234e38;
+        si[tid] = tid;
+        barrier();
+        for (uint st = 64u; st > 0u; st >>= 1u) {
+            if (tid < st) {
+                float va = sv[tid];
+                float vb = sv[tid + st];
+                uint ia = si[tid];
+                uint ib = si[tid + st];
+                if (vb > va || (vb == va && ib < ia)) {
+                    sv[tid] = vb;
+                    si[tid] = ib;
+                }
+            }
+            barrier();
+        }
+        if (tid == 0u) {
+            uint bid = si[0];
+            sids[t] = bid;
+            sw[t] = sprob[bid];
+            sused[bid] = 1u;
+        }
+        barrier();
+    }
+    if (tid != 0u) return;
+    float sum = 0.0;
+    for (uint t = 0u; t < k; t++) sum += sw[t];
+    float inv = route_scale / (sum + 1e-20);
+    for (uint t = 0u; t < 8u; t++) {
+        if (t < k) {
+            meta[t] = sids[t];
+            meta[8u + t] = floatBitsToUint(sw[t] * inv);
+        } else {
+            meta[t] = 0u;
+            meta[8u + t] = 0u;
+        }
+    }
+}

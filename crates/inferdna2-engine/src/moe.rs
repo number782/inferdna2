@@ -1282,13 +1282,42 @@ impl<'a> MoeEngine<'a> {
         // Each slot buffer must stay under maxMemoryAllocationSize (2 GiB here);
         // keep buffers <= 1.75 GiB with whole layers per buffer.
         let max_slots_per_buf = (0x7000_0000u64 / slot_bytes) as u32;
+        // Round 130: opt-in auto-fit of the expert slot cache up to the available
+        // device budget (capped at one slot per expert, i.e. the whole expert set).
+        // `INF_MOE_CACHE_FIT=1` (default off) raises a request that is below the
+        // current budget fit, so the default 5632 MiB CLI/serve request uses idle
+        // VRAM. Validated on Qwen3-30B IQ3_XXS (A/B, same prompt/ids): 65 ->
+        // 69-70 slots/layer, decode 18.90 -> 14.64 misses/tok at 128-gen
+        // (31.2 -> 30.3 ms/step) and 40.87 -> 36.0 at 24-gen (36.2 -> 34.8 ms).
+        // Left off by default: Q4_K_M/ERNIE and the near-zero free VRAM it leaves
+        // under desktop/co-tenant pressure were not validated.
+        let cache_fit = std::env::var("INF_MOE_CACHE_FIT")
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "" | "0" | "off" | "false" | "no"
+                )
+            })
+            .unwrap_or(false);
         // Pre-cap the request from the current budget hint so large KV modes (e.g.
         // 128K q4: 3.4 GiB) do not walk down from 29 slots/layer one failed
-        // allocation at a time.
+        // allocation at a time. With INF_MOE_CACHE_FIT=1 the hint is instead used
+        // to raise the request to the budget fit (the allocation loop below still
+        // walks down one slot/layer at a time if the dynamic budget shrank after
+        // the hint).
         if let Some((b, u)) = vk.device_memory_budget() {
             let avail = b.saturating_sub(u).saturating_sub(128 * 1048576);
             let max_spl = (avail / slot_bytes / n_layers_u) as u64;
-            if max_spl < spl_req {
+            if cache_fit && max_spl > spl_req {
+                let fit = max_spl.min(cfg.n_experts as u64);
+                if fit > spl_req {
+                    eprintln!(
+                        "[moe] cache auto-fit: raising request from {spl_req} to ~{fit} slots/layer (budget allows ~{max_spl}, cap = {}/layer)",
+                        cfg.n_experts
+                    );
+                    spl_req = fit;
+                }
+            } else if max_spl < spl_req {
                 let capped = max_spl.max(min_spl);
                 eprintln!(
                     "[moe] VRAM budget allows ~{capped} slots/layer (requested {spl_req}); capping expert cache"

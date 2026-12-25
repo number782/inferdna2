@@ -1,0 +1,13 @@
+#version 460
+// femto final logit softcap in place: x[i] = cap * tanh(x[i] / cap).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(push_constant) uniform PC {
+    uint n;
+    float cap;
+};
+void main() {
+    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (i >= n) return;
+    x[i] = cap * tanh(x[i] / cap);
+}

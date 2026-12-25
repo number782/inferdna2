@@ -1,0 +1,44 @@
+#version 460
+// femto short convolution (k = 4, 3 state taps) for one cache slot, one
+// channel range. Matches femto_cpu::convolve_core:
+//   r0,r1,r2 = state[oldest..newest], r3 = cur
+//   acc = cur + sum_{k=0..3} w[ch*4+k] * r[k]
+//       + (dyn ? sum_{lag=0..3} dyn[lag + 4*head] * r[3-lag] : 0)
+//   state <- [r1, r2, r3]; out = acc * inv
+// `inv` is passed from the host as f32 bits (1/sqrt(5) static, 1/3 dynamic).
+// State is flat [channel*3 + tap]; `state_off` is the channel offset of the
+// range inside the slot state (0 K, kv_dim V, 2*kv_dim attn post, 2*kv_dim+hidden ffn post).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer CUR { float cur[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) buffer STATE { float state[]; };
+layout(set = 0, binding = 3) readonly buffer DYN { float dyn[]; };
+layout(set = 0, binding = 4) writeonly buffer OUT { float o[]; };
+layout(push_constant) uniform PC {
+    uint channels;
+    uint state_off;
+    uint head_dim;
+    uint use_dyn;
+    float inv;
+    uint w_off; // element offset of the [channels, 4] weight in W
+};
+void main() {
+    uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (c >= channels) return;
+    uint si = (state_off + c) * 3u;
+    float r0 = state[si + 0u];
+    float r1 = state[si + 1u];
+    float r2 = state[si + 2u];
+    float r3 = cur[c];
+    uint wb = w_off + c * 4u;
+    float acc = r3 + w[wb + 0u] * r0 + w[wb + 1u] * r1 + w[wb + 2u] * r2 + w[wb + 3u] * r3;
+    if (use_dyn != 0u) {
+        uint h = c / head_dim;
+        acc += dyn[0u + 4u * h] * r3 + dyn[1u + 4u * h] * r2
+             + dyn[2u + 4u * h] * r1 + dyn[3u + 4u * h] * r0;
+    }
+    state[si + 0u] = r1;
+    state[si + 1u] = r2;
+    state[si + 2u] = r3;
+    o[c] = acc * inv;
+}

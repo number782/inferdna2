@@ -218,7 +218,7 @@ const O_SLOT: usize = 12288;
 const N_OSLOT: usize = 20;
 /// Batched dense GEMM scratch (round 129): up to 16 rows of X (`BATCH_X_CAP`
 /// f32/row) and O (`BATCH_O_CAP` f32/row), host-visible for upload/readback.
-const BATCH_M: usize = 16;
+pub(crate) const BATCH_M: usize = 16;
 const BATCH_X_CAP: usize = 8192;
 const BATCH_O_CAP: usize = 12288;
 /// Per-layer VRAM expert cache slots (selected experts are copied here from
@@ -487,6 +487,22 @@ pub struct Qwen4Gpu {
     batch_x: Buffer,
     batch_o: Buffer,
     batch_gemm_sets: std::cell::RefCell<std::collections::HashMap<(u8, u8), vk::DescriptorSet>>,
+    /// Round-130 layer-major batch prefill (experimental, `INF_QWEN4_BATCH`):
+    /// per-row residual buffers (up to `BATCH_M`) used by the batch layer
+    /// recorders, which swap each row through the single-token `mhc_res`
+    /// pipeline with small device copies; plus one host staging buffer for the
+    /// chunk's initial embeddings.
+    batch_res: Vec<Buffer>,
+    batch_res_host: Buffer,
+    /// Round-130 batch GDN extras: per-row beta/alpha (2*ssm_rank) and the
+    /// per-row mHC inject vector (hc), saved across the batched projection
+    /// phases.
+    batch_ba: Buffer,
+    batch_inj: Buffer,
+    /// Round-130 batch mHC read scratch: per-row normalized residuals
+    /// (`batch_xn`) and low-rank activations (`batch_lo`).
+    batch_xn: Buffer,
+    batch_lo: Buffer,
     /// Fixed `silu_mul` sets for the fused MoE submit: O slot 2k (gate) and
     /// O slot 2k+1 (up) -> X slot k (h); k=0..8 (8 experts + shared at k=8).
     silu_sets: Vec<vk::DescriptorSet>,
@@ -924,6 +940,12 @@ impl Qwen4Gpu {
         // head mixer (no per-layer residual uploads).
         let mhc_res = alloc_f32(&vk, mhc_dim as u64, false)?;
         let res_host = alloc_f32(&vk, mhc_dim as u64, true)?;
+        let batch_res: Vec<Buffer> = (0..BATCH_M)
+            .map(|_| alloc_f32(&vk, mhc_dim as u64, false))
+            .collect::<Result<Vec<_>, _>>()?;
+        let batch_res_host = alloc_f32(&vk, (BATCH_M * mhc_dim) as u64, true)?;
+        let batch_xn = alloc_f32(&vk, (BATCH_M * mhc_dim) as u64, false)?;
+        let batch_lo = alloc_f32(&vk, (BATCH_M * lo_rank) as u64, false)?;
         let mhc_xn = alloc_f32(&vk, mhc_dim as u64, false)?;
         let mhc_proj = alloc_f32(&vk, (lo_rank + hc) as u64, false)?;
         let mhc_lo = alloc_f32(&vk, lo_rank as u64, false)?;
@@ -1172,6 +1194,8 @@ impl Qwen4Gpu {
         let gdn_out = alloc_f32(&vk, gdn_hidden as u64, true)?;
         let gdn_qkvz = alloc_f32(&vk, (gdn_conv_ch + gdn_value_dim) as u64, false)?;
         let gdn_ba = alloc_f32(&vk, (2 * ssm_rank) as u64, false)?;
+        let batch_ba = alloc_f32(&vk, (BATCH_M * 2 * ssm_rank) as u64, false)?;
+        let batch_inj = alloc_f32(&vk, (BATCH_M * hc) as u64, false)?;
         let gdn_y = alloc_f32(&vk, gdn_conv_ch as u64, false)?;
         let gdn_dout = alloc_f32(&vk, gdn_value_dim as u64, false)?;
         let gdn_gn = alloc_f32(&vk, gdn_value_dim as u64, false)?;
@@ -1768,6 +1792,12 @@ impl Qwen4Gpu {
             cache_clock: std::cell::Cell::new(0),
             mhc_res,
             res_host,
+            batch_res,
+            batch_res_host,
+            batch_ba,
+            batch_inj,
+            batch_xn,
+            batch_lo,
             mhc_xn,
             mhc_proj,
             mhc_lo,
@@ -4848,6 +4878,560 @@ impl Qwen4Gpu {
         self.record_moe_gpu(cmd, l, self.gdn_hidden, ff)?;
         self.ring_submit(ridx);
         self.calls.set(self.calls.get() + 16);
+        Ok(())
+    }
+
+    // ---- round 130: layer-major batched prefill (`INF_QWEN4_BATCH`) ----
+    //
+    // The per-layer pipelines are built around the single-token `mhc_res`
+    // working residual and shared device scratch. The batch path keeps one
+    // residual buffer per row (`batch_res`), swaps rows through `mhc_res` with
+    // device copies inside a single ring command buffer per layer, and runs
+    // the existing layer recorders row-by-row in order. That keeps all state
+    // (GDN conv/delta, QSA history/pool, PLE history, expert cache) advancing
+    // sequentially per row while removing the token path's per-token submit
+    // ring and host sync walls; dense projections can then be replaced by
+    // batched GEMMs inside the same command buffer incrementally.
+
+    /// True when the batch prefill prerequisites are initialised.
+    pub fn batch_ready(&self) -> bool {
+        self.qsa_state.borrow().is_some() && self.ple.is_some() && self.router_n <= 256
+    }
+
+    fn batch_res_bytes(&self) -> u64 {
+        (self.mhc_hc * self.gdn_hidden * 4) as u64
+    }
+
+    /// Stage `rows.len()` initial residuals into `batch_res[0..]` (one submit).
+    pub fn batch_write_residuals(&self, rows: &[Vec<f32>]) -> Result<(), String> {
+        let dim = self.mhc_hc * self.gdn_hidden;
+        if rows.is_empty() || rows.len() > BATCH_M {
+            return Err(format!(
+                "batch_write_residuals: {} rows not in 1..={BATCH_M}",
+                rows.len()
+            ));
+        }
+        for (r, row) in rows.iter().enumerate() {
+            if row.len() != dim {
+                return Err(format!(
+                    "batch_write_residuals: row {r} len {} != {dim}",
+                    row.len()
+                ));
+            }
+        }
+        unsafe {
+            let p = self.vk.map_raw(&self.batch_res_host) as *mut f32;
+            for (r, row) in rows.iter().enumerate() {
+                std::ptr::copy_nonoverlapping(row.as_ptr(), p.add(r * dim), dim);
+            }
+            self.vk.unmap(&self.batch_res_host);
+        }
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        let mb = vk::MemoryBarrier {
+            src_access_mask: vk::AccessFlags::SHADER_WRITE
+                | vk::AccessFlags::TRANSFER_READ
+                | vk::AccessFlags::TRANSFER_WRITE,
+            dst_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+            ..Default::default()
+        };
+        unsafe {
+            self.vk.device.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[mb],
+                &[],
+                &[],
+            );
+            for r in 0..rows.len() {
+                self.vk.device.cmd_copy_buffer(
+                    self.cmd,
+                    self.batch_res_host.buffer,
+                    self.batch_res[r].buffer,
+                    &[vk::BufferCopy {
+                        src_offset: (r * dim * 4) as u64,
+                        dst_offset: 0,
+                        size: (dim * 4) as u64,
+                    }],
+                );
+            }
+            let mb2 = vk::MemoryBarrier {
+                src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                dst_access_mask: vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                ..Default::default()
+            };
+            self.vk.device.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[mb2],
+                &[],
+                &[],
+            );
+        }
+        self.poll.finish(&self.vk, self.cmd, self.fence);
+        self.calls.set(self.calls.get() + 1);
+        Ok(())
+    }
+
+    /// Copy `batch_res[r]` into the working `mhc_res` and make it visible to
+    /// the compute shaders recorded next in `cmd`.
+    fn batch_copy_in(&self, cmd: vk::CommandBuffer, r: usize) {
+        let bytes = self.batch_res_bytes();
+        unsafe {
+            let mb = vk::MemoryBarrier {
+                src_access_mask: vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE,
+                dst_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                ..Default::default()
+            };
+            self.vk.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[mb],
+                &[],
+                &[],
+            );
+            self.vk.device.cmd_copy_buffer(
+                cmd,
+                self.batch_res[r].buffer,
+                self.mhc_res.buffer,
+                &[vk::BufferCopy {
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: bytes,
+                }],
+            );
+            let mb2 = vk::MemoryBarrier {
+                src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                dst_access_mask: vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                ..Default::default()
+            };
+            self.vk.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[mb2],
+                &[],
+                &[],
+            );
+        }
+    }
+
+    /// Copy the working `mhc_res` back to `batch_res[r]` after the row's
+    /// combine steps.
+    fn batch_copy_out(&self, cmd: vk::CommandBuffer, r: usize) {
+        let bytes = self.batch_res_bytes();
+        unsafe {
+            let mb = vk::MemoryBarrier {
+                src_access_mask: vk::AccessFlags::SHADER_WRITE,
+                dst_access_mask: vk::AccessFlags::TRANSFER_READ,
+                ..Default::default()
+            };
+            self.vk.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[mb],
+                &[],
+                &[],
+            );
+            self.vk.device.cmd_copy_buffer(
+                cmd,
+                self.mhc_res.buffer,
+                self.batch_res[r].buffer,
+                &[vk::BufferCopy {
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: bytes,
+                }],
+            );
+        }
+    }
+
+    /// PLE layer of a batch chunk, row `r`: copy the row's residual into
+    /// `mhc_res`, run the existing host-visible PLE pipe, copy back.
+    pub fn ple_batch_row(&self, r: usize, emb: &[f32]) -> Result<(), String> {
+        if r >= BATCH_M {
+            return Err(format!("ple_batch_row: row {r} >= {BATCH_M}"));
+        }
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        self.batch_copy_in(self.cmd, r);
+        self.poll.finish(&self.vk, self.cmd, self.fence);
+        self.ple_pipe(emb, false)?;
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        self.batch_copy_out(self.cmd, r);
+        self.poll.finish(&self.vk, self.cmd, self.fence);
+        Ok(())
+    }
+
+    /// Transfer barrier before a burst of `vkCmdCopyBuffer` reads/writes in a
+    /// batch layer command buffer (all prior compute/transfer work -> transfer).
+    fn batch_pre_transfer(&self, cmd: vk::CommandBuffer) {
+        let mb = vk::MemoryBarrier {
+            src_access_mask: vk::AccessFlags::SHADER_READ
+                | vk::AccessFlags::SHADER_WRITE
+                | vk::AccessFlags::TRANSFER_READ
+                | vk::AccessFlags::TRANSFER_WRITE,
+            dst_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+            ..Default::default()
+        };
+        unsafe {
+            self.vk.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[mb],
+                &[],
+                &[],
+            );
+        }
+    }
+
+    /// Transfer barrier after a burst of copies, before compute reads.
+    fn batch_post_transfer(&self, cmd: vk::CommandBuffer) {
+        let mb = vk::MemoryBarrier {
+            src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+            dst_access_mask: vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+            ..Default::default()
+        };
+        unsafe {
+            self.vk.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[mb],
+                &[],
+                &[],
+            );
+        }
+    }
+
+    fn batch_copy_slice(
+        &self,
+        cmd: vk::CommandBuffer,
+        src: &Buffer,
+        src_off: usize,
+        dst: &Buffer,
+        dst_off: usize,
+        n_f32: usize,
+    ) {
+        unsafe {
+            self.vk.device.cmd_copy_buffer(
+                cmd,
+                src.buffer,
+                dst.buffer,
+                &[vk::BufferCopy {
+                    src_offset: (src_off * 4) as u64,
+                    dst_offset: (dst_off * 4) as u64,
+                    size: (n_f32 * 4) as u64,
+                }],
+            );
+        }
+    }
+
+    fn batch_proj_supported(&self, kind: WKind, mat: &MatRef) -> bool {
+        self.batch_projection_policy(kind, mat) == BatchProjectPolicy::BatchGemm
+            && self.gemm_batch_kernel_mode(mat.ty, mat.ty == GgmlType::Q5_K).is_ok()
+    }
+
+    /// Record a batched projection into `cmd` using the existing `batch_x`
+    /// (`[m, in_dim]` packed) and `batch_o` (`[m, out_dim]` packed) scratch.
+    fn record_batch_proj(
+        &self,
+        cmd: vk::CommandBuffer,
+        kind: WKind,
+        mat: &MatRef,
+        m: usize,
+    ) -> Result<(), String> {
+        let force_n32 = mat.ty == GgmlType::Q5_K;
+        let set = self.gemm_batch_set(kind, mat.ty, force_n32)?;
+        let wb = self.wbuf(kind);
+        if force_n32 && iq_ty_code(mat.ty).is_none() {
+            let k = match mat.ty {
+                GgmlType::Q4_K => &self.kernels.gemm_q4k,
+                GgmlType::Q5_K => &self.kernels.gemm_q5k,
+                GgmlType::Q6_K => &self.kernels.gemm_q6k,
+                GgmlType::Q8_0 => &self.kernels.gemm_q8k0,
+                t => return Err(format!("batch n32 GEMM: unsupported type {}", t.name())),
+            };
+            k.dispatch(
+                &self.vk,
+                cmd,
+                set,
+                &push_u32s(&[mat.off, mat.in_dim, mat.out_dim, m as u32]),
+                [
+                    mat.out_dim.div_ceil(32).max(1),
+                    (m as u32).div_ceil(16).max(1),
+                    1,
+                ],
+            );
+        } else {
+            dispatch_gemm(
+                &self.vk,
+                &self.kernels,
+                cmd,
+                set,
+                mat,
+                m as u32,
+                wb.tab_word,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Batched GDN layer: batched qkv_gate + ssm_out projections and per-row
+    /// built-in mHC reads are per-row; GDN recurrence / router / routed MoE
+    /// advance sequentially per row in one ring command buffer. The last row of
+    /// the final layer (head_last) leaves its pre-MoE residual in mhc_res
+    /// for inish_head.
+    pub fn gdn_layer_batch_gpu(
+        &self,
+        l: usize,
+        mhc_mats: (MatRef, MatRef),
+        eps: f32,
+        ffn_mats: Option<(MatRef, MatRef)>,
+        ff: usize,
+        rows: usize,
+        head_last: bool,
+    ) -> Result<(), String> {
+        if rows == 0 || rows > BATCH_M {
+            return Err(format!("gdn_layer_batch_gpu: rows {rows} not in 1..={BATCH_M}"));
+        }
+        let ffn_mats = ffn_mats.ok_or("gdn_layer_batch_gpu: ffn_mats required")?;
+        let gm = self.gdn_mats(l).ok_or("gdn_layer_batch_gpu: GDN layer missing")?;
+        let off = self.gdn_aux_off[l];
+        let roff = *self
+            .router_off
+            .get(l)
+            .ok_or_else(|| format!("gdn_layer_batch_gpu: layer {l} out of range"))?;
+        if !self.batch_proj_supported(WKind::Dense, &gm[0])
+            || !self.batch_proj_supported(WKind::Dense, &gm[2])
+        {
+            return Err(format!(
+                "gdn_layer_batch_gpu: unsupported projection types qkv={} ssm_out={}",
+                gm[0].ty.name(),
+                gm[2].ty.name()
+            ));
+        }
+        let qkv_out = gm[0].out_dim as usize;
+        let ssm_in = gm[2].in_dim as usize;
+        let rank2 = self.gdn_rank * 2;
+        let (ridx, cmd) = self.ring_acquire();
+
+        // Phase A (per row): attn mHC read + cheap BF16 beta/alpha GEMV; stash
+        // the device-only mixed vector, inject vector and beta/alpha so the
+        // big qkv projection can run once for all rows.
+        for r in 0..rows {
+            self.batch_copy_in(cmd, r);
+            self.mhc_stage(cmd, mhc_mats, self.mhc_norm_sets[l][0], true)?;
+            barrier(&self.vk, cmd);
+            dispatch_gemv(
+                &self.vk,
+                &self.kernels,
+                cmd,
+                self.gdn_ba_dev_set,
+                &gm[1],
+                self.dense.tab_word,
+            )?;
+            barrier(&self.vk, cmd);
+            self.batch_pre_transfer(cmd);
+            self.batch_copy_slice(
+                cmd,
+                &self.mhc_mix_dev,
+                0,
+                &self.batch_x,
+                r * self.gdn_hidden,
+                self.gdn_hidden,
+            );
+            self.batch_copy_slice(
+                cmd,
+                &self.mhc_inj,
+                0,
+                &self.batch_inj,
+                r * self.mhc_hc,
+                self.mhc_hc,
+            );
+            self.batch_copy_slice(cmd, &self.gdn_ba, 0, &self.batch_ba, r * rank2, rank2);
+            self.batch_post_transfer(cmd);
+        }
+
+        // Batched qkv_gate: [rows, hidden] @ W_qkv^T -> batch_o[rows, 12288].
+        self.record_batch_proj(cmd, WKind::Dense, &gm[0], rows)?;
+        barrier(&self.vk, cmd);
+
+        // Phase B1 (per row): conv + delta/gnorm; stash gn rows for the
+        // batched ssm_out projection.
+        for r in 0..rows {
+            self.batch_pre_transfer(cmd);
+            self.batch_copy_slice(cmd, &self.batch_o, r * qkv_out, &self.gdn_qkvz, 0, qkv_out);
+            self.batch_copy_slice(cmd, &self.batch_ba, r * rank2, &self.gdn_ba, 0, rank2);
+            self.batch_post_transfer(cmd);
+            self.kernels.q35_conv.dispatch(
+                &self.vk,
+                cmd,
+                self.gdn_conv_set,
+                &push_u32s(&[
+                    off[0],
+                    l as u32 * self.gdn_conv_stride,
+                    self.gdn_conv_ch as u32,
+                    self.gdn_convk as u32,
+                    1,
+                ]),
+                [(self.gdn_conv_ch as u32).div_ceil(256), 1, 1],
+            );
+            barrier(&self.vk, cmd);
+            self.gdn_delta_gnorm(cmd, l, off, eps)?;
+            barrier(&self.vk, cmd);
+            self.batch_pre_transfer(cmd);
+            self.batch_copy_slice(cmd, &self.gdn_gn, 0, &self.batch_x, r * ssm_in, ssm_in);
+            self.batch_post_transfer(cmd);
+        }
+
+        // Batched ssm_out: [rows, 4096] @ W_out^T -> batch_o[rows, hidden].
+        self.record_batch_proj(cmd, WKind::Dense, &gm[2], rows)?;
+        barrier(&self.vk, cmd);
+
+        // Phase B2 (per row): combine GDN block, FFN mHC read + router + MoE,
+        // combine MoE, write the row residual back.
+        for r in 0..rows {
+            self.batch_pre_transfer(cmd);
+            self.batch_copy_slice(
+                cmd,
+                &self.batch_res[r],
+                0,
+                &self.mhc_res,
+                0,
+                self.mhc_hc * self.gdn_hidden,
+            );
+            self.batch_copy_slice(
+                cmd,
+                &self.batch_o,
+                r * self.gdn_hidden,
+                &self.gdn_blk_dev,
+                0,
+                self.gdn_hidden,
+            );
+            self.batch_copy_slice(
+                cmd,
+                &self.batch_inj,
+                r * self.mhc_hc,
+                &self.mhc_inj,
+                0,
+                self.mhc_hc,
+            );
+            self.batch_post_transfer(cmd);
+            self.dispatch_combine(cmd, self.mhc_combine_gdn_set);
+            barrier(&self.vk, cmd);
+            self.mhc_stage(cmd, ffn_mats, self.mhc_norm_sets[l][1], true)?;
+            barrier(&self.vk, cmd);
+            self.kernels.gemv_f32.dispatch(
+                &self.vk,
+                cmd,
+                self.mhc_router_logits_set,
+                &push_u32s(&[roff, self.gdn_hidden as u32, self.router_n as u32]),
+                [self.router_n as u32, 1, 1],
+            );
+            barrier(&self.vk, cmd);
+            self.record_moe_gpu(cmd, l, self.gdn_hidden, ff)?;
+            barrier(&self.vk, cmd);
+            if head_last && r + 1 == rows {
+                // Leave mhc_res (pre-MoE residual) + moe_out_dev/mhc_inj for
+                // finish_head's combine.
+                continue;
+            }
+            self.dispatch_combine(cmd, self.mhc_combine_moe_set);
+            barrier(&self.vk, cmd);
+            self.batch_copy_out(cmd, r);
+        }
+        self.ring_submit(ridx);
+        self.calls.set(self.calls.get() + (rows * 12) as u64);
+        Ok(())
+    }
+
+    /// Batched QSA layer: all `rows` in one ring submit, layer-major, with
+    /// each row's QSA attention replayed at `pos_base + r` against the shared
+    /// K/V + pool state. Same `head_last` convention as the GDN batch layer.
+    pub fn qsa_layer_batch_gpu(
+        &self,
+        l: usize,
+        qsa_mats: [MatRef; 6],
+        mhc_mats: (MatRef, MatRef),
+        pos_base: usize,
+        ff: usize,
+        rows: usize,
+        head_last: bool,
+    ) -> Result<(), String> {
+        if rows == 0 || rows > BATCH_M {
+            return Err(format!("qsa_layer_batch_gpu: rows {rows} not in 1..={BATCH_M}"));
+        }
+        let ffn_mats = self.mhc_mats(l, false);
+        let wo = qsa_mats[5];
+        let roff = *self
+            .router_off
+            .get(l)
+            .ok_or_else(|| format!("qsa_layer_batch_gpu: layer {l} out of range"))?;
+        let (ridx, cmd) = self.ring_acquire();
+        for r in 0..rows {
+            self.batch_copy_in(cmd, r);
+            self.mhc_stage(cmd, mhc_mats, self.mhc_norm_sets[l][0], true)?;
+            barrier(&self.vk, cmd);
+            for (i, mat) in qsa_mats.iter().take(5).enumerate() {
+                self.dispatch_dev(cmd, mat, i)?;
+            }
+            barrier(&self.vk, cmd);
+            self.record_qsa_attn(cmd, l, pos_base + r)?;
+            barrier(&self.vk, cmd);
+            let set = self.wo_qsa_set(wo.ty)?;
+            if let Some(code) = iq_extra_ty_code(wo.ty) {
+                dispatch_gemv_extra(&self.vk, &self.kernels, cmd, set, &wo, code, 0)?;
+            } else {
+                dispatch_gemv(
+                    &self.vk,
+                    &self.kernels,
+                    cmd,
+                    set,
+                    &wo,
+                    self.dense.tab_word,
+                )?;
+            }
+            barrier(&self.vk, cmd);
+            self.dispatch_combine(cmd, self.mhc_combine_wo_set);
+            barrier(&self.vk, cmd);
+            self.mhc_stage(cmd, ffn_mats, self.mhc_norm_sets[l][1], true)?;
+            barrier(&self.vk, cmd);
+            self.kernels.gemv_f32.dispatch(
+                &self.vk,
+                cmd,
+                self.mhc_router_logits_set,
+                &push_u32s(&[roff, self.gdn_hidden as u32, self.router_n as u32]),
+                [self.router_n as u32, 1, 1],
+            );
+            barrier(&self.vk, cmd);
+            self.record_moe_gpu(cmd, l, self.gdn_hidden, ff)?;
+            barrier(&self.vk, cmd);
+            if head_last && r + 1 == rows {
+                continue;
+            }
+            self.dispatch_combine(cmd, self.mhc_combine_moe_set);
+            barrier(&self.vk, cmd);
+            self.batch_copy_out(cmd, r);
+        }
+        self.ring_submit(ridx);
+        self.calls.set(self.calls.get() + (rows * 14) as u64);
         Ok(())
     }
 

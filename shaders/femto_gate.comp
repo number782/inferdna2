@@ -1,0 +1,14 @@
+#version 460
+// femto attention output gate: O[i] = A[i] * sigmoid(W[i]) (sigmoid(attn_gate * in0)).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(set = 0, binding = 1) readonly buffer G { float g[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint n;
+};
+void main() {
+    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (i >= n) return;
+    o[i] = a[i] / (1.0 + exp(-g[i]));
+}

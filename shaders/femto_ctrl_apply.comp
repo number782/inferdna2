@@ -1,0 +1,20 @@
+#version 460
+// femto loop control gate application:
+//   cur[i] = cur[i] - tanh(forget[i])*cur[i] + tanh(gain[i])*msg[i]
+// in place on CUR (femto_cpu::control; down/gain/forget matvecs are separate
+// F32 GEMVs writing the GAIN/FORGET buffers; MSG is read at m_off + i).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer CUR { float cur[]; };
+layout(set = 0, binding = 1) readonly buffer GAIN { float gain[]; };
+layout(set = 0, binding = 2) readonly buffer FORGET { float forget[]; };
+layout(set = 0, binding = 3) readonly buffer MSG { float msg[]; };
+layout(push_constant) uniform PC {
+    uint n;
+    uint m_off;
+};
+void main() {
+    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (i >= n) return;
+    float c = cur[i];
+    cur[i] = c - tanh(forget[i]) * c + tanh(gain[i]) * msg[m_off + i];
+}

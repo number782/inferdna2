@@ -124,9 +124,12 @@ loader/config/oracle already done.
   added round 127; **`json_schema` subset done round 129** (order-preserving
   object/array/type/enum compiler+NFA; unsupported keywords 400; streaming;
   live Qwen3; prose around `<tool_call>` kept as content, Qwen4 live tool call
-  verified); remaining: general JSON Schema features (order/format/pattern/
-  numeric/length/etc.), incremental tool-call deltas, `tool_choice`
-  enforcement, token-id history; keep single-flight contract documented.
+  verified); **`n` choices 1..=8 (non-streaming chat/completions) done round
+  130** (per-choice logprobs/tools; prompt counted once, completion summed;
+  `stream:true`+`n>1` 400; live Qwen3); remaining: general JSON Schema
+  features (order/format/pattern/numeric/length/etc.), incremental tool-call
+  deltas, `tool_choice` enforcement, token-id history, `n>1` streaming;
+  keep single-flight contract documented.
 - **One model per process** stays the design; document model routing absence.
 
 ### P4 — Muse
@@ -173,11 +176,12 @@ headless prefill started. Ranked status:
    for sparse `n_pool >= 512` (bench 0.64→0.33 ms/layer at 1024 pools,
    4.89→0.79 at 4096, 15.28→3.32 at 8192; host-visible bench pool; r125
    4096-token A/B: prefill 113.7→110.4 s, decode 34.8→31.3 ms, same output).
-   Next: batched prefill B=8..32: **round-129 dense `batch_project` primitive**
-   (hybrid 1.36× fair m=16, validated; not wired) — layer-major still blocked by
-   per-token `record_moe_gpu` syncs + per-row QSA + unbatched mHC/PLE; next
-   grouped MoE + batched QSA/mHC or async per-row MoE; row kernel default on
-   r128; estimate ~12–20 s for 2058 once wired; MTP verify next.
+   **Round-130 batch e2e (`INF_QWEN4_BATCH=1`, default off):** layer-major
+   B=16; GDN qkv_gate+ssm_out batched; QSA/PLE/MoE per row; 2058 50.6→46.6 s
+   (−7.8 %), 4096 104.0→96.6 s (−7.1 %), identical greedy; batched mHC
+   slower (+15.7 %) reverted. Next: QSA 5+wo, true batched mHC, router/
+   shared expert, grouped/async MoE; estimate 12–20 s needs grouped MoE;
+   row kernel default on r128; MTP verify next.
 2. **Qwen4 speculation** (P2): DFlash2 assets verified (RadixArk 0.8 GB,
    Apache-2.0; Talus/Citri run it) but 8 GB fit is the blocker (272 MiB Q8
    drafter + 242.5 MiB host selector tables; streaming ≈42 ms/round not
@@ -197,6 +201,12 @@ headless prefill started. Ranked status:
    +0.5 ms/tok go/no-go; r129 held-out calibration (5 traces) removes the r127
    positive: xlayer_all −0.245 ms/tok within-trace, LOPO admits 0; token/bigram
    +0.19/+0.14 but eviction negative; TUNE / do not wire stands (§12).
+   **Round-130 cache tuning (cheap lever, done):** `--expert-cache-mib 6144`
+   (69–70 slots/layer vs 65) gives −3–4 % step (24-gen 36.2→34.75 ms; 128-gen
+   31.3→30.4 ms), misses 40.9→36.0 / 18.9→14.6, identical ids; protect/
+   preload/prefill-scoring no gain; `INF_MOE_CACHE_FIT=1` opt-in auto-fit
+   (default off; load cost/VRAM pressure); short-run wall tradeoff. Report
+   `tools/ref/qwen3_cache_tune_r130.md`.
    Original notes: verified economic gate
    `saving = p·s_demand − w_net` (admit iff `p ≥ w_net/s_demand`; `None` rejects
    even p=1.0), interest-ledger predictors (front-ring ahead rows, token/
@@ -215,7 +225,13 @@ headless prefill started. Ranked status:
    Watch Qwen4
    QSA checkpoint/cell-order drift and the logits-change warning on shared cell
    frees if sharing lands.
-5. **femto phase 2** (P1): PrismML Vulkan PTQ1_0 shader pair exists (f32/f16 +
+5. **femto phase 2** (P1): **round-130 full GPU forward prototype**
+   (`FemtoGpuForward`, 12 shaders) matches CPU logits/argmax/greedy (max_abs
+   4.86e-5, r=1.0), ~287 ms/tok vs 1.44 s/tok in-run CPU (5.0×), expert-slice
+   upload dominant (4.5–6.5 ms/layer); 7 ignored femto tests; **not wired** to
+   Runner/serve/snapshots. Next: expert-slice cache/pool (~40–60 ms/tok
+   projected), batched visits, Runner wiring, "Hello" 16/16 oracle gate.
+   PrismML Vulkan PTQ1_0 shader pair exists (f32/f16 +
    q8_1 integer-dot variant; q8_1 only for k≥2048 on AMD; gfx1032 unmeasured)
    but fork has no Inkling/no weight blocks/no 32-wide FWHT → port format/
    shader design into our own Vulkan kernels + add 32-wide FWHT; Arcan 2-stage
