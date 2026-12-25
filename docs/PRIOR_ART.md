@@ -475,9 +475,17 @@ and the resulting follow-ups (ranked; no experiments run yet):
    131:* Qwen4 QSA/mHC batch attempts negative (+2.2–2.7 s vs r130 batch) →
    reverted; incremental tool-call streaming + token-id history; femto GPU
    engine + cache (143–145 ms/tok, Hello 16/16, `--femto-gpu`); Muse opt-in GPU
-   verify/prefill (p2 verify −27 %, 16-gen −17 %). *Next:* Qwen4 device-local
-   staging/dedicated mHC-down + grouped MoE; femto batched visits; tool_choice
-   / n>1 streaming / general schema; MTP verify; Muse faster IQ3 GEMM.
+   verify/prefill (p2 verify −27 %, 16-gen −17 %). *Round 132:* Qwen4 batch
+   default ON ≥24 tokens + device-local scratch (2058 46.3 s; scratch
+   neutral-to-small); femto speed round (121–124 ms/tok Hello16, merged
+   phase2+phase1 submit, pool 3072); Muse prefill m≤16 gate (LDS GEMM variant
+   reverted, parity-clean but not a win); Qwen3 cache default 6144 validated on
+   Q4_K_M (41 slots); JSON Schema const/length/exact numeric bounds/property
+   counts; streaming logprobs; token-history non-canonical Qwen4 demo (+23
+   cached). *Next:* Qwen4 QSA wq+wo with device-local prep/BF16 batch GEMM,
+   multi-row mHC-down, grouped MoE; femto head/readback + upload overlap; Muse
+   aligned/8-token-tile GEMM + near-tie sweep; tool_choice / n>1 streaming /
+   echo / general schema; MTP verify.
 4. **Qwen4 speculation alternatives are moving outside `blk.40` MTP.** DFlash2
    for Qwen4 is real: RadixArk `Qwen4-35B-A3B-Dflash2` 0.8 GB (Apache-2.0, pin
    `162f0a55…`, config/LICENSE verified), gufo-org GGUF conversion

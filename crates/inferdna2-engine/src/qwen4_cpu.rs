@@ -751,16 +751,43 @@ impl Qwen4Cpu {
         self.max_ctx.min(u32::MAX as usize) as u32
     }
 
-    /// Round-130 experimental layer-major batched prefill: `INF_QWEN4_BATCH`
-    /// (default off; `=0` forces off). Requires the GPU MoE + GPU QSA + GPU PLE
-    /// path and the single PLE layer; otherwise the token path is used.
+    /// Round-130 layer-major batched prefill; **round-132 default policy**:
+    /// - `INF_QWEN4_BATCH` unset/empty: default ON for prompt chunks of at least
+    ///   `BATCH_DEFAULT_MIN_TOKENS` tokens (shorter prompts showed batch
+    ///   overhead > savings: 5/8/12 ids slower, 16/24/32 faster; 24 is the safe
+    ///   default);
+    /// - `INF_QWEN4_BATCH=0` (`off`/`false`/`no`): force off;
+    /// - any other non-empty value (`=1`, ...): force on regardless of length
+    ///   (A/B/testing; the caller still needs the batch-eligible GPU path).
+    /// Requires the GPU MoE + GPU QSA + GPU PLE path and the single PLE layer;
+    /// otherwise the token path is used (silently; debug via
+    /// `INF_QWEN4_BATCH_DEBUG=1`).
     fn batch_prefill_eligible(&mut self, ids: &[u32]) -> bool {
-        let on = match std::env::var("INF_QWEN4_BATCH") {
-            Ok(v) => v != "0" && !v.is_empty(),
-            Err(_) => false,
+        const BATCH_DEFAULT_MIN_TOKENS: usize = 24;
+        let dbg = std::env::var_os("INF_QWEN4_BATCH_DEBUG").is_some();
+        let (on, mode) = match std::env::var("INF_QWEN4_BATCH") {
+            Ok(v) => {
+                let t = v.trim().to_ascii_lowercase();
+                if t.is_empty() {
+                    (ids.len() >= BATCH_DEFAULT_MIN_TOKENS, "default")
+                } else if matches!(t.as_str(), "0" | "off" | "false" | "no") {
+                    (false, "off")
+                } else {
+                    (true, "forced")
+                }
+            }
+            Err(_) => (ids.len() >= BATCH_DEFAULT_MIN_TOKENS, "default"),
         };
+        if dbg {
+            eprintln!(
+                "[qwen4-batch] policy: mode={mode} on={on} ids={} default_min={} trace={}",
+                ids.len(),
+                BATCH_DEFAULT_MIN_TOKENS,
+                self.trace
+            );
+        }
         if !on || self.trace || ids.is_empty() {
-            if on && std::env::var_os("INF_QWEN4_BATCH_DEBUG").is_some() {
+            if dbg {
                 eprintln!(
                     "[qwen4-batch] ineligible: trace={} ids={} ple_layers={:?}",
                     self.trace,
@@ -771,7 +798,7 @@ impl Qwen4Cpu {
             return false;
         }
         if self.tokens.len() + ids.len() > self.max_ctx {
-            if std::env::var_os("INF_QWEN4_BATCH_DEBUG").is_some() {
+            if dbg {
                 eprintln!(
                     "[qwen4-batch] ineligible: tokens {} + ids {} > max_ctx {}",
                     self.tokens.len(),
@@ -782,7 +809,7 @@ impl Qwen4Cpu {
             return false;
         }
         if self.q4.ple_layers.len() != 1 {
-            if std::env::var_os("INF_QWEN4_BATCH_DEBUG").is_some() {
+            if dbg {
                 eprintln!("[qwen4-batch] ineligible: ple_layers {:?}", self.q4.ple_layers);
             }
             return false;
@@ -793,7 +820,7 @@ impl Qwen4Cpu {
             None => return false,
         };
         if !gpu.gpu_moe_on() || !gpu.ple_ready() {
-            if std::env::var_os("INF_QWEN4_BATCH_DEBUG").is_some() {
+            if dbg {
                 eprintln!(
                     "[qwen4-batch] ineligible: moe={} ple={}",
                     gpu.gpu_moe_on(),
@@ -803,7 +830,7 @@ impl Qwen4Cpu {
             return false;
         }
         gpu.prepare_qsa(max_ctx);
-        if std::env::var_os("INF_QWEN4_BATCH_DEBUG").is_some() {
+        if dbg {
             eprintln!(
                 "[qwen4-batch] eligible check: qsa_on={} batch_ready={}",
                 gpu.gpu_qsa_on(),
@@ -827,7 +854,7 @@ impl Qwen4Cpu {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             eprintln!(
-                "[qwen4-batch] layer-major batch prefill enabled (INF_QWEN4_BATCH, B={BATCH_M})"
+                "[qwen4-batch] layer-major batch prefill enabled (B={BATCH_M}; default >= 24 tokens, INF_QWEN4_BATCH=0 disables)"
             );
         });
         let base = self.tokens.len();

@@ -1284,13 +1284,19 @@ impl<'a> MoeEngine<'a> {
         let max_slots_per_buf = (0x7000_0000u64 / slot_bytes) as u32;
         // Round 130: opt-in auto-fit of the expert slot cache up to the available
         // device budget (capped at one slot per expert, i.e. the whole expert set).
-        // `INF_MOE_CACHE_FIT=1` (default off) raises a request that is below the
-        // current budget fit, so the default 5632 MiB CLI/serve request uses idle
+        // `INF_MOE_CACHE_FIT=1` (default off; `0/off/false/no` disables) raises a
+        // request that is below the current budget fit, so the cache can use idle
         // VRAM. Validated on Qwen3-30B IQ3_XXS (A/B, same prompt/ids): 65 ->
         // 69-70 slots/layer, decode 18.90 -> 14.64 misses/tok at 128-gen
         // (31.2 -> 30.3 ms/step) and 40.87 -> 36.0 at 24-gen (36.2 -> 34.8 ms).
-        // Left off by default: Q4_K_M/ERNIE and the near-zero free VRAM it leaves
-        // under desktop/co-tenant pressure were not validated.
+        // Round 132: the CLI/serve default request is now 6144 MiB, which already
+        // reaches the same slots (IQ3_XXS 69-70; Q4_K_M auto-caps 43 -> 41, 40 at
+        // 5632) with fewer failed allocation attempts (1-2 vs 3-4 for auto-fit),
+        // so auto-fit stays opt-in. Validated on both local Qwen3-30B models with
+        // identical greedy ids; see scan_work/r132_cache_report.md. The dynamic
+        // WDDM budget hint still overshoots the true fit by ~0.25-0.55 GiB, which
+        // is why auto-fit asks 73 / 44 and walks down; 6144 avoids most of that
+        // walk-down while leaving the same small free-VRAM margin (0.03-0.25 GiB).
         let cache_fit = std::env::var("INF_MOE_CACHE_FIT")
             .map(|v| {
                 !matches!(

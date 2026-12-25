@@ -2425,8 +2425,13 @@ pub struct MuseCpu {
     /// on GPU for prompt prefill chunks (`INF_MUSE_GPU_PREFILL=1`) and/or for
     /// DFlash / prompt-lookup verify chunks (`INF_MUSE_GPU_VERIFY=1`). Both
     /// default off; the CPU paths are unchanged when false.
+    /// Round-132: GPU prefill is gated to chunks `m <= gpu_prefill_max`
+    /// (`INF_MUSE_GPU_PREFILL_MAX`, default 16) because r131 measured a win
+    /// for short chunks and a small loss at p2's 55-token chunk; `64` restores
+    /// the old all-chunks behaviour.
     gpu_prefill: bool,
     gpu_verify: bool,
+    gpu_prefill_max: usize,
 }
 
 /// 0-based layer indices whose residual **inputs** (before attn_norm) are the
@@ -2651,6 +2656,11 @@ impl MuseCpu {
         let gpu_verify = std::env::var("INF_MUSE_GPU_VERIFY")
             .map(|v| v != "0")
             .unwrap_or(false);
+        let gpu_prefill_max = std::env::var("INF_MUSE_GPU_PREFILL_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(16)
+            .clamp(1, crate::muse_gpu::BATCH_M);
         Ok(Self {
             cfg,
             p,
@@ -2695,6 +2705,7 @@ impl MuseCpu {
             gpu_attn_min,
             gpu_prefill,
             gpu_verify,
+            gpu_prefill_max,
         })
     }
 
@@ -3386,7 +3397,8 @@ impl MuseCpu {
 
         // Round-131 opt-in batched GPU chunk path: offloaded layers `0..ngl`
         // run their projections/FFN on the GPU for prefill chunks
-        // (`INF_MUSE_GPU_PREFILL=1`) and/or verify chunks
+        // (`INF_MUSE_GPU_PREFILL=1`, gated to `m <= gpu_prefill_max`, default
+        // 16; `INF_MUSE_GPU_PREFILL_MAX` overrides) and/or verify chunks
         // (`INF_MUSE_GPU_VERIFY=1`); everything else in this function is
         // unchanged. Requires the batch staging allocated in `MuseGpu::open`.
         let gpu_chunk = self.gpu.as_ref().map(|gpu| gpu.has_batch()).unwrap_or(false)
@@ -3395,7 +3407,7 @@ impl MuseCpu {
             && if all_logits {
                 self.gpu_verify
             } else {
-                self.gpu_prefill
+                self.gpu_prefill && m <= self.gpu_prefill_max
             };
         let mut gx: Vec<f32> = if gpu_chunk {
             vec![0.0; m * ff.max(h).max(qd)]

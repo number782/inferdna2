@@ -17,7 +17,9 @@
 //! (immediately followed by EOS/EOT, no trailing whitespace tokens) so
 //! completion always ends the generation.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use inferdna2_tokenizer::Tokenizer;
@@ -561,7 +563,8 @@ impl JsonConstraint {
 // * `type`: `"object"`, `"array"`, `"string"`, `"number"`, `"integer"`,
 //   `"boolean"`, `"null"` (a single string; type arrays are unsupported).
 // * `object`: `properties` (emitted in **declaration order**, as written in
-//   the request JSON), `required`, booleans `additionalProperties`.
+//   the request JSON), `required`, booleans `additionalProperties`, and
+//   optional non-negative integer `minProperties` / `maxProperties`.
 //   - `required` present: listed properties are mandatory; every other
 //     declared property is optional and may be omitted (the grammar can skip
 //     any optional property; a later property can still be emitted, and
@@ -571,30 +574,69 @@ impl JsonConstraint {
 //   - `additionalProperties` absent/`true`/`false` are accepted; the grammar
 //     never emits keys outside `properties`, so all three are satisfied.
 //     A schema-valued `additionalProperties` is unsupported.
+//   - `minProperties`/`maxProperties` count the **emitted** properties (the
+//     number of keys actually written; skipped optional properties don't
+//     count). Since only declared properties can be emitted, `minProperties`
+//     above the number of declared properties is rejected as unsatisfiable,
+//     as is `maxProperties` below the number of required properties.
 // * `array`: `items` (a single schema; tuple/array `items` unsupported) and
 //   optional non-negative integer `minItems` / `maxItems`. Unbounded length is
 //   allowed when `maxItems` is absent; `]` (and therefore completion/EOS) is
 //   only allowed once `minItems` items were emitted, and no element after
 //   `maxItems`.
-// * `string`: any JSON string (standard escapes; raw content bytes >= 0x20,
-//   including raw UTF-8, like `json_object`). No `pattern`/`format`/lengths.
-// * `number`: any JSON number (integer, fraction, exponent).
-// * `integer`: optional `-` then `0` or `1-9` digits (no fraction/exponent).
+// * `string`: any JSON string whose content decodes to valid Unicode scalar
+//   values: raw bytes must be well-formed UTF-8 (no overlongs/surrogates, no
+//   stray continuation bytes) and `\uXXXX` escapes must be valid scalar
+//   values (a high surrogate `\uD800`-`\uDBFF` must be followed by a low
+//   surrogate `\uDC00`-`\uDFFF`; lone surrogates are rejected). Standard
+//   escapes are accepted. `minLength`/`maxLength` (non-negative integers)
+//   bound the string length in **Unicode code points** (a surrogate pair
+//   counts as one code point; a raw multi-byte UTF-8 sequence counts as one;
+//   a simple escape or `\uXXXX` counts as one). `minLength` > `maxLength` is
+//   rejected.
+// * `number`: any JSON number (integer, fraction, exponent), optionally with
+//   `minimum`/`maximum` (inclusive) and `exclusiveMinimum`/`exclusiveMaximum`
+//   (exclusive; numeric draft-07 form). Bounds are compared **exactly** as
+//   decimal values (no `f64` rounding; big integers and long fractions are
+//   compared digit-by-digit). The draft-04 boolean form is also accepted:
+//   `"exclusiveMinimum": true` together with `minimum` means `> minimum`
+//   (`true` without `minimum` is rejected; `false` is a no-op), likewise for
+//   `exclusiveMaximum`/`maximum`. When both forms/values apply the tightest
+//   bound wins. Prefixes that cannot be extended to a value inside the bounds
+//   are pruned from the token mask (e.g. `-` is not allowed when
+//   `minimum >= 0`), and a number may only end when its exact value satisfies
+//   the bounds.
+// * `integer`: optional `-` then `0` or `1-9` digits (no fraction/exponent),
+//   with the same numeric bounds. Bounds are first converted to exact
+//   inclusive integer bounds (e.g. `minimum: 1.5` -> `>= 2`,
+//   `exclusiveMaximum: 2` -> `<= 1`) so they apply to the mathematical
+//   integer value.
 // * `boolean`: `true` or `false`. `null`: `null`.
 // * `enum`: non-empty array of string/number/boolean/null values; the value
 //   must be exactly one of them, emitted in the **canonical JSON encoding**
 //   (`serde_json::to_string`): e.g. `"red"`, `10`, `true`. If `type` is also
-//   present every enum value must match it. Enum cannot be combined with
-//   object/array keywords.
+//   present every enum value must match it; for `integer` the canonical bytes
+//   must be an integer literal, so `enum: [1.0]` is rejected (it would emit
+//   `1.0`, which is not an integer literal). Enum cannot be combined with
+//   object/array/string-length/numeric-bound keywords.
+// * `const`: a scalar (string/number/boolean/null) value that the value must
+//   equal, emitted in the **canonical JSON encoding** of the const value.
+//   `const` + `type` checks type compatibility like `enum` (`integer` requires
+//   an integer literal; `number` accepts integer-valued literals). `const` +
+//   `enum` is an intersection: at least one enum value must equal the const
+//   value (numbers compare by mathematical value, so `1` and `1.0` are equal)
+//   and the emitted bytes are the const's canonical encoding. Escape-equivalent
+//   spellings are rejected like enum (e.g. const `"a"` does not accept
+//   `"\u0061"`). Object/array const values and combining `const` with other
+//   constraint keywords are unsupported. `const` cannot be combined with
+//   object/array/string-length/numeric-bound keywords.
 // * `title` / `description` are accepted on any schema node and ignored.
 // * Trailing whitespace: once the root value is complete only EOS/EOT is
 //   allowed (no whitespace or other tokens may follow), so decoding stops at
 //   the closing value byte. Leading whitespace before the root value is
 //   allowed, as are whitespace tokens between structural tokens.
 // * Unsupported keywords (400): `oneOf`, `anyOf`, `allOf`, `not`, `$ref`,
-//   `$defs`/`definitions`, `pattern`, `format`, `minimum`, `maximum`,
-//   `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `minLength`,
-//   `maxLength`, `minProperties`, `maxProperties`, `uniqueItems`, `const`,
+//   `$defs`/`definitions`, `pattern`, `format`, `multipleOf`, `uniqueItems`,
 //   `nullable`, `default`, `examples`, ... (any keyword not listed above).
 //
 // Exact-byte emission rules: object keys and string enum literals must be
@@ -622,17 +664,900 @@ type LitId = usize;
 
 const MAX_SCHEMA_DEPTH: usize = 32;
 
+// ---- exact decimal arithmetic for numeric bounds ---------------------------
+//
+// Numeric bounds (`minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum`)
+// are compared exactly, never through `f64`: a decimal value is stored as
+// `sign * int(digits) * 10^exp` with normalized `digits` (no leading/trailing
+// zeros, empty for zero). Comparisons work on the decimal digit strings, so
+// big integers and long fractions are handled without rounding.
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Dec {
+    neg: bool,
+    /// Significant decimal digits, no leading/trailing zeros ("" = zero).
+    digits: String,
+    /// value = (-1)^neg * int(digits) * 10^exp
+    exp: i64,
+}
+
+fn dec_zero() -> Dec {
+    Dec {
+        neg: false,
+        digits: String::new(),
+        exp: 0,
+    }
+}
+
+fn dec_one() -> Dec {
+    Dec {
+        neg: false,
+        digits: "1".to_string(),
+        exp: 0,
+    }
+}
+
+impl Dec {
+    fn normalize(neg: bool, digits: &str, exp: i64) -> Dec {
+        let d = digits.trim_start_matches('0');
+        if d.is_empty() {
+            return dec_zero();
+        }
+        let d2 = d.trim_end_matches('0');
+        let tz = (d.len() - d2.len()) as i64;
+        Dec {
+            neg,
+            digits: d2.to_string(),
+            exp: exp.saturating_add(tz),
+        }
+    }
+
+    fn is_zero(&self) -> bool {
+        self.digits.is_empty()
+    }
+
+    fn neg(&self) -> Dec {
+        if self.is_zero() {
+            dec_zero()
+        } else {
+            Dec {
+                neg: !self.neg,
+                ..self.clone()
+            }
+        }
+    }
+
+    fn scale10(&self, k: i64) -> Dec {
+        if self.is_zero() {
+            dec_zero()
+        } else {
+            Dec {
+                exp: self.exp.saturating_add(k),
+                ..self.clone()
+            }
+        }
+    }
+
+    /// Decimal exponent of the most significant digit (value in
+    /// `[10^msd, 10^(msd+1))` for positive values); only valid when nonzero.
+    fn msd_exp(&self) -> i128 {
+        self.exp as i128 + self.digits.len() as i128 - 1
+    }
+}
+
+/// Parse a JSON number (canonical bound text or a generated number prefix) into
+/// an exact decimal. Exponents saturate far outside any representable bound
+/// (schema bounds come from JSON numbers in `f64` range); generated exponent
+/// digits may be arbitrarily long and are handled without overflow.
+fn dec_parse(s: &str) -> Dec {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    let neg = if b.first() == Some(&b'-') {
+        i = 1;
+        true
+    } else {
+        false
+    };
+    let int_start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    let int_digits = &s[int_start..i];
+    let mut frac_digits = "";
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        let st = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        frac_digits = &s[st..i];
+    }
+    let mut exp: i64 = 0;
+    if matches!(b.get(i), Some(b'e') | Some(b'E')) {
+        i += 1;
+        let mut eneg = false;
+        match b.get(i) {
+            Some(b'+') => i += 1,
+            Some(b'-') => {
+                eneg = true;
+                i += 1;
+            }
+            _ => {}
+        }
+        let mut e: i128 = 0;
+        const E_CAP: i128 = 1_000_000_000_000_000;
+        while i < b.len() && b[i].is_ascii_digit() {
+            e = (e * 10 + (b[i] - b'0') as i128).min(E_CAP);
+            i += 1;
+        }
+        exp = if eneg { -(e as i64) } else { e as i64 };
+    }
+    let mut combined = String::with_capacity(int_digits.len() + frac_digits.len());
+    combined.push_str(int_digits);
+    combined.push_str(frac_digits);
+    let exp = exp.saturating_sub(frac_digits.len() as i64);
+    Dec::normalize(neg, &combined, exp)
+}
+
+/// Exact decimal comparison: `a` vs `b`.
+fn dec_cmp(a: &Dec, b: &Dec) -> Ordering {
+    if a.is_zero() && b.is_zero() {
+        return Ordering::Equal;
+    }
+    if a.is_zero() {
+        return if b.neg {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+    if b.is_zero() {
+        return if a.neg {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    let mag = if a.neg != b.neg {
+        if a.neg {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }
+    } else if a.msd_exp() != b.msd_exp() {
+        a.msd_exp().cmp(&b.msd_exp())
+    } else {
+        let da = a.digits.as_bytes();
+        let db = b.digits.as_bytes();
+        let n = da.len().max(db.len());
+        let mut ord = Ordering::Equal;
+        for idx in 0..n {
+            let ca = *da.get(idx).unwrap_or(&b'0');
+            let cb = *db.get(idx).unwrap_or(&b'0');
+            if ca != cb {
+                ord = ca.cmp(&cb);
+                break;
+            }
+        }
+        ord
+    };
+    if a.neg && b.neg {
+        mag.reverse()
+    } else {
+        mag
+    }
+}
+
+fn dec_text(d: &Dec) -> String {
+    if d.is_zero() {
+        return "0".to_string();
+    }
+    let mut s = String::new();
+    if d.neg {
+        s.push('-');
+    }
+    s.push_str(&d.digits);
+    if d.exp != 0 {
+        s.push('e');
+        s.push_str(&d.exp.to_string());
+    }
+    s
+}
+
+/// Magnitude of an integer `Dec` as a plain decimal digit string.
+fn abs_int_string(d: &Dec) -> String {
+    if d.is_zero() {
+        return "0".to_string();
+    }
+    let mut s = String::with_capacity(d.digits.len() + d.exp as usize);
+    s.push_str(&d.digits);
+    for _ in 0..d.exp {
+        s.push('0');
+    }
+    s
+}
+
+fn inc_digits(s: &str) -> String {
+    let mut b = s.as_bytes().to_vec();
+    let mut i = b.len();
+    loop {
+        if i == 0 {
+            b.insert(0, b'1');
+            break;
+        }
+        i -= 1;
+        if b[i] == b'9' {
+            b[i] = b'0';
+        } else {
+            b[i] += 1;
+            break;
+        }
+    }
+    String::from_utf8(b).unwrap_or_else(|_| "0".to_string())
+}
+
+fn dec_digits_abs(s: &str) -> String {
+    let mut b = s.as_bytes().to_vec();
+    let mut i = b.len();
+    loop {
+        i -= 1;
+        if b[i] == b'0' {
+            b[i] = b'9';
+        } else {
+            b[i] -= 1;
+            break;
+        }
+    }
+    let st = b.iter().position(|&c| c != b'0').unwrap_or(b.len());
+    if st == b.len() {
+        "0".to_string()
+    } else {
+        String::from_utf8(b[st..].to_vec()).unwrap_or_else(|_| "0".to_string())
+    }
+}
+
+/// `d` must be an integer (`zero` or `exp >= 0`): exact `d + 1`.
+fn dec_int_add_one(d: &Dec) -> Dec {
+    if d.is_zero() {
+        return Dec::normalize(false, "1", 0);
+    }
+    let s = abs_int_string(d);
+    if d.neg {
+        Dec::normalize(true, &dec_digits_abs(&s), 0)
+    } else {
+        Dec::normalize(false, &inc_digits(&s), 0)
+    }
+}
+
+/// `d` must be an integer (`zero` or `exp >= 0`): exact `d - 1`.
+fn dec_int_sub_one(d: &Dec) -> Dec {
+    if d.is_zero() {
+        return Dec::normalize(true, "1", 0);
+    }
+    let s = abs_int_string(d);
+    if d.neg {
+        Dec::normalize(true, &inc_digits(&s), 0)
+    } else {
+        Dec::normalize(false, &dec_digits_abs(&s), 0)
+    }
+}
+
+fn dec_int_parts(digits: &str, f: usize) -> (String, bool) {
+    if digits.len() <= f {
+        ("0".to_string(), !digits.is_empty())
+    } else {
+        let split = digits.len() - f;
+        (
+            digits[..split].to_string(),
+            digits[split..].bytes().any(|b| b != b'0'),
+        )
+    }
+}
+
+/// Exact floor of a decimal.
+fn dec_floor(d: &Dec) -> Dec {
+    if d.is_zero() || d.exp >= 0 {
+        return d.clone();
+    }
+    let f = (-d.exp) as usize;
+    let (q_str, rem) = dec_int_parts(&d.digits, f);
+    let q = Dec::normalize(false, &q_str, 0);
+    if !d.neg {
+        q
+    } else if rem {
+        // -(q + 1)
+        dec_int_sub_one(&q.neg())
+    } else {
+        q.neg()
+    }
+}
+
+/// Exact ceiling of a decimal.
+fn dec_ceil(d: &Dec) -> Dec {
+    if d.is_zero() || d.exp >= 0 {
+        return d.clone();
+    }
+    let f = (-d.exp) as usize;
+    let (q_str, rem) = dec_int_parts(&d.digits, f);
+    let q = Dec::normalize(false, &q_str, 0);
+    if !d.neg {
+        if rem {
+            dec_int_add_one(&q)
+        } else {
+            q
+        }
+    } else {
+        q.neg()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct NumBounds {
+    /// Lower bound: `(value, inclusive)`.
+    min: Option<(Dec, bool)>,
+    /// Upper bound: `(value, inclusive)`.
+    max: Option<(Dec, bool)>,
+}
+
+fn bounds_contains(b: &NumBounds, v: &Dec) -> bool {
+    if let Some((m, incl)) = &b.min {
+        match dec_cmp(v, m) {
+            Ordering::Greater => {}
+            Ordering::Less => return false,
+            Ordering::Equal => {
+                if !*incl {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some((m, incl)) = &b.max {
+        match dec_cmp(v, m) {
+            Ordering::Less => {}
+            Ordering::Greater => return false,
+            Ordering::Equal => {
+                if !*incl {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Negate an interval: `{w : -w in I}`.
+fn bounds_negated(b: &NumBounds) -> NumBounds {
+    NumBounds {
+        min: b.max.as_ref().map(|(v, incl)| (v.neg(), *incl)),
+        max: b.min.as_ref().map(|(v, incl)| (v.neg(), *incl)),
+    }
+}
+
+/// Does the finite interval `[rlo, rhi]` (with the given inclusivity; reach
+/// intervals normally have an exclusive upper end) intersect `bounds`?
+fn intervals_intersect(
+    rlo: &Dec,
+    rlo_incl: bool,
+    rhi: &Dec,
+    rhi_incl: bool,
+    bounds: &NumBounds,
+) -> bool {
+    let (lo, lo_incl) = match &bounds.min {
+        None => (rlo.clone(), rlo_incl),
+        Some((m, mi)) => match dec_cmp(rlo, m) {
+            Ordering::Greater => (rlo.clone(), rlo_incl),
+            Ordering::Less => (m.clone(), *mi),
+            Ordering::Equal => (rlo.clone(), rlo_incl && *mi),
+        },
+    };
+    let (hi, hi_incl) = match &bounds.max {
+        None => (rhi.clone(), rhi_incl),
+        Some((m, mi)) => match dec_cmp(rhi, m) {
+            Ordering::Less => (rhi.clone(), rhi_incl),
+            Ordering::Greater => (m.clone(), *mi),
+            Ordering::Equal => (rhi.clone(), rhi_incl && *mi),
+        },
+    };
+    match dec_cmp(&lo, &hi) {
+        Ordering::Less => true,
+        Ordering::Greater => false,
+        Ordering::Equal => lo_incl && hi_incl,
+    }
+}
+
+/// Does `[0, +inf)` intersect `bounds`?
+fn positive_unbounded_reach_hits(bounds: &NumBounds) -> bool {
+    match &bounds.max {
+        None => true,
+        Some((u, incl)) => match dec_cmp(u, &dec_zero()) {
+            Ordering::Greater => true,
+            Ordering::Equal => *incl,
+            Ordering::Less => false,
+        },
+    }
+}
+
+/// Approximate `k` with `base * 10^k` around `x` (both positive): the exact
+/// threshold is always within `k0-1 ..= k0+1`, so scanning `k0-2 ..= k0+2` is
+/// sufficient.
+fn dec_k0(x: &Dec, base: &Dec) -> i64 {
+    let d = x.msd_exp() - base.msd_exp();
+    if d > 1_000_000_000 {
+        1_000_000_000
+    } else if d < -1_000_000_000 {
+        -1_000_000_000
+    } else {
+        d as i64
+    }
+}
+
+fn scan_k(base: &Dec, x: &Dec, find_ge: bool, strict: bool) -> i64 {
+    let k0 = dec_k0(x, base);
+    if find_ge {
+        for k in (k0 - 2)..=(k0 + 2) {
+            let ord = dec_cmp(&base.scale10(k), x);
+            let ok = if strict {
+                ord == Ordering::Greater
+            } else {
+                ord != Ordering::Less
+            };
+            if ok {
+                return k;
+            }
+        }
+    } else {
+        for k in ((k0 - 2)..=(k0 + 2)).rev() {
+            let ord = dec_cmp(&base.scale10(k), x);
+            let ok = if strict {
+                ord == Ordering::Less
+            } else {
+                ord != Ordering::Greater
+            };
+            if ok {
+                return k;
+            }
+        }
+    }
+    k0
+}
+
+/// Smallest `k in Z` with `base * 10^k > x` (base, x > 0).
+fn first_k_gt(base: &Dec, x: &Dec) -> i64 {
+    scan_k(base, x, true, true)
+}
+/// Smallest `k in Z` with `base * 10^k >= x` (base, x > 0).
+fn first_k_ge(base: &Dec, x: &Dec) -> i64 {
+    scan_k(base, x, true, false)
+}
+/// Largest `k in Z` with `base * 10^k <= x` (base, x > 0).
+fn last_k_le(base: &Dec, x: &Dec) -> i64 {
+    scan_k(base, x, false, false)
+}
+/// Largest `k in Z` with `base * 10^k < x` (base, x > 0).
+fn last_k_lt(base: &Dec, x: &Dec) -> i64 {
+    scan_k(base, x, false, true)
+}
+
+/// Reachability for the significand states (after `-`, integer digits, `.`,
+/// fraction digits): from a prefix with significand in `[a, b)` and optional
+/// exponent, the reachable positive values are `union_{k in Z} [a*10^k,
+/// b*10^k)`; for negative prefixes the same set is negated. `a == 0` reaches
+/// every non-negative value (e.g. `0.1e3 = 100`), i.e. `[0, +inf)`.
+fn real_significand_alive(a: &Dec, b: &Dec, neg: bool, bounds: &NumBounds) -> bool {
+    let nb;
+    let bounds = if neg {
+        nb = bounds_negated(bounds);
+        &nb
+    } else {
+        bounds
+    };
+    if a.is_zero() {
+        return positive_unbounded_reach_hits(bounds);
+    }
+    let z = dec_zero();
+    let l = bounds.min.as_ref();
+    let u = bounds.max.as_ref();
+    let l_nonpos = match l {
+        None => true,
+        Some((v, _)) => dec_cmp(v, &z) != Ordering::Greater,
+    };
+    if l_nonpos {
+        // Reachable values get arbitrarily close to 0 from above; only a
+        // non-positive upper bound blocks them.
+        return match u {
+            None => true,
+            Some((v, _)) => dec_cmp(v, &z) == Ordering::Greater,
+        };
+    }
+    // l > 0: only the k range around [l, u] can intersect.
+    let (lv, lincl) = l.unwrap();
+    let k_lo = if *lincl {
+        first_k_ge(b, lv)
+    } else {
+        first_k_gt(b, lv)
+    };
+    let (uv, uincl) = match u {
+        None => return true,
+        Some(x) => x,
+    };
+    if dec_cmp(uv, &z) != Ordering::Greater {
+        return false;
+    }
+    let k_hi = if *uincl {
+        last_k_le(a, uv)
+    } else {
+        last_k_lt(a, uv)
+    };
+    if k_lo > k_hi {
+        return false;
+    }
+    for k in k_lo..=k_hi {
+        if intervals_intersect(&a.scale10(k), true, &b.scale10(k), false, bounds) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reachability for an `integer` prefix: from `P` (digits read so far) only
+/// more integer digits can follow, so reachable integer values are
+/// `union_{m >= 0} [P*10^m, (P+1)*10^m)`. Bounds for integer schemas are exact
+/// inclusive integer bounds, so real-interval intersection is exact here.
+fn int_significand_alive(p: &Dec, neg: bool, bounds: &NumBounds) -> bool {
+    let nb;
+    let bounds = if neg {
+        nb = bounds_negated(bounds);
+        &nb
+    } else {
+        bounds
+    };
+    let p1 = dec_int_add_one(p);
+    let z = dec_zero();
+    let l = bounds.min.as_ref();
+    let u = bounds.max.as_ref();
+    let m_min: i64 = match l {
+        None => 0,
+        Some((lv, _)) => {
+            if dec_cmp(lv, p) != Ordering::Greater {
+                0
+            } else {
+                first_k_gt(&p1, lv).max(0)
+            }
+        }
+    };
+    let m_max: Option<i64> = match u {
+        None => None,
+        Some((uv, _)) => {
+            if dec_cmp(uv, &z) != Ordering::Greater || dec_cmp(uv, p) == Ordering::Less {
+                return false;
+            }
+            Some(last_k_le(p, uv))
+        }
+    };
+    match m_max {
+        None => true,
+        Some(mx) => {
+            if m_min > mx {
+                return false;
+            }
+            for m in m_min..=mx {
+                if intervals_intersect(&p.scale10(m), true, &p1.scale10(m), false, bounds) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Reachability for the integer state after `-`: integer values `<= 0`.
+fn int_minus_alive(bounds: &NumBounds) -> bool {
+    match &bounds.min {
+        None => true,
+        Some((lv, lincl)) => match dec_cmp(lv, &dec_zero()) {
+            Ordering::Less => true,
+            Ordering::Equal => *lincl,
+            Ordering::Greater => false,
+        },
+    }
+}
+
+/// Set of reachable exponents after `e`/`E` for the `Exp*` states.
+/// `AnyInt`: `Exp`/`ExpSign` (any integer exponent can still be typed).
+/// `DigitPrefix`: `ExpDigits` with exponent digits `D`; after stripping leading
+/// zeros, the reachable exponent magnitudes are exactly the non-negative
+/// integers whose decimal representation starts with the stripped digits (or
+/// every non-negative integer when `D` is all zeros), with the exponent sign.
+#[derive(Clone, Copy)]
+enum ExpK<'a> {
+    AnyInt,
+    AllNonNeg,
+    AllNonPos,
+    DigitPrefix { stripped: &'a str, neg: bool },
+}
+
+fn exp_k_digit_match(stripped: &str, x: i64) -> bool {
+    x.unsigned_abs().to_string().starts_with(stripped)
+}
+
+fn k_has_in_range(k: &ExpK, lo: i64, hi: i64) -> bool {
+    if lo > hi {
+        return false;
+    }
+    match k {
+        ExpK::AnyInt => true,
+        ExpK::AllNonNeg => hi >= 0,
+        ExpK::AllNonPos => lo <= 0,
+        ExpK::DigitPrefix { stripped, neg } => {
+            if *neg {
+                let hi2 = hi.min(0);
+                let mut x = lo;
+                while x <= hi2 {
+                    if exp_k_digit_match(stripped, x) {
+                        return true;
+                    }
+                    x += 1;
+                }
+                false
+            } else {
+                let mut x = lo.max(0);
+                while x <= hi {
+                    if exp_k_digit_match(stripped, x) {
+                        return true;
+                    }
+                    x += 1;
+                }
+                false
+            }
+        }
+    }
+}
+
+/// Is there an exponent `k in K` with `k >= lo`? (`K` is always unbounded above
+/// except for `DigitPrefix { neg: true }`, whose maximum is `-d`.)
+fn k_has_ge(k: &ExpK, lo: i64) -> bool {
+    match k {
+        ExpK::AnyInt | ExpK::AllNonNeg => true,
+        ExpK::AllNonPos => lo <= 0,
+        ExpK::DigitPrefix { stripped, neg } => {
+            if *neg {
+                match stripped.parse::<i64>() {
+                    Ok(d) => -d >= lo,
+                    Err(_) => false,
+                }
+            } else {
+                true
+            }
+        }
+    }
+}
+
+/// Is there an exponent `k in K` with `k <= hi`? (`K` is always unbounded below
+/// except for `DigitPrefix { neg: false }`, whose minimum is `d`.)
+fn k_has_le(k: &ExpK, hi: i64) -> bool {
+    match k {
+        ExpK::AnyInt | ExpK::AllNonPos => true,
+        ExpK::AllNonNeg => hi >= 0,
+        ExpK::DigitPrefix { stripped, neg } => {
+            if *neg {
+                true
+            } else if hi < 0 {
+                false
+            } else {
+                match stripped.parse::<i64>() {
+                    Ok(d) => d <= hi,
+                    Err(_) => false,
+                }
+            }
+        }
+    }
+}
+
+/// Reachability for the exponent states: reachable values are
+/// `{base * 10^k : k in K}` (`base > 0`).
+fn exp_reach_alive(base: &Dec, k: &ExpK, bounds: &NumBounds) -> bool {
+    let z = dec_zero();
+    let l = bounds.min.as_ref();
+    let u = bounds.max.as_ref();
+    let k_hi_opt: Option<i64> = match u {
+        None => None,
+        Some((uv, uincl)) => {
+            if dec_cmp(uv, &z) != Ordering::Greater {
+                return false;
+            }
+            Some(if *uincl {
+                last_k_le(base, uv)
+            } else {
+                last_k_lt(base, uv)
+            })
+        }
+    };
+    let l_nonpos = match l {
+        None => true,
+        Some((v, _)) => dec_cmp(v, &z) != Ordering::Greater,
+    };
+    if l_nonpos {
+        return match k_hi_opt {
+            None => true,
+            Some(khi) => k_has_le(k, khi),
+        };
+    }
+    let (lv, lincl) = l.unwrap();
+    let k_lo = if *lincl {
+        first_k_ge(base, lv)
+    } else {
+        first_k_gt(base, lv)
+    };
+    match k_hi_opt {
+        None => k_has_ge(k, k_lo),
+        Some(khi) => k_has_in_range(k, k_lo, khi),
+    }
+}
+
+fn is_integer_literal(bytes: &[u8]) -> bool {
+    let digits = bytes.strip_prefix(b"-").unwrap_or(bytes);
+    !digits.is_empty() && digits.iter().all(|b| b.is_ascii_digit())
+}
+
+/// JSON-Schema scalar equality for `const` vs `enum` intersection: numbers
+/// compare by mathematical value (`1` == `1.0`); other scalars compare by type
+/// and canonical bytes.
+fn scalar_values_equal(ta: &str, a: &[u8], tb: &str, b: &[u8]) -> bool {
+    let numeric = |t: &str| matches!(t, "integer" | "number");
+    if numeric(ta) && numeric(tb) {
+        let sa = std::str::from_utf8(a).unwrap_or("0");
+        let sb = std::str::from_utf8(b).unwrap_or("0");
+        return dec_cmp(&dec_parse(sa), &dec_parse(sb)) == Ordering::Equal;
+    }
+    ta == tb && a == b
+}
+
+/// Compile `minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum` for
+/// `type: number` or `type: integer`. Numeric draft-07 exclusive bounds and
+/// the draft-04 boolean form are both accepted; when several bounds apply the
+/// tightest wins. For `integer`, bounds are converted to exact inclusive
+/// integer bounds; unsatisfiable bounds are rejected at compile time.
+fn compile_num_bounds(raw: &Raw, ty: &str) -> Result<NumBounds, String> {
+    fn num_bound(raw: &Raw, kw: &str) -> Result<Dec, String> {
+        match raw.get(kw) {
+            None => Err(format!("schema.{kw} is missing")),
+            Some(Raw::Num(n)) => Ok(dec_parse(n)),
+            Some(_) => Err(format!("schema.{kw} must be a number")),
+        }
+    }
+    fn tighten_lower(lower: &mut Option<(Dec, bool)>, v: Dec, incl: bool) {
+        *lower = Some(match lower.take() {
+            None => (v, incl),
+            Some((old, old_incl)) => match dec_cmp(&v, &old) {
+                Ordering::Greater => (v, incl),
+                Ordering::Less => (old, old_incl),
+                Ordering::Equal => (old, old_incl && incl),
+            },
+        });
+    }
+    fn tighten_upper(upper: &mut Option<(Dec, bool)>, v: Dec, incl: bool) {
+        *upper = Some(match upper.take() {
+            None => (v, incl),
+            Some((old, old_incl)) => match dec_cmp(&v, &old) {
+                Ordering::Less => (v, incl),
+                Ordering::Greater => (old, old_incl),
+                Ordering::Equal => (old, old_incl && incl),
+            },
+        });
+    }
+
+    let mut lower: Option<(Dec, bool)> = None;
+    let mut upper: Option<(Dec, bool)> = None;
+
+    if raw.get("minimum").is_some() {
+        let v = num_bound(raw, "minimum")?;
+        tighten_lower(&mut lower, v, true);
+    }
+    if raw.get("maximum").is_some() {
+        let v = num_bound(raw, "maximum")?;
+        tighten_upper(&mut upper, v, true);
+    }
+    match raw.get("exclusiveMinimum") {
+        None => {}
+        Some(Raw::Num(n)) => tighten_lower(&mut lower, dec_parse(n), false),
+        Some(Raw::Bool(true)) => {
+            let v = num_bound(raw, "minimum").map_err(|_| {
+                "schema.exclusiveMinimum: true (draft-04 boolean form) requires 'minimum'"
+                    .to_string()
+            })?;
+            tighten_lower(&mut lower, v, false);
+        }
+        Some(Raw::Bool(false)) => {}
+        Some(_) => {
+            return Err(
+                "schema.exclusiveMinimum must be a number (draft-07) or a boolean (draft-04)"
+                    .into(),
+            )
+        }
+    }
+    match raw.get("exclusiveMaximum") {
+        None => {}
+        Some(Raw::Num(n)) => tighten_upper(&mut upper, dec_parse(n), false),
+        Some(Raw::Bool(true)) => {
+            let v = num_bound(raw, "maximum").map_err(|_| {
+                "schema.exclusiveMaximum: true (draft-04 boolean form) requires 'maximum'"
+                    .to_string()
+            })?;
+            tighten_upper(&mut upper, v, false);
+        }
+        Some(Raw::Bool(false)) => {}
+        Some(_) => {
+            return Err(
+                "schema.exclusiveMaximum must be a number (draft-07) or a boolean (draft-04)"
+                    .into(),
+            )
+        }
+    }
+
+    let (min, max) = if ty == "integer" {
+        let min = lower.map(|(v, incl)| {
+            let iv = if incl {
+                dec_ceil(&v)
+            } else {
+                dec_int_add_one(&dec_floor(&v))
+            };
+            (iv, true)
+        });
+        let max = upper.map(|(v, incl)| {
+            let iv = if incl {
+                dec_floor(&v)
+            } else {
+                dec_int_sub_one(&dec_ceil(&v))
+            };
+            (iv, true)
+        });
+        (min, max)
+    } else {
+        (lower, upper)
+    };
+
+    let bounds = NumBounds { min, max };
+    if let (Some((lo, li)), Some((hi, hi_incl))) = (&bounds.min, &bounds.max) {
+        match dec_cmp(lo, hi) {
+            Ordering::Greater => {
+                return Err(format!(
+                    "schema numeric bounds are unsatisfiable: lower bound {} exceeds upper bound {}",
+                    dec_text(lo),
+                    dec_text(hi)
+                ));
+            }
+            Ordering::Equal => {
+                if !(*li && *hi_incl) {
+                    return Err(format!(
+                        "schema numeric bounds are unsatisfiable: the only candidate value {} is excluded by an exclusive bound",
+                        dec_text(lo)
+                    ));
+                }
+            }
+            Ordering::Less => {}
+        }
+    }
+    Ok(bounds)
+}
+
 #[derive(Clone, Debug)]
 enum Node {
-    Object(Vec<Prop>),
+    Object {
+        props: Vec<Prop>,
+        min_props: usize,
+        max_props: Option<usize>,
+    },
     Array {
         items: NodeId,
         min_items: usize,
         max_items: Option<usize>,
     },
-    String,
-    Number,
-    Integer,
+    String {
+        min_len: usize,
+        max_len: Option<usize>,
+    },
+    Number(NumBounds),
+    Integer(NumBounds),
     Literals(Vec<LitId>),
 }
 
@@ -861,8 +1786,18 @@ fn raw_nonneg_int(v: &Raw, name: &str) -> Result<usize, String> {
     }
 }
 
-/// Canonical literal bytes for an enum value plus its JSON-Schema type name.
-fn enum_literal(v: &Raw) -> Result<(Vec<u8>, &'static str), String> {
+/// Canonical literal bytes for a scalar `enum`/`const` value plus its
+/// JSON-Schema type name. `what` is used in error messages ("enum values" or
+/// "const value").
+fn scalar_literal(v: &Raw, what: &str) -> Result<(Vec<u8>, &'static str), String> {
+    let plural = what.ends_with("values");
+    let bad = || {
+        if plural {
+            format!("{what} must be strings, numbers, booleans or null (objects/arrays are not supported)")
+        } else {
+            format!("{what} must be a string, number, boolean or null (objects/arrays are not supported)")
+        }
+    };
     match v {
         Raw::Str(s) => Ok((
             serde_json::to_string(s)
@@ -882,15 +1817,27 @@ fn enum_literal(v: &Raw) -> Result<(Vec<u8>, &'static str), String> {
         Raw::Num(n) => {
             let f: f64 = n
                 .parse()
-                .map_err(|_| format!("enum number {n} is not representable"))?;
+                .map_err(|_| format!("{what} number {n} is not representable"))?;
             let is_int = f.is_finite() && f.fract() == 0.0;
             Ok((n.as_bytes().to_vec(), if is_int { "integer" } else { "number" }))
         }
-        Raw::Arr(_) | Raw::Obj(_) => Err(
-            "enum values must be strings, numbers, booleans or null (objects/arrays are not supported)"
-                .into(),
-        ),
+        Raw::Arr(_) | Raw::Obj(_) => Err(bad()),
     }
+}
+
+/// Does a scalar literal satisfy `schema.type`? `integer` requires canonical
+/// integer-literal bytes (so an `enum`/`const` value `1.0` does not match);
+/// `number` accepts integer-valued literals.
+fn scalar_matches_type(ty: &str, vty: &str, bytes: &[u8]) -> Result<bool, String> {
+    Ok(match ty {
+        "string" => vty == "string",
+        "number" => matches!(vty, "integer" | "number"),
+        "integer" => vty == "integer" && is_integer_literal(bytes),
+        "boolean" => vty == "boolean",
+        "null" => vty == "null",
+        "object" | "array" => false,
+        other => return Err(format!("unsupported schema type '{other}'")),
+    })
 }
 
 struct Compiler {
@@ -901,12 +1848,21 @@ struct Compiler {
 const SCHEMA_KEYWORDS: &[&str] = &[
     "type",
     "enum",
+    "const",
     "properties",
     "required",
     "additionalProperties",
+    "minProperties",
+    "maxProperties",
     "items",
     "minItems",
     "maxItems",
+    "minLength",
+    "maxLength",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
     "title",
     "description",
 ];
@@ -944,7 +1900,7 @@ impl Compiler {
         for (k, _) in kv {
             if !SCHEMA_KEYWORDS.contains(&k.as_str()) {
                 return Err(format!(
-                    "unsupported schema keyword '{k}' (supported: type, enum, properties, required, additionalProperties, items, minItems, maxItems)"
+                    "unsupported schema keyword '{k}' (supported: type, enum, const, properties, required, additionalProperties, minProperties, maxProperties, items, minItems, maxItems, minLength, maxLength, minimum, maximum, exclusiveMinimum, exclusiveMaximum, title, description)"
                 ));
             }
         }
@@ -955,16 +1911,92 @@ impl Compiler {
             )?),
         };
 
-        // `enum` values are exact literals; object/array keywords may not be
-        // combined with it in the supported subset.
+        // `const` is an exact scalar literal. `enum` may also be present: the
+        // two are intersected (at least one enum value must equal the const
+        // value); the emitted bytes are the const value's canonical encoding.
+        if let Some(c) = raw.get("const") {
+            for k in [
+                "properties",
+                "required",
+                "additionalProperties",
+                "minProperties",
+                "maxProperties",
+                "items",
+                "minItems",
+                "maxItems",
+                "minLength",
+                "maxLength",
+                "minimum",
+                "maximum",
+                "exclusiveMinimum",
+                "exclusiveMaximum",
+            ] {
+                if raw.get(k).is_some() {
+                    return Err(format!(
+                        "schema keyword '{k}' cannot be combined with 'const' in the supported subset"
+                    ));
+                }
+            }
+            let (cbytes, cvty) = scalar_literal(c, "const value")?;
+            if let Some(t) = ty {
+                if !scalar_matches_type(t, cvty, &cbytes)? {
+                    return Err(format!(
+                        "const value {} does not match schema.type '{t}'",
+                        String::from_utf8_lossy(&cbytes)
+                    ));
+                }
+            }
+            if let Some(e) = raw.get("enum") {
+                let Raw::Arr(vals) = e else {
+                    return Err("schema.enum must be an array".into());
+                };
+                if vals.is_empty() {
+                    return Err("schema.enum must not be empty".into());
+                }
+                let mut found = false;
+                for v in vals {
+                    let (vbytes, vty) = scalar_literal(v, "enum values")?;
+                    if let Some(t) = ty {
+                        if !scalar_matches_type(t, vty, &vbytes)? {
+                            return Err(format!(
+                                "enum value {} does not match schema.type '{t}'",
+                                String::from_utf8_lossy(&vbytes)
+                            ));
+                        }
+                    }
+                    if scalar_values_equal(cvty, &cbytes, vty, &vbytes) {
+                        found = true;
+                    }
+                }
+                if !found {
+                    return Err(format!(
+                        "schema.const {} conflicts with schema.enum (no enum value equals the const value)",
+                        String::from_utf8_lossy(&cbytes)
+                    ));
+                }
+            }
+            let ids = self.intern_lits(vec![cbytes]);
+            return Ok(self.push(Node::Literals(ids)));
+        }
+
+        // `enum` values are exact literals; object/array/length/numeric-bound
+        // keywords may not be combined with it in the supported subset.
         if let Some(e) = raw.get("enum") {
             for k in [
                 "properties",
                 "required",
                 "additionalProperties",
+                "minProperties",
+                "maxProperties",
                 "items",
                 "minItems",
                 "maxItems",
+                "minLength",
+                "maxLength",
+                "minimum",
+                "maximum",
+                "exclusiveMinimum",
+                "exclusiveMaximum",
             ] {
                 if raw.get(k).is_some() {
                     return Err(format!(
@@ -980,18 +2012,9 @@ impl Compiler {
             }
             let mut lits = Vec::with_capacity(vals.len());
             for v in vals {
-                let (bytes, vty) = enum_literal(v)?;
+                let (bytes, vty) = scalar_literal(v, "enum values")?;
                 if let Some(t) = ty {
-                    let ok = match t {
-                        "string" => vty == "string",
-                        "number" => matches!(vty, "integer" | "number"),
-                        "integer" => vty == "integer",
-                        "boolean" => vty == "boolean",
-                        "null" => vty == "null",
-                        "object" | "array" => false,
-                        other => return Err(format!("unsupported schema type '{other}'")),
-                    };
-                    if !ok {
+                    if !scalar_matches_type(t, vty, &bytes)? {
                         return Err(format!(
                             "enum value {} does not match schema.type '{t}'",
                             String::from_utf8_lossy(&bytes)
@@ -1004,13 +2027,27 @@ impl Compiler {
             return Ok(self.push(Node::Literals(ids)));
         }
 
-        let ty = ty.ok_or("schema.type is required (or provide 'enum')")?;
+        let ty = ty.ok_or("schema.type is required (or provide 'enum'/'const')")?;
         match ty {
             "object" => {
                 for k in ["items", "minItems", "maxItems"] {
                     if raw.get(k).is_some() {
                         return Err(format!(
                             "schema keyword '{k}' requires type 'array', not 'object'"
+                        ));
+                    }
+                }
+                for k in [
+                    "minLength",
+                    "maxLength",
+                    "minimum",
+                    "maximum",
+                    "exclusiveMinimum",
+                    "exclusiveMaximum",
+                ] {
+                    if raw.get(k).is_some() {
+                        return Err(format!(
+                            "schema keyword '{k}' is not valid with type 'object'"
                         ));
                     }
                 }
@@ -1074,13 +2111,66 @@ impl Compiler {
                         }
                     }
                 }
-                Ok(self.push(Node::Object(props)))
+                let min_props = match raw.get("minProperties") {
+                    None => 0,
+                    Some(v) => raw_nonneg_int(v, "minProperties")?,
+                };
+                let max_props = match raw.get("maxProperties") {
+                    None => None,
+                    Some(v) => Some(raw_nonneg_int(v, "maxProperties")?),
+                };
+                if let Some(mx) = max_props {
+                    if min_props > mx {
+                        return Err(format!(
+                            "schema.minProperties ({min_props}) exceeds schema.maxProperties ({mx})"
+                        ));
+                    }
+                }
+                let n_required = props.iter().filter(|p| p.required).count();
+                if min_props > props.len() {
+                    return Err(format!(
+                        "schema.minProperties ({min_props}) exceeds the number of declared properties ({})",
+                        props.len()
+                    ));
+                }
+                if let Some(mx) = max_props {
+                    if n_required > mx {
+                        return Err(format!(
+                            "schema.maxProperties ({mx}) is less than the number of required properties ({n_required})"
+                        ));
+                    }
+                }
+                Ok(self.push(Node::Object {
+                    props,
+                    min_props,
+                    max_props,
+                }))
             }
             "array" => {
-                for k in ["properties", "required", "additionalProperties"] {
+                for k in [
+                    "properties",
+                    "required",
+                    "additionalProperties",
+                    "minProperties",
+                    "maxProperties",
+                ] {
                     if raw.get(k).is_some() {
                         return Err(format!(
                             "schema keyword '{k}' requires type 'object', not 'array'"
+                        ));
+                    }
+                }
+                for k in [
+                    "minLength",
+                    "maxLength",
+                    "minimum",
+                    "maximum",
+                    "exclusiveMinimum",
+                    "exclusiveMaximum",
+                ] {
+                    if raw.get(k).is_some() {
+                        return Err(format!(
+                            "schema keyword '{k}' is not valid with type 'array'"
                         ));
                     }
                 }
@@ -1122,20 +2212,58 @@ impl Compiler {
                     "properties",
                     "required",
                     "additionalProperties",
+                    "minProperties",
+                    "maxProperties",
                     "items",
                     "minItems",
                     "maxItems",
+                    "minLength",
+                    "maxLength",
+                    "minimum",
+                    "maximum",
+                    "exclusiveMinimum",
+                    "exclusiveMaximum",
                 ] {
                     if raw.get(k).is_some() {
+                        // The keyword's own type accepts it below.
+                        let allowed = (ty == "string" && matches!(k, "minLength" | "maxLength"))
+                            || (matches!(ty, "number" | "integer")
+                                && matches!(
+                                    k,
+                                    "minimum"
+                                        | "maximum"
+                                        | "exclusiveMinimum"
+                                        | "exclusiveMaximum"
+                                ));
+                        if allowed {
+                            continue;
+                        }
                         return Err(format!(
                             "schema keyword '{k}' is not valid with type '{ty}'"
                         ));
                     }
                 }
                 Ok(match ty {
-                    "string" => self.push(Node::String),
-                    "number" => self.push(Node::Number),
-                    "integer" => self.push(Node::Integer),
+                    "string" => {
+                        let min_len = match raw.get("minLength") {
+                            None => 0,
+                            Some(v) => raw_nonneg_int(v, "minLength")?,
+                        };
+                        let max_len = match raw.get("maxLength") {
+                            None => None,
+                            Some(v) => Some(raw_nonneg_int(v, "maxLength")?),
+                        };
+                        if let Some(mx) = max_len {
+                            if min_len > mx {
+                                return Err(format!(
+                                    "schema.minLength ({min_len}) exceeds schema.maxLength ({mx})"
+                                ));
+                            }
+                        }
+                        self.push(Node::String { min_len, max_len })
+                    }
+                    "number" => self.push(Node::Number(compile_num_bounds(raw, "number")?)),
+                    "integer" => self.push(Node::Integer(compile_num_bounds(raw, "integer")?)),
                     "boolean" => {
                         let ids = self.intern_lits(vec![b"true".to_vec(), b"false".to_vec()]);
                         self.push(Node::Literals(ids))
@@ -1183,15 +2311,129 @@ impl JsonSchema {
         }]
     }
 
+    /// Exact value check for a completed number/integer prefix text.
+    fn num_value_ok(&self, node: NodeId, text: &str) -> bool {
+        let bounds = match &self.nodes[node] {
+            Node::Number(b) | Node::Integer(b) => b,
+            _ => return true,
+        };
+        bounds_contains(bounds, &dec_parse(text))
+    }
+
+    /// Prefix reachability for numeric bounds: true iff the number prefix can
+    /// still be extended to a complete value satisfying the node's exact
+    /// bounds. This prunes token choices that could never finish inside the
+    /// bounds (e.g. `-` when `minimum >= 0`, or `2` for `[1000, 1999]`).
+    fn num_prefix_alive(&self, node: NodeId, num: NumState, text: &str) -> bool {
+        let (bounds, int_only) = match &self.nodes[node] {
+            Node::Number(b) => (b, false),
+            Node::Integer(b) => (b, true),
+            _ => return true,
+        };
+        let (neg, mantissa, exp_part) = split_num_prefix(text);
+        let (int_digits, frac_digits) = match mantissa.find('.') {
+            Some(p) => (&mantissa[..p], &mantissa[p + 1..]),
+            None => (mantissa, ""),
+        };
+        let combined = || {
+            let mut s = String::with_capacity(int_digits.len() + frac_digits.len());
+            s.push_str(int_digits);
+            s.push_str(frac_digits);
+            s
+        };
+        match num {
+            NumState::Minus => {
+                if int_only {
+                    int_minus_alive(bounds)
+                } else {
+                    real_significand_alive(&dec_zero(), &dec_one(), true, bounds)
+                }
+            }
+            NumState::IntZero | NumState::Int | NumState::Dot | NumState::Frac => {
+                let (a, b) = match num {
+                    NumState::IntZero => (dec_zero(), dec_one()),
+                    NumState::Int | NumState::Dot => {
+                        let p = Dec::normalize(false, int_digits, 0);
+                        let p1 = dec_int_add_one(&p);
+                        (p, p1)
+                    }
+                    NumState::Frac => {
+                        let combined = combined();
+                        let d_int = Dec::normalize(false, &combined, 0);
+                        let f = frac_digits.len() as i64;
+                        let a = Dec::normalize(false, &combined, -f);
+                        let b = dec_int_add_one(&d_int).scale10(-f);
+                        (a, b)
+                    }
+                    _ => unreachable!(),
+                };
+                if int_only {
+                    match num {
+                        NumState::IntZero => bounds_contains(bounds, &dec_zero()),
+                        NumState::Int => int_significand_alive(&a, neg, bounds),
+                        _ => unreachable!("fraction/exponent states are unreachable for integer"),
+                    }
+                } else {
+                    real_significand_alive(&a, &b, neg, bounds)
+                }
+            }
+            NumState::Exp | NumState::ExpSign | NumState::ExpDigits => {
+                let combined = combined();
+                let f = frac_digits.len() as i64;
+                let base = Dec::normalize(false, &combined, -f);
+                if base.is_zero() {
+                    // Any exponent of zero is zero.
+                    return bounds_contains(bounds, &dec_zero());
+                }
+                let k = match num {
+                    NumState::Exp | NumState::ExpSign => ExpK::AnyInt,
+                    NumState::ExpDigits => {
+                        let (eneg, digits) = match exp_part.strip_prefix('-') {
+                            Some(d) => (true, d),
+                            None => (false, exp_part.strip_prefix('+').unwrap_or(exp_part)),
+                        };
+                        let stripped = digits.trim_start_matches('0');
+                        if stripped.is_empty() {
+                            if eneg {
+                                ExpK::AllNonPos
+                            } else {
+                                ExpK::AllNonNeg
+                            }
+                        } else {
+                            ExpK::DigitPrefix {
+                                stripped,
+                                neg: eneg,
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                if neg {
+                    exp_reach_alive(&base, &k, &bounds_negated(bounds))
+                } else {
+                    exp_reach_alive(&base, &k, bounds)
+                }
+            }
+        }
+    }
+
     fn is_complete(&self, state: &[Cfg]) -> bool {
-        state.iter().any(|c| match c.mode {
+        state.iter().any(|c| match &c.mode {
             SMode::Done => true,
             // A root-level number/integer may end at EOF without a delimiter
-            // (nested numbers still need the enclosing `,`/`}`/`]`/whitespace).
-            SMode::Num { num, .. } if c.stack.is_empty() => matches!(
+            // (nested numbers still need the enclosing `,`/`}`/`]`/whitespace);
+            // EOF is only complete when the exact value satisfies the bounds.
+            SMode::Num {
+                node,
                 num,
-                NumState::IntZero | NumState::Int | NumState::Frac | NumState::ExpDigits
-            ),
+                text,
+                ..
+            } if c.stack.is_empty() => {
+                matches!(
+                    num,
+                    NumState::IntZero | NumState::Int | NumState::Frac | NumState::ExpDigits
+                ) && self.num_value_ok(*node, text)
+            }
             _ => false,
         })
     }
@@ -1200,7 +2442,14 @@ impl JsonSchema {
     fn finish(mut stack: Vec<SFrame>) -> (Vec<SFrame>, SMode) {
         match stack.pop() {
             None => (stack, SMode::Done),
-            Some(SFrame::ObjVal { node, prop }) => (stack, SMode::ObjAfter { node, prop }),
+            Some(SFrame::ObjVal { node, prop, count }) => (
+                stack,
+                SMode::ObjAfter {
+                    node,
+                    prop,
+                    count,
+                },
+            ),
             Some(SFrame::ArrItem { node, count }) => (
                 stack,
                 SMode::ArrAfter {
@@ -1211,22 +2460,36 @@ impl JsonSchema {
         }
     }
 
-    /// Epsilon-closure: from `KeyStart {node, prop}` also reach the key starts
-    /// of following optional properties and (once all remaining properties are
-    /// optional) the object-end state. Deduplicated/sorted by `step_set`.
+    /// Epsilon-closure: from `KeyStart {node, prop, count}` also reach the key
+    /// starts of following optional properties and (once all remaining
+    /// properties are optional and `minProperties` is satisfied) the
+    /// object-end state. With `maxProperties` reached only the object-end is
+    /// offered; a required property that cannot be emitted is a dead end.
+    /// Deduplicated/sorted by `step_set`.
     fn closure_into(&self, cfg: Cfg, out: &mut Vec<Cfg>) {
         match cfg.mode {
-            SMode::KeyNext { node, prop } => {
+            SMode::KeyNext {
+                node,
+                prop,
+                count,
+            } => {
                 // After a comma: skip optional properties, but at least one
                 // more key must be emitted (never close -> no trailing comma).
-                let Node::Object(props) = &self.nodes[node] else {
+                let Node::Object { props, max_props, .. } = &self.nodes[node] else {
                     unreachable!("KeyNext on non-object node");
                 };
+                if max_props.is_some_and(|mx| count >= mx) {
+                    return;
+                }
                 let mut j = prop;
                 while j < props.len() {
                     out.push(Cfg {
                         stack: cfg.stack.clone(),
-                        mode: SMode::KeyStart { node, prop: j },
+                        mode: SMode::KeyStart {
+                            node,
+                            prop: j,
+                            count,
+                        },
                     });
                     if props[j].required {
                         break;
@@ -1234,33 +2497,65 @@ impl JsonSchema {
                     j += 1;
                 }
             }
-            SMode::KeyStart { node, prop } => {
-                let Node::Object(props) = &self.nodes[node] else {
+            SMode::KeyStart {
+                node,
+                prop,
+                count,
+            } => {
+                let Node::Object {
+                    props,
+                    min_props,
+                    max_props,
+                } = &self.nodes[node]
+                else {
                     unreachable!("KeyStart on non-object node");
                 };
+                let can_emit = !max_props.is_some_and(|mx| count >= mx);
+                let can_close = count >= *min_props;
                 if prop >= props.len() {
-                    out.push(Cfg {
-                        stack: cfg.stack,
-                        mode: SMode::ObjEnd { node },
-                    });
+                    if can_close {
+                        out.push(Cfg {
+                            stack: cfg.stack,
+                            mode: SMode::ObjEnd { node, count },
+                        });
+                    }
+                    return;
+                }
+                if !can_emit {
+                    if can_close {
+                        out.push(Cfg {
+                            stack: cfg.stack,
+                            mode: SMode::ObjEnd { node, count },
+                        });
+                    }
                     return;
                 }
                 let mut j = prop;
                 out.push(Cfg {
                     stack: cfg.stack.clone(),
-                    mode: SMode::KeyStart { node, prop: j },
+                    mode: SMode::KeyStart {
+                        node,
+                        prop: j,
+                        count,
+                    },
                 });
                 while j < props.len() && !props[j].required {
                     j += 1;
                     if j == props.len() {
-                        out.push(Cfg {
-                            stack: cfg.stack.clone(),
-                            mode: SMode::ObjEnd { node },
-                        });
+                        if can_close {
+                            out.push(Cfg {
+                                stack: cfg.stack.clone(),
+                                mode: SMode::ObjEnd { node, count },
+                            });
+                        }
                     } else {
                         out.push(Cfg {
                             stack: cfg.stack.clone(),
-                            mode: SMode::KeyStart { node, prop: j },
+                            mode: SMode::KeyStart {
+                                node,
+                                prop: j,
+                                count,
+                            },
                         });
                     }
                 }
@@ -1286,11 +2581,15 @@ impl JsonSchema {
                     return;
                 }
                 match &self.nodes[*node] {
-                    Node::Object(_) => {
+                    Node::Object { .. } => {
                         if b == b'{' {
                             out.push(Cfg {
                                 stack: stack.clone(),
-                                mode: SMode::KeyStart { node: *node, prop: 0 },
+                                mode: SMode::KeyStart {
+                                    node: *node,
+                                    prop: 0,
+                                    count: 0,
+                                },
                             });
                         }
                     }
@@ -1305,34 +2604,33 @@ impl JsonSchema {
                             });
                         }
                     }
-                    Node::String => {
+                    Node::String { .. } => {
                         if b == b'"' {
                             out.push(Cfg {
                                 stack: stack.clone(),
-                                mode: SMode::Str { esc: SEsc::None },
-                            });
-                        }
-                    }
-                    Node::Number => {
-                        if let Some(n) = num_start(b) {
-                            out.push(Cfg {
-                                stack: stack.clone(),
-                                mode: SMode::Num {
-                                    num: n,
-                                    int_only: false,
+                                mode: SMode::Str {
+                                    node: *node,
+                                    esc: SEsc::None,
+                                    chars: 0,
+                                    utf8: Utf8::Ground,
                                 },
                             });
                         }
                     }
-                    Node::Integer => {
+                    Node::Number(_) | Node::Integer(_) => {
                         if let Some(n) = num_start(b) {
-                            out.push(Cfg {
-                                stack: stack.clone(),
-                                mode: SMode::Num {
-                                    num: n,
-                                    int_only: true,
-                                },
-                            });
+                            let text = (b as char).to_string();
+                            if self.num_prefix_alive(*node, n, &text) {
+                                out.push(Cfg {
+                                    stack: stack.clone(),
+                                    mode: SMode::Num {
+                                        node: *node,
+                                        num: n,
+                                        int_only: matches!(self.nodes[*node], Node::Integer(_)),
+                                        text: Rc::from(text),
+                                    },
+                                });
+                            }
                         }
                     }
                     Node::Literals(lits) => {
@@ -1353,7 +2651,16 @@ impl JsonSchema {
                     }
                 }
             }
-            SMode::KeyStart { node, prop } | SMode::KeyNext { node, prop } => {
+            SMode::KeyStart {
+                node,
+                prop,
+                count,
+            }
+            | SMode::KeyNext {
+                node,
+                prop,
+                count,
+            } => {
                 if is_ws(b) {
                     out.push(cfg.clone());
                     return;
@@ -1361,9 +2668,15 @@ impl JsonSchema {
                 if b != b'"' {
                     return;
                 }
-                let Node::Object(props) = &self.nodes[*node] else {
+                let Node::Object {
+                    props, max_props, ..
+                } = &self.nodes[*node]
+                else {
                     return;
                 };
+                if max_props.is_some_and(|mx| *count >= mx) {
+                    return;
+                }
                 let Some(p) = props.get(*prop) else {
                     return;
                 };
@@ -1375,12 +2688,18 @@ impl JsonSchema {
                             node: *node,
                             prop: *prop,
                             off: 1,
+                            count: *count,
                         },
                     });
                 }
             }
-            SMode::Key { node, prop, off } => {
-                let Node::Object(props) = &self.nodes[*node] else {
+            SMode::Key {
+                node,
+                prop,
+                off,
+                count,
+            } => {
+                let Node::Object { props, .. } = &self.nodes[*node] else {
                     return;
                 };
                 let Some(p) = props.get(*prop) else {
@@ -1392,12 +2711,14 @@ impl JsonSchema {
                         SMode::Colon {
                             node: *node,
                             prop: *prop,
+                            count: *count,
                         }
                     } else {
                         SMode::Key {
                             node: *node,
                             prop: *prop,
                             off: next,
+                            count: *count,
                         }
                     };
                     out.push(Cfg {
@@ -1406,7 +2727,11 @@ impl JsonSchema {
                     });
                 }
             }
-            SMode::Colon { node, prop } => {
+            SMode::Colon {
+                node,
+                prop,
+                count,
+            } => {
                 if is_ws(b) {
                     out.push(cfg.clone());
                     return;
@@ -1414,7 +2739,7 @@ impl JsonSchema {
                 if b != b':' {
                     return;
                 }
-                let Node::Object(props) = &self.nodes[*node] else {
+                let Node::Object { props, .. } = &self.nodes[*node] else {
                     return;
                 };
                 let Some(p) = props.get(*prop) else {
@@ -1424,41 +2749,60 @@ impl JsonSchema {
                 st.push(SFrame::ObjVal {
                     node: *node,
                     prop: *prop,
+                    count: *count + 1,
                 });
                 out.push(Cfg {
                     stack: st,
                     mode: SMode::Value { node: p.value },
                 });
             }
-            SMode::ObjAfter { node, prop } => {
+            SMode::ObjAfter {
+                node,
+                prop,
+                count,
+            } => {
                 if is_ws(b) {
                     out.push(cfg.clone());
                     return;
                 }
-                let Node::Object(props) = &self.nodes[*node] else {
+                let Node::Object {
+                    props,
+                    min_props,
+                    max_props,
+                } = &self.nodes[*node]
+                else {
                     return;
                 };
                 if b == b',' {
-                    if *prop + 1 < props.len() {
+                    let can_more = *prop + 1 < props.len()
+                        && max_props.map_or(true, |mx| *count < mx);
+                    if can_more {
                         out.push(Cfg {
                             stack: stack.clone(),
                             mode: SMode::KeyNext {
                                 node: *node,
                                 prop: *prop + 1,
+                                count: *count,
                             },
                         });
                     }
-                } else if b == b'}' && props[*prop + 1..].iter().all(|p| !p.required) {
-                    let (st, mode) = Self::finish(stack.clone());
-                    out.push(Cfg { stack: st, mode });
+                } else if b == b'}' {
+                    let remaining_optional = props[*prop + 1..].iter().all(|p| !p.required);
+                    if remaining_optional && *count >= *min_props {
+                        let (st, mode) = Self::finish(stack.clone());
+                        out.push(Cfg { stack: st, mode });
+                    }
                 }
             }
-            SMode::ObjEnd { .. } => {
+            SMode::ObjEnd { node, count } => {
                 if is_ws(b) {
                     out.push(cfg.clone());
                     return;
                 }
-                if b == b'}' {
+                let Node::Object { min_props, .. } = &self.nodes[*node] else {
+                    return;
+                };
+                if b == b'}' && *count >= *min_props {
                     let (st, mode) = Self::finish(stack.clone());
                     out.push(Cfg { stack: st, mode });
                 }
@@ -1468,7 +2812,9 @@ impl JsonSchema {
                     out.push(cfg.clone());
                     return;
                 }
-                let Node::Array { items, min_items, .. } = &self.nodes[*node]
+                let Node::Array {
+                    items, min_items, ..
+                } = &self.nodes[*node]
                 else {
                     return;
                 };
@@ -1528,51 +2874,219 @@ impl JsonSchema {
                     }
                 }
             }
-            SMode::Str { esc } => match esc {
-                SEsc::None => {
-                    if b == b'"' {
-                        let (st, mode) = Self::finish(stack.clone());
-                        out.push(Cfg { stack: st, mode });
-                    } else if b == b'\\' {
-                        out.push(Cfg {
+            SMode::Str {
+                node,
+                esc,
+                chars,
+                utf8,
+            } => {
+                let Node::String { min_len, max_len } = &self.nodes[*node] else {
+                    return;
+                };
+                // Once `maxLength` code points were emitted, no further
+                // character may start (closing the string is still allowed).
+                let at_max = max_len.is_some_and(|mx| *chars >= mx);
+                // Cap the counter when there is no upper bound: only
+                // `chars >= minLength` matters, which keeps the state space
+                // (and the mask cache) bounded for long strings.
+                let count_char = |c: usize| -> usize {
+                    let next = c + 1;
+                    match max_len {
+                        Some(mx) => next.min(*mx),
+                        None => next.min(*min_len),
+                    }
+                };
+                match esc {
+                    SEsc::None => {
+                        if *utf8 != Utf8::Ground {
+                            if let Some((nu, complete)) = utf8_cont(*utf8, b) {
+                                let nc = if complete {
+                                    count_char(*chars)
+                                } else {
+                                    *chars
+                                };
+                                out.push(Cfg {
+                                    stack: stack.clone(),
+                                    mode: SMode::Str {
+                                        node: *node,
+                                        esc: SEsc::None,
+                                        chars: nc,
+                                        utf8: nu,
+                                    },
+                                });
+                            }
+                            return;
+                        }
+                        if b == b'"' {
+                            if *chars >= *min_len {
+                                let (st, mode) = Self::finish(stack.clone());
+                                out.push(Cfg { stack: st, mode });
+                            }
+                        } else if b == b'\\' {
+                            if !at_max {
+                                out.push(Cfg {
+                                    stack: stack.clone(),
+                                    mode: SMode::Str {
+                                        node: *node,
+                                        esc: SEsc::Backslash,
+                                        chars: *chars,
+                                        utf8: Utf8::Ground,
+                                    },
+                                });
+                            }
+                        } else if b >= 0x20 {
+                            if at_max {
+                                return;
+                            }
+                            if let Some((nu, complete)) = utf8_lead(b) {
+                                let nc = if complete {
+                                    count_char(*chars)
+                                } else {
+                                    *chars
+                                };
+                                out.push(Cfg {
+                                    stack: stack.clone(),
+                                    mode: SMode::Str {
+                                        node: *node,
+                                        esc: SEsc::None,
+                                        chars: nc,
+                                        utf8: nu,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    SEsc::Backslash => match b {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                            // A simple escape is exactly one code point.
+                            out.push(Cfg {
+                                stack: stack.clone(),
+                                mode: SMode::Str {
+                                    node: *node,
+                                    esc: SEsc::None,
+                                    chars: count_char(*chars),
+                                    utf8: Utf8::Ground,
+                                },
+                            });
+                        }
+                        b'u' => out.push(Cfg {
                             stack: stack.clone(),
                             mode: SMode::Str {
-                                esc: SEsc::Backslash,
+                                node: *node,
+                                esc: SEsc::Unicode { rem: 4, val: 0 },
+                                chars: *chars,
+                                utf8: Utf8::Ground,
                             },
-                        });
-                    } else if b >= 0x20 {
-                        out.push(cfg.clone());
+                        }),
+                        _ => {}
+                    },
+                    SEsc::Unicode { rem, val } => {
+                        if let Some(d) = hex_val(b) {
+                            let nv = (*val as u32) * 16 + d as u32;
+                            if *rem == 1 {
+                                if (0xD800..=0xDBFF).contains(&nv) {
+                                    // High surrogate: a `\uDC00`-`\uDFFF` low
+                                    // surrogate must follow; the pair is one
+                                    // code point.
+                                    out.push(Cfg {
+                                        stack: stack.clone(),
+                                        mode: SMode::Str {
+                                            node: *node,
+                                            esc: SEsc::SurrogateSlash,
+                                            chars: *chars,
+                                            utf8: Utf8::Ground,
+                                        },
+                                    });
+                                } else if (0xDC00..=0xDFFF).contains(&nv) {
+                                    // Lone low surrogate: invalid Unicode.
+                                } else {
+                                    out.push(Cfg {
+                                        stack: stack.clone(),
+                                        mode: SMode::Str {
+                                            node: *node,
+                                            esc: SEsc::None,
+                                            chars: count_char(*chars),
+                                            utf8: Utf8::Ground,
+                                        },
+                                    });
+                                }
+                            } else {
+                                out.push(Cfg {
+                                    stack: stack.clone(),
+                                    mode: SMode::Str {
+                                        node: *node,
+                                        esc: SEsc::Unicode {
+                                            rem: rem - 1,
+                                            val: nv as u16,
+                                        },
+                                        chars: *chars,
+                                        utf8: Utf8::Ground,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    SEsc::SurrogateSlash => {
+                        if b == b'\\' {
+                            out.push(Cfg {
+                                stack: stack.clone(),
+                                mode: SMode::Str {
+                                    node: *node,
+                                    esc: SEsc::SurrogateU,
+                                    chars: *chars,
+                                    utf8: Utf8::Ground,
+                                },
+                            });
+                        }
+                    }
+                    SEsc::SurrogateU => {
+                        if b == b'u' {
+                            out.push(Cfg {
+                                stack: stack.clone(),
+                                mode: SMode::Str {
+                                    node: *node,
+                                    esc: SEsc::UniLow { rem: 4, val: 0 },
+                                    chars: *chars,
+                                    utf8: Utf8::Ground,
+                                },
+                            });
+                        }
+                    }
+                    SEsc::UniLow { rem, val } => {
+                        if let Some(d) = hex_val(b) {
+                            let nv = (*val as u32) * 16 + d as u32;
+                            if *rem == 1 {
+                                if (0xDC00..=0xDFFF).contains(&nv) {
+                                    out.push(Cfg {
+                                        stack: stack.clone(),
+                                        mode: SMode::Str {
+                                            node: *node,
+                                            esc: SEsc::None,
+                                            chars: count_char(*chars),
+                                            utf8: Utf8::Ground,
+                                        },
+                                    });
+                                }
+                                // Anything else after a high surrogate is
+                                // invalid: lone/unpaired surrogate.
+                            } else {
+                                out.push(Cfg {
+                                    stack: stack.clone(),
+                                    mode: SMode::Str {
+                                        node: *node,
+                                        esc: SEsc::UniLow {
+                                            rem: rem - 1,
+                                            val: nv as u16,
+                                        },
+                                        chars: *chars,
+                                        utf8: Utf8::Ground,
+                                    },
+                                });
+                            }
+                        }
                     }
                 }
-                SEsc::Backslash => match b {
-                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
-                        out.push(Cfg {
-                            stack: stack.clone(),
-                            mode: SMode::Str { esc: SEsc::None },
-                        });
-                    }
-                    b'u' => out.push(Cfg {
-                        stack: stack.clone(),
-                        mode: SMode::Str {
-                            esc: SEsc::Unicode(4),
-                        },
-                    }),
-                    _ => {}
-                },
-                SEsc::Unicode(n) => {
-                    if b.is_ascii_hexdigit() {
-                        let next = if *n <= 1 {
-                            SEsc::None
-                        } else {
-                            SEsc::Unicode(n - 1)
-                        };
-                        out.push(Cfg {
-                            stack: stack.clone(),
-                            mode: SMode::Str { esc: next },
-                        });
-                    }
-                }
-            },
+            }
             SMode::Lit { lit, off } => {
                 let bytes = &self.lits[*lit];
                 if bytes.get(*off) == Some(&b) {
@@ -1588,11 +3102,26 @@ impl JsonSchema {
                     }
                 }
             }
-            SMode::Num { num, int_only } => self.step_num(cfg, *num, *int_only, b, out),
+            SMode::Num {
+                node,
+                num,
+                int_only,
+                text,
+            } => self.step_num(cfg, *node, *num, *int_only, text, b, out),
         }
     }
 
-    fn step_num(&self, cfg: &Cfg, num: NumState, int_only: bool, b: u8, out: &mut Vec<Cfg>) {
+    #[allow(clippy::too_many_arguments)]
+    fn step_num(
+        &self,
+        cfg: &Cfg,
+        node: NodeId,
+        num: NumState,
+        int_only: bool,
+        text: &str,
+        b: u8,
+        out: &mut Vec<Cfg>,
+    ) {
         let next = match num {
             NumState::Minus => match b {
                 b'0' => Some(NumState::IntZero),
@@ -1604,7 +3133,7 @@ impl JsonSchema {
                 b'e' | b'E' if !int_only => Some(NumState::Exp),
                 b'0'..=b'9' => return, // leading zero is invalid
                 _ => {
-                    self.finish_num_reprocess(cfg, b, out);
+                    self.finish_num_reprocess(cfg, node, text, b, out);
                     return;
                 }
             },
@@ -1613,7 +3142,7 @@ impl JsonSchema {
                 b'.' if !int_only => Some(NumState::Dot),
                 b'e' | b'E' if !int_only => Some(NumState::Exp),
                 _ => {
-                    self.finish_num_reprocess(cfg, b, out);
+                    self.finish_num_reprocess(cfg, node, text, b, out);
                     return;
                 }
             },
@@ -1625,7 +3154,7 @@ impl JsonSchema {
                 b'0'..=b'9' => Some(NumState::Frac),
                 b'e' | b'E' => Some(NumState::Exp),
                 _ => {
-                    self.finish_num_reprocess(cfg, b, out);
+                    self.finish_num_reprocess(cfg, node, text, b, out);
                     return;
                 }
             },
@@ -1641,25 +3170,37 @@ impl JsonSchema {
             NumState::ExpDigits => match b {
                 b'0'..=b'9' => Some(NumState::ExpDigits),
                 _ => {
-                    self.finish_num_reprocess(cfg, b, out);
+                    self.finish_num_reprocess(cfg, node, text, b, out);
                     return;
                 }
             },
         };
         if let Some(n) = next {
-            out.push(Cfg {
-                stack: cfg.stack.clone(),
-                mode: SMode::Num {
-                    num: n,
-                    int_only,
-                },
-            });
+            let mut nt = String::with_capacity(text.len() + 1);
+            nt.push_str(text);
+            nt.push(b as char);
+            // Prune prefixes that cannot be extended into the bounds.
+            if self.num_prefix_alive(node, n, &nt) {
+                out.push(Cfg {
+                    stack: cfg.stack.clone(),
+                    mode: SMode::Num {
+                        node,
+                        num: n,
+                        int_only,
+                        text: Rc::from(nt),
+                    },
+                });
+            }
         }
     }
 
     /// End the number before byte `b`, then consume `b` in the after-value
     /// mode (whitespace, `,`, `}` or `]`; anything else is rejected there).
-    fn finish_num_reprocess(&self, cfg: &Cfg, b: u8, out: &mut Vec<Cfg>) {
+    /// The completed number's exact value must satisfy the schema bounds.
+    fn finish_num_reprocess(&self, cfg: &Cfg, node: NodeId, text: &str, b: u8, out: &mut Vec<Cfg>) {
+        if !self.num_value_ok(node, text) {
+            return;
+        }
         let (st, mode) = Self::finish(cfg.stack.clone());
         let after = Cfg { stack: st, mode };
         self.step(&after, b, out);
@@ -1736,14 +3277,155 @@ impl JsonSchema {
 enum SEsc {
     None,
     Backslash,
-    /// Remaining hex digits in `\uXXXX` (1..=4).
-    Unicode(u8),
+    /// Reading `\uXXXX`: remaining hex digits and the value accumulated so far.
+    Unicode { rem: u8, val: u16 },
+    /// After a high surrogate: `\` must follow.
+    SurrogateSlash,
+    /// After the high surrogate's `\`: `u` must follow.
+    SurrogateU,
+    /// Reading the low surrogate's four hex digits.
+    UniLow { rem: u8, val: u16 },
+}
+
+/// UTF-8 decoding state for raw bytes inside a schema string value. Only
+/// well-formed UTF-8 is accepted, so raw content bytes always decode to valid
+/// Unicode scalar values and a code point is counted once when its last byte
+/// arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Utf8 {
+    /// No pending continuation bytes.
+    Ground,
+    /// The next byte must be in `[min, max]`, then `rem - 1` generic
+    /// continuation bytes (`0x80..=0xBF`) follow.
+    Next { rem: u8, min: u8, max: u8 },
+    /// `rem` generic continuation bytes (`0x80..=0xBF`) follow.
+    Cont(u8),
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Start a raw UTF-8 code point with lead byte `b` (`b >= 0x20` and not `"` or
+/// `\`). Returns `(next_state, completed_one_code_point)`; `None` rejects
+/// invalid lead bytes (stray continuation bytes, overlong leads, > U+10FFFF).
+fn utf8_lead(b: u8) -> Option<(Utf8, bool)> {
+    match b {
+        0x20..=0x7F => Some((Utf8::Ground, true)),
+        0xC2..=0xDF => Some((
+            Utf8::Next {
+                rem: 1,
+                min: 0x80,
+                max: 0xBF,
+            },
+            false,
+        )),
+        // E0: second byte A0..BF (no overlong 3-byte forms).
+        0xE0 => Some((
+            Utf8::Next {
+                rem: 2,
+                min: 0xA0,
+                max: 0xBF,
+            },
+            false,
+        )),
+        0xE1..=0xEC => Some((
+            Utf8::Next {
+                rem: 2,
+                min: 0x80,
+                max: 0xBF,
+            },
+            false,
+        )),
+        // ED: second byte 80..9F (no UTF-16 surrogates encoded as UTF-8).
+        0xED => Some((
+            Utf8::Next {
+                rem: 2,
+                min: 0x80,
+                max: 0x9F,
+            },
+            false,
+        )),
+        0xEE..=0xEF => Some((
+            Utf8::Next {
+                rem: 2,
+                min: 0x80,
+                max: 0xBF,
+            },
+            false,
+        )),
+        // F0: second byte 90..BF (no overlong 4-byte forms).
+        0xF0 => Some((
+            Utf8::Next {
+                rem: 3,
+                min: 0x90,
+                max: 0xBF,
+            },
+            false,
+        )),
+        0xF1..=0xF3 => Some((
+            Utf8::Next {
+                rem: 3,
+                min: 0x80,
+                max: 0xBF,
+            },
+            false,
+        )),
+        // F4: second byte 80..8F (no code points above U+10FFFF).
+        0xF4 => Some((
+            Utf8::Next {
+                rem: 3,
+                min: 0x80,
+                max: 0x8F,
+            },
+            false,
+        )),
+        _ => None,
+    }
+}
+
+/// Feed one continuation byte to a pending UTF-8 sequence. Returns
+/// `(next_state, completed_one_code_point)`; `None` rejects the byte.
+fn utf8_cont(state: Utf8, b: u8) -> Option<(Utf8, bool)> {
+    match state {
+        Utf8::Ground => None,
+        Utf8::Next { rem, min, max } => {
+            if b < min || b > max {
+                return None;
+            }
+            if rem <= 1 {
+                Some((Utf8::Ground, true))
+            } else {
+                Some((Utf8::Cont(rem - 1), false))
+            }
+        }
+        Utf8::Cont(rem) => {
+            if !(0x80..=0xBF).contains(&b) {
+                return None;
+            }
+            if rem <= 1 {
+                Some((Utf8::Ground, true))
+            } else {
+                Some((Utf8::Cont(rem - 1), false))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum SFrame {
-    /// Value of property `prop` of object `node` is in progress.
-    ObjVal { node: NodeId, prop: usize },
+    /// Value of property `prop` of object `node` is in progress; `count` is the
+    /// number of properties emitted so far, including this one.
+    ObjVal {
+        node: NodeId,
+        prop: usize,
+        count: usize,
+    },
     /// Element `count` (0-based) of array `node` is in progress.
     ArrItem { node: NodeId, count: usize },
 }
@@ -1752,19 +3434,42 @@ enum SFrame {
 enum SMode {
     /// Expecting a value of schema node `node` (leading whitespace allowed).
     Value { node: NodeId },
-    /// Expecting the key of property `prop` (or skipping optional ones).
-    KeyStart { node: NodeId, prop: usize },
+    /// Expecting the key of property `prop` (or skipping optional ones);
+    /// `count` is the number of properties emitted so far.
+    KeyStart {
+        node: NodeId,
+        prop: usize,
+        count: usize,
+    },
     /// After a `,` in an object: a key must be emitted (optional properties
     /// may still be skipped, but the object cannot close here).
-    KeyNext { node: NodeId, prop: usize },
+    KeyNext {
+        node: NodeId,
+        prop: usize,
+        count: usize,
+    },
     /// Inside a fixed key literal: `off` bytes matched so far.
-    Key { node: NodeId, prop: usize, off: usize },
+    Key {
+        node: NodeId,
+        prop: usize,
+        off: usize,
+        count: usize,
+    },
     /// After a key: whitespace then `:`.
-    Colon { node: NodeId, prop: usize },
-    /// After property `prop`'s value: whitespace then `,` or `}`.
-    ObjAfter { node: NodeId, prop: usize },
+    Colon {
+        node: NodeId,
+        prop: usize,
+        count: usize,
+    },
+    /// After property `prop`'s value: whitespace then `,` or `}`; `count` is
+    /// the number of properties emitted so far (including `prop`).
+    ObjAfter {
+        node: NodeId,
+        prop: usize,
+        count: usize,
+    },
     /// All properties emitted/skipped: whitespace then `}`.
-    ObjEnd { node: NodeId },
+    ObjEnd { node: NodeId, count: usize },
     /// After `[` or `,`: whitespace then a value (or `]` when allowed).
     ArrFirst { node: NodeId, count: usize },
     /// After a `,` in an array: an element is mandatory (no `]` / trailing
@@ -1772,13 +3477,27 @@ enum SMode {
     ArrNext { node: NodeId, count: usize },
     /// After an array element: whitespace then `,` or `]`.
     ArrAfter { node: NodeId, count: usize },
-    /// Inside a schema `string` value.
-    Str { esc: SEsc },
-    /// Inside a fixed literal (enum/boolean/null).
+    /// Inside a schema `string` value: `node` carries `minLength`/`maxLength`,
+    /// `chars` is the number of code points completed so far (capped once only
+    /// the minimum matters), `utf8` tracks in-progress raw multi-byte
+    /// sequences, `esc` tracks in-progress escapes / surrogate pairs.
+    Str {
+        node: NodeId,
+        esc: SEsc,
+        chars: usize,
+        utf8: Utf8,
+    },
+    /// Inside a fixed literal (enum/const/boolean/null).
     Lit { lit: LitId, off: usize },
-    /// Inside a number/integer value.
-    Num { num: NumState, int_only: bool },
-    /// Root value complete: only whitespace (and EOS) remain.
+    /// Inside a number/integer value; `text` is the raw number prefix so far
+    /// (used for exact bounds checks and prefix reachability).
+    Num {
+        node: NodeId,
+        num: NumState,
+        int_only: bool,
+        text: Rc<str>,
+    },
+    /// Root value complete: only EOS/EOT remain.
     Done,
 }
 
@@ -1786,6 +3505,19 @@ enum SMode {
 struct Cfg {
     stack: Vec<SFrame>,
     mode: SMode,
+}
+
+/// Split a number prefix into `(negative, mantissa, exponent_part)` where
+/// `exponent_part` is the text after `e`/`E` (`""` when there is none).
+fn split_num_prefix(text: &str) -> (bool, &str, &str) {
+    let (neg, rest) = match text.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, text),
+    };
+    match rest.find(|c| c == 'e' || c == 'E') {
+        Some(p) => (neg, &rest[..p], &rest[p + 1..]),
+        None => (neg, rest, ""),
+    }
 }
 
 fn num_start(b: u8) -> Option<NumState> {
@@ -3975,17 +5707,8 @@ mod tests {
             "definitions",
             "pattern",
             "format",
-            "minimum",
-            "maximum",
-            "exclusiveMinimum",
-            "exclusiveMaximum",
             "multipleOf",
-            "minLength",
-            "maxLength",
-            "minProperties",
-            "maxProperties",
             "uniqueItems",
-            "const",
             "nullable",
             "default",
             "examples",
@@ -4047,6 +5770,56 @@ mod tests {
             (r#"[]"#, "schema must be a JSON object"),
             (r#""x""#, "schema must be a JSON object"),
             (r#"{"type":"string""#, "invalid schema JSON"),
+            // round 132 keywords: shape, type-mismatch and conflict errors
+            (r#"{"type":"string","minLength":-1}"#, "minLength"),
+            (r#"{"type":"string","minLength":1.5}"#, "minLength"),
+            (r#"{"type":"string","maxLength":"3"}"#, "maxLength"),
+            (r#"{"type":"string","minLength":3,"maxLength":2}"#, "exceeds"),
+            (r#"{"type":"string","minimum":1}"#, "not valid with type 'string'"),
+            (r#"{"type":"number","minLength":1}"#, "not valid with type 'number'"),
+            (r#"{"type":"integer","minLength":1}"#, "not valid with type 'integer'"),
+            (r#"{"type":"boolean","minLength":1}"#, "not valid with type 'boolean'"),
+            (r#"{"type":"null","minimum":1}"#, "not valid with type 'null'"),
+            (r#"{"type":"object","minLength":1}"#, "not valid with type 'object'"),
+            (r#"{"type":"array","items":{"type":"string"},"minimum":1}"#, "not valid with type 'array'"),
+            (r#"{"type":"array","items":{"type":"string"},"minProperties":1}"#, "requires type 'object'"),
+            (r#"{"type":"number","exclusiveMinimum":true}"#, "requires 'minimum'"),
+            (r#"{"type":"number","exclusiveMaximum":true}"#, "requires 'maximum'"),
+            (r#"{"type":"number","exclusiveMinimum":"x"}"#, "exclusiveMinimum must be"),
+            (r#"{"type":"number","exclusiveMaximum":null}"#, "exclusiveMaximum must be"),
+            (r#"{"type":"number","minimum":"1"}"#, "minimum must be a number"),
+            (r#"{"type":"number","maximum":true}"#, "maximum must be a number"),
+            (r#"{"type":"number","minimum":5,"maximum":2}"#, "unsatisfiable"),
+            (r#"{"type":"number","minimum":5,"maximum":5,"exclusiveMinimum":5}"#, "unsatisfiable"),
+            (r#"{"type":"number","minimum":5,"maximum":5,"exclusiveMaximum":5}"#, "unsatisfiable"),
+            (r#"{"type":"integer","minimum":2.1,"maximum":2.4}"#, "unsatisfiable"),
+            (r#"{"type":"integer","minimum":3,"maximum":2}"#, "unsatisfiable"),
+            (r#"{"type":"object","minProperties":-1}"#, "minProperties"),
+            (r#"{"type":"object","minProperties":1.5}"#, "minProperties"),
+            (r#"{"type":"object","maxProperties":"2"}"#, "maxProperties"),
+            (r#"{"type":"object","minProperties":2,"maxProperties":1}"#, "exceeds"),
+            (
+                r#"{"type":"object","properties":{"a":{"type":"string"}},"minProperties":2}"#,
+                "exceeds the number of declared properties",
+            ),
+            (
+                r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["a","b"],"maxProperties":1}"#,
+                "less than the number of required properties",
+            ),
+            (r#"{"const":{"a":1}}"#, "const value must be"),
+            (r#"{"const":[1]}"#, "const value must be"),
+            (r#"{"const":"x","type":"integer"}"#, "does not match"),
+            (r#"{"type":"integer","const":1.5}"#, "does not match"),
+            (r#"{"type":"integer","const":1.0}"#, "does not match"),
+            (r#"{"const":"a","enum":["b"]}"#, "conflicts"),
+            (r#"{"const":1,"enum":["1"]}"#, "conflicts"),
+            (r#"{"const":"a","minLength":1}"#, "cannot be combined with 'const'"),
+            (r#"{"const":"a","properties":{}}"#, "cannot be combined with 'const'"),
+            (r#"{"const":"a","enum":"a"}"#, "enum must be an array"),
+            (r#"{"const":"a","enum":[]}"#, "enum must not be empty"),
+            (r#"{"type":"string","minLength":1,"enum":["a"]}"#, "cannot be combined with 'enum'"),
+            (r#"{"type":"integer","minimum":1,"enum":[1]}"#, "cannot be combined with 'enum'"),
+            (r#"{"type":"string","minProperties":1,"enum":["a"]}"#, "cannot be combined with 'enum'"),
         ];
         for (text, needle) in cases {
             let e = schema_err(text);
@@ -5003,5 +6776,991 @@ mod tests {
             }
         }
         assert!(completions > 0, "random masked walks should reach completion");
+    }
+
+    // ---- round 132: const / string lengths / numeric bounds / property counts
+
+    #[test]
+    fn schema_const_scalars_and_enum_intersection() {
+        // Root const values: canonical JSON bytes only, no escape equivalents.
+        let s = schema_of(r#"{"const":"a"}"#);
+        check_accept(&s, r#""a""#);
+        check_accept(&s, "  \"a\"");
+        for bad in [
+            r#""b""#,
+            r#""\u0061""#,
+            r#""a" "#,
+            "a",
+            "1",
+            "null",
+            r#""a"x"#,
+        ] {
+            check_reject(&s, bad);
+        }
+        let s = schema_of(r#"{"const":"café"}"#);
+        check_accept(&s, "\"café\"");
+        for bad in ["\"caf\\u00e9\"", "\"cafe\"", "\"café \""] {
+            check_reject(&s, bad);
+        }
+        let s = schema_of(r#"{"const":10}"#);
+        check_accept(&s, "10");
+        for bad in ["1", "10.0", "1e1", "010", "-10", "\"10\""] {
+            check_reject(&s, bad);
+        }
+        let s = schema_of(r#"{"const":2.5}"#);
+        check_accept(&s, "2.5");
+        for bad in ["2", "2.50", "25e-1", "2.5e0", "2.6"] {
+            check_reject(&s, bad);
+        }
+        let s = schema_of(r#"{"const":-3}"#);
+        check_accept(&s, "-3");
+        for bad in ["3", "-3.0", "-03"] {
+            check_reject(&s, bad);
+        }
+        let s = schema_of(r#"{"const":true}"#);
+        check_accept(&s, "true");
+        for bad in ["false", "1", "\"true\"", "true "] {
+            check_reject(&s, bad);
+        }
+        let s = schema_of(r#"{"const":null}"#);
+        check_accept(&s, "null");
+        for bad in ["false", "0", "\"null\"", "null ", "nul"] {
+            check_reject(&s, bad);
+        }
+
+        // `const` + `type`: `integer` requires an integer literal; `number`
+        // accepts integer-valued literals; the emitted bytes are the const's
+        // canonical encoding.
+        let s = schema_of(r#"{"type":"integer","const":7}"#);
+        check_accept(&s, "7");
+        for bad in ["7.0", "07", "-7", "\"7\"", "17"] {
+            check_reject(&s, bad);
+        }
+        let s = schema_of(r#"{"type":"number","const":7}"#);
+        check_accept(&s, "7");
+        check_reject(&s, "7.0");
+        let s = schema_of(r#"{"type":"boolean","const":false}"#);
+        check_accept(&s, "false");
+        check_reject(&s, "true");
+        let s = schema_of(r#"{"type":"string","const":"x"}"#);
+        check_accept(&s, r#""x""#);
+        check_reject(&s, r#""y""#);
+        let s = schema_of(r#"{"type":"null","const":null}"#);
+        check_accept(&s, "null");
+        check_reject(&s, "0");
+
+        // `const` + `enum`: intersection; numeric equality is by value
+        // (`1` == `1.0`), emitted bytes are the const's canonical encoding.
+        let s = schema_of(r#"{"const":1,"enum":[2,1.0,3]}"#);
+        check_accept(&s, "1");
+        for bad in ["2", "3", "1.0", "1.00", "0"] {
+            check_reject(&s, bad);
+        }
+        let s = schema_of(r#"{"const":"red","enum":["blue","red"]}"#);
+        check_accept(&s, r#""red""#);
+        check_reject(&s, r#""blue""#);
+        check_reject(&s, r#""\u0072ed""#);
+        let s = schema_of(r#"{"type":"number","const":1.5,"enum":[1.50,2]}"#);
+        check_accept(&s, "1.5");
+        check_reject(&s, "1.50");
+        check_reject(&s, "2");
+        // `const` + `enum` without `type`: numeric equality is by value
+        // (`2` == `2.0`); emitted bytes are the const's canonical `2`.
+        let s = schema_of(r#"{"const":2,"enum":[1,2.0,3]}"#);
+        check_accept(&s, "2");
+        check_reject(&s, "1");
+        check_reject(&s, "3");
+        check_reject(&s, "2.0");
+
+        // `const` as an object/array property value (canonical key/order rules
+        // unchanged).
+        let s = schema_of(
+            r#"{"type":"object","properties":{"a":{"const":"x"},"b":{"type":"integer","minimum":1,"maximum":1}},"required":["a","b"]}"#,
+        );
+        check_accept(&s, r#"{"a":"x","b":1}"#);
+        for bad in [
+            r#"{"a":"y","b":1}"#,
+            r#"{"a":"x","b":2}"#,
+            r#"{"b":1,"a":"x"}"#,
+            r#"{"a":"\u0078","b":1}"#,
+        ] {
+            check_reject(&s, bad);
+        }
+    }
+
+    #[test]
+    fn schema_string_lengths_count_code_points() {
+        // 2..=4 code points; raw UTF-8, escapes and surrogate pairs all count
+        // as code points, and every accepted prefix is a valid prefix.
+        let s = schema_of(r#"{"type":"string","minLength":2,"maxLength":4}"#);
+        for ok in [
+            r#""ab""#,
+            r#""abcd""#,
+            r#""éé""#,
+            r#""éééé""#,
+            r#""東京""#,
+            r#""😀😀""#,
+            r#""a\"b""#,
+            r#""a\\b""#,
+            r#""\u00e9\u00e9""#,
+            r#""\ud83d\ude00x""#,
+            r#""\uD83D\uDE00\uD83D\uDE00""#,
+            r#""a\nb""#,
+            r#""\u0000\u0000""#,
+        ] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            r#""""#,
+            r#""a""#,
+            r#""é""#,
+            r#""abcde""#,
+            r#""ééééé""#,
+            r#""😀😀😀😀😀""#,
+            r#""\ud83d\ude00""#,
+            r#""\u00e9""#,
+            // a surrogate pair is ONE code point, not two
+            r#""\uD83D\uDE00""#,
+            // lone / unpaired surrogates are never valid output
+            r#""a\uD83D""#,
+            r#""\uDE00a""#,
+            r#""\uD83D\uD83Da""#,
+            r#""\uD83Dx""#,
+            r#""\uD83D\u0041""#,
+            r#""\uD800""#,
+            r#""\uDC00""#,
+        ] {
+            check_reject(&s, bad);
+        }
+
+        // Exactly one code point.
+        let one = schema_of(r#"{"type":"string","minLength":1,"maxLength":1}"#);
+        for ok in [
+            r#""a""#,
+            r#""é""#,
+            r#""😀""#,
+            r#""\u00e9""#,
+            r#""\ud83d\ude00""#,
+            r#""\u0000""#,
+            r#""\n""#,
+            r#""\"""#,
+            r#""\\""#,
+            r#""\/""#,
+        ] {
+            check_accept(&one, ok);
+        }
+        for bad in [
+            r#""""#,
+            r#""ab""#,
+            r#""éé""#,
+            r#""😀😀""#,
+            r#""\u00e9x""#,
+            r#""\ud83d\ude00\ud83d\ude00""#,
+            r#""\u00e9\u00e9""#,
+            r#""a\nb""#,
+        ] {
+            check_reject(&one, bad);
+        }
+
+        // `maxLength: 0` allows only the empty string.
+        let zero = schema_of(r#"{"type":"string","maxLength":0}"#);
+        check_accept(&zero, r#""""#);
+        for bad in [r#""a""#, r#""é""#, r#""\u0000""#, r#""\n""#] {
+            check_reject(&zero, bad);
+        }
+        assert!(pre(&zero, r#"""#));
+        assert!(!pre(&zero, r#""a"#));
+        assert!(!pre(&zero, r#""\"#));
+
+        // No character may START once maxLength is reached, but the string can
+        // still close; a backslash at the limit is dead too.
+        let max1 = schema_of(r#"{"type":"string","maxLength":1}"#);
+        assert!(pre(&max1, r#""a"#));
+        assert!(!pre(&max1, r#""ab"#));
+        assert!(!pre(&max1, r#""a\"#));
+        assert!(pre(&max1, r#""\"#));
+        {
+            // A raw multi-byte lead cannot start after the maximum.
+            let mut st = max1.initial();
+            assert!(max1.advance_bytes(&mut st, b"\"a"));
+            assert!(!max1.advance_bytes(&mut st, b"\xc3"));
+        }
+        check_accept(&max1, r#""\u00e9""#);
+        check_accept(&max1, r#""\ud83d\ude00""#);
+
+        // Raw UTF-8 bytes count as code points, not bytes: `é` is 2 bytes / 1
+        // code point, `😀` is 4 bytes / 1 code point.
+        let min2 = schema_of(r#"{"type":"string","minLength":2}"#);
+        assert!(min2.accepts_full("\"éa\"".as_bytes()));
+        assert!(min2.accepts_full("\"😀a\"".as_bytes()));
+        assert!(min2.accepts_full("\"東京\"".as_bytes()));
+        assert!(!min2.accepts_full("\"é\"".as_bytes()));
+        assert!(!min2.accepts_full("\"😀\"".as_bytes()));
+        // min-only: 3 code points are fine.
+        assert!(min2.accepts_full("\"東京x\"".as_bytes()));
+
+        // Raw invalid UTF-8 is never accepted, with or without length bounds.
+        let plain = schema_of(r#"{"type":"string"}"#);
+        for bad in [
+            b"\"a\xff\"".as_slice(),
+            b"\"\xc3\"",
+            b"\"\xc3\x28\"",
+            b"\"\xc0\xaf\"",         // overlong 2-byte
+            b"\"\xe0\x80\xaf\"",     // overlong 3-byte
+            b"\"\xed\xa0\x80\"",     // UTF-8-encoded surrogate
+            b"\"\xf0\x80\x80\xaf\"", // overlong 4-byte
+            b"\"\xf4\x90\x80\x80\"", // above U+10FFFF
+            b"\"\x80\x80\"",         // stray continuation bytes
+            b"\"ab\xff\"",
+        ] {
+            assert!(
+                !plain.accepts_full(bad),
+                "should reject invalid UTF-8 {:?}",
+                String::from_utf8_lossy(bad)
+            );
+            assert!(
+                !min2.accepts_full(bad),
+                "should reject invalid UTF-8 {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        assert!(plain.accepts_full("\"é😀東京\"".as_bytes()));
+        // A multi-byte code point may be split across token/byte steps: every
+        // proper prefix of a valid UTF-8 sequence is a valid prefix.
+        let mut st = plain.initial();
+        assert!(plain.advance_bytes(&mut st, b"\"\xc3"));
+        assert!(!plain.advance_bytes(&mut st.clone(), b"\x28"));
+        assert!(!plain.advance_bytes(&mut st.clone(), b"\""));
+        assert!(!plain.is_complete(&st));
+        assert!(plain.advance_bytes(&mut st, b"\xa9"));
+        assert!(!plain.is_complete(&st));
+        assert!(plain.advance_bytes(&mut st, b"\""));
+        assert!(plain.is_complete(&st));
+        let mut st = plain.initial();
+        assert!(plain.advance_bytes(&mut st, b"\"\xf0\x9f"));
+        assert!(!plain.advance_bytes(&mut st.clone(), b"\x28"));
+        assert!(!plain.is_complete(&st));
+        assert!(plain.advance_bytes(&mut st, b"\x98"));
+        assert!(plain.advance_bytes(&mut st, b"\x80"));
+        assert!(!plain.is_complete(&st));
+        assert!(plain.advance_bytes(&mut st, b"\""));
+        assert!(plain.is_complete(&st));
+
+        // Escaped characters count as one code point each even though they
+        // span several bytes: `"\u00e9a"` is 2 code points.
+        let s = schema_of(r#"{"type":"string","minLength":2,"maxLength":2}"#);
+        check_accept(&s, r#""\u00e9a""#);
+        check_accept(&s, r#""\ud83d\ude00x""#);
+        check_accept(&s, r#""\n\t""#);
+        check_accept(&s, r#""éa""#);
+        check_accept(&s, r#""a😀""#);
+        check_reject(&s, r#""\u00e9""#);
+        check_reject(&s, r#""\ud83d\ude00""#);
+        check_reject(&s, r#""\u00e9a b""#);
+        check_reject(&s, r#""ab😀""#);
+
+        // Length keywords are rejected on non-string types (see
+        // `schema_unsupported_and_malformed_are_rejected`) and do not affect
+        // object keys.
+        let obj = schema_of(
+            r#"{"type":"object","properties":{"a":{"type":"string","minLength":2}},"required":["a"]}"#,
+        );
+        check_accept(&obj, r#"{"a":"xy"}"#);
+        check_accept(&obj, r#"{"a":"日本語"}"#);
+        check_reject(&obj, r#"{"a":"x"}"#);
+        check_reject(&obj, r#"{"a":"日"}"#);
+    }
+
+    #[test]
+    fn schema_numeric_bounds_exact() {
+        // Inclusive integer range.
+        let s = schema_of(r#"{"type":"integer","minimum":10,"maximum":20}"#);
+        for ok in ["10", "11", "19", "20", " 10", "  20"] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            "9", "21", "0", "10.0", "1e1", "-10", "", "010", "20 ", "1 0",
+        ] {
+            check_reject(&s, bad);
+        }
+        // Dead prefixes: 0/3..9 can never reach 10..20 with integer digits;
+        // 1 can (10..19) and 2 can (only via "20"), 20 exists.
+        assert!(!pre(&s, "0"));
+        assert!(pre(&s, "2")); // only via "20"
+        assert!(!pre(&s, "3"));
+        assert!(!pre(&s, "9"));
+        assert!(!pre(&s, "-"));
+        assert!(pre(&s, "1"));
+        assert!(pre(&s, "19"));
+        assert!(pre(&s, "20"));
+        assert!(!pre(&s, "21"));
+        assert!(!pre(&s, "22"));
+
+        // Exclusive integer range.
+        let s = schema_of(
+            r#"{"type":"integer","exclusiveMinimum":10,"exclusiveMaximum":20}"#,
+        );
+        for ok in ["11", "19"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["10", "20", "12.0", "1e1"] {
+            check_reject(&s, bad);
+        }
+
+        // Numbers: inclusive bounds, fractions/exponents, exact decimals.
+        let s = schema_of(r#"{"type":"number","minimum":0,"maximum":100}"#);
+        for ok in [
+            "0", "-0", "0.0", "100", "100.0", "100.00", "99.999", "1e2", "1E2",
+            "0.5e2", "1e-3", "100e0", "10e1", "1000e-1",
+        ] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            "-0.1", "-1", "100.0001", "1e3", "101", "2e2", "", "0x10",
+        ] {
+            check_reject(&s, bad);
+        }
+        // `-` is alive for `minimum: 0` only because `-0` is the integer 0;
+        // negative values (`-0.1`, `-1`) are dead prefixes.
+        assert!(pre(&s, "-"));
+        assert!(acc(&s, "-0"));
+        assert!(!pre(&s, "-0.1"));
+        assert!(!pre(&s, "-1"));
+        // With exponents, `100.1` / `101` are still extendable into the range
+        // (`100.1e-1` = 10.01, `101e-1` = 10.1), but `2e2` / `1e3` are dead:
+        // the exponent only grows, so 200 / 1000 can never come back down.
+        assert!(pre(&s, "100.1"));
+        assert!(!acc(&s, "100.1"));
+        assert!(pre(&s, "101"));
+        assert!(pre(&s, "101e-1"));
+        check_accept(&s, "101e-1");
+        assert!(!pre(&s, "2e2"));
+        assert!(!pre(&s, "1e3"));
+        assert!(pre(&s, "100."));
+        assert!(pre(&s, "1e"));
+
+        // `exclusiveMinimum: 0`: `-`, `0` and `-0` are dead/not accepted; tiny
+        // positive values are reachable (`1e-3`).
+        let s = schema_of(r#"{"type":"number","exclusiveMinimum":0}"#);
+        for ok in ["0.1", "1e-3", "1", "1e-300", "0.0000000001"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["0", "-0", "-1", "0.0", "-0.0", "0e5", "0.000"] {
+            check_reject(&s, bad);
+        }
+        assert!(!pre(&s, "-"));
+        // `0` can still become `0.1`; `0e` is dead (any exponent of zero is 0).
+        assert!(pre(&s, "0"));
+        assert!(!pre(&s, "0e"));
+        assert!(pre(&s, "0."));
+        assert!(pre(&s, "0.0"));
+        assert!(pre(&s, "0.001"));
+        assert!(pre(&s, "0.001e0")); // 0.001 > 0: any positive value is fine
+
+        // Negative bounds: `-` is alive, positives are dead.
+        let s = schema_of(r#"{"type":"integer","minimum":-10,"maximum":-5}"#);
+        for ok in ["-10", "-9", "-7", "-5"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["-11", "-4", "0", "5", "-5.0", "-1e1"] {
+            check_reject(&s, bad);
+        }
+        assert!(pre(&s, "-"));
+        assert!(pre(&s, "-1")); // can reach -10..-19
+        assert!(!pre(&s, "-11"));
+        assert!(!pre(&s, "-2"));
+        assert!(!pre(&s, "0"));
+        assert!(!pre(&s, "1"));
+
+        // Decimal bounds on numbers: 0.5..=2.5, with exact boundary handling.
+        let s = schema_of(r#"{"type":"number","minimum":0.5,"maximum":2.5}"#);
+        for ok in [
+            "0.5", "0.50", "0.5000", "2.5", "2.50", "1", "2", "1.5", "5e-1",
+            "25e-1", "500e-3", "2500e-3", "0.5e0", "2.5e0",
+        ] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            "0", "0.4999", "2.5001", "-0.5", "0.4", "2.6", "3",
+            "0.4999999999999999999999", "0.5e-1", "25e-2", "0.4999999999999999",
+        ] {
+            check_reject(&s, bad);
+        }
+        // 0.5 is reachable from `0.` (e.g. `0.5`), but not from `0.4`.
+        assert!(pre(&s, "0."));
+        assert!(pre(&s, "0.5"));
+        assert!(pre(&s, "2."));
+        assert!(pre(&s, "2.5"));
+        assert!(!pre(&s, "2.6"));
+        assert!(!pre(&s, "3"));
+        assert!(!pre(&s, "0.4"));
+
+        // Open interval (-1, 1).
+        let s = schema_of(
+            r#"{"type":"number","exclusiveMinimum":-1,"exclusiveMaximum":1}"#,
+        );
+        for ok in ["0", "-0", "0.0", "-0.9999", "0.9999", "1e-3", "-1e-3"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["-1", "1", "-1.0", "1.00", "-1e0", "1e0", "2", "-2", "1.0001"] {
+            check_reject(&s, bad);
+        }
+
+        // Exactness beyond f64: 2^53+1 = 9007199254740993 cannot be represented
+        // as an f64; exact comparison distinguishes x-1, x and x+1.
+        let x = "9007199254740993";
+        let s = schema_of(
+            r#"{"type":"number","minimum":9007199254740993,"maximum":9007199254740993}"#,
+        );
+        for ok in [
+            x,
+            "9007199254740993.0",
+            "9007199254740993.000",
+            "9.007199254740993e15",
+            "90071992547409930e-1",
+        ] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            "9007199254740992",
+            "9007199254740994",
+            "9007199254740992.99999999999999999999",
+            "9007199254740993.000000000000000001",
+            "9.007199254740992e15",
+            "9.007199254740994e15",
+        ] {
+            check_reject(&s, bad);
+        }
+        // Prefix reachability for the same exact point: "…92" is dead for a
+        // number (it can only reach [x-1, x), never x), but "…99" can still
+        // become x.
+        assert!(!pre(&s, "9007199254740992"));
+        assert!(pre(&s, "900719925474099"));
+        assert!(pre(&s, x));
+        assert!(pre(&s, "9007199254740993."));
+        // Number strictly between x-1 and x: `…92.5` cannot reach x either.
+        assert!(!pre(&s, "9007199254740992.5"));
+        // But an exponent can lift `9.007199254740993` to x.
+        assert!(pre(&s, "9.007199254740993e"));
+        assert!(pre(&s, "9.007199254740993e1"));
+
+        // Individual exact integer bounds: 2^53+1 as an integer bound.
+        let s = schema_of(
+            r#"{"type":"integer","minimum":9007199254740993,"maximum":9007199254740993}"#,
+        );
+        check_accept(&s, x);
+        for bad in ["9007199254740992", "9007199254740994", "9007199254740993.0"] {
+            check_reject(&s, bad);
+        }
+        // For an integer, appending a digit multiplies by 10 and adds it, so
+        // "…92" can only become "…920".."…929" (dead); "…99" can become "…993".
+        assert!(!pre(&s, "9007199254740992"));
+        assert!(pre(&s, "900719925474099"));
+        assert!(!pre(&s, "9007199254740994"));
+
+        // u64-max bounds are exact (serde_json keeps them as u64).
+        let s = schema_of(
+            r#"{"type":"integer","minimum":18446744073709551614,"maximum":18446744073709551615}"#,
+        );
+        check_accept(&s, "18446744073709551614");
+        check_accept(&s, "18446744073709551615");
+        for bad in [
+            "18446744073709551613",
+            "18446744073709551616",
+            "18446744073709551615.0",
+            "1844674407370955161e1",
+        ] {
+            check_reject(&s, bad);
+        }
+
+        // Integer bounds are normalized to exact inclusive integer bounds:
+        // minimum 2.5 -> >= 3, maximum 4.5 -> <= 4.
+        let s = schema_of(r#"{"type":"integer","minimum":2.5,"maximum":4.5}"#);
+        check_accept(&s, "3");
+        check_accept(&s, "4");
+        for bad in ["2", "5", "3.0", "2.9", "4.0"] {
+            check_reject(&s, bad);
+        }
+        // exclusiveMinimum 2 -> >= 3; exclusiveMaximum 4 -> <= 3.
+        let s = schema_of(
+            r#"{"type":"integer","exclusiveMinimum":2,"exclusiveMaximum":4}"#,
+        );
+        check_accept(&s, "3");
+        for bad in ["2", "4"] {
+            check_reject(&s, bad);
+        }
+        let s = schema_of(r#"{"type":"integer","exclusiveMaximum":2.5}"#);
+        check_accept(&s, "2");
+        check_accept(&s, "-5");
+        for bad in ["3", "2.5"] {
+            check_reject(&s, bad);
+        }
+        let s = schema_of(r#"{"type":"integer","exclusiveMinimum":2.5}"#);
+        check_accept(&s, "3");
+        for bad in ["2", "2.5", "1"] {
+            check_reject(&s, bad);
+        }
+        let s = schema_of(r#"{"type":"integer","minimum":2.0}"#);
+        check_accept(&s, "2");
+        check_reject(&s, "1");
+        let s = schema_of(r#"{"type":"integer","exclusiveMinimum":2.0}"#);
+        check_accept(&s, "3");
+        check_reject(&s, "2");
+
+        // Draft-04 boolean exclusiveMinimum/Maximum.
+        let s = schema_of(r#"{"type":"integer","minimum":5,"exclusiveMinimum":true}"#);
+        check_accept(&s, "6");
+        check_reject(&s, "5");
+        check_reject(&s, "4");
+        let s = schema_of(r#"{"type":"integer","minimum":5,"exclusiveMinimum":false}"#);
+        check_accept(&s, "5");
+        check_reject(&s, "4");
+        let s = schema_of(r#"{"type":"number","maximum":1.5,"exclusiveMaximum":true}"#);
+        check_accept(&s, "1.4999");
+        check_reject(&s, "1.5e0"); // 1.5 is excluded
+        check_reject(&s, "1.5");
+        let s = schema_of(r#"{"type":"number","maximum":1.5,"exclusiveMaximum":false}"#);
+        check_accept(&s, "1.5");
+        check_reject(&s, "1.5001");
+        let s = schema_of(r#"{"type":"integer","exclusiveMinimum":false}"#);
+        for ok in ["0", "-5", "42", "999999"] {
+            check_accept(&s, ok);
+        }
+
+        // Tightest bound wins when several apply.
+        let s = schema_of(
+            r#"{"type":"integer","minimum":1,"maximum":10,"exclusiveMinimum":3,"exclusiveMaximum":8}"#,
+        );
+        for ok in ["4", "5", "6", "7"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["3", "8", "1", "10", "0"] {
+            check_reject(&s, bad);
+        }
+        let s = schema_of(
+            r#"{"type":"number","minimum":1,"maximum":10,"exclusiveMinimum":3,"exclusiveMaximum":8}"#,
+        );
+        for ok in ["3.0001", "7.9999"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["3", "3.0", "8", "8.0"] {
+            check_reject(&s, bad);
+        }
+
+        // Bounds on object properties: exact value check at the delimiter, and
+        // no value outside the bounds can be emitted.
+        let s = schema_of(
+            r#"{"type":"object","properties":{"n":{"type":"integer","minimum":1,"maximum":9},"x":{"type":"number","minimum":0.5,"maximum":1.5}},"required":["n","x"]}"#,
+        );
+        for ok in [
+            r#"{"n":1,"x":0.5}"#,
+            r#"{"n":9,"x":1.5}"#,
+            r#"{"n":5,"x":1}"#,
+            r#"{"n": 5 , "x" : 1.25 }"#,
+        ] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            r#"{"n":0,"x":1}"#,
+            r#"{"n":10,"x":1}"#,
+            r#"{"n":5,"x":0.4}"#,
+            r#"{"n":5,"x":1.6}"#,
+            r#"{"n":5,"x":1.5001}"#,
+            r#"{"n":1,"x":0.5,"y":1}"#,
+            r#"{"n":5"#,
+        ] {
+            check_reject(&s, bad);
+        }
+    }
+
+    #[test]
+    fn schema_integer_bounds_match_oracle_and_reachability() {
+        // Exhaustive oracle over a set of integer ranges: every integer in
+        // [-130, 130] is accepted iff it lies in the range; every prefix of an
+        // accepted integer is a valid prefix; dead prefixes are rejected.
+        let ranges: &[(i64, i64, &str)] = &[
+            (-50, 50, "[-50,50]"),
+            (0, 0, "[0,0]"),
+            (-10, -5, "[-10,-5]"),
+            (5, 9, "[5,9]"),
+            (7, 7, "[7,7]"),
+            (-1000, -999, "[-1000,-999]"),
+            (1000, 1999, "[1000,1999]"),
+        ];
+        for &(lo, hi, label) in ranges {
+            let s = schema_of(&format!(
+                r#"{{"type":"integer","minimum":{lo},"maximum":{hi}}}"#
+            ));
+            for n in -130i64..=130 {
+                let text = n.to_string();
+                let want = lo <= n && n <= hi;
+                assert_eq!(acc(&s, &text), want, "{label}: value {n}");
+                if want {
+                    for i in 0..text.len() {
+                        assert!(
+                            pre(&s, &text[..i]),
+                            "{label}: prefix {:?} of accepted {text}",
+                            &text[..i]
+                        );
+                    }
+                }
+            }
+            // "-0" is the integer 0 (accepted iff 0 is in the range).
+            assert_eq!(acc(&s, "-0"), lo <= 0 && 0 <= hi, "{label}: -0");
+            // Leading zeros / fractions / exponents are never integers.
+            for bad in ["00", "01", "-01", "1.0", "1.5", "1e2", "1E2", "+1", "--1"] {
+                assert!(!acc(&s, bad), "{label}: {bad} must not be accepted");
+            }
+        }
+
+        // Reachability spot checks for [1000, 1999] (the interesting both-sided
+        // case where whole leading digits are dead).
+        let s = schema_of(r#"{"type":"integer","minimum":1000,"maximum":1999}"#);
+        for dead in ["2", "3", "9", "20", "99", "200", "2000", "19999"] {
+            assert!(!pre(&s, dead), "prefix {dead:?} can never reach [1000,1999]");
+        }
+        for alive in ["1", "10", "19", "100", "199", "1990", "1999", "1000", "123", "1234"] {
+            assert!(pre(&s, alive), "prefix {alive:?} can reach [1000,1999]");
+        }
+        assert!(acc(&s, "1000"));
+        assert!(acc(&s, "1999"));
+        for n in [999i64, 2000, 9999, 100, 199, 200, 10000] {
+            assert!(!acc(&s, &n.to_string()), "{n} is outside [1000,1999]");
+        }
+
+        // Numbers: small f64 oracle (values chosen so f64 is exact) for a
+        // closed interval, an open interval and a half-open one.
+        let num_cases: &[(&str, f64, f64, bool, bool)] = &[
+            (r#"{"type":"number","minimum":-2.5,"maximum":7.25}"#, -2.5, 7.25, true, true),
+            (r#"{"type":"number","exclusiveMinimum":-2.5,"exclusiveMaximum":7.25}"#, -2.5, 7.25, false, false),
+            (r#"{"type":"number","minimum":-2.5,"exclusiveMaximum":7.25}"#, -2.5, 7.25, true, false),
+        ];
+        let samples = [
+            "-3", "-2.5", "-2.5001", "-2.4999", "-1", "-0.5", "0", "-0", "0.0",
+            "1", "1.25", "1.5", "2", "7", "7.24", "7.25", "7.2501", "7.3", "8",
+            "1e0", "7.25e0", "72.5e-1", "-25e-1", "1e-3", "-2.5e0", "7.250",
+        ];
+        for &(text, lo, hi, lo_incl, hi_incl) in num_cases {
+            let s = schema_of(text);
+            for sample in samples {
+                let v: f64 = sample.parse().expect("sample parses");
+                let want = (v > lo || (lo_incl && v == lo)) && (v < hi || (hi_incl && v == hi));
+                assert_eq!(
+                    acc(&s, sample),
+                    want,
+                    "{text}: sample {sample} (value {v})"
+                );
+                if want {
+                    for i in 0..sample.len() {
+                        assert!(pre(&s, &sample[..i]), "{text}: prefix of accepted {sample}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn schema_property_counts_min_max() {
+        // a and d required; b, c optional; 2..=3 emitted properties.
+        let s = schema_of(
+            r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"integer"},"c":{"type":"boolean"},"d":{"type":"string"}},"required":["a","d"],"minProperties":2,"maxProperties":3}"#,
+        );
+        for ok in [
+            r#"{"a":"x","d":"y"}"#,
+            r#"{"a":"x","b":1,"d":"y"}"#,
+            r#"{"a":"x","c":true,"d":"y"}"#,
+            " { \"a\" : \"x\" , \"d\" : \"y\" }",
+        ] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            r#"{"a":"x","d":"y","b":1}"#, // order
+            r#"{"a":"x"}"#,               // 1 property < minProperties 2
+            r#"{"d":"y"}"#,
+            r#"{"a":"x","b":1,"c":true}"#, // missing required d
+            r#"{"a":"x","b":1,"c":true,"d":"y","e":1}"#,
+            r#"{"a":"x","b":1,"d":"y",}"#,
+            r#"{}"#,
+        ] {
+            check_reject(&s, bad);
+        }
+        // With maxProperties 3 only {a,b,d} and {a,c,d} fit; {a,b,c,d} has 4
+        // properties and must be rejected even though all are declared.
+        let s4 = schema_of(
+            r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"integer"},"c":{"type":"boolean"},"d":{"type":"string"}},"required":["a","d"],"minProperties":2,"maxProperties":3}"#,
+        );
+        assert!(acc(&s4, r#"{"a":"x","b":1,"d":"y"}"#));
+        assert!(!acc(&s4, r#"{"a":"x","b":1,"c":true,"d":"y"}"#));
+        assert!(!pre(&s4, r#"{"a":"x","b":1,"c":true,"d":"y"}"#));
+        // Max 4 allows all declared properties.
+        let s_all = schema_of(
+            r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"integer"},"c":{"type":"boolean"},"d":{"type":"string"}},"required":["a","d"],"maxProperties":4}"#,
+        );
+        check_accept(&s_all, r#"{"a":"x","b":1,"c":true,"d":"y"}"#);
+
+        // minProperties 3 with optional properties: all three must be emitted
+        // (no skipping allowed before the minimum is reached).
+        let s = schema_of(
+            r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"},"c":{"type":"integer"}},"required":[],"minProperties":3}"#,
+        );
+        check_accept(&s, r#"{"a":1,"b":2,"c":3}"#);
+        for bad in [
+            "{}",
+            r#"{"a":1}"#,
+            r#"{"a":1,"b":2}"#,
+            r#"{"a":1,"c":3}"#,
+            r#"{"b":2,"c":3}"#,
+        ] {
+            check_reject(&s, bad);
+        }
+
+        // min 1 / max 1 with two optional properties: exactly one of them, in
+        // declaration order (so {b} alone is allowed by skipping a).
+        let s = schema_of(
+            r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":[],"minProperties":1,"maxProperties":1}"#,
+        );
+        for ok in [r#"{"a":1}"#, r#"{"b":2}"#] {
+            check_accept(&s, ok);
+        }
+        for bad in ["{}", r#"{"a":1,"b":2}"#, r#"{"b":2,"a":1}"#, r#"{"a":1,}"#] {
+            check_reject(&s, bad);
+        }
+
+        // min 2 / max 2 with three optional properties: every 2-subset in
+        // declaration order.
+        let s = schema_of(
+            r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"},"c":{"type":"integer"}},"required":[],"minProperties":2,"maxProperties":2}"#,
+        );
+        for ok in [
+            r#"{"a":1,"b":2}"#,
+            r#"{"a":1,"c":3}"#,
+            r#"{"b":2,"c":3}"#,
+        ] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            "{}",
+            r#"{"a":1}"#,
+            r#"{"b":2}"#,
+            r#"{"c":3}"#,
+            r#"{"a":1,"b":2,"c":3}"#,
+            r#"{"b":2,"a":1}"#,
+        ] {
+            check_reject(&s, bad);
+        }
+
+        // Nested: outer minProperties 1 and inner minProperties 1.
+        let s = schema_of(
+            r#"{"type":"object","properties":{"outer":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":[],"minProperties":1,"maxProperties":1},"z":{"type":"integer"}},"required":["outer"],"minProperties":1,"maxProperties":2}"#,
+        );
+        for ok in [
+            r#"{"outer":{"x":1}}"#,
+            r#"{"outer":{"y":2}}"#,
+            r#"{"outer":{"x":1},"z":3}"#,
+        ] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            r#"{"outer":{}}"#,
+            r#"{"outer":{"x":1,"y":2}}"#,
+            r#"{"outer":{"x":1,"y":2},"z":3}"#,
+            r#"{"z":3}"#,
+            r#"{"outer":{},"z":3}"#,
+        ] {
+            check_reject(&s, bad);
+        }
+    }
+
+    #[test]
+    fn schema_token_mask_new_constraints() {
+        let vocab = fake_vocab();
+        let eos = [300u32, 301u32];
+
+        // const property + bounded integer property.
+        let s = schema_of(
+            r#"{"type":"object","properties":{"a":{"const":"red"},"b":{"type":"integer","minimum":1,"maximum":9}},"required":["a","b"]}"#,
+        );
+        // At the const value only the canonical `"red"` literal may start.
+        assert_allowed(
+            &s,
+            &state_after(&s, r#"{"a":"#),
+            &vocab,
+            &eos,
+            &[r#""red""#, "\""],
+            &[r#""green""#, r#""blue""#, r#""x""#, "1", "true", "null"],
+        );
+        // Bounded integer 1..=9: 0, -, multi-digit 123, 2148000 and 1.5 are
+        // dead prefixes; 1..9 are allowed, as is leading whitespace.
+        let st = state_after(&s, r#"{"a":"red","b":"#);
+        assert_allowed(
+            &s,
+            &st,
+            &vocab,
+            &eos,
+            &["1", "5", "9", " "],
+            &["0", "-", "-3", "123", "2148000", "1.5", "2148000", "01", "true"],
+        );
+        let st = state_after(&s, r#"{"a":"red","b":5"#);
+        assert_allowed(&s, &st, &vocab, &eos, &["}", " ", "\n"], &[",", "x", "1"]);
+        let st = state_after(&s, r#"{"a":"red","b":5}"#);
+        assert!(s.is_complete(&st));
+        let ids = allowed_ids(&s, &st, &vocab, &eos);
+        for e in eos {
+            assert!(ids.contains(&e), "EOS should be allowed once complete");
+        }
+        assert_allowed(&s, &st, &vocab, &eos, &[], &[" ", "}", "x", "1"]);
+        // 0 cannot even start a value; 1 followed by 0 (`10`) is dead.
+        assert!(!pre(&s, r#"{"a":"red","b":0"#));
+        assert!(!pre(&s, r#"{"a":"red","b":10"#));
+        assert!(pre(&s, r#"{"a":"red","b":9"#));
+        assert!(!pre(&s, r#"{"a":"red","b":91"#));
+        assert!(!pre(&s, r#"{"a":"gr"#));
+
+        // String length bounds in the token mask: 1..=2 code points.
+        let s = schema_of(r#"{"type":"string","minLength":1,"maxLength":2}"#);
+        let st = s.initial();
+        assert_allowed(
+            &s,
+            &st,
+            &vocab,
+            &eos,
+            &["\"", r#""a""#, r#""ab""#, r#""x""#],
+            &[r#""abc""#, r#""red""#, r#""green""#],
+        );
+        // After opening quote: empty close is rejected (minLength 1); content
+        // bytes and escapes are allowed.
+        let st = state_after(&s, "\"");
+        assert_allowed(
+            &s,
+            &st,
+            &vocab,
+            &eos,
+            &["a", "x", " ", "\\"],
+            &["\"", r#""a""#, r#""ab""#],
+        );
+        // One character emitted: closing and one more character are allowed.
+        let st = state_after(&s, "\"a");
+        assert_allowed(
+            &s,
+            &st,
+            &vocab,
+            &eos,
+            &["\"", "a", "b", "c", "\\"],
+            &[r#""a""#, r#""ab""#],
+        );
+        // Two characters emitted: only closing is allowed (no new character
+        // or escape may start), and the string is complete once closed.
+        let st = state_after(&s, "\"ab");
+        assert_allowed(&s, &st, &vocab, &eos, &["\""], &["a", "b", "\\", " ", "}"]);
+        let st = state_after(&s, "\"ab\"");
+        assert!(s.is_complete(&st));
+        let ids = allowed_ids(&s, &st, &vocab, &eos);
+        for e in eos {
+            assert!(ids.contains(&e));
+        }
+        // An escape at the limit cannot start (`"\a` + `\` is dead because a
+        // simple escape would be the 2nd code point, allowed here; but a 3rd
+        // code point cannot start).
+        let st = state_after(&s, "\"ab");
+        assert!(!s.advance_bytes(&mut st.clone(), b"\\"));
+        assert!(!s.advance_bytes(&mut st.clone(), b"c"));
+
+        // Integer range 5..=9: only 5..9 can start; EOS is offered exactly when
+        // the value is complete.
+        let s = schema_of(r#"{"type":"integer","minimum":5,"maximum":9}"#);
+        let st = s.initial();
+        assert_allowed(
+            &s,
+            &st,
+            &vocab,
+            &eos,
+            &["5", "6", "7", "8", "9", " "],
+            &["0", "1", "2", "3", "4", "-", "-3", "123", "2148000", "1.5", "01"],
+        );
+        let st = state_after(&s, "5");
+        assert!(s.is_complete(&st));
+        let ids = allowed_ids(&s, &st, &vocab, &eos);
+        for e in eos {
+            assert!(ids.contains(&e));
+        }
+        assert_allowed(&s, &st, &vocab, &eos, &[], &["0", "5", "}", " ", "6"]);
+        let st = state_after(&s, "9");
+        assert!(s.is_complete(&st));
+        for e in eos {
+            assert!(allowed_ids(&s, &st, &vocab, &eos).contains(&e));
+        }
+        // 10 is dead in the mask: after `1` no digit can follow.
+        for bad in ["0", "1", "2", "3", "4"] {
+            assert!(!pre(&s, bad), "{bad} cannot reach 5..=9");
+        }
+        assert!(!pre(&s, "50"));
+        assert!(!pre(&s, "10"));
+
+        // Property counts in the token mask: a required, b/c optional,
+        // minProperties 2 / maxProperties 2.
+        let p = schema_of(
+            r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"},"c":{"type":"integer"}},"required":["a"],"minProperties":2,"maxProperties":2}"#,
+        );
+        // After a's value: count 1 < min 2 -> cannot close; must continue with
+        // b or c (a cannot repeat).
+        let st = state_after(&p, r#"{"a":1"#);
+        assert_allowed(
+            &p,
+            &st,
+            &vocab,
+            &eos,
+            &[",", " ", r#","b":"#, r#","c":"#],
+            &["}", "x", "true", "null", r#","a":"#],
+        );
+        // After the comma: b or c only, and no close/trailing comma.
+        let st = state_after(&p, r#"{"a":1,"#);
+        assert_allowed(
+            &p,
+            &st,
+            &vocab,
+            &eos,
+            &["\"", r#""b":"#, r#""c":"#],
+            &["}", ",", "1", r#""a":"#, r#""d":"#],
+        );
+        // After a,b: count 2 == max -> close allowed, comma not.
+        let st = state_after(&p, r#"{"a":1,"b":2"#);
+        assert_allowed(&p, &st, &vocab, &eos, &["}", " "], &[",", "\"", "x"]);
+        for done in [
+            r#"{"a":1,"b":2}"#,
+            r#"{"a":1,"c":3}"#,
+        ] {
+            let st = state_after(&p, done);
+            assert!(p.is_complete(&st), "{done} should be complete");
+            for e in eos {
+                assert!(allowed_ids(&p, &st, &vocab, &eos).contains(&e));
+            }
+        }
+        assert!(!pre(&p, r#"{"a":1,"b":2,"#));
+        assert!(!pre(&p, r#"{"a":1,"b":2,"c":3"#));
+        assert!(!pre(&p, "{}"));
+
+        // minProperties 1 with two optional properties: `{}` is not allowed;
+        // after a's value closing is allowed.
+        let m = schema_of(
+            r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":[],"minProperties":1}"#,
+        );
+        let st = state_after(&m, "{");
+        assert_allowed(&m, &st, &vocab, &eos, &["\"", " "], &["}", ",", "1"]);
+        let st = state_after(&m, r#"{"a":1"#);
+        assert_allowed(&m, &st, &vocab, &eos, &["}", ",", " "], &["x", "true"]);
+        let st = state_after(&m, r#"{"a":1,"#);
+        assert_allowed(
+            &m,
+            &st,
+            &vocab,
+            &eos,
+            &["\"", r#""b":"#],
+            &["}", ",", "1", r#""a":"#],
+        );
+        let st = state_after(&m, r#"{"a":1,"b":2"#);
+        assert_allowed(&m, &st, &vocab, &eos, &["}", " "], &[",", "\""]);
+        let st = state_after(&m, r#"{"b":2"#);
+        assert!(m.is_complete(&state_after(&m, r#"{"b":2}"#)));
+        assert_allowed(&m, &st, &vocab, &eos, &["}", " "], &[",", "\""]);
     }
 }

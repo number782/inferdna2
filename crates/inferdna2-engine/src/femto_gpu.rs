@@ -331,6 +331,31 @@ impl FemtoGpu {
         Ok(out)
     }
 
+    /// Round-132 fast readback: copy `n` f32 values from a **host-visible,
+    /// host-coherent, host-cached** storage buffer that the GPU has finished
+    /// writing (direct map copy; no staging allocation, no extra transfer
+    /// submission). Caller must only use this for buffers allocated with
+    /// `femto_mk_f32_host` and only after `submit()`/`submit_wait` has returned.
+    pub fn read_f32_host(&self, b: &Buffer, n: usize) -> Result<Vec<f32>, String> {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let bytes = (n * 4) as vk::DeviceSize;
+        if bytes > b.size {
+            return Err(format!(
+                "read_f32_host: {bytes} bytes requested from a {}-byte buffer",
+                b.size
+            ));
+        }
+        let mut out = vec![0f32; n];
+        unsafe {
+            let p = self.vk.map_raw(b) as *const f32;
+            std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), n);
+            self.vk.unmap(b);
+        }
+        Ok(out)
+    }
+
     /// Descriptor set for `gemv` with whole-buffer bindings `(W, X, O)`.
     pub fn gemv_set(&self, w: &Buffer, x: &Buffer, o: &Buffer) -> vk::DescriptorSet {
         crate::mk_set(&self.vk, &self.gemv, &[(w, 0), (x, 0), (o, 0)])
@@ -1416,6 +1441,11 @@ pub struct FemtoGpuForward {
     expert_dn_off: usize,
     expert_cache: std::cell::RefCell<ExpertCache>,
     cache_trace: bool,
+    /// Round-132 pipelining: `layer` leaves the phase-2 command buffer open and
+    /// unsubmitted so the next `layer` call appends its phase-1 work to the same
+    /// submission (phase2(i) + phase1(i+1) in one submit_wait). `forward`
+    /// flushes it before any non-layer section (bank copies, output head).
+    pending_phase2: std::cell::Cell<bool>,
 }
 
 fn femto_expect(g: &Gguf, name: &str, ty: GgmlType, dims: &[u64]) -> Result<(), String> {
@@ -1440,6 +1470,13 @@ fn femto_expect(g: &Gguf, name: &str, ty: GgmlType, dims: &[u64]) -> Result<(), 
 
 fn femto_mk_f32(gpu: &FemtoGpu, n: usize) -> Result<Buffer, String> {
     crate::alloc_f32(&gpu.vk, n.max(1) as u64, false)
+}
+
+/// Host-visible (+ coherent + cached) f32 storage buffer: shaders can write it
+/// directly and the host reads it via `read_f32_host` without a staging copy or
+/// an extra transfer submission (round-132 router-meta fast path).
+fn femto_mk_f32_host(gpu: &FemtoGpu, n: usize) -> Result<Buffer, String> {
+    crate::alloc_f32(&gpu.vk, n.max(1) as u64, true)
 }
 
 fn femto_mk_bytes(gpu: &FemtoGpu, n: usize) -> Result<Buffer, String> {
@@ -1781,7 +1818,11 @@ impl FemtoGpuForward {
             ffn_normed: femto_mk_f32(&gpu, h)?,
             fold_moe: femto_mk_f32(&gpu, h)?,
             rlogits: femto_mk_f32(&gpu, n_exp_s)?,
-            meta: femto_mk_f32(&gpu, 16)?,
+            // Round 132: router meta is read back every visit (48/token); keep
+            // it host-visible/coherent/cached so the read is a direct map copy
+            // instead of staging alloc + transfer submit_wait (~0.5 ms/visit in
+            // r131 trace).
+            meta: femto_mk_f32_host(&gpu, 16)?,
             gu_out: femto_mk_f32(&gpu, 2 * nffs)?,
             h: femto_mk_f32(&gpu, nffs)?,
             h_fold: femto_mk_f32(&gpu, nffs)?,
@@ -1836,7 +1877,13 @@ impl FemtoGpuForward {
                 } else {
                     1024 << 20
                 };
-                auto.min(2048 << 20)
+                // Round 132: default cap raised 2048 -> 3072 MiB. At default
+                // ctx4096 the budget still allows 3072 (free before pool
+                // ~5013 MiB -> ~1.9 GiB left after); c3072 removed the last 16
+                // evictions in the Hello-16 run and was ~2 ms/tok faster than
+                // c2048. Alloc failure still halves+retries below;
+                // `INF_FEMTO_GPU_EXPERT_MB` overrides.
+                auto.min(3072 << 20)
             }
         };
         let mut cache_slots = if target_bytes == 0 {
@@ -2053,6 +2100,7 @@ impl FemtoGpuForward {
             expert_dn_off: dn_off,
             expert_cache: std::cell::RefCell::new(ExpertCache::new(cache_slots)),
             cache_trace,
+            pending_phase2: std::cell::Cell::new(false),
         })
     }
 
@@ -2465,7 +2513,9 @@ impl FemtoGpuForward {
         let t_rec1 = t_start.elapsed();
         gpu.submit();
         let t_sub1 = t_start.elapsed();
-        let meta = gpu.read_f32(&a.meta, 16)?;
+        // Round 132: direct map read of the host-visible meta buffer (no
+        // staging copy / transfer submission).
+        let meta = gpu.read_f32_host(&a.meta, 16)?;
         let t_meta = t_start.elapsed();
         let k = k_used as usize;
         let mut ids: Vec<usize> = Vec::with_capacity(k);
@@ -2554,11 +2604,15 @@ impl FemtoGpuForward {
         gpu.barrier();
         gpu.rec_add(cmd, s.add_ffn, hidden);
         gpu.barrier();
-        gpu.submit();
+        // Round-132 pipelining: keep this phase-2 command buffer open and
+        // unsubmitted. The next `layer()` call appends its phase-1 recording to
+        // it and submits both together (`sub1` includes this phase-2 GPU time);
+        // `forward` flushes it before bank copies / the output head.
+        self.pending_phase2.set(true);
         if trace {
             let t_end = t_start.elapsed();
             eprintln!(
-                "[femto_gpu] trace slot {slot:2} ip {ip:2}: rec1={:.1} sub1={:.1} meta={:.1} upload={:.1} phase2={:.1} total={:.1} ms (slice hit {hit_count}/{k})",
+                "[femto_gpu] trace slot {slot:2} ip {ip:2}: rec1={:.1} sub1={:.1} meta={:.1} upload={:.1} rec2={:.1} host_total={:.1} ms (slice hit {hit_count}/{k})",
                 t_rec1.as_secs_f64() * 1000.0,
                 (t_sub1 - t_rec1).as_secs_f64() * 1000.0,
                 (t_meta - t_sub1).as_secs_f64() * 1000.0,
@@ -2568,6 +2622,14 @@ impl FemtoGpuForward {
             );
         }
         Ok(())
+    }
+
+    /// Submit a phase-2 command buffer left open by the last `layer()` call.
+    fn flush_phase2(&self) {
+        if self.pending_phase2.get() {
+            self.gpu.submit();
+            self.pending_phase2.set(false);
+        }
     }
 
     /// One full token forward (no state mutation; `step` advances `pos`).
@@ -2584,6 +2646,10 @@ impl FemtoGpuForward {
         if token >= self.ik.vocab_padded {
             return Err(format!("femto GPU: token {token} >= padded vocab {}", self.ik.vocab_padded));
         }
+        let t_tok = std::time::Instant::now();
+        let tok_trace = std::env::var("INF_FEMTO_GPU_TRACE")
+            .map(|v| v != "0")
+            .unwrap_or(false);
         // ---- embedding: latent Q3_K row -> inverse FWHT D(H z) -> norm ----
         gpu.begin();
         let cmd = gpu.cmd();
@@ -2599,14 +2665,22 @@ impl FemtoGpuForward {
         gpu.rec_rmsnorm(cmd, s.rms_emb, hidden, 1, hidden, 0, self.w.tok_norm, 0, eps);
         gpu.barrier();
         gpu.submit();
+        let t_emb = t_tok.elapsed();
+        self.pending_phase2.set(false);
         let mut block_count = 0u32;
         // ---- prelude layers 0..start ----
-        for il in 0..start.min(n_phys) {
+        // Round-132 pipelining: `layer` appends phase 1 to the currently open
+        // command buffer and leaves its phase 2 open for the next layer, so one
+        // submit covers phase2(i) + phase1(i+1).
+        if start.min(n_phys) > 0 {
             gpu.begin();
-            self.layer(il as u32, il as u32, &mut block_count, false, 0)?;
+            for il in 0..start.min(n_phys) {
+                self.layer(il as u32, il as u32, &mut block_count, false, 0)?;
+            }
         }
         let prelude_blocks_n = block_count;
         // save prelude output + bank for the loop passes
+        self.flush_phase2();
         gpu.begin();
         let cmd2 = gpu.cmd();
         gpu.rec_axpy(cmd2, s.cp_cur_prelude_out, hidden, 1.0, true, 0, 0);
@@ -2631,6 +2705,7 @@ impl FemtoGpuForward {
                 if pass > 0 {
                     // bank = blocks[prelude_blocks_n + 1 ..]; bank_out = previous pass output
                     let bank_n = block_count.saturating_sub(prelude_blocks_n + 1);
+                    self.flush_phase2();
                     gpu.begin();
                     let cmd2 = gpu.cmd();
                     if bank_n > 0 {
@@ -2665,13 +2740,13 @@ impl FemtoGpuForward {
                     block_count = prelude_blocks_n;
                     msg_bank_blocks = bank_n;
                 }
+                gpu.begin();
                 for ip in start..end {
                     let slot = if pass == 0 {
                         ip
                     } else {
                         n_phys + (pass - 1) * (end - start) + (ip - start)
                     };
-                    gpu.begin();
                     self.layer(
                         slot as u32,
                         ip as u32,
@@ -2683,11 +2758,17 @@ impl FemtoGpuForward {
             }
         }
         // ---- postlude ----
-        for il in end.max(start)..n_phys {
+        let post_start = end.max(start);
+        if post_start < n_phys {
+            self.flush_phase2();
             gpu.begin();
-            self.layer(il as u32, il as u32, &mut block_count, false, 0)?;
+            for il in post_start..n_phys {
+                self.layer(il as u32, il as u32, &mut block_count, false, 0)?;
+            }
         }
         // ---- output: depth mix -> norm -> folded head -> softcap ----
+        let t_layers = t_tok.elapsed();
+        self.flush_phase2();
         gpu.begin();
         let cmd3 = gpu.cmd();
         gpu.rec_mix(
@@ -2714,7 +2795,21 @@ impl FemtoGpuForward {
             gpu.barrier();
         }
         gpu.submit();
-        gpu.read_f32(&a.logits, voc as usize)
+        let t_head = t_tok.elapsed();
+        let logits = gpu.read_f32(&a.logits, voc as usize)?;
+        if tok_trace {
+            let t_read = t_tok.elapsed();
+            eprintln!(
+                "[femto_gpu] token trace: emb={:.2} layers={:.2} out+head={:.2} read={:.2} total={:.2} ms (pos {})",
+                t_emb.as_secs_f64() * 1000.0,
+                (t_layers - t_emb).as_secs_f64() * 1000.0,
+                (t_head - t_layers).as_secs_f64() * 1000.0,
+                (t_read - t_head).as_secs_f64() * 1000.0,
+                t_read.as_secs_f64() * 1000.0,
+                self.pos
+            );
+        }
+        Ok(logits)
     }
 }
 

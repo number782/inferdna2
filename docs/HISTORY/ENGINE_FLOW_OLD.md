@@ -1,6 +1,6 @@
 > **ARCHIVED (historical record, rounds 1-112).** Active current state: [STATUS.md](../STATUS.md), [INDEX.md](../INDEX.md), [MODELS/](../MODELS/). Old-path mapping: [INDEX.md](../INDEX.md). Original text below is preserved; some links may use pre-restructure paths.
 
-# Engine flow: features â†’ capabilities â†’ reusable modules
+# Engine flow: features → capabilities → reusable modules
 
 Status: **round 67 design + round 70 Muse-Glimmer recipe (section 4b); no inference changes from this document itself**.
 Source of truth for the registry: `crates/inferdna2-engine/src/capabilities.rs`
@@ -540,7 +540,7 @@ Key recipe notes:
 1. **Generic grouped IQ MoE + layer-major macro-chunk** (in progress next):
    port `moe.rs` grouping pattern to qwen35moe, add IQ2_S `ty=1`; then add
    IQ1_M/IQ2_XXS/IQ2_XS grouped kernels for qwen4. Measure qwen35moe read
-   (target â‰¤ ~2.1 s; then staging/arena next) and qwen3-30B unchanged.
+   (target ≤ ~2.1 s; then staging/arena next) and qwen3-30B unchanged.
 2. **Extract the shared runtime** (weight store/placement, expert cache +
    staging, KV/state stores, batched/layer-major scheduler) out of
    `qwen35moe.rs`/`moe.rs`; port one arch at a time, delete duplicated loops.

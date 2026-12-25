@@ -899,13 +899,20 @@ attention head_dim 256 + partial RoPE, IQ2_S MoE, MTP; see M6_ROUNDS 2.30).
   (SSE streaming + non-stream), `/v1/completions` (SSE streaming + non-stream),
   and diagnostics `/slots` (snapshot pool + counters, JSON) / `/metrics`
   (Prometheus text; last published worker state, no queue round-trip); `usage`
-  with prompt/completion token counts; non-streaming `logprobs`/`top_logprobs`
-  (raw-logit log-softmax; streaming logprobs unsupported); constrained JSON
+  with prompt/completion token counts; `logprobs`/`top_logprobs` non-streaming
+  and **streaming since round 132** (raw-logit log-softmax; chat content entries
+  / completions tokens+token_logprobs+top_logprobs per chunk via `StreamText`
+  buffering one entry per generated token; shared entry builders with the
+  non-stream path); constrained JSON
   object mode (`response_format: json_object`; `json_grammar.rs` byte FSM +
   per-state allowed-token cache masks logits before sampling; EOS/EOT only after
   the root object closes; streaming supported); round-129 schema mode compiles
   `json_schema` subset to an order-preserving byte NFA (required/optional
-  props, types, enums, arrays) sharing the same allowed-token mask cache; OpenAI `tools`/`tool_choice`
+  props, types, enums, arrays, minItems/maxItems; **round 132:** scalar
+  `const`, `minLength`/`maxLength` in Unicode code points, exact-decimal
+  `minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum` (numeric + draft-04
+  boolean), `minProperties`/`maxProperties`, exact prefix-reachability pruning)
+  sharing the same allowed-token mask cache; OpenAI `tools`/`tool_choice`
   pass-through to the GGUF template, tool-message history, and non-streaming
   `<tool_call>` (Qwen3 JSON / Qwen4 XML) parsing into `message.tool_calls`
   (round 126; **round-131 incremental streaming**: prose `delta.content` as
@@ -919,7 +926,7 @@ attention head_dim 256 + partial RoPE, IQ2_S MoE, MTP; see M6_ROUNDS 2.30).
   splices recorded generated content ids back (qwen3*/qwen35*/qwen4exp/
   ernie4_5-moe only; `INF_TOKEN_HISTORY` cap 64, 0 disables; helps only when
   generated ids differ from re-tokenizing the text — live delta 0 on canonical
-  generations); sampling
+  generations, +23 cached on a forced non-canonical Qwen4 turn); sampling
   and stop options (`temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`,
   `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `stop_token_ids`,
   `max_tokens`, `stream`, `n` (1..=8 non-streaming choices, round 130));

@@ -88,8 +88,10 @@ fn print_help() {
     println!("      --kv <q8|f16|q4>             KV cache format (default q8; q4 for 128K)");
     println!("      --chunk <n>                  dense prefill chunk size in tokens (default 128)");
     println!("      --moe-chunk <n>              MoE grouped-prefill chunk in tokens (default 512; 0 = token-by-token)");
-    println!("      --expert-cache-mib <n>       MoE expert VRAM cache budget in MiB (default 5632; auto-capped to fit VRAM)");
-    println!("                                   (auto-reduced to fit the VRAM budget; minimum ~1130 MiB)");
+    println!("      --expert-cache-mib <n>       MoE expert VRAM cache budget in MiB (default 6144; auto-capped to fit VRAM)");
+    println!("                                   (auto-reduced to fit the VRAM budget; minimum ~1130 MiB;");
+    println!("                                   env INF_MOE_CACHE_FIT=1 raises the request to the current VRAM-budget fit)");
+    println!("                                   6144 -> 69-70 slots/layer on Qwen3-30B IQ3_XXS, 41 slots on Q4_K_M (auto-capped)");
     println!("                                   qwen35moe uses INF_Q35MOE_CACHE_MB (default 4096; max 4096 due 4 GiB offsets;");
     println!("                                   oversized requests reduce in 256 MiB steps)");
     println!("      --femto-gpu                  inkling2_loop: run the GPU forward (round 131; default CPU reference;");
@@ -246,7 +248,7 @@ impl Default for ModelFlags {
             kv: KvFormat::Q8,
             chunk: 128,
             moe_chunk: 512,
-            expert_cache_mib: 5632,
+            expert_cache_mib: 6144,
             yarn_factor: None,
             yarn_orig_max: 32768,
             yarn_beta_fast: 32.0,

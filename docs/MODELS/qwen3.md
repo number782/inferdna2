@@ -43,7 +43,7 @@ $exe = '.\target\release\inferdna2.exe'
 - `--kv q8|f16|q4`: `q8` default; `f16` for strict parity on noisy 3-bit models; `q4` is lossy (for 128K / memory-constrained runs; see below).
 - `--ctx`: 16384 MoE / 4096 dense. `--chunk` 128 (dense), `--moe-chunk` 512 (MoE grouped prefill; 0 = token-by-token; prompts < 24 tokens use token path).
 - YaRN: off unless `--ctx` exceeds the GGUF's `context_length` or `--yarn-factor` is given; auto uses factor 4.0, orig 32768, βfast 32, βslow 1, mscale 1.0. Overrides: `--yarn-factor/orig-max/beta-fast/beta-slow/mscale/low/high/attn-factor`, `--no-yarn`. Because the local IQ3_XXS file declares native 32768 while Q4_K_M declares 40960, auto-YaRN triggers at different `--ctx` values for the two files.
-- `--expert-cache-mib 5632` (auto-capped to fit VRAM; minimum ~1130 MiB); `--profile <path>` (default `<model>.profile.json`; `""` disables); `--cpu-share <n>` (default off; only Q4_K/Q6_K layers, e.g. Q4_K_M; 0 = off).
+- `--expert-cache-mib 6144` (default since round 132; auto-capped to fit VRAM; minimum ~1130 MiB); `--profile <path>` (default `<model>.profile.json`; `""` disables); `--cpu-share <n>` (default off; only Q4_K/Q6_K layers, e.g. Q4_K_M; 0 = off).
 - `--spec off|prompt|draft|auto` (default off; `mtp` is qwen35-only): `prompt` = n-gram lookup (`--spec-ngram`, default 3); `draft` = dense draft model sharing target tokenizer/vocab, e.g. `Qwen3-0.6B` for 30B; `auto` = draft when `--draft` is given else prompt. `--spec-k` 1..=8, default 4, adaptive (grows to 8 on full acceptance, shrinks to `max(1, accepted)` on rejection). Greedy argmax-exact; non-greedy prompt falls back to baseline, draft uses rejection sampling. Measured **slower than baseline** on this engine (small-m verifier), so opt-in/diagnostic only.
 - `--think`: Qwen3 thinking mode in the chat template (`enable_thinking`); default off for `run`/`chat`/`serve`; `/think` toggles in chat; serve `--think` sets the default and request `enable_thinking` / `chat_template_kwargs.enable_thinking` overrides (CLI help's "default thinking on" wording is stale).
 - Sampling: `run`/`bench`/`calibrate` greedy by default; `chat`/`serve` default temp 0.7 / top-p 0.8 / top-k 20. `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat/presence/frequency-penalty`, `--seed`, `--stop`, `--stop-id`, `--dump-logits`, `--token-ids`, `--raw`, `--ids-file`/`--prompt-ids`.
@@ -71,8 +71,23 @@ RX 6600M 8 GiB / Ryzen 7 5700X, desktop-loaded; ±5–10 % run-to-run noise; num
 
 ## Memory & scaling
 
-- **30B expert cache:** default `--expert-cache-mib 5632`, auto-fitted to the VRAM budget; 36–37 slots/layer on this card for Q4_K_M (1.17 MiB slots); IQ3_XXS auto-fit landed at **46 slots/layer** (2208 slots × 1.79 MiB = 3959 MiB, round 22). Hot experts are preloaded once at open (profile) and protected (`max(2, slots/8)` hot-protect cap; rest is dynamic LRU).
+- **30B expert cache:** default `--expert-cache-mib 6144` since round 132 (was 5632), auto-fitted to the VRAM budget; **IQ3_XXS 68–69 slots/layer**; **Q4_K_M auto-caps to 41 slots** (2.92 MiB slots; r132; 40 at 5632). Hot experts are preloaded once at open (profile) and protected (`max(2, slots/8)` hot-protect cap; rest is dynamic LRU). Earlier 3500–4096 ranges / round-22 auto-fit (46 slots = 2208 × 1.79 MiB) are historical; see the round-130 and round-132 bullets below for measured decode/ids.
 - **Round-130 cache tuning (IQ3_XXS, 29-token prompt, greedy):** cache capacity is the lever; protect/preload/prefill-scoring policy changes are not. `--expert-cache-mib 6144` fits **69–70 slots/layer** (65 at 5632; 70 is the ceiling, 71 fails) and gives 24-gen **36.20→34.75 ms/step** (40.87→36.00 misses/tok, hit 89.4→90.6 %) and 128-gen **31.30→30.4 ms/step** (18.90→14.64 misses/tok, hit 95.1→96.2 %), identical ids on all recommended-config runs; total upload 5245→4112 MB. `INF_MOE_CACHE_FIT=1` auto-fits to the device budget (opt-in, default off; leaves only 0.02–0.07 GiB free and overshoots in load attempts; untested on Q4_K_M/ERNIE). Load wall is ~0.4–0.9 s higher, so short one-shot runs can be wall-slower; sustained decode/serve wins. `INF_MOE_PROTECT` default `slots/8` optimal; `INF_MOE_PRELOAD=0`/partial preload cut decode misses slightly but cost prefill/upload; CPU-share unsupported for IQ3 experts. Near-tie greedy drift can occur with different slot layouts (5/43 128-gen runs in non-recommended configs; recommended configs matched). Report `tools/ref/scan_work/tune13/REPORT.md`.
+- **Round-132 default validation (6144 default; Q4_K_M added):** CLI `--expert-cache-mib`
+  default and serve default are now **6144 MiB**; `INF_MOE_CACHE_FIT` stays
+  opt-in. IQ3_XXS: 68–69 slots (2–3 failed allocs at 71/70/69), 36.0–37.4
+  misses/tok, upload 2333–2425 MB vs 2671.5 at 5632, ids identical to r126/
+  r130 baseline. Q4_K_M (`models\Qwen3-30B-A3B-Q4_K_M.gguf`, 16.35 GiB pageable
+  arena): 40 slots at 5632 → **41 slots at 6144** (43 requested, 2 fails),
+  misses 50.04→46.7/tok (−6.7 %), upload 6753.6→6452.2 MB (−4.5 %), engine hit
+  74.2→75.0 %, ids identical. Q4 decode timing is IO-confounded (142–146
+  ms/step in fast windows vs 646–813 when the arena pages out; expected
+  ~142–150 at 41 vs ~145–152 at 40 slots); Q4 one-shot wall is dominated by
+  the 39–145 s arena preload. `INF_MOE_CACHE_FIT=1`: raises 65→73 (4 fails)
+  IQ3 / 40→44 (3 fails) Q4, lands 69 / 41 slots — same stats, more failed
+  allocs → stays opt-in. Near-tie caveat for long runs (r130: one token-102
+  flip at 128-gen in a non-default config; all 24-gen runs + r132 10/10 runs
+  matched ids). Report [qwen3_cache_r132.md](../../tools/ref/qwen3_cache_r132.md).
 - **Decode is expert-miss upload bound** (~6.9 GB/s PCIe), not FFN compute: round 17 64-gen total upload was 13,276 MB (p2) / 13,664 MB (p8); round 23 profile hit rates: p2 8-gen 73.7 % / 2714 MB, p8 58.4 % / 3967 MB, p16 50.3 % / 3967 MB; 64-gen p2 80.7 %, p8 64.1 %. Further gains target fewer misses/DMA, not kernel FLOPs.
 - **KV sizes (30B):** q8 816 MiB @16K; f16 1536 MiB; q4 432 MiB @16K / **3456 MiB @128K** (27 KiB/token). At 128K q4 the run auto-fitted the expert cache down to **16 slots/layer** (768 slots, 2241 MiB) before fitting (budget 6.52 GiB; used 6.52 GiB, free 0.00); YaRN auto `factor=4.0, low=23, high=40, attn=1.1386`. At 16K q4: 29 slots/layer (4062 MiB) + 432 MiB KV, 12.8 tok/s decode, 9.6 tok/s prompt. Dense 0.6B at 128K q4 exceeds the 2 GiB single-allocation `maxMemoryAllocationSize` (KV not split across buffers) and errors clearly.
 - **128K limits:** the 128K run only decoded at positions ~5–12; token-by-token prefill of a ~100K-token prompt is infeasible in this cut and long-position attention timing was not measured. Treat 128K as memory/KV/YaRN-capable, not throughput-validated.

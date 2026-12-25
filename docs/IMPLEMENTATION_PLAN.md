@@ -131,20 +131,28 @@ loader/config/oracle already done.
   calls at block close; malformed raw fallback; 13 tests; live Qwen3/Qwen4)
   and **assistant token-id history** (`encode_with_overrides`, `history.rs`,
   `INF_TOKEN_HISTORY`=64/0 off; live cached delta 0 on canonical generations —
-  helps only non-canonical tokenizations); remaining: general JSON Schema
-  features (order/format/pattern/numeric/length/etc.), `tool_choice`
-  enforcement, `n>1` streaming, `echo`/prompt logprobs, streaming logprobs,
-  tools/think history shapes; keep single-flight contract documented.
+  helps only non-canonical tokenizations; round-132 Qwen4 non-canonical demo
+  +23 cached); **round-132:** streaming `logprobs` chat+completions (one entry
+  per generated token; tools+stream+logprobs, constrained+logprobs, n>1+
+  stream, spec+logprobs still 400); JSON Schema `const`, Unicode
+  `minLength`/`maxLength`, exact-decimal numeric bounds (draft-07 + draft-04
+  boolean), `minProperties`/`maxProperties`, exact prefix pruning (still no
+  pattern/format/multipleOf/uniqueItems/unions); remaining: general JSON
+  Schema features, `tool_choice` enforcement, `n>1` streaming, `echo`/prompt
+  logprobs, tools/think history shapes, leading-whitespace budget guard; keep
+  single-flight contract documented.
 - **One model per process** stays the design; document model routing absence.
 
 ### P4 — Muse
-- **GPU prompt/DFlash verify:** round-131 opt-in paths done (`INF_MUSE_GPU_VERIFY=1`:
-  verify chunks m≤16, p2 verify 1883→1368 ms −27 %, 16-gen 2651→2196 ms
-  −17 %; `INF_MUSE_GPU_PREFILL=1`: prompt m≤64, short-prompt −22 %, p2
-  neutral/slower; ids identical on tested shapes; near-tie caveat → opt-in).
-  Next: faster IQ3_XXS GEMM (~0.8 TFLOPS; ffn 458 ms of 648 ms GPU stage),
-  chunk attention/KV on GPU, auto m≤16 prefill gate, near-tie sweep, CPU
-  verify still the reference.
+- **GPU prompt/DFlash verify:** round-131/132 opt-in paths: `INF_MUSE_GPU_VERIFY=1`
+  (verify m≤16; r132 back-to-back p2 verify 1916→1351 ms −29.5 %, 16-gen
+  2729→2163 ms −20.7 %, 14/14, ids identical; prompt-lookup 2927→2391 ms);
+  `INF_MUSE_GPU_PREFILL=1` now **m≤16 gate default** (`INF_MUSE_GPU_PREFILL_MAX`
+  1..64; short −17.4 %; p2 55-tok stays CPU); LDS/SoA GEMM variant
+  parity-clean but not a reliable win → reverted; near-tie caveat → opt-in.
+  Next: aligned-load-only / 8-token tile / n=32 GEMM variants, chunk
+  attention/KV on GPU (~30 ms only), quiet-window A/B, near-tie sweep incl.
+  short DFlash + n24/n32/chat; CPU verify still the reference.
 - Long-context q8 KV only if ≥16k Muse context matters (host KV currently f32).
 - Vision long-prompt/`--ngl` behavior documented; no HTTP image fetch.
 
@@ -192,10 +200,16 @@ headless prefill started. Ranked status:
    identical greedy. **Round-131 attempts negative:** QSA-only (wq+wo; BF16
    idx_q/idx_k/wk/wv not batchable) 50,018 ms and QSA+true batched mHC
    49,583 ms at 2058 — +2.2–2.7 s worse than r130 batch; reverted, files
-   byte-identical to a7ab820. Next: device-local staging, dedicated multi-row
-   mHC-down kernel/row-strided offsets, grouped/async MoE, then QSA wq+wo;
-   estimate 12–20 s needs grouped MoE; row kernel default on r128; MTP verify
-   next.
+   byte-identical to a7ab820. **Round-132:** `INF_QWEN4_BATCH` default ON
+   for prompt chunks >=24 tokens (`=0` off, `=1` forces; debug
+   `INF_QWEN4_BATCH_DEBUG=1`); device-local `batch_x`/`batch_o` (host staging
+   only for public batch API); same-window 2058 off 56,021.2 → default
+   46,284.9 ms (loaded off; quiet gain −7–8 %; batch ≈ r130; scratch
+   neutral-to-small); short 8/16 token path, 24/32 batch; 4096/snapshot-
+   restore/cache slots not re-run. Next: device-local QSA prep input + BF16
+   batch GEMM for QSA wq+wo; dedicated multi-row mHC-down kernel/row-strided
+   offsets; grouped/async MoE; 4096+snapshot re-verify; estimate 12–20 s needs
+   grouped MoE; row kernel default on r128; MTP verify next.
 2. **Qwen4 speculation** (P2): DFlash2 assets verified (RadixArk 0.8 GB,
    Apache-2.0; Talus/Citri run it) but 8 GB fit is the blocker (272 MiB Q8
    drafter + 242.5 MiB host selector tables; streaming ≈42 ms/round not
@@ -238,21 +252,25 @@ headless prefill started. Ranked status:
    serve: A/B switch-back restored 28/28 298 ms, B 16/28 704 ms, A turn-2 35/53
    873 ms, B turn-2 35/52 715 ms. `/slots` + `/metrics` diagnostics landed round
    119; snapshot persistence done round 120 (`INF_SNAP_DIR`); token-id history
-   wired round 131 (live cached delta 0 on canonical generations). Still open:
-   grammar/JSON general features, and (only if snapshot copy cost matters)
+   wired round 131 (live cached delta 0 on canonical generations; r132
+   non-canonical Qwen4 demo +23 cached). Still open: grammar/JSON general
+   features (r132 added const/length/exact numeric bounds/property counts),
+   and (only if snapshot copy cost matters)
    donor slot sharing as in llama.cpp PR #32358 / Magnitude worth formula.
    Watch Qwen4
    QSA checkpoint/cell-order drift and the logits-change warning on shared cell
    frees if sharing lands.
-5. **femto phase 2** (P1): round-130 GPU forward prototype (`FemtoGpuForward`)
-   matched CPU logits/argmax/greedy; **round-131 GPU engine** adds LRU
-   expert-slice cache (1232 slots/2046 MiB default; 79.7 % hits, upload
-   129.6 MB/tok −80.6 %), `FemtoCpu.gpu` dispatch + CPU fallback, CLI
-   `--femto-gpu`/`INF_FEMTO_GPU=1`; **143–145 ms/tok** (2.0× r130), Hello
-   16/16 + prompt1 8/8 exact, 7 ignored + 1 new non-ignored test; GPU snapshots
-   unsupported (replay), serve-env untested. Remaining: merge phase2(i)+
-   phase1(i+1) submits / batched visits (~82 ms/tok per-visit floor), wider
-   pool, serve live test, fallback-force test. PrismML Vulkan PTQ1_0 shader pair exists (f32/f16 +
+5. **femto phase 2** (P1): round-130 GPU forward prototype; **round-131 GPU
+   engine** (LRU expert-slice cache 1232/2046 MiB, `FemtoCpu.gpu` dispatch +
+   CPU fallback, `--femto-gpu`/`INF_FEMTO_GPU=1`; 143–145 ms/tok; Hello 16/16 +
+   prompt1 8/8); **round-132 speed round:** merged phase2(i)+phase1(i+1)
+   submit, direct-mapped host router meta, default pool **3072 MiB/1849
+   slots** (0 evictions), **Hello16 121.2–123.5 ms/tok**, prompt1 97.4–100.0,
+   default-ctx Hello4 119.1, 8/8-hit visit 1.31 ms; 7/7 ignored tests, alloc
+   fallback exercised (1849→924 slots). Remaining: token-stage split quiet
+   (embedding/Q3_K head/readback), upload overlap, pool 4096, GPU-side
+   router→gather, batched visits, serve-env live test, auto-enable long gens.
+   PrismML Vulkan PTQ1_0 shader pair exists (f32/f16 +
    q8_1 integer-dot variant; q8_1 only for k≥2048 on AMD; gfx1032 unmeasured)
    but fork has no Inkling/no weight blocks/no 32-wide FWHT → port format/
    shader design into our own Vulkan kernels + add 32-wide FWHT; Arcan 2-stage

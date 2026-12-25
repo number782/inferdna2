@@ -58,7 +58,7 @@ impl SpecMode {
 }
 
 /// Options for opening a model. Defaults mirror the CLI (`kv=q8`, MoE ctx 16384,
-/// dense ctx 4096, expert cache 5632 MiB, auto-YaRN beyond native context,
+/// dense ctx 4096, expert cache 6144 MiB, auto-YaRN beyond native context,
 /// auto-load `<model>.profile.json`).
 #[derive(Clone, Debug)]
 pub struct ModelConfigOpts {
@@ -108,7 +108,7 @@ impl Default for ModelConfigOpts {
             kv: KvFormat::Q8,
             chunk: 128,
             moe_chunk: 512,
-            expert_cache_mib: 5632,
+            expert_cache_mib: 6144,
             yarn_factor: None,
             yarn_orig_max: 32768,
             yarn_beta_fast: 32.0,
@@ -396,7 +396,8 @@ enum EmitResult {
 
 /// Emit one candidate token exactly like the baseline greedy loop: stop on EOS /
 /// configured stop ids without emitting; otherwise push to history/generated,
-/// decode text, apply stop strings and call `on_token`.
+/// decode text, apply stop strings and call `on_token` with the token's
+/// [`TokenLogprob`] (baseline loop only; speculative paths pass `None`).
 fn emit_candidate(
     tok: u32,
     params: &GenParams,
@@ -404,7 +405,8 @@ fn emit_candidate(
     history: &mut Vec<u32>,
     generated: &mut Vec<u32>,
     text: &mut String,
-    on_token: &mut dyn FnMut(u32, &str),
+    logprob: Option<&TokenLogprob>,
+    on_token: &mut dyn FnMut(u32, &str, Option<&TokenLogprob>),
 ) -> EmitResult {
     if params.stop_on_eos && (tok == tokz.eos_id || tok == tokz.eot_id) {
         return EmitResult::Stop;
@@ -424,7 +426,7 @@ fn emit_candidate(
         }
     }
     let visible = text[..visible_end].to_string();
-    on_token(tok, &visible);
+    on_token(tok, &visible, logprob);
     if stopped {
         *text = visible;
         EmitResult::Stop
@@ -1427,11 +1429,32 @@ impl Session {
         }
     }
 
+    /// Prefill `prompt` and generate up to `params.max_new` tokens. `on_token` is
+    /// called for each generated token with the visible text so far (stop strings
+    /// already trimmed).
     pub fn generate(
         &mut self,
         prompt: &[u32],
         params: &GenParams,
         on_token: &mut dyn FnMut(u32, &str),
+    ) -> Result<GenResult, String> {
+        self.generate_with_logprobs(prompt, params, &mut |tok, visible, _lp| {
+            on_token(tok, visible)
+        })
+    }
+
+    /// Like [`Session::generate`], but `on_token` also receives the token's
+    /// [`TokenLogprob`] entry (exactly the entry later returned in
+    /// [`GenResult::logprobs`]) when `params.logprobs` is enabled. It is `Some`
+    /// only for the baseline/non-spec loop, where non-streaming `logprobs` are
+    /// exact; speculative decoding is rejected for `logprobs` before generation,
+    /// and constrained/other paths pass `None`. Entries arrive in generation
+    /// order, one per emitted token, just before that token's text.
+    pub fn generate_with_logprobs(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        on_token: &mut dyn FnMut(u32, &str, Option<&TokenLogprob>),
     ) -> Result<GenResult, String> {
         if prompt.is_empty() {
             return Err("prompt is empty".into());
@@ -1774,30 +1797,37 @@ impl Session {
                     &history,
                     &params.sampling,
                 );
+                // Build the logprob entry before emitting so the streaming
+                // callback can carry it with this token's visible text; it is
+                // only recorded when the token is actually emitted.
+                let lp_entry = lp.map(|(lse, top)| {
+                    let v = logits
+                        .get(tok as usize)
+                        .copied()
+                        .unwrap_or(f32::NEG_INFINITY);
+                    TokenLogprob {
+                        token: tok,
+                        logprob: (v as f64 - lse) as f32,
+                        top,
+                    }
+                });
                 let gen_before = generated.len();
                 let stop = matches!(
                     emit_candidate(
-                    tok,
-                    params,
-                    &tokz,
-                    &mut history,
-                    &mut generated,
-                    &mut text,
-                    on_token,
+                        tok,
+                        params,
+                        &tokz,
+                        &mut history,
+                        &mut generated,
+                        &mut text,
+                        lp_entry.as_ref(),
+                        on_token,
                     ),
                     EmitResult::Stop
                 );
-                if let Some((lse, top)) = lp {
+                if let Some(entry) = lp_entry {
                     if generated.len() > gen_before {
-                        let v = logits
-                            .get(tok as usize)
-                            .copied()
-                            .unwrap_or(f32::NEG_INFINITY);
-                        token_logprobs.push(TokenLogprob {
-                            token: tok,
-                            logprob: (v as f64 - lse) as f32,
-                            top,
-                        });
+                        token_logprobs.push(entry);
                     }
                 }
                 if let Some(c) = json_constraint.as_mut() {
@@ -1881,6 +1911,7 @@ impl Session {
                             &mut history,
                             &mut generated,
                             &mut text,
+                            None,
                             on_token,
                         ) {
                             finish_reason = "stop".into();
@@ -1950,6 +1981,7 @@ impl Session {
                         &mut history,
                         &mut generated,
                         &mut text,
+                        None,
                         on_token,
                     ) {
                         finish_reason = "stop".into();
@@ -1968,6 +2000,7 @@ impl Session {
                                 &mut history,
                                 &mut generated,
                                 &mut text,
+                                None,
                                 on_token,
                             ) {
                                 EmitResult::Continue => emitted_drafts += 1,
@@ -1988,6 +2021,7 @@ impl Session {
                             &mut history,
                             &mut generated,
                             &mut text,
+                            None,
                             on_token,
                         ) {
                             EmitResult::Continue => emitted_next = true,
@@ -2167,6 +2201,7 @@ impl Session {
                         &mut history,
                         &mut generated,
                         &mut text,
+                        None,
                         on_token,
                     ) {
                         finish_reason = "stop".into();
@@ -2296,6 +2331,7 @@ impl Session {
                         &mut history,
                         &mut generated,
                         &mut text,
+                        None,
                         on_token,
                     ) {
                         EmitResult::Continue => emitted += 1,
@@ -2313,6 +2349,7 @@ impl Session {
                         &mut history,
                         &mut generated,
                         &mut text,
+                        None,
                         on_token,
                     ) {
                         EmitResult::Continue => emitted += 1,

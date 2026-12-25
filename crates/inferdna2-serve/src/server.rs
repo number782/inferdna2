@@ -23,7 +23,9 @@ use inferdna2_engine::{
 use inferdna2_tokenizer::{ChatMessage, FunctionCall, Tokenizer, ToolCall};
 use serde_json::{Value, json};
 
-use crate::session::{GenParams, GenResult, ModelConfigOpts, SendSession, Session, SnapshotSlot};
+use crate::session::{
+    GenParams, GenResult, ModelConfigOpts, SendSession, Session, SnapshotSlot, TokenLogprob,
+};
 use crate::json_grammar::{JsonSchema, ResponseFormat};
 use crate::history::{TokenHistory, derive_content_ids};
 
@@ -60,7 +62,12 @@ impl Default for ServerOpts {
 }
 
 enum Event {
-    Token { text: String },
+    /// One generated token: cumulative visible text so far plus its logprob
+    /// entry when `params.logprobs` is enabled (baseline loop only).
+    Token {
+        text: String,
+        logprob: Option<TokenLogprob>,
+    },
     Done(GenResult),
     Error(String),
 }
@@ -161,12 +168,13 @@ fn worker_loop(send: SendSession, rx: Receiver<Job>, state: Arc<Mutex<ServerStat
             let _ = tx.send(Event::Error(e));
             continue;
         }
-        let mut cb = |_tok: u32, visible: &str| {
+        let mut cb = |_tok: u32, visible: &str, lp: Option<&TokenLogprob>| {
             let _ = tx.send(Event::Token {
                 text: visible.to_string(),
+                logprob: lp.cloned(),
             });
         };
-        let res = sess.generate(&prompt, &params, &mut cb);
+        let res = sess.generate_with_logprobs(&prompt, &params, &mut cb);
         match res {
             Ok(r) => {
                 {
@@ -765,51 +773,152 @@ fn build_params(
     }
 }
 
-/// Chat-completions `logprobs` object: `{content:[{token,logprob,bytes,top_logprobs}]}`.
-fn chat_logprobs(r: &GenResult, tok: &Tokenizer) -> Value {
-    let content: Vec<Value> = r
-        .logprobs
+/// Chat-completions `logprobs.content` entry for one generated token.
+/// Shared by non-streaming [`chat_logprobs`] and streamed chunks so both emit
+/// identical `token` / `logprob` / `bytes` / `top_logprobs` values.
+fn chat_logprob_entry(lp: &TokenLogprob, decode: &dyn Fn(u32) -> String) -> Value {
+    let top: Vec<Value> = lp
+        .top
         .iter()
-        .map(|lp| {
-            let top: Vec<Value> = lp
-                .top
-                .iter()
-                .map(|(id, p)| {
-                    json!({
-                        "token": tok.decode(&[*id]),
-                        "logprob": p,
-                        "bytes": null
-                    })
-                })
-                .collect();
+        .map(|(id, p)| {
             json!({
-                "token": tok.decode(&[lp.token]),
-                "logprob": lp.logprob,
-                "bytes": null,
-                "top_logprobs": top
+                "token": decode(*id),
+                "logprob": p,
+                "bytes": null
             })
         })
         .collect();
+    json!({
+        "token": decode(lp.token),
+        "logprob": lp.logprob,
+        "bytes": null,
+        "top_logprobs": top
+    })
+}
+
+/// Chat-completions `logprobs` object from per-token entries:
+/// `{content:[{token,logprob,bytes,top_logprobs}]}`.
+fn chat_logprobs_with(lps: &[TokenLogprob], decode: &dyn Fn(u32) -> String) -> Value {
+    let content: Vec<Value> = lps.iter().map(|lp| chat_logprob_entry(lp, decode)).collect();
     json!({"content": content})
 }
 
-/// Legacy completions `logprobs` object: parallel `tokens` / `token_logprobs`
-/// / `top_logprobs` arrays.
-fn completion_logprobs(r: &GenResult, tok: &Tokenizer) -> Value {
-    let tokens: Vec<String> = r.logprobs.iter().map(|lp| tok.decode(&[lp.token])).collect();
-    let token_logprobs: Vec<f32> = r.logprobs.iter().map(|lp| lp.logprob).collect();
-    let top: Vec<Value> = r
-        .logprobs
+/// Chat-completions `logprobs` object for a finished non-streaming result.
+fn chat_logprobs(r: &GenResult, tok: &Tokenizer) -> Value {
+    chat_logprobs_with(&r.logprobs, &|id| tok.decode(&[id]))
+}
+
+/// Legacy completions `logprobs` object for a slice of token entries: parallel
+/// `tokens` / `token_logprobs` / `top_logprobs` arrays (each `top_logprobs`
+/// entry maps alternative token text to its logprob). Shared by non-streaming
+/// [`completion_logprobs`] and streamed chunks.
+fn completion_logprobs_with(lps: &[TokenLogprob], decode: &dyn Fn(u32) -> String) -> Value {
+    let tokens: Vec<String> = lps.iter().map(|lp| decode(lp.token)).collect();
+    let token_logprobs: Vec<f32> = lps.iter().map(|lp| lp.logprob).collect();
+    let top: Vec<Value> = lps
         .iter()
         .map(|lp| {
             let mut m = serde_json::Map::new();
             for (id, p) in &lp.top {
-                m.insert(tok.decode(&[*id]), json!(p));
+                m.insert(decode(*id), json!(p));
             }
             Value::Object(m)
         })
         .collect();
     json!({"tokens": tokens, "token_logprobs": token_logprobs, "top_logprobs": top})
+}
+
+/// Legacy completions `logprobs` object for a finished non-streaming result.
+fn completion_logprobs(r: &GenResult, tok: &Tokenizer) -> Value {
+    completion_logprobs_with(&r.logprobs, &|id| tok.decode(&[id]))
+}
+
+/// Per-chunk streaming logprob state shared by the chat and completions SSE
+/// loops. Each `Event::Token` is one generated token: it carries cumulative
+/// visible text plus (when requested) that token's one [`TokenLogprob`] entry.
+/// Entries are buffered whenever a token adds no visible text yet (stop-string
+/// trim, or a multi-byte character held back as U+FFFD), then emitted with the
+/// next content chunk, so streamed logprobs have exactly one entry per
+/// generated token even when visible deltas merge or are held back.
+#[derive(Default)]
+struct StreamText {
+    /// Last visible (held-back-FFFD-trimmed) cumulative text.
+    prev: String,
+    /// Logprob entries of generated tokens not yet emitted in a chunk.
+    pending: Vec<TokenLogprob>,
+}
+
+impl StreamText {
+    /// Fold one generated token's cumulative visible text and optional logprob
+    /// entry. Returns the new visible delta, or `None` when this token adds no
+    /// visible text yet (its logprob entry, if any, stays buffered).
+    fn push(&mut self, visible: &str, logprob: Option<TokenLogprob>) -> Option<String> {
+        let clean = crate::session::stream_visible(visible);
+        let delta = crate::session::stream_delta(&self.prev, clean);
+        self.prev = clean.to_string();
+        if let Some(lp) = logprob {
+            self.pending.push(lp);
+        }
+        if delta.is_empty() {
+            None
+        } else {
+            Some(delta)
+        }
+    }
+
+    /// Drain the entries that belong to the next emitted content chunk, in
+    /// generation order.
+    fn take_entries(&mut self) -> Vec<TokenLogprob> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Whether tokens were generated whose logprob entries still await a chunk.
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+}
+
+/// `choices[0]` for a chat content chunk carrying `delta` text and the logprob
+/// entries of every generated token whose text first becomes visible in it.
+/// When `want_logprobs` is false the chunk has no `logprobs` key (unchanged
+/// legacy shape).
+fn chat_stream_choice(
+    delta: &str,
+    entries: &[TokenLogprob],
+    decode: &dyn Fn(u32) -> String,
+    want_logprobs: bool,
+) -> Value {
+    let mut choice = json!({
+        "index": 0,
+        "delta": {"content": delta},
+        "finish_reason": null
+    });
+    if want_logprobs {
+        choice["logprobs"] = chat_logprobs_with(entries, decode);
+    }
+    choice
+}
+
+/// `choices[0]` for a completions content chunk carrying `text` delta and
+/// (when requested) the same `{tokens, token_logprobs, top_logprobs}` object
+/// shape as non-streaming [`completion_logprobs`], for the tokens first
+/// visible in this chunk.
+fn completion_stream_choice(
+    delta: &str,
+    entries: &[TokenLogprob],
+    decode: &dyn Fn(u32) -> String,
+    want_logprobs: bool,
+) -> Value {
+    let mut choice = json!({
+        "text": delta,
+        "index": 0,
+        "logprobs": null,
+        "finish_reason": null
+    });
+    if want_logprobs {
+        choice["logprobs"] = completion_logprobs_with(entries, decode);
+    }
+    choice
 }
 
 fn think_of(v: &Value, default: bool) -> bool {
@@ -2585,7 +2694,7 @@ fn handle_chat_tool_stream(
 
     for ev in rx {
         match ev {
-            Event::Token { text } => {
+            Event::Token { text, .. } => {
                 let clean = crate::session::stream_visible(&text);
                 let delta = crate::session::stream_delta(&prev_clean, clean);
                 prev_clean = clean.to_string();
@@ -2870,11 +2979,16 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
             ),
         );
     }
-    if params.logprobs && stream_mode {
+    // Streaming `logprobs` is supported on the plain chat path (baseline
+    // generation: same per-token values as non-stream `chat_logprobs`). With
+    // active tools the incremental tool-markup parser owns the SSE deltas and
+    // has no per-token logprobs; reject that combination cleanly. Constrained
+    // JSON + logprobs is rejected above (both stream and non-stream).
+    if params.logprobs && stream_mode && tools_on {
         return send_error(
             stream,
             400,
-            "logprobs is not supported with stream=true (use a non-streaming request)",
+            "logprobs is not supported with tools and stream=true (omit tools or use a non-streaming request)",
         );
     }
     let want_logprobs = params.logprobs;
@@ -3027,26 +3141,34 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
     }
     let base = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model});
     let mut first = base.clone();
-    first["choices"] = json!([{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]);
+    let mut first_choice = json!({"index": 0, "delta": {"role": "assistant"}, "finish_reason": null});
+    if want_logprobs {
+        // Role chunk carries no token logprobs; explicit null mirrors the
+        // choices shape of the content chunks below.
+        first_choice["logprobs"] = Value::Null;
+    }
+    first["choices"] = json!([first_choice]);
     write_sse(stream, &first)?;
-    let mut prev = String::new();
+    let mut st = StreamText::default();
     let mut err: Option<String> = None;
     let mut done: Option<GenResult> = None;
     for ev in rx {
         match ev {
-            Event::Token { text } => {
-                let clean = crate::session::stream_visible(&text);
-                let delta = crate::session::stream_delta(&prev, clean);
-                prev = clean.to_string();
-                if delta.is_empty() {
+            Event::Token { text, logprob } => {
+                // Empty deltas (held-back U+FFFD, stop-string trim) keep their
+                // logprob entry buffered for the next emitted content chunk.
+                let Some(delta) = st.push(&text, logprob) else {
                     continue;
-                }
+                };
+                let entries = st.take_entries();
+                let choice = chat_stream_choice(
+                    &delta,
+                    &entries,
+                    &|id: u32| sh.tok.decode(&[id]),
+                    want_logprobs,
+                );
                 let mut chunk = base.clone();
-                chunk["choices"] = json!([{
-                    "index": 0,
-                    "delta": {"content": delta},
-                    "finish_reason": null
-                }]);
+                chunk["choices"] = json!([choice]);
                 write_sse(stream, &chunk)?;
             }
             Event::Done(r) => {
@@ -3091,8 +3213,29 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
                 r.tokens.len() as f64 / (r.decode_ms / 1000.0).max(1e-9)
             );
         }
+        // Final tokens whose visible text was trimmed (stop string) or held
+        // back (trailing U+FFFD) still generated a logprob entry; emit them in
+        // an empty-content chunk so streamed `logprobs.content` has exactly one
+        // entry per generated token, matching non-stream `chat_logprobs`.
+        if want_logprobs && st.has_pending() {
+            let entries = st.take_entries();
+            let choice = chat_stream_choice(
+                "",
+                &entries,
+                &|id: u32| sh.tok.decode(&[id]),
+                true,
+            );
+            let mut chunk = base.clone();
+            chunk["choices"] = json!([choice]);
+            write_sse(stream, &chunk)?;
+        }
         let mut fin = base.clone();
-        fin["choices"] = json!([{"index": 0, "delta": {}, "finish_reason": r.finish_reason}]);
+        let mut fin_choice = json!({"index": 0, "delta": {}, "finish_reason": r.finish_reason});
+        if want_logprobs {
+            // Finish chunk never carries token logprobs.
+            fin_choice["logprobs"] = Value::Null;
+        }
+        fin["choices"] = json!([fin_choice]);
         fin["usage"] = usage_of(&r);
         write_sse(stream, &fin)?;
     }
@@ -3657,7 +3800,10 @@ mod tests {
         let mut cum = String::new();
         for p in pieces {
             cum.push_str(p);
-            out.push(Event::Token { text: cum.clone() });
+            out.push(Event::Token {
+                text: cum.clone(),
+                logprob: None,
+            });
         }
         out
     }
@@ -4396,7 +4542,10 @@ mod tests {
         // Worker error after some streamed output: role + content + error +
         // [DONE], no finish chunk and no leaked pending generation text.
         let (res, body) = run_tool_stream(vec![
-            Event::Token { text: "hel".into() },
+            Event::Token {
+                text: "hel".into(),
+                logprob: None,
+            },
             Event::Error("worker exploded".into()),
         ]);
         assert!(res.is_ok(), "{res:?}");
@@ -4501,6 +4650,269 @@ mod tests {
         let e = parse(r#"{"type":"yaml"}"#).unwrap_err();
         assert!(e.contains("json_schema"), "{e}");
     }
+
+    // ----- streaming logprobs (round 132) -----
+
+    fn lp_entry(token: u32, logprob: f32, top: &[(u32, f32)]) -> TokenLogprob {
+        TokenLogprob {
+            token,
+            logprob,
+            top: top.to_vec(),
+        }
+    }
+
+    /// Cumulative visible texts for token pieces (the shape `Event::Token.text`
+    /// carries: each token's text is the whole visible prefix so far).
+    fn cumulative_text(pieces: &[&str]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cum = String::new();
+        for p in pieces {
+            cum.push_str(p);
+            out.push(cum.clone());
+        }
+        out
+    }
+
+    #[test]
+    fn stream_text_buffers_one_logprob_entry_per_token() {
+        // Token ids 10..=15 with synthetic logprobs. Visible text is cumulative
+        // and mirrors byte-level BPE edge cases:
+        //   t0: no visible text yet (e.g. held-back U+FFFD / stop trim)
+        //   t1: "He"   (t0 + t1 entries merge into this chunk)
+        //   t2: "llo"
+        //   t3: U+FFFD-only visible text -> held back, no delta
+        //   t4: completes "é" ("Helloé")
+        //   t5: stop-string trim keeps visible text unchanged -> no delta
+        let entries = vec![
+            lp_entry(10, -0.50, &[(10, -0.50)]),
+            lp_entry(11, -0.25, &[(11, -0.25), (12, -1.5)]),
+            lp_entry(12, -0.125, &[]),
+            lp_entry(13, -1.0, &[(13, -1.0)]),
+            lp_entry(14, -0.75, &[(14, -0.75), (15, -2.0)]),
+            lp_entry(15, -2.5, &[(15, -2.5)]),
+        ];
+        let visible = [
+            "".to_string(),
+            "He".to_string(),
+            "Hello".to_string(),
+            "Hello\u{FFFD}".to_string(),
+            "Helloé".to_string(),
+            "Helloé".to_string(), // stop string matched on t5: no new visible text
+        ];
+        let mut st = StreamText::default();
+        let mut chunks: Vec<(String, Vec<TokenLogprob>)> = Vec::new();
+        for (text, lp) in visible.iter().zip(entries.clone()) {
+            if let Some(delta) = st.push(text, Some(lp)) {
+                chunks.push((delta, st.take_entries()));
+            }
+        }
+        assert!(st.has_pending(), "t5 has no text delta yet must stay pending");
+        chunks.push((String::new(), st.take_entries()));
+        assert!(!st.has_pending());
+
+        // Visible text deltas concatenate to the held-back-trimmed text.
+        let text: String = chunks.iter().map(|(d, _)| d.as_str()).collect();
+        assert_eq!(text, "Helloé");
+        // Every generated token appears exactly once, in generation order, even
+        // though deltas merged (t0+t1, t3+t4) or were empty (t5).
+        let got: Vec<u32> = chunks
+            .iter()
+            .flat_map(|(_, lps)| lps.iter().map(|lp| lp.token))
+            .collect();
+        assert_eq!(got, vec![10, 11, 12, 13, 14, 15]);
+        assert_eq!(
+            chunks.iter().map(|(_, lps)| lps.len()).collect::<Vec<_>>(),
+            vec![2, 1, 2, 1],
+            "t0+t1 merge, t2 alone, t3+t4 merge, t5 empty-delta final chunk"
+        );
+        // Per-entry values are passed through untouched.
+        let flat: Vec<TokenLogprob> = chunks.iter().flat_map(|(_, lps)| lps.clone()).collect();
+        assert_eq!(flat[1].top, vec![(11, -0.25), (12, -1.5)]);
+        assert_eq!(flat[5].logprob, -2.5);
+        assert!(flat[2].top.is_empty());
+    }
+
+    #[test]
+    fn chat_stream_logprobs_shape_and_nonstream_parity() {
+        let decode = |id: u32| format!("<{id}>");
+        let entries = vec![
+            lp_entry(10, -0.5, &[(10, -0.5), (11, -1.25)]),
+            lp_entry(12, -0.25, &[]), // top_logprobs: 0 -> empty array
+            lp_entry(13, -1.0, &[(13, -1.0), (14, -1.5), (15, -2.0)]),
+            lp_entry(14, -0.125, &[(14, -0.125)]),
+        ];
+        // Non-stream shape comes from the same shared builder as the handler's
+        // `chat_logprobs` (which just supplies the tokenizer decode closure).
+        let nonstream = chat_logprobs_with(&entries, &decode);
+        assert_eq!(nonstream["content"].as_array().unwrap().len(), 4);
+
+        // Stream: "He"/"llo"/"é" deltas plus a final token whose visible text
+        // is stop-trimmed (empty delta chunk carries its entry), mirroring
+        // `StreamText` + `chat_stream_choice`.
+        let mut st = StreamText::default();
+        let visible = [
+            "He".to_string(),
+            "Hello".to_string(),
+            "Helloé".to_string(),
+            "Helloé".to_string(), // t3 adds no visible text (stop-string trim)
+        ];
+        let mut choices: Vec<Value> = Vec::new();
+        for (text, lp) in visible.iter().zip(entries.clone()) {
+            if let Some(delta) = st.push(text, Some(lp)) {
+                choices.push(chat_stream_choice(&delta, &st.take_entries(), &decode, true));
+            }
+        }
+        assert!(st.has_pending(), "t3 entry must be pending after loop");
+        choices.push(chat_stream_choice("", &st.take_entries(), &decode, true));
+        assert!(!st.has_pending());
+        assert_eq!(choices.len(), 4);
+        assert_eq!(choices[0]["delta"]["content"], "He");
+        assert_eq!(choices[1]["delta"]["content"], "llo");
+        assert_eq!(choices[2]["delta"]["content"], "é");
+        assert_eq!(choices[3]["delta"]["content"], ""); // final entry, empty delta
+
+        // Assemble content and `logprobs.content` exactly like a client would.
+        let mut content = String::new();
+        let mut assembled: Vec<Value> = Vec::new();
+        for c in &choices {
+            assert_eq!(c["index"], 0);
+            assert_eq!(c["finish_reason"], Value::Null);
+            content.push_str(c["delta"]["content"].as_str().unwrap());
+            let lp = &c["logprobs"];
+            assert!(lp.get("content").is_some(), "content chunk must carry logprobs: {c}");
+            assembled.extend(lp["content"].as_array().unwrap().iter().cloned());
+        }
+        assert_eq!(content, "Helloé");
+        assert_eq!(Value::Array(assembled), nonstream["content"]);
+        // One entry per generated token, with the chosen token's own logprob
+        // and the exact non-stream entry shape.
+        let arr = nonstream["content"].as_array().unwrap();
+        assert_eq!(arr.len(), 4);
+        assert_eq!(
+            arr[0],
+            json!({
+                "token": "<10>",
+                "logprob": -0.5,
+                "bytes": null,
+                "top_logprobs": [
+                    {"token": "<10>", "logprob": -0.5, "bytes": null},
+                    {"token": "<11>", "logprob": -1.25, "bytes": null}
+                ]
+            })
+        );
+        assert_eq!(
+            arr[1],
+            json!({"token": "<12>", "logprob": -0.25, "bytes": null, "top_logprobs": []})
+        );
+        assert_eq!(arr[2]["token"], "<13>");
+        assert_eq!(arr[2]["top_logprobs"].as_array().unwrap().len(), 3);
+        assert_eq!(arr[2]["top_logprobs"][2]["token"], "<15>");
+        assert_eq!(arr[2]["top_logprobs"][2]["logprob"], -2.0);
+        assert_eq!(
+            arr[3],
+            json!({
+                "token": "<14>",
+                "logprob": -0.125,
+                "bytes": null,
+                "top_logprobs": [{"token": "<14>", "logprob": -0.125, "bytes": null}]
+            })
+        );
+        // top_logprobs order is preserved highest-first.
+        let toks: Vec<&str> = arr[2]["top_logprobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["token"].as_str().unwrap())
+            .collect();
+        assert_eq!(toks, vec!["<13>", "<14>", "<15>"]);
+
+        // Non-logprobs chunks are unchanged: no `logprobs` key on chat content
+        // chunks (the streaming handler emits logprobs: null only on role and
+        // finish chunks when requested).
+        let plain = chat_stream_choice("hi", &[], &decode, false);
+        assert_eq!(plain, json!({"index": 0, "delta": {"content": "hi"}, "finish_reason": null}));
+        assert!(plain.get("logprobs").is_none());
+    }
+
+    #[test]
+    fn completion_stream_logprobs_shape_and_nonstream_parity() {
+        let decode = |id: u32| format!("<{id}>");
+        let entries = vec![
+            lp_entry(10, -0.5, &[(10, -0.5), (11, -1.25)]),
+            lp_entry(11, -0.75, &[(11, -0.75), (12, -1.25)]),
+            lp_entry(12, -0.25, &[]),
+            lp_entry(13, -1.0, &[(13, -1.0), (14, -1.5)]),
+        ];
+        // non-stream object: parallel tokens / token_logprobs / top_logprobs.
+        let nonstream = completion_logprobs_with(&entries, &decode);
+        assert_eq!(nonstream["tokens"], json!(["<10>", "<11>", "<12>", "<13>"]));
+        assert_eq!(
+            nonstream["token_logprobs"],
+            json!([-0.5, -0.75, -0.25, -1.0])
+        );
+        assert_eq!(
+            nonstream["top_logprobs"],
+            json!([
+                {"<10>": -0.5, "<11>": -1.25},
+                {"<11>": -0.75, "<12>": -1.25},
+                {},
+                {"<13>": -1.0, "<14>": -1.5}
+            ])
+        );
+        assert_eq!(nonstream["top_logprobs"][0].as_object().unwrap().len(), 2);
+        assert!(nonstream["top_logprobs"][2].as_object().unwrap().is_empty());
+
+        // Stream: t0 has no visible text (pending), t1 merges t0+t1 entries into
+        // one "The ca" chunk, t2/t3 add "pital"/" of".
+        let mut st = StreamText::default();
+        let visible = ["", "The ca", "The capital", "The capital of"];
+        let mut choices: Vec<Value> = Vec::new();
+        for (text, lp) in visible.iter().zip(entries.clone()) {
+            if let Some(delta) = st.push(text, Some(lp)) {
+                choices.push(completion_stream_choice(
+                    &delta,
+                    &st.take_entries(),
+                    &decode,
+                    true,
+                ));
+            }
+        }
+        assert!(!st.has_pending());
+        assert_eq!(choices.len(), 3);
+        assert_eq!(choices[0]["text"], "The ca");
+        assert_eq!(choices[1]["text"], "pital");
+        assert_eq!(choices[2]["text"], " of");
+        // Assembled client-side: concatenate each chunk's parallel arrays.
+        let mut text = String::new();
+        let mut tokens: Vec<Value> = Vec::new();
+        let mut token_logprobs: Vec<Value> = Vec::new();
+        let mut top_logprobs: Vec<Value> = Vec::new();
+        for c in &choices {
+            assert_eq!(c["index"], 0);
+            assert_eq!(c["finish_reason"], Value::Null);
+            text.push_str(c["text"].as_str().unwrap());
+            let lp = &c["logprobs"];
+            tokens.extend(lp["tokens"].as_array().unwrap().iter().cloned());
+            token_logprobs.extend(lp["token_logprobs"].as_array().unwrap().iter().cloned());
+            top_logprobs.extend(lp["top_logprobs"].as_array().unwrap().iter().cloned());
+        }
+        assert_eq!(text, "The capital of");
+        assert_eq!(
+            json!({"tokens": tokens, "token_logprobs": token_logprobs, "top_logprobs": top_logprobs}),
+            nonstream
+        );
+        // Per-chunk counts: merged chunk carries two tokens, later chunks one.
+        assert_eq!(choices[0]["logprobs"]["tokens"].as_array().unwrap().len(), 2);
+        assert_eq!(choices[1]["logprobs"]["tokens"].as_array().unwrap().len(), 1);
+        assert_eq!(choices[2]["logprobs"]["tokens"].as_array().unwrap().len(), 1);
+        assert_eq!(choices[2]["logprobs"]["tokens"][0], "<13>");
+        // Non-logprobs chunks keep `"logprobs": null` on completions.
+        let plain = completion_stream_choice("hi", &[], &decode, false);
+        assert_eq!(
+            plain,
+            json!({"text": "hi", "index": 0, "logprobs": null, "finish_reason": null})
+        );
+    }
 }
 
 fn unix_us() -> u128 {
@@ -4569,13 +4981,10 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
         );
     }
     let stream_mode = get_bool(&v, "stream").unwrap_or(false);
-    if params.logprobs && stream_mode {
-        return send_error(
-            stream,
-            400,
-            "logprobs is not supported with stream=true (use a non-streaming request)",
-        );
-    }
+    // Streaming `logprobs` is supported on completions: each chunk carries the
+    // per-token entries for the tokens first visible in that chunk, in the same
+    // `{tokens, token_logprobs, top_logprobs}` shape as non-stream
+    // `completion_logprobs`. `logprobs: N` selects N top alternatives.
     let want_logprobs = params.logprobs;
     let n = match parse_n(&v) {
         Ok(n) => n,
@@ -4669,20 +5078,26 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
     };
     write_sse_head(stream)?;
     let base = json!({"id": id, "object": "text_completion", "created": created, "model": model});
-    let mut prev = String::new();
+    let mut st = StreamText::default();
     let mut err: Option<String> = None;
     let mut done: Option<GenResult> = None;
     for ev in rx {
         match ev {
-            Event::Token { text } => {
-                let clean = crate::session::stream_visible(&text);
-                let delta = crate::session::stream_delta(&prev, clean);
-                prev = clean.to_string();
-                if delta.is_empty() {
+            Event::Token { text, logprob } => {
+                // Empty deltas (held-back U+FFFD, stop-string trim) keep their
+                // logprob entry buffered for the next emitted content chunk.
+                let Some(delta) = st.push(&text, logprob) else {
                     continue;
-                }
+                };
+                let entries = st.take_entries();
+                let choice = completion_stream_choice(
+                    &delta,
+                    &entries,
+                    &|id: u32| sh.tok.decode(&[id]),
+                    want_logprobs,
+                );
                 let mut chunk = base.clone();
-                chunk["choices"] = json!([{"text": delta, "index": 0, "logprobs": null, "finish_reason": null}]);
+                chunk["choices"] = json!([choice]);
                 write_sse(stream, &chunk)?;
             }
             Event::Done(r) => {
@@ -4699,6 +5114,22 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
         let _ = write_sse(stream, &sse_error_event(&e));
     }
     if let Some(r) = done {
+        // Final tokens whose visible text was trimmed (stop string) or held
+        // back (trailing U+FFFD) still generated a logprob entry; emit them in
+        // an empty-text chunk so streamed logprobs cover every generated token,
+        // matching non-stream `completion_logprobs`.
+        if want_logprobs && st.has_pending() {
+            let entries = st.take_entries();
+            let choice = completion_stream_choice(
+                "",
+                &entries,
+                &|id: u32| sh.tok.decode(&[id]),
+                true,
+            );
+            let mut chunk = base.clone();
+            chunk["choices"] = json!([choice]);
+            write_sse(stream, &chunk)?;
+        }
         let mut fin = base.clone();
         fin["choices"] = json!([{"text": "", "index": 0, "logprobs": null, "finish_reason": r.finish_reason}]);
         fin["usage"] = usage_of(&r);

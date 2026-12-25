@@ -486,6 +486,12 @@ pub struct Qwen4Gpu {
     /// keyed `(WKind id, gemm kernel id)`.
     batch_x: Buffer,
     batch_o: Buffer,
+    /// Host-visible staging for the public `batch_gemm`/`batch_project` API
+    /// (round 132): the e2e batch path keeps `batch_x`/`batch_o` device-local so
+    /// `vkCmdCopyBuffer` row staging and batched GEMM never touch PCIe; the
+    /// host API uploads/downloads through these buffers with one copy each way.
+    batch_x_host: Buffer,
+    batch_o_host: Buffer,
     batch_gemm_sets: std::cell::RefCell<std::collections::HashMap<(u8, u8), vk::DescriptorSet>>,
     /// Round-130 layer-major batch prefill (experimental, `INF_QWEN4_BATCH`):
     /// per-row residual buffers (up to `BATCH_M`) used by the batch layer
@@ -740,8 +746,11 @@ impl Qwen4Gpu {
         let o_cap = vocab.max(O_SLOT * N_OSLOT);
         let x_buf = alloc_f32(&vk, (X_SLOT * N_XSLOT) as u64, true)?;
         let o_buf = alloc_f32(&vk, o_cap as u64, true)?;
-        let batch_x = alloc_f32(&vk, (BATCH_M * BATCH_X_CAP) as u64, true)?;
-        let batch_o = alloc_f32(&vk, (BATCH_M * BATCH_O_CAP) as u64, true)?;
+        // Round 132: device-local e2e scratch (host-visible staging below).
+        let batch_x = alloc_f32(&vk, (BATCH_M * BATCH_X_CAP) as u64, false)?;
+        let batch_o = alloc_f32(&vk, (BATCH_M * BATCH_O_CAP) as u64, false)?;
+        let batch_x_host = alloc_f32(&vk, (BATCH_M * BATCH_X_CAP) as u64, true)?;
+        let batch_o_host = alloc_f32(&vk, (BATCH_M * BATCH_O_CAP) as u64, true)?;
         let mut silu_sets = Vec::with_capacity(9);
         for k in 0..9usize {
             let g_off = (2 * k * O_SLOT * 4) as u64;
@@ -1766,8 +1775,10 @@ impl Qwen4Gpu {
             wo_qsa_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
             x_buf,
             o_buf,
-            batch_x,
-            batch_o,
+        batch_x,
+        batch_o,
+        batch_x_host,
+        batch_o_host,
             batch_gemm_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
             extra_tab,
             x_cap,
@@ -2234,12 +2245,27 @@ impl Qwen4Gpu {
         let wb = self.wbuf(kind);
         let set = self.gemm_batch_set(kind, mat.ty, force_n32)?;
         unsafe {
-            let p = self.vk.map_raw(&self.batch_x) as *mut f32;
+            let p = self.vk.map_raw(&self.batch_x_host) as *mut f32;
             std::ptr::copy_nonoverlapping(x.as_ptr(), p, m * ind);
-            self.vk.unmap(&self.batch_x);
+            self.vk.unmap(&self.batch_x_host);
         }
         self.vk.reset_cmd(self.cmd);
         self.vk.begin_cmd(self.cmd);
+        // Stage host x into device-local batch_x (e2e path uses device-local
+        // scratch directly; this public API pays one copy each way).
+        unsafe {
+            self.vk.device.cmd_copy_buffer(
+                self.cmd,
+                self.batch_x_host.buffer,
+                self.batch_x.buffer,
+                &[vk::BufferCopy {
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: (m * ind * 4) as u64,
+                }],
+            );
+        }
+        self.batch_post_transfer(self.cmd);
         if force_n32 && iq_ty_code(mat.ty).is_none() {
             // Local n32 dispatch for kernels whose n64 tile loses (Q5_K wo).
             let k = match mat.ty {
@@ -2270,12 +2296,25 @@ impl Qwen4Gpu {
                 wb.tab_word,
             )?;
         }
+        self.batch_pre_transfer(self.cmd);
+        unsafe {
+            self.vk.device.cmd_copy_buffer(
+                self.cmd,
+                self.batch_o.buffer,
+                self.batch_o_host.buffer,
+                &[vk::BufferCopy {
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: (m * outd * 4) as u64,
+                }],
+            );
+        }
         self.poll.finish(&self.vk, self.cmd, self.fence);
         let mut out = vec![0f32; m * outd];
         unsafe {
-            let p = self.vk.map_raw(&self.batch_o) as *const f32;
+            let p = self.vk.map_raw(&self.batch_o_host) as *const f32;
             std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), m * outd);
-            self.vk.unmap(&self.batch_o);
+            self.vk.unmap(&self.batch_o_host);
         }
         self.calls.set(self.calls.get() + 1);
         Ok(out)
