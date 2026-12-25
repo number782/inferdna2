@@ -21,8 +21,8 @@ on GPU) and femto-mini-1.0_26B (`inkling2_loop`, CPU reference + GPU forward pro
 | Qwen3-30B-A3B | `models\Qwen3-30B-A3B-IQ3_XXS.gguf` (11.38 GiB, profile auto-load) | Vulkan MoE streaming | Mature; ~33 ms/step; 26–28 tok/s 64-gen; **default `--expert-cache-mib 6144` since r132** (r133 128-gen validated: IQ3 31.3 ms/step, misses −18.2 %, upload −17.4 %, ids identical; Q4_K_M 41.1 ms, misses −12.8 %, ids identical; Q4 64-gen flips at 41 slots → use 5632 if exact old long output needed) |
 | ERNIE-4.5-21B-A3B | `S:\qwen4\ERNIE-4.5-21B-A3B-Thinking-UD-IQ3_XXS.gguf` (not currently on disk) | Vulkan MoE streaming | Supported/tested round 23; ~18.7 tok/s |
 | Qwen35 dense | `S:\qwen4\Qwen3.5-4B-UD-Q5_K_XL.gguf` (3.08 GiB) | Vulkan hybrid, CPU fallback | Mature; ~24.5 ms/step (40.8 tok/s) |
-| Qwen35-MoE | `S:\qwen4\Cyber-Tiel-Coder-35B-A3B-MTP-UD-IQ3_XXS.gguf` (12.67 GiB) | Vulkan hybrid MoE | Mature; ~39 ms/step (25.7 tok/s); MTP wired |
-| Muse-Glimmer-1.5-30B | `S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf` (10.42 GiB) + DFlash2 draft + `mmproj` | CPU AVX2 + Vulkan layer offload (`--ngl`), GPU verify/prefill opt-in; **r133 packed Q4_K DFlash draft (2.5 GiB RAM)** | Mature; ~230–250 ms/step, DFlash2/prompt-lookup, vision, serve; **r133 packed draft: draft 778→605 ms (−22 %), 16-gen 2168→1990 ms (−8.2 %)**; `INF_MUSE_GPU_VERIFY=1` opt-in (verify 1916→1351 ms, 16-gen 2729→2163; short-DFlash near-tie caveat); prefill gate m≤16 |
+| Qwen35-MoE | `S:\qwen4\Cyber-Tiel-Coder-35B-A3B-MTP-UD-IQ3_XXS.gguf` (12.67 GiB) | Vulkan hybrid MoE | Mature; ~39 ms/step (25.7 tok/s); MTP wired; **r134 batched-MTP opt-in tested net slower** (P1 +3.7 %, P2 +22.7 %, P3 −7.1 %; aggregate +7.6 %) → default sequential MTP unchanged; k-adaptation/resident-MTP/catch-up patch saved (`qwen35_mtp_r134.md`) |
+| Muse-Glimmer-1.5-30B | `S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf` (10.42 GiB) + DFlash2 draft + `mmproj` | CPU AVX2 + Vulkan layer offload (`--ngl`), **GPU verify default ON since r134** (auto gate + near-tie fallback), GPU prefill opt-in; **r133 packed Q4_K DFlash draft (2.5 GiB RAM)** | Mature; ~230–250 ms/step, DFlash2/prompt-lookup, vision, serve; **r134 verify default: p2 DFlash n16 gen 1960→1749 ms (−10.8 %), verify 1413→1206 ms (−14.7 %), 19/19 sweep exact**; short prompts (<32 ctx) stay CPU baseline; packed draft draft −22 %/16-gen −8.2 %; prefill gate m≤16 |
 | Qwen4-35B-A3B (`qwen4exp`) | `S:\qwen4\qwen4-35b-iq3\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (2 shards, 34.7 GiB) | Vulkan dense/MoE/QSA/GDN/PLE/head | Mature; **~32.5–33 ms/step** 48-gen, prompt ~284 ms, prefix reuse; **r132 batch default ON ≥24 tokens; r133 QSA fast path: 2058 45.0→41.5 s (−7.8 %), 4096 96.9→86.9 s (−10.3 %), snapshots PASS, identical greedy** (cache slots max 90/u32; grouped MoE/MTP not implemented) |
 | femto-mini-1.0_26B (`inkling2_loop`) | `S:\qwen4\femto-mini-1.0_26B.gguf` (5.76 GiB) | CPU reference (`FemtoCpu`) + **GPU engine default for run/chat/serve since r133** (`--femto-cpu`/`INF_FEMTO_GPU=0` = CPU reference; Vulkan/alloc fallback); upload-overlap pipeline | Oracle ids; **GPU Hello16 120.9 ms/tok** (vs 144.8 r132; −16.3 %), prompt1 129.5, default-ctx Hello4 141.2; 1849 slots/3072 MiB; Hello 16/16 + prompt1 8/8 exact; snapshots replay (cached 0) |
 
@@ -114,53 +114,28 @@ options, env vars, troubleshooting). Highlights:
   `INF_FEMTO_GPU_TRACE=1`; snapshots disabled on GPU (replay); token-stage
   trace: emb 0.24, layers 137.5 (sub1 54.5 incl merged phase2+phase1, upload
   72.7), out+head 5.24, read 0.99 ms/fwd (warm ~100–104 ms/fwd high-hit);
-  cold 758 ms/fwd (upload 678 = S: disk). Pool 4096 not made default (<1 GiB
-  at ctx4096; c3072 already 0 evictions for Hello16).
-- **Muse GPU verify/prefill + packed draft (rounds 131–133):**
-  `INF_MUSE_GPU_VERIFY=1` (opt-in; verify m≤16 + head on GPU) and
-  `INF_MUSE_GPU_PREFILL=1` (prompt chunks **m≤16 by default**,
-  `INF_MUSE_GPU_PREFILL_MAX` 1..64; 64 = r131 all chunks). Back-to-back on
-  the 55-tok p2 (r132): verify 1916.0→1350.9 ms, 16-gen 2729.0→2163.4 ms,
-  14/14 ids identical; prompt-lookup 2927→2391 ms; short prefill 1401.7→
-  1157.1 ms; p2 55-tok stays CPU. **Round-133 packed Q4_K DFlash draft**
-  (automatic; `muse_dflash.rs` + `muse_cpu.rs`): Q4_K weights stay packed
-  (1.44 GiB), RG8 tiled dequant + AVX2 dot; BF16 selector tables raw; RAM
-  ~2.5 GiB vs ~11 GiB; draft **778.6→604.7 ms (−22 %)**, 16-gen
-  **2168→1990 ms (−8.2 %)**; root A/B base 2177.4 → new 1789.2/1765.8 ms
-  (ids identical `[589,…,290]`, 14/14). **GEMM variants negative/reverted:**
-  aligned/n32/m8 bit-exact but slower e2e (n32 ffn +10–18 %, gen 2260 vs
-  2292); LDS variant parity-clean but noise-level → reverted to r131 kernel.
-  Verify stays opt-in: exact failing short-DFlash case (CPU
-  `[13796,26,589,7963,323,11698,373,13796]` vs GPU `[13796,26,589,7963,323,
-  26049,373,30827]`, GPU == base greedy; token 5 near-tie 0.0018 vs 0.0765).
-  Draft-on-GPU blocked by VRAM (1.75 GB doesn't fit free ~1.2 GB); chunk
-  attention only ~30 ms; CPU 21 layers ~560 ms. Reports `muse_gpu_r133.md`.
-- **Qwen3-30B cache:** **default `--expert-cache-mib 6144` since round 132**
-  (CLI + serve); IQ3_XXS 68–69 slots/layer, −3–4 % decode step vs old 5632/65
-  (r130; identical ids); Q4_K_M auto-caps to 41 slots (vs 40; −6.7 % misses,
-  −4.5 % upload, identical ids; r132); `INF_MOE_CACHE_FIT=1` stays opt-in
-  auto-fit (default off; 6144 reaches the same slots with fewer failed
-  allocs); load-time/Q4-IO caveats in OPERATIONS.
-- **femto GPU (rounds 131–132):** `--femto-gpu` on `run`/`chat` or
-  `INF_FEMTO_GPU=1` (serve via env; default off, falls back to CPU if GPU
-  init/alloc fails); LRU expert-slice cache `INF_FEMTO_GPU_EXPERT_MB` (default
-  min(free−384 MiB, 3072 MiB) → **1849 slots/3071 MiB** here; 0 ⇒ min 8 slots;
-  alloc failure halves+retries and was exercised live). **Hello 16/16 and
-  prompt1 8/8 exact; 121.2–123.5 ms/tok Hello16** (vs 145.0 r131), prompt1
-  97.4–100.0 (vs 181.6), default ctx4096 Hello4 119.1 (vs 132.9); merged
-  phase2(i)+phase1(i+1) submit + direct-mapped host meta; 79.7 % hits, upload
-  129.6 MB/tok; per-visit 8/8-hit 1.31 ms; snapshots replay;
-  `INF_FEMTO_GPU_TRACE`/`INF_FEMTO_GPU_CACHE_TRACE`.
-- **Muse GPU verify/prefill (rounds 131–132):** `INF_MUSE_GPU_VERIFY=1` runs
-  offloaded layers' verify matmuls (+ head) on GPU (DFlash/prompt-lookup
-  chunks m≤16); `INF_MUSE_GPU_PREFILL=1` GPUs prompt chunks **m≤16 by default**
-  (`INF_MUSE_GPU_PREFILL_MAX` 1..64; 64 = r131 all chunks); opt-in, default
-  off. Back-to-back r132 on the 55-tok p2: verify **1916→1351 ms (−29.5 %)**,
-  16-gen **2729→2163 ms (−20.7 %)**; prompt-lookup 2927→2391 ms; short
-  prefill 1401.7→1157.1 (−17.4 %); p2 55-tok stays CPU; ids identical on p2
-  n16 + prompt-lookup; short-prompt DFlash near-tie caveat → keep opt-in. The
-  r132 LDS/SoA GEMM variant was parity-clean but not a reliable win → reverted
-  (docs/MODELS/muse.md).
+  cold 758 ms/fwd (upload 678 = S: disk). **r134 64-gen/pool validation:** 64-gen @3072 5771–5905 ms, 217 evictions, ids identical 3×; @3584 (2157 slots) 0 evictions, 5960 ms, same ids (no speed gain); 3840/4096 alloc-fail (`vkAllocateMemory 800232 type=3`); keep 3072, 4096 unsafe (`femto_gpu_r134.md`).
+- **Muse GPU verify/prefill + packed draft (rounds 131–134):**
+  **Round-134 verify is default ON** (`INF_MUSE_GPU_VERIFY` unset → on;
+  `0/off/false/no/empty` → CPU baseline, allocation-free). Auto gate: GPU
+  verify only for chunks `start >= 32` by default; explicit `=1` forces all
+  chunks; `INF_MUSE_GPU_VERIFY_MIN_CTX` overrides. Near-tie fallback: margin
+  threshold **0.5** (`INF_MUSE_GPU_VERIFY_MARGIN`, 0 disables) with a
+  rollback-journal replay on the CPU-baseline path (plain same-chunk replay
+  was measured insufficient). r134: 19/19 sweep exact incl. r131 short-DFlash
+  case (`…11698…`); p2 DFlash n16 off 1960.4/1413 ms → default **1748.5/1206
+  ms (−10.8 % gen, −14.7 % verify)**, ids identical; forced `=1` exact (1
+  fallback, verify2 CPU==GPU maxdiff 0.0); short prompts stay CPU baseline.
+  `INF_MUSE_GPU_PREFILL=1` prompt chunks **m≤16 by default**
+  (`INF_MUSE_GPU_PREFILL_MAX` 1..64); back-to-back r132 p2 verify
+  1916→1351 ms, 16-gen 2729→2163 ms, 14/14 ids identical; prompt-lookup
+  2927→2391 ms; short prefill −17.4 %; p2 55-tok stays CPU. **Packed Q4_K
+  DFlash draft (r133, automatic):** 2.5 GiB RAM vs ~11; draft 778.6→604.7 ms
+  (−22 %), 16-gen 2168→1990 ms (−8.2 %); root A/B base 2177.4 → new
+  1789.2/1765.8 ms, 14/14 ids identical. GEMM variants aligned/n32/m8/LDS
+  parity-clean but slower/noise → r131 kernel kept. Draft-on-GPU blocked by
+  VRAM (1.75 GB > free ~1.2 GB); chunk attention ~30 ms. Reports
+  `muse_verify_r134.md`, `muse_gpu_r133.md`.
 - **Defaults:** `--kv q8`; `--ctx 16384` (MoE/Qwen4) / `4096` (dense/Muse);
   greedy for `run`/`bench`/`calibrate`, temperature 0.7 / top-p 0.8 for
   `chat`/`serve`; YaRN auto-enabled only when `--ctx` exceeds native context;
@@ -179,17 +154,18 @@ chat and completions baseline path; `logprobs: N` for completions; streaming
 entries one per generated token, identical to non-stream),
 `response_format: {"type":"json_object"}` constrained JSON-object decoding and
 `response_format: {"type":"json_schema"}` schema-constrained decoding for a
-documented subset (round 129; r132 **`const`, `minLength`/`maxLength` in Unicode
-code points, exact-decimal `minimum`/`maximum`/`exclusiveMinimum`/
-`exclusiveMaximum` incl. draft-04 boolean, `minProperties`/`maxProperties`**;
-r133 **`pattern` (regex subset), `format` (date-time/date/time/email/uuid/
-ipv4/ipv6/hostname), `multipleOf` exact decimal, `uniqueItems` scalar arrays,
-`anyOf`/`oneOf`/`allOf`/`not` literal/scalar subsets, leading-whitespace cap 32
-bytes**; byte/NFA grammar + token mask; streaming; order-preserving properties;
-schema-constrained, no general JSON Schema; live 53/53 checks),
-
+documented subset (r129/132/133/134; **r134 adds object/array `anyOf`/`oneOf`/
+`allOf`** (union machine; oneOf only when branches provably disjoint; object/
+array merge of required/additionalProperties/min-max properties/items),
+**regex `\p{...}`/`\P{...}`** (general categories, scripts, binary props,
+Unicode 16 via cached regex-syntax), **`\b`/`\B`**, and fixes `not` on object/
+array + sibling allOf+anyOf/oneOf to clear 400; `pattern`, `format`,
+`multipleOf`, scalar `uniqueItems`, `not` literal exclusion, leading-whitespace
+cap 32 bytes; lookaround/backrefs stay 400 with documented blockers; byte/NFA
+grammar + token mask; streaming; order-preserving; schema-constrained, no
+general JSON Schema; live 54/54 + 16/16 checks),
 sampling (`temperature`, `top_p`, `top_k`, `min_p`, penalties, `seed`, `stop`,
-`stop_token_ids`, `echo` on completions), `n` choices 1..=8
+`stop_token_ids`, `echo` on completions incl. **prompt-position logprobs (r134)**: `echo:true`+`logprobs`/`top_logprobs` now 200 with prompt entries — first prompt token null, prompt j≥1 exact log-softmax from a token-by-token replay pass; generated logprobs self-consistent with that pass (greedy tokens/top-1 equal to normal prefill; max Δ 0.036 Qwen3 / 0.002 Qwen4; cost ~10× batched prefill)), `n` choices 1..=8
 (**streaming since round 133**: per-choice indexed chunks, each own finish,
 final `choices:[]` usage chunk + `[DONE]`; n=1 path unchanged; invalid n 400),
 `logit_bias` (round 127), `usage` with `cached_tokens`, GGUF Jinja chat
@@ -217,10 +193,12 @@ ON==OFF cached 245/308), but a forced non-canonical Qwen4 turn (`logit_bias`
 `"is"`×24 → 24 ids vs 12 re-encoded) gave **cached 36→59 (+23), new 33→22,
 identical output** (round 132 demo). **Round-133 tool-call history:** Qwen4
 effort-off tool-call turns (prose+XML) recorded/replayed via PUA sentinel
-(answers/calls identical ON/OFF; tool sanitize overrides 1/2); think turns
-excluded as unsafe (Qwen3 strips/relocates think scaffold; Qwen4 high-effort
-reasoning not returned). Qwen3 non-think's think scaffold is not part of
-history rendering. Full details and
+(answers/calls identical ON/OFF; tool sanitize overrides 1/2). **Round-134
+think turns:** Qwen3/Qwen3-MoE thinking turns now record/replay full raw turn
+ids incl. hidden reasoning (runtime-gated by `think_template_compatible`;
+Qwen3 live ON cached 168 vs OFF 22; edited/unmatched → canonical fallback);
+Qwen4 high-effort and Qwen3.5 remain excluded with template evidence
+(`serve_r134.md`). Full details and
 caveats: [docs/OPERATIONS.md](docs/OPERATIONS.md) and
 [docs/STATUS.md](docs/STATUS.md).
 
@@ -235,8 +213,8 @@ see the model pages and history for exact windows/conditions):
 | Qwen3-30B-A3B IQ3_XXS | ~33 ms/step; **128-gen: 31.3 ms/step, misses 18.90→15.46 (−18.2 %), upload −17.4 %, 128/128 ids identical** at 6144/69 slots; Q4_K_M 41.1 ms, misses −12.8 %, ids identical 128/128 (Q4 64-gen flips at 41 slots) | p2 70–160 tok/s prefill with profile; expert misses ≈ PCIe-bound |
 | ERNIE-4.5-21B-A3B IQ3_XXS | ~18.7 tok/s | 42 tok/s prefill |
 | Qwen35-4B Q5_K_XL | 24.5 ms/step (40.8 tok/s) | prompt ~115 ms |
-| Qwen35-MoE 35B-A3B IQ3_XXS | 39.0 ms/step (25.7 tok/s) | prompt ~304 ms short; MTP wired; p2 16-gen ~2.63 s vs llama 4.71 s |
-| Muse-Glimmer-1.5-30B IQ3_XXS | 230–250 ms/step (short 8-gen 233.7 ms) | prompt ~1.2 s warm short / ~3.4 s p2; DFlash2 k14 14/14 accepted; **r133 packed draft: draft 778→605 ms, 16-gen 2168→1990 ms (−8.2 %), RAM 2.5 GiB**; `INF_MUSE_GPU_VERIFY=1` opt-in: verify 1916→1351 ms, 16-gen 2729→2163 ms |
+| Qwen35-MoE 35B-A3B IQ3_XXS | 39.0 ms/step (25.7 tok/s) | prompt ~304 ms short; MTP wired (r134 batched-MTP opt-in negative: aggregate +7.6 % slower; default sequential); p2 16-gen ~2.63 s vs llama 4.71 s |
+| Muse-Glimmer-1.5-30B IQ3_XXS | 230–250 ms/step (short 8-gen 233.7 ms) | prompt ~1.2 s warm short / ~3.4 s p2; DFlash2 k14 14/14; **r134 verify default: p2 n16 gen 1960→1749 ms, verify 1413→1206 ms (−14.7 %), 19/19 exact; r133 packed draft 2.5 GiB RAM (−22 % draft, −8.2 % 16-gen)**; prefill gate m≤16 |
 | Qwen4-35B-A3B IQ3_XXS | **32.5–33 ms/step** 48-gen (q8 K/V; f16 ~32.8–32.9) | prompt ~284 ms; 2058-tok: 52.6 s prefill / 32.7 ms/step (r122 split-K); **r130 batch: 46.6 s; r133 default batch + QSA fast path: 45.0→41.5 s (−7.8 %)**, 4096 96.9→**86.9 s (−10.3 %)**, snapshots PASS, identical greedy; 8000 213.3 s / 32.2 ms; 16000 451.8 s / 34.5 ms; 32000 1026.5 s / 41.2 ms |
 | femto-mini-1.0_26B PTQ1_0 | ~4.25 s/token warm CPU (16 threads; in-run 1.44 s/token); **GPU default since r133: Hello16 120.9 ms/token** (vs 144.8 r132; −16.3 %), prompt1 129.5, default ctx4096 Hello4 141.2; `--femto-cpu` CPU ref; 1849 slots/3072 MiB; Hello 16/16 + prompt1 8/8 exact | prompt1 5 tok ~14.5 s CPU / GPU prompt ~0.18–0.4 s; upload overlap: 135 MB/tok, host copy ∥ PCIe |
 

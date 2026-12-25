@@ -144,7 +144,15 @@ loader/config/oracle already done.
   anyOf/allOf/not subsets + 32-byte leading-whitespace cap; live 22+Qwen4+
   53/53 pass. Remaining by design: prompt-position logprobs (unavailable),
   think history (unsafe), object/array unions + lookaround/backrefs 400,
-  multi-track donor sharing. Keep single-flight contract documented.
+  multi-track donor sharing. Keep single-flight contract documented. **Round-134
+  done:** completions `echo`+`logprobs` prompt-position logprobs (token-by-
+  token replay; first prompt null; generated drift ≤0.036/≤0.002, greedy/top-1
+  equal; ~10× prompt cost), Qwen3/Qwen3-MoE think-turn raw full-turn history
+  (ON cached 168 vs OFF 22; Qwen4 effort-high/Qwen3.5 excluded by template
+  evidence), schema object/array anyOf/oneOf/allOf + `\p{...}`/`\b` (live
+  54/54 + 16/16), donor sharing measured not worth it (restore 14.8 ms/4.4 %
+  wall). Still open by design: lookaround/backrefs, Qwen4/Qwen3.5 think,
+  prompt-logprob replay cost.
 - **One model per process** stays the design; document model routing absence.
 
 ### P4 — Muse
@@ -159,8 +167,12 @@ loader/config/oracle already done.
   parity-clean but slower/noise → r131 kernel kept; verify stays opt-in
   (short-DFlash near-tie CPU 11698 vs GPU 26049; GPU == base greedy);
   draft-on-GPU blocked VRAM; chunk attention ~30 ms; CPU 21 layers ~560 ms.
-  Parked unless a new kernel/VRAM tradeoff appears; CPU verify still the
-  reference.
+  **Round-134:** GPU verify **default ON** (auto gate start≥32 + margin-0.5
+  rollback-journal fallback): 19/19 sweep exact, p2 DFlash n16 gen
+  1960→1749 ms (−10.8 %), verify 1413→1206 ms (−14.7 %), short prompts CPU
+  baseline; forced `=1` exact; opt-out allocation-free. Parked: draft-on-GPU
+  (VRAM), GEMM variants (all tested negative/noise), chunk attention (~30 ms);
+  CPU verify still the reference.
 - Long-context q8 KV only if ≥16k Muse context matters (host KV currently f32).
 - Vision long-prompt/`--ngl` behavior documented; no HTTP image fetch.
 
@@ -170,7 +182,13 @@ loader/config/oracle already done.
   per block, but catch-up + high k made it net flat/worse vs sequential →
   reverted** (patch saved); rollback-position fix landed (`self.pos =
   vs.base` before replay). Revisit opt-in with k adaptation. Draft-model
-  speculation for qwen35 targets is rejected for now.
+  speculation for qwen35 targets is rejected for now. **Round-134 retry:**
+  k adaptation + per-prompt reset + cheap catch-up + resident MTP experts
+  (330 MiB) implemented in a saved opt-in patch; ABBA 3 prompts: batch vs
+  seq +3.7 % P1, +22.7 % P2, −7.1 % P3 (aggregate +7.6 % slower); batched
+  verify only wins at block m≥6; rollback replay flat 99–128 ms; at 86 slots
+  resident+backups don't fit → degraded. Parity exact; default sequential
+  MTP unchanged; patch `r134_q35mtp/r134_qwen35_mtp_batch.patch`.
 - Qwen3-30B: decode is expert-miss/PCIe bound; calibration + cache-fit is the
   lever; Q4_K_M use is VRAM-tight on 8 GB. ERNIE model file absent locally;
   keep path documented.
@@ -292,7 +310,10 @@ headless prefill started. Ranked status:
    fix (cached 0, deterministic; stale looped state bug fixed); 7/7 ignored
    serialized; trace warm floor ~60 ms compute/head + upload ~73 ms, cold
    758 ms/fwd disk-bound; pool 4096/GPU router-gather/batched visits parked
-   (blocked/negative evidence in `femto_gpu_r133.md`).
+   (blocked/negative evidence in `femto_gpu_r133.md`). **Round-134 64-gen/
+   pool validation:** @3072 5771–5905 ms, 217 evictions, ids identical 3×;
+   @3584 0 evictions, 5960 ms, same ids; 3840/4096 alloc-fail → keep 3072,
+   4096 unsafe (`femto_gpu_r134.md`).
    PrismML Vulkan PTQ1_0 shader pair exists (f32/f16 +
    q8_1 integer-dot variant; q8_1 only for k≥2048 on AMD; gfx1032 unmeasured)
    but fork has no Inkling/no weight blocks/no 32-wide FWHT → port format/

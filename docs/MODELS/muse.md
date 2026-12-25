@@ -93,6 +93,27 @@ RX 6600M 8 GiB / Ryzen 7 5700X, desktop-loaded; ±5–10 % run-to-run noise; gre
 - **Round-131 GPU chunk paths (opt-in):** p2 DFlash k14 verify 1883→1368 ms, 16-gen 2651→2196 ms; prompt-lookup k8 n16 gen 2784→2153 ms; short-prompt prefill −22 %; p2 prefill neutral/slower. Default/off unchanged; see above for parity caveat.
 - **Round-132 gate + re-validation:** `INF_MUSE_GPU_PREFILL=1` now applies only to prompt chunks **m≤16** (`INF_MUSE_GPU_PREFILL_MAX`, default 16, clamp 1..64; `64` restores r131 all-chunks behavior), so p2's 55-token prompt takes the CPU chunk path (`gpu_layers=0` in stage prof) and the r131 p2 prefill regression no longer applies by default; short m=6 still uses GPU. Back-to-back under `gpu_lock` on the r131 55-token p2 prompt: DFlash k14 OFF→ON verify **1916.0→1350.9 ms (−29.5 %)**, 16-gen **2729.0→2163.4 ms (−20.7 %)**, draft 755.9→752.6 ms, accepted 14/14 both, ids identical and equal r131 `[589,7202,…]`; prompt-lookup k8 n16 gen 2927.1→2391.1 ms, verify 1302.5→1048.3 (ids identical); short-prompt prefill 1401.7→1157.1 ms (−17.4 %, id `[13796]`); p2 prefill 55-tok with gate = CPU path (same code as OFF; measured 4142.7 off vs 4772.4 gated — window noise; `MAX=64` GPU chunk 3711.9 in this window, opposite to r131's +2–5 %, not clean evidence). **LDS/SoA IQ3_XXS GEMM variant** (LDS table staging + dword-aligned rows) was parity-clean (`muse_gemm_iq3_soa_matches_generic`: neq=0/max_diff=0e0 on 4 shapes) but **not a reliable win** at m=15 (verify 1350.9 vs r131 1368, gen 2163.4 vs 2196, ffn 449.3 vs 457.6 — all within noise; chunk 1350.1 vs 1332.6 +1.3 %; wo 50.5 vs 41.9; short-prompt GPU layers 496.4 vs 398.2) → **reverted to the r131 shader** (saved at `scan_work/r132_muse_gemm_iq3_soa_lds.comp`); only the gate landed (`muse_cpu.rs` +14/−2). Not re-run this window: n24/n32 parity, short-prompt DFlash near-tie (r131 caveat stands), chat; both `INF_MUSE_GPU_VERIFY` and `INF_MUSE_GPU_PREFILL` stay **opt-in**. Report [muse_gpu_r132.md](../../tools/ref/muse_gpu_r132.md).
 - **Round-133 packed Q4_K DFlash draft (automatic, default on):** `muse_dflash.rs` + `muse_cpu.rs` keep Q4_K draft weights packed (raw GGUF rows, ~1.44 GiB) + RG8 tiled dequant (`dflash_q4k_gemm` + AVX2 dot); small BF16 conv projections/hidden gate dequantized at load; two large BF16 selector tables stay raw (only top-k candidate rows converted). Replaces r131's f32-dequantized draft (~10 GiB `sgemm`): RAM **~2.5 GiB vs ~11 GiB**. Same-window A/B p2 DFlash k14 n16 (base r132 vs new): draft 778.6→**604.7 ms (−22 %)**, ffn 586→385 ms (−31 %), 16-gen 2168→**1990 ms (−8.2 %)** (root sequential check: base 2177.4 → new 1789.2/1765.8 ms; ids identical `[589,7202,27756,92637,67072,1278,290,37463,10877,2467,290,9943,9240,29756,11324,290]`, 14/14). **GEMM variants negative/reverted:** aligned/n32/m8 bit-exact (`neq=0`) but aligned slower everywhere, n32 FFN-only 546/505 vs 460/459 ms (+10–18 % slower), e2e gen 2260 vs 2292; LDS/SoA parity-clean but noise-level (r132) → r131 kernel kept. **Draft-on-GPU not attempted:** 1.75 GB packed draft doesn't fit free ~1.2 GB VRAM (would need `--ngl` head tradeoff or streaming); chunk attention on GPU only ~30 ms; CPU 21 layers ~560 ms ≈ GPU 31 layers ~648 ms. Verify stays opt-in (short-DFlash near-tie flip; see below). Report [muse_gpu_r133.md](../../tools/ref/muse_gpu_r133.md).
+- **Round-134 GPU verify default-on + near-tie fallback:** `INF_MUSE_GPU_VERIFY`
+  is now default ON; `0/off/false/no/empty` = CPU baseline (allocation-free).
+  Auto gate: GPU verify only for chunks `start >= 32` by default; explicit
+  `=1` forces all chunks (`INF_MUSE_GPU_VERIFY_MIN_CTX` overrides). Fallback:
+  GPU row top1−top2 margin < **0.5** (`INF_MUSE_GPU_VERIFY_MARGIN`, 0
+  disables) triggers a rollback-journal replay on the CPU-baseline path
+  (plain same-chunk replay measured insufficient: GPU-perturbed verify1 rows
+  or reduced batch width still flipped `26049` vs CPU `11698`); r131 case now
+  bit-identical verify2 (CPU==GPU maxdiff 0.0, margin 0.001802). **19/19
+  sweep ids exact**; p2 DFlash n16 off 1960.4/1413 ms → default
+  **1748.5/1206 ms (−10.8 % gen, −14.7 % verify)**, ids identical; short
+  prompts (<32 ctx) stay CPU baseline (near-tie prone; DFlash net loss there);
+  forced `=1` exact with 14 fallbacks/35 chunks (40 %, all short prompts) and
+  slower short cases; opt-out `=0/off/false/no/empty/OFF` == CPU ids. Warm
+  2-rep A/B: p2 DFlash n16 gen 1897→1679 ms (−11.5 %), verify 1321→1148
+  (−13.1 %); prompt-lookup k8 gen 2071→1964 (−5.2 %). Caveats: threshold
+  empirical; auto gate heuristic (ctx 20–54 untested); end snapshots while
+  state dirty hold GPU-derived KV rows and `restore_state` clears the journal
+  (rollback exactness not proven across reused dirty snapshots; p2 margins
+  ≥2.4); draft taps from non-fallback chunks could change a draft list in
+  principle. Report `muse_verify_r134.md`.
 - **Where the time goes:** 21 CPU layers at default 31 are ~160 ms of a ~240 ms short step (memory-bound ~25–27 GB/s); GPU read ceiling measured ~105–112 GB/s on this 6600M. Swap-ready: `Vulkan::new` scores the device name, VRAM fit is dynamic and no 6600M constants are compiled in — an RX 6600 XT's ~2× GPU read bandwidth is expected to convert automatically (then the 21 CPU layers become the bottleneck). `m0` copy reference 125.77 GB/s; IQ3_XXS SoA/256-WG read at the ceiling (gate/up 124.9, down 126.0 GB/s); Q4_K 256-WG 121.1 GB/s.
 
 ## Limitations / not done

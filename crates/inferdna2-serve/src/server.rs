@@ -27,7 +27,9 @@ use crate::session::{
     GenParams, GenResult, ModelConfigOpts, SendSession, Session, SnapshotSlot, TokenLogprob,
 };
 use crate::json_grammar::{JsonSchema, ResponseFormat};
-use crate::history::{TokenHistory, derive_content_ids, env_cap};
+use crate::history::{
+    TokenHistory, derive_content_ids, env_cap, think_history_answer, think_template_compatible,
+};
 
 #[derive(Clone, Debug)]
 pub struct ServerOpts {
@@ -62,6 +64,10 @@ impl Default for ServerOpts {
 }
 
 enum Event {
+    /// Per-prompt-token logprob entries (completions `echo:true` + `logprobs`,
+    /// round 134): one entry per prompt token, `None` for prompt token 0.
+    /// Sent once, right after the prompt replay and before any `Token` event.
+    PromptLogprobs(Vec<Option<TokenLogprob>>),
     /// One generated token: cumulative visible text so far plus its logprob
     /// entry when `params.logprobs` is enabled (baseline loop only).
     Token {
@@ -142,6 +148,15 @@ struct Shared {
     /// content position of the next request's history. `INF_TOKEN_HISTORY`
     /// (cap; `0` disables) gates it as well.
     tool_history: Arc<TokenHistory>,
+    /// Token-id history for thinking-mode assistant turns (round 134). Separate
+    /// map keyed by the full raw generated text (including `...`); enabled only
+    /// for `qwen3`/`qwen3moe`, where the generation prompt ends at the assistant
+    /// header and the history renderer emits `assistant\n` before the content
+    /// position, so replaying the raw full-turn ids splices the reasoning back
+    /// into history and extends prefix reuse through the whole think turn.
+    /// Gated by `INF_TOKEN_HISTORY` (cap; `0` disables) and only recorded/replayed
+    /// when the request has thinking enabled and no tools.
+    think_history: Arc<TokenHistory>,
     state: Arc<Mutex<ServerState>>,
 }
 
@@ -181,7 +196,16 @@ fn worker_loop(send: SendSession, rx: Receiver<Job>, state: Arc<Mutex<ServerStat
                 logprob: lp.cloned(),
             });
         };
-        let res = sess.generate_with_logprobs(&prompt, &params, &mut cb);
+        let res = sess.generate_with_prompt_logprobs(
+            &prompt,
+            &params,
+            &mut cb,
+            &mut |plps| {
+                // Only sent when `params.prompt_logprobs` is set (completions
+                // `echo:true` + `logprobs`); arrives before any `Token` event.
+                let _ = tx.send(Event::PromptLogprobs(plps.to_vec()));
+            },
+        );
         match res {
             Ok(r) => {
                 {
@@ -280,6 +304,19 @@ pub fn run_server(opts: ServerOpts) -> Result<(), String> {
     } else {
         TokenHistory::new(0)
     });
+    // Thinking-turn history: Qwen3/Qwen3-MoE only (template family inspected:
+    // generation prompt ends `<|im_start|>assistant\n`; history renders
+    // `<|im_start|>assistant\n` + content with reasoning stripped, so raw
+    // full-turn ids can be spliced at the content position). Disabled for
+    // other families (Qwen4/Qwen3.5 templates insert think scaffold/reasoning
+    // fields that raw content replay cannot reproduce; see r134 report).
+    let think_history = Arc::new(
+        if sess.cfg.arch.starts_with("qwen3") && think_template_compatible(&sess.tok) {
+            TokenHistory::for_arch(env_cap(), "qwen3")
+        } else {
+            TokenHistory::new(0)
+        },
+    );
     let send = SendSession(sess);
     let worker_state = Arc::clone(&state);
     std::thread::Builder::new()
@@ -328,6 +365,7 @@ pub fn run_server(opts: ServerOpts) -> Result<(), String> {
         image_cache: Arc::new(Mutex::new(HashMap::new())),
         history,
         tool_history,
+        think_history,
         state,
     });
     let addr = format!("{}:{}", opts.host, opts.port);
@@ -784,6 +822,7 @@ fn build_params(
         stop_on_eos: true,
         logprobs,
         top_logprobs,
+        prompt_logprobs: false,
         json_object,
         json_schema,
         logit_bias,
@@ -829,18 +868,20 @@ fn chat_logprobs(r: &GenResult, tok: &Tokenizer) -> Value {
 /// `tokens` / `token_logprobs` / `top_logprobs` arrays (each `top_logprobs`
 /// entry maps alternative token text to its logprob). Shared by non-streaming
 /// [`completion_logprobs`] and streamed chunks.
+fn completion_top_map(top: &[(u32, f32)], decode: &dyn Fn(u32) -> String) -> Value {
+    let mut m = serde_json::Map::new();
+    for (id, p) in top {
+        m.insert(decode(*id), json!(p));
+    }
+    Value::Object(m)
+}
+
 fn completion_logprobs_with(lps: &[TokenLogprob], decode: &dyn Fn(u32) -> String) -> Value {
     let tokens: Vec<String> = lps.iter().map(|lp| decode(lp.token)).collect();
     let token_logprobs: Vec<f32> = lps.iter().map(|lp| lp.logprob).collect();
     let top: Vec<Value> = lps
         .iter()
-        .map(|lp| {
-            let mut m = serde_json::Map::new();
-            for (id, p) in &lp.top {
-                m.insert(decode(*id), json!(p));
-            }
-            Value::Object(m)
-        })
+        .map(|lp| completion_top_map(&lp.top, decode))
         .collect();
     json!({"tokens": tokens, "token_logprobs": token_logprobs, "top_logprobs": top})
 }
@@ -848,6 +889,98 @@ fn completion_logprobs_with(lps: &[TokenLogprob], decode: &dyn Fn(u32) -> String
 /// Legacy completions `logprobs` object for a finished non-streaming result.
 fn completion_logprobs(r: &GenResult, tok: &Tokenizer) -> Value {
     completion_logprobs_with(&r.logprobs, &|id| tok.decode(&[id]))
+}
+
+/// Prompt-position prefix of the legacy completions `logprobs` object for
+/// `echo:true` + `logprobs` (round 134): parallel `tokens` /
+/// `token_logprobs` / `top_logprobs` arrays aligned 1:1 with the prompt tokens.
+///
+/// Conventions (documented in `session.rs` and the r134 report):
+/// - prompt token 0 has no preceding context: `token_logprobs[0]` and
+///   `top_logprobs[0]` are `null` (its `tokens[0]` entry is still the decoded
+///   prompt token text, so all three arrays stay the same length);
+/// - prompt token `j >= 1` carries
+///   `log_softmax(logits after token j-1)[prompt[j]]` and the same
+///   `top_logprobs` object shape as generated tokens (`{}` when `top=0`);
+/// - `tokens` entries are `decode(&[id])` like generated entries, while the
+///   completion's `text` remains the raw prompt string echoed verbatim (for a
+///   token-id prompt, `decode(prompt_ids)`).
+fn completion_prompt_logprobs_with(
+    prompt_ids: &[u32],
+    prompt_lps: &[Option<TokenLogprob>],
+    decode: &dyn Fn(u32) -> String,
+) -> Value {
+    let mut tokens: Vec<String> = Vec::with_capacity(prompt_ids.len());
+    let mut token_logprobs: Vec<Value> = Vec::with_capacity(prompt_ids.len());
+    let mut top: Vec<Value> = Vec::with_capacity(prompt_ids.len());
+    for (j, &id) in prompt_ids.iter().enumerate() {
+        tokens.push(decode(id));
+        match prompt_lps.get(j).and_then(|e| e.as_ref()) {
+            Some(lp) => {
+                token_logprobs.push(json!(lp.logprob));
+                top.push(completion_top_map(&lp.top, decode));
+            }
+            None => {
+                token_logprobs.push(Value::Null);
+                top.push(Value::Null);
+            }
+        }
+    }
+    json!({"tokens": tokens, "token_logprobs": token_logprobs, "top_logprobs": top})
+}
+
+/// Full legacy completions `logprobs` object for `echo:true` + `logprobs`:
+/// prompt positions (see [`completion_prompt_logprobs_with`]) followed by the
+/// generated-token positions (same entries as [`completion_logprobs_with`]).
+/// All three arrays have `prompt_ids.len() + gen_lps.len()` entries; the
+/// non-stream object equals the concatenation of the stream echo chunk's
+/// prompt payload and the generated chunks' payloads.
+fn completion_echo_logprobs_with(
+    prompt_ids: &[u32],
+    prompt_lps: &[Option<TokenLogprob>],
+    gen_lps: &[TokenLogprob],
+    decode: &dyn Fn(u32) -> String,
+) -> Value {
+    let mut tokens: Vec<String> = Vec::with_capacity(prompt_ids.len() + gen_lps.len());
+    let mut token_logprobs: Vec<Value> = Vec::with_capacity(tokens.capacity());
+    let mut top: Vec<Value> = Vec::with_capacity(tokens.capacity());
+    for (j, &id) in prompt_ids.iter().enumerate() {
+        tokens.push(decode(id));
+        match prompt_lps.get(j).and_then(|e| e.as_ref()) {
+            Some(lp) => {
+                token_logprobs.push(json!(lp.logprob));
+                top.push(completion_top_map(&lp.top, decode));
+            }
+            None => {
+                token_logprobs.push(Value::Null);
+                top.push(Value::Null);
+            }
+        }
+    }
+    for lp in gen_lps {
+        tokens.push(decode(lp.token));
+        token_logprobs.push(json!(lp.logprob));
+        top.push(completion_top_map(&lp.top, decode));
+    }
+    json!({"tokens": tokens, "token_logprobs": token_logprobs, "top_logprobs": top})
+}
+
+/// `true` when prompt-position entries are usable for `prompt_ids`: exactly
+/// one entry per prompt token, token 0 is `None` (no preceding context), and
+/// every later entry is `Some` carrying the token it scored. Used as a
+/// defensive check on the session result before emitting a response.
+fn prompt_logprobs_align(prompt_ids: &[u32], prompt_lps: &[Option<TokenLogprob>]) -> bool {
+    if prompt_lps.len() != prompt_ids.len() {
+        return false;
+    }
+    for (j, &id) in prompt_ids.iter().enumerate() {
+        match &prompt_lps[j] {
+            None if j == 0 => {}
+            Some(lp) if j > 0 && lp.token == id => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Per-chunk streaming logprob state shared by the chat and completions SSE
@@ -1023,6 +1156,7 @@ fn collect_generation(rx: Receiver<Event>) -> Result<GenResult, String> {
     let mut err: Option<String> = None;
     for ev in rx {
         match ev {
+            Event::PromptLogprobs(_) => {}
             Event::Token { .. } => {}
             Event::Done(r) => result = Some(r),
             Event::Error(e) => {
@@ -1415,6 +1549,7 @@ fn run_enforced_tool_choice(
         let mut err: Option<String> = None;
         for ev in rx {
             match ev {
+                Event::PromptLogprobs(_) => {}
                 Event::Token { text, .. } => {
                     if collect_visibles {
                         visibles.push(text);
@@ -2003,6 +2138,99 @@ fn maybe_record_tool_history(
         );
     }
     sh.tool_history.record(&key, &ids);
+}
+
+// ------------------------------------------------------------------ thinking-turn history (round 134)
+//
+// Qwen3 thinking-mode turns: the generation prompt with `enable_thinking=true`
+// ends at `<|im_start|>assistant\n` and the model generates the full raw turn
+// (`` + reasoning + `` + answer). History rendering strips the
+// reasoning (`assistant\n` + answer), so text re-encoding loses the reasoning
+// tokens and prefix reuse stops at the assistant header. Recording the raw
+// full-turn ids keyed by the full generated text lets the next thinking
+// request replace the assistant content with a sentinel and splice the raw ids
+// back in: the history span becomes `assistant\n` + raw generated ids (the
+// exact generation prefix + tokens), so reuse extends through the whole think
+// turn; the template's `<|im_end|>` is then prefilled normally.
+//
+// Strict gating: recorded only for thinking requests (no tools, single choice,
+// no images/stop strings); replayed only when the current request also has
+// thinking enabled and no tools; exact content match only; assistant messages
+// strictly before the last user message only; the map is enabled only for
+// qwen3/qwen3moe (Qwen3 0.6B and Qwen3-30B-A3B templates are byte-identical).
+// Qwen4 effort-high and Qwen3.5 history render `assistant\n` + think scaffold
+// before the content position, which a content splice cannot reproduce, so
+// they stay excluded (see r134 report).
+
+/// Remember the raw full-turn generated token ids of a thinking-mode assistant
+/// reply (including hidden reasoning) for later prefix reuse. `eligible` is
+/// computed by the caller (`think`, no tools, `n==1`, no images/stop strings).
+fn maybe_record_think_history(sh: &Shared, r: &GenResult, eligible: bool, history_dbg: bool) {
+    if !eligible || !sh.think_history.is_enabled() || r.text.is_empty() {
+        return;
+    }
+    let Some(ids) = derive_content_ids(&sh.tok, &r.tokens, &r.text, &r.finish_reason) else {
+        return;
+    };
+    if ids.is_empty() {
+        return;
+    }
+    if history_dbg {
+        let re = sh.tok.encode(&r.text);
+        eprintln!(
+            "[history] record think: ids={} reencode={} equal={} content={:?}",
+            ids.len(),
+            re.len(),
+            ids == re,
+            r.text
+        );
+    }
+    sh.think_history.record(&r.text, &ids);
+}
+
+/// Replace matched thinking-mode assistant history turns with private-use
+/// sentinels and append overrides that splice the recorded raw full-turn ids
+/// back in (see [`maybe_record_think_history`]). The caller gates this on the
+/// current request having thinking enabled and no tools; a request that
+/// switches thinking off keeps the template-canonical (reasoning-stripped)
+/// history.
+fn sanitize_think_history(
+    history: &TokenHistory,
+    msgs: &mut Vec<ChatMessage>,
+    overrides: &mut Vec<(String, Vec<u32>)>,
+) {
+    if !history.is_enabled() || msgs.is_empty() {
+        return;
+    }
+    let (rewritten, ov) = history.sanitize_messages_allow_think(msgs);
+    if ov.is_empty() {
+        return;
+    }
+    *msgs = rewritten;
+    overrides.extend(ov);
+}
+
+/// Round 134 fallback for thinking-mode assistant history that was not
+/// replayed from the think history map: the Qwen3 GGUF template calls Python
+/// `str.split('')` on assistant content containing a close tag, but
+/// minijinja only enables Python string methods in tool mode. Without tools
+/// that render errors (`unknown method: string has no method named split`), so
+/// rewrite such history content to the answer the template's own history
+/// branch would have rendered (`assistant\n` + text after the last close tag,
+/// leading newlines stripped). Matched think turns are already sentinels and
+/// are not touched; tool-mode requests keep the template's native split path.
+/// Trailing assistant messages after the last user are left untouched (the
+/// continuation branch inserts a think scaffold, which a content rewrite
+/// cannot reproduce; this is a pre-existing template limitation).
+fn normalize_unmatched_think_history(msgs: &mut [ChatMessage], last_user: usize) {
+    for m in msgs.iter_mut().take(last_user) {
+        if m.role != "assistant" || m.images != 0 {
+            continue;
+        }
+        if let Some(answer) = think_history_answer(&m.content) {
+            m.content = answer.to_string();
+        }
+    }
 }
 
 /// Envelope shared by every streamed chat chunk.
@@ -3316,6 +3544,7 @@ fn emit_chat_tool_choice_stream(
 
     for ev in rx {
         match ev {
+            Event::PromptLogprobs(_) => {}
             Event::Token { text, .. } => {
                 let clean = crate::session::stream_visible(&text);
                 let delta = crate::session::stream_delta(&prev_clean, clean);
@@ -3669,6 +3898,28 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
     if images.is_empty() {
         sanitize_tool_history(&sh.tool_history, &mut render_msgs, &mut overrides);
     }
+    // Thinking-turn history (round 134, Qwen3/Qwen3-MoE, no tools): splice the
+    // recorded raw full-turn ids (reasoning included) back at the assistant
+    // content position. Gated on the current request having thinking enabled;
+    // a request that switches thinking off keeps the template's stripped
+    // history. See `sanitize_think_history`.
+    if images.is_empty() && think && !tools_on {
+        sanitize_think_history(&sh.think_history, &mut render_msgs, &mut overrides);
+    }
+    // Non-tool fallback for unmatched think-tagged assistant history (round
+    // 134): the Qwen3 template's `split` is only available in tool mode.
+    // Matched think turns were replaced by sentinels above; normalize the
+    // rest to the canonical stripped answer so rendering cannot fail on
+    // `split` and the prompt matches the template's intent.
+    let template_tool_mode = !effective_tools.is_empty()
+        || render_msgs
+            .iter()
+            .any(|m| !m.tool_calls.is_empty() || m.tool_call_id.is_some() || m.role == "tool");
+    if !template_tool_mode {
+        if let Some(last_user) = render_msgs.iter().rposition(|m| m.role == "user") {
+            normalize_unmatched_think_history(&mut render_msgs, last_user);
+        }
+    }
     if history_dbg {
         eprintln!(
             "[history] sanitize: enabled={} overrides={}",
@@ -3679,6 +3930,13 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
             eprintln!(
                 "[history] tool sanitize: enabled={} total_overrides={}",
                 sh.tool_history.is_enabled(),
+                overrides.len()
+            );
+        }
+        if think && !tools_on && sh.think_history.is_enabled() {
+            eprintln!(
+                "[history] think sanitize: enabled={} total_overrides={}",
+                sh.think_history.is_enabled(),
                 overrides.len()
             );
         }
@@ -3771,6 +4029,16 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
         && n == 1
         && images.is_empty()
         && params.stop_strings.is_empty();
+    // Thinking-turn history (round 134): raw full-turn ids (including hidden
+    // reasoning) are recorded only for thinking requests with no tools, a
+    // single choice, and no images/stop strings; the map is enabled only for
+    // qwen3/qwen3moe. Replay is gated on the same `think && !tools_on` in the
+    // sanitize step above.
+    let think_history_ok = think
+        && !tools_on
+        && n == 1
+        && images.is_empty()
+        && params.stop_strings.is_empty();
     let mut nonstream_results: Vec<GenResult> = Vec::new();
     let mut nonstream_parsed: Vec<Option<ParsedToolCalls>> = Vec::new();
     if !stream_mode {
@@ -3806,6 +4074,7 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
                 record_plain_history(sh, &r, history_dbg);
             }
             maybe_record_tool_history(sh, &r, tool_history_ok, None);
+            maybe_record_think_history(sh, &r, think_history_ok, history_dbg);
             nonstream_results.push(r);
             nonstream_parsed.push(parsed);
         }
@@ -3916,6 +4185,7 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
         let mut done: Option<GenResult> = None;
         for ev in rx {
             match ev {
+                Event::PromptLogprobs(_) => {}
                 Event::Token { text, logprob } => {
                     // Empty deltas (held-back U+FFFD, stop-string trim) keep their
                     // logprob entry buffered for the next emitted content chunk.
@@ -3950,6 +4220,7 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
             if history_ok {
                 record_plain_history(sh, &r, history_dbg);
             }
+            maybe_record_think_history(sh, &r, think_history_ok, history_dbg);
             if !sh.quiet {
                 eprintln!(
                     "[serve] chat {} (stream): {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s)",
@@ -4092,6 +4363,7 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
         let mut done: Option<GenResult> = None;
         for ev in rx {
             match ev {
+                Event::PromptLogprobs(_) => {}
                 Event::Token { text, logprob } => {
                     let Some(delta) = st.push(&text, logprob) else {
                         continue;
@@ -4664,6 +4936,7 @@ mod tests {
             spec_drafted: 0,
             spec_accepted: 0,
             logprobs: Vec::new(),
+            prompt_logprobs: Vec::new(),
         }
     }
 
@@ -5851,6 +6124,124 @@ mod tests {
         );
     }
 
+    // ---- round 134: prompt-position logprobs (completions echo + logprobs) ----
+
+    #[test]
+    fn completion_echo_logprobs_shape_first_null_and_alignment() {
+        let decode = |id: u32| format!("<{id}>");
+        let prompt_ids = [101u32, 102, 103];
+        let prompt_lps = vec![
+            None, // prompt token 0: no preceding context
+            Some(lp_entry(102, -0.5, &[(102, -0.5), (104, -1.5)])),
+            Some(lp_entry(103, -0.25, &[])),
+        ];
+        let gen_lps = vec![
+            lp_entry(201, -1.0, &[(201, -1.0), (202, -1.25)]),
+            lp_entry(203, -0.125, &[]),
+        ];
+        let full = completion_echo_logprobs_with(&prompt_ids, &prompt_lps, &gen_lps, &decode);
+        // tokens = decoded prompt tokens then generated tokens (1:1 with text).
+        assert_eq!(
+            full["tokens"],
+            json!(["<101>", "<102>", "<103>", "<201>", "<203>"])
+        );
+        // token_logprobs: null for prompt token 0, numbers for the rest.
+        assert_eq!(
+            full["token_logprobs"],
+            json!([null, -0.5, -0.25, -1.0, -0.125])
+        );
+        // top_logprobs: null for prompt token 0; object maps for later prompt
+        // tokens and generated tokens ({} when top=0).
+        assert_eq!(
+            full["top_logprobs"],
+            json!([
+                null,
+                {"<102>": -0.5, "<104>": -1.5},
+                {},
+                {"<201>": -1.0, "<202>": -1.25},
+                {}
+            ])
+        );
+        // All three parallel arrays have exactly prompt + generated entries.
+        for k in ["tokens", "token_logprobs", "top_logprobs"] {
+            assert_eq!(full[k].as_array().unwrap().len(), 5, "{k}");
+        }
+
+        // Prompt-only payload (stream echo chunk) = the prompt prefix of the
+        // full non-stream object; generated payload = the generated suffix.
+        let prompt_only = completion_prompt_logprobs_with(&prompt_ids, &prompt_lps, &decode);
+        assert_eq!(
+            prompt_only,
+            json!({
+                "tokens": ["<101>", "<102>", "<103>"],
+                "token_logprobs": [null, -0.5, -0.25],
+                "top_logprobs": [null, {"<102>": -0.5, "<104>": -1.5}, {}]
+            })
+        );
+        let gen_only = completion_logprobs_with(&gen_lps, &decode);
+        let mut tokens: Vec<Value> = prompt_only["tokens"].as_array().unwrap().clone();
+        tokens.extend(gen_only["tokens"].as_array().unwrap().iter().cloned());
+        let mut token_logprobs: Vec<Value> =
+            prompt_only["token_logprobs"].as_array().unwrap().clone();
+        token_logprobs.extend(gen_only["token_logprobs"].as_array().unwrap().iter().cloned());
+        let mut top_logprobs: Vec<Value> =
+            prompt_only["top_logprobs"].as_array().unwrap().clone();
+        top_logprobs.extend(gen_only["top_logprobs"].as_array().unwrap().iter().cloned());
+        assert_eq!(
+            json!({"tokens": tokens, "token_logprobs": token_logprobs, "top_logprobs": top_logprobs}),
+            full,
+            "stream echo chunk + generated chunks must assemble to non-stream"
+        );
+
+        // top_logprobs=0 (e.g. `logprobs: true`) keeps arrays aligned: prompt
+        // token 0 still null, later prompt tokens get empty `{}` maps.
+        let no_top = completion_echo_logprobs_with(
+            &[7u32, 8],
+            &[None, Some(lp_entry(8, -0.75, &[]))],
+            &[lp_entry(9, -0.5, &[])],
+            &decode,
+        );
+        assert_eq!(no_top["tokens"], json!(["<7>", "<8>", "<9>"]));
+        assert_eq!(no_top["token_logprobs"], json!([null, -0.75, -0.5]));
+        assert_eq!(no_top["top_logprobs"], json!([null, {}, {}]));
+    }
+
+    #[test]
+    fn prompt_logprobs_align_checks_count_first_null_and_tokens() {
+        let good = [10u32, 11, 12];
+        let lps = vec![
+            None,
+            Some(lp_entry(11, -0.5, &[])),
+            Some(lp_entry(12, -0.25, &[])),
+        ];
+        assert!(prompt_logprobs_align(&good, &lps));
+        // A single-token prompt is [None] (only the first token, no context).
+        assert!(prompt_logprobs_align(&[10], &[None]));
+        // Wrong count.
+        assert!(!prompt_logprobs_align(&good, &lps[..2]));
+        assert!(!prompt_logprobs_align(&good, &[None]));
+        // First token must be null (no preceding logits).
+        let first_some = vec![
+            Some(lp_entry(10, -0.1, &[])),
+            Some(lp_entry(11, -0.5, &[])),
+            Some(lp_entry(12, -0.25, &[])),
+        ];
+        assert!(!prompt_logprobs_align(&good, &first_some));
+        // Later tokens must carry the matching token id.
+        let wrong_token = vec![
+            None,
+            Some(lp_entry(99, -0.5, &[])),
+            Some(lp_entry(12, -0.25, &[])),
+        ];
+        assert!(!prompt_logprobs_align(&good, &wrong_token));
+        // A later null is not allowed.
+        let later_null = vec![None, Some(lp_entry(11, -0.5, &[])), None];
+        assert!(!prompt_logprobs_align(&good, &later_null));
+        // Empty prompt/entries are "aligned" but callers never build responses
+        // for an empty prompt (400 earlier).
+        assert!(prompt_logprobs_align(&[], &[]));
+    }
+
     // ---- round 133: n>1 streaming, tool_choice enforcement, echo, tool-turn history ----
 
     #[test]
@@ -6422,7 +6813,7 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
     if prompt_ids.is_empty() {
         return send_error(stream, 400, "prompt produced zero tokens");
     }
-    let params = build_params(&v, sh, json_object, json_schema, logit_bias);
+    let mut params = build_params(&v, sh, json_object, json_schema, logit_bias);
     if constrained && params.logprobs {
         return send_error(
             stream,
@@ -6439,18 +6830,16 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
             ),
         );
     }
-    // `echo:true` prepends the prompt text to each choice's `text`. Prompt
-    // logprobs would additionally require per-position logits over the prompt,
-    // which the session/engine does not expose (logprobs are computed only for
-    // generated tokens); reject the combination rather than fabricate values.
+    // `echo:true` prepends the prompt text to each choice's `text`, and with
+    // `logprobs` it also scores the prompt positions (round 134): the session
+    // replays the prompt token-by-token (see `GenParams::prompt_logprobs`) and
+    // `logprobs` covers prompt tokens then generated tokens. `echo:true` without
+    // logprobs is unchanged (text prefix, `logprobs: null`); `echo:true` +
+    // `logprobs:0`/false keeps logprobs off; `echo:false` keeps generated-only
+    // logprobs. `top_logprobs` implies logprobs via `build_params` for both.
     let echo = get_bool(&v, "echo").unwrap_or(false);
-    if echo && params.logprobs {
-        return send_error(
-            stream,
-            400,
-            "echo is not supported together with logprobs (prompt-position logits are not available; omit echo or omit logprobs)",
-        );
-    }
+    let want_prompt_logprobs = echo && params.logprobs;
+    params.prompt_logprobs = want_prompt_logprobs;
     let stream_mode = get_bool(&v, "stream").unwrap_or(false);
     // Streaming `logprobs` is supported on completions: each chunk carries the
     // per-token entries for the tokens first visible in that chunk, in the same
@@ -6506,7 +6895,23 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
                 );
             }
             let logprobs = if want_logprobs {
-                completion_logprobs(&r, &sh.tok)
+                if want_prompt_logprobs {
+                    if !prompt_logprobs_align(&prompt_ids, &r.prompt_logprobs) {
+                        return send_error(
+                            stream,
+                            500,
+                            "internal error: prompt logprobs missing or misaligned",
+                        );
+                    }
+                    completion_echo_logprobs_with(
+                        &prompt_ids,
+                        &r.prompt_logprobs,
+                        &r.logprobs,
+                        &|id| sh.tok.decode(&[id]),
+                    )
+                } else {
+                    completion_logprobs(&r, &sh.tok)
+                }
             } else {
                 Value::Null
             };
@@ -6565,7 +6970,13 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
                 }
             }
         };
-        if echo && !prompt_echo.is_empty() {
+        // Without prompt logprobs the echo chunk (when requested and non-empty)
+        // is emitted before reading events, exactly as before. With prompt
+        // logprobs (`echo:true` + `logprobs`), the echo chunk carries the prompt
+        // token entries and is emitted when `Event::PromptLogprobs` arrives
+        // (before any generated-token chunk), even if the echoed prompt text is
+        // empty, so the prompt entries are never dropped.
+        if echo && !want_prompt_logprobs && !prompt_echo.is_empty() {
             let mut chunk = base.clone();
             chunk["choices"] = json!([{
                 "text": prompt_echo,
@@ -6578,9 +6989,41 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
         let mut st = StreamText::default();
         let mut gen_err: Option<String> = None;
         let mut done: Option<GenResult> = None;
+        let mut echo_sent = !(echo && want_prompt_logprobs);
         for ev in rx {
             match ev {
+                Event::PromptLogprobs(plps) => {
+                    if !want_prompt_logprobs || echo_sent {
+                        continue;
+                    }
+                    if !prompt_logprobs_align(&prompt_ids, &plps) {
+                        gen_err = Some(
+                            "internal error: prompt logprobs missing or misaligned".into(),
+                        );
+                        break;
+                    }
+                    let mut chunk = base.clone();
+                    chunk["choices"] = json!([{
+                        "text": prompt_echo,
+                        "index": i,
+                        "logprobs": completion_prompt_logprobs_with(
+                            &prompt_ids,
+                            &plps,
+                            &|id: u32| sh.tok.decode(&[id]),
+                        ),
+                        "finish_reason": null
+                    }]);
+                    write_sse(stream, &chunk)?;
+                    echo_sent = true;
+                }
                 Event::Token { text, logprob } => {
+                    if !echo_sent {
+                        gen_err = Some(
+                            "internal error: prompt logprobs missing before generated tokens"
+                                .into(),
+                        );
+                        break;
+                    }
                     // Empty deltas (held-back U+FFFD, stop-string trim) keep their
                     // logprob entry buffered for the next emitted content chunk.
                     let Some(delta) = st.push(&text, logprob) else {
@@ -6599,6 +7042,12 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
                     write_sse(stream, &chunk)?;
                 }
                 Event::Done(r) => {
+                    if !echo_sent {
+                        gen_err = Some(
+                            "internal error: prompt logprobs missing before completion".into(),
+                        );
+                        break;
+                    }
                     done = Some(r);
                     break;
                 }

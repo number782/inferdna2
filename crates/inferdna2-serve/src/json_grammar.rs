@@ -623,11 +623,33 @@ impl JsonConstraint {
 //     `[a-z]`, negated classes `[^...]`, alternation `|`, groups `(...)` and
 //     `(?:...)`, anchors, escapes `\d \w \s \D \W \S` (ASCII definitions),
 //     `\n \r \t \f \v \0`, `\xHH`, `\uHHHH`, and escaped metacharacters.
-//     Unsupported (400): lookaround, flags, named groups, backreferences,
-//     `\b`/`\B`, `\p{...}`, lazy/stacked quantifiers, empty classes
+//     Round 134 additions:
+//     - Unicode property escapes `\p{...}` / `\P{...}` (also inside classes,
+//       e.g. `[\p{L}\d]`): general categories (`L`, `Lu`, `Ll`, `Lt`, `Lm`,
+//       `Lo`, `N`, `Nd`, `Nl`, `No`, `P`, `S`, `Z`, `M`, `C`, their
+//       sub-categories and long aliases such as `Letter`, `Uppercase_Letter`,
+//       `Decimal_Number`, `Punctuation`), `\p{gc=...}`, scripts
+//       (`\p{Script=Latin}`, `\p{sc=Greek}`, ...) and binary properties known
+//       to `regex-syntax` 0.8.12 / Unicode 16.0 (`Alphabetic`, `White_Space`,
+//       `ASCII`, ...). Tables come from the cached `regex-syntax` crate
+//       (Unicode 16.0.0); unknown property names are rejected with 400.
+//     - `\b` / `\B` word-boundary assertions using ECMA-262 ASCII `\w`
+//       (`[A-Za-z0-9_]`), evaluated from the code points on both sides (start
+//       and end of the string are non-word). Inside a character class `\b` is
+//       backspace (U+0008) as in ECMA-262; `\B` is rejected there.
+//     Unsupported (400): lookaround `(?=...)`, `(?!...)`, `(?<=...)`,
+//     `(?<!...)`; flags; named groups; backreferences `\1`..`\9` and
+//     `\k<name>`; lazy/stacked quantifiers; empty classes
 //     `[]`/`[^]`, patterns over 1024 characters, automata over 4096 states.
 //     Prefixes that cannot be extended to a match are pruned from the mask
 //     (including while a multi-byte UTF-8 character is still incomplete).
+//     Lookaround and backreferences stay rejected (400) because this engine is
+//     a single-pass code-point NFA: a backreference makes the language
+//     non-regular (no finite automaton can prune prefixes soundly without
+//     tracking captures), and lookahead/lookbehind would need a product
+//     construction with the continuation (lookahead) or a reverse automaton
+//     (lookbehind); accepting them without that would let prefix pruning
+//     admit dead prefixes or reject valid completions.
 //   - `format`: `date-time` (RFC3339), `date`, `time`, `email` (practical),
 //     `uuid`, `ipv4`, `ipv6` (subset), `hostname`. Each is compiled to an
 //     exact regex automaton (calendar/leap-year rules included for
@@ -687,25 +709,64 @@ impl JsonConstraint {
 //   constraint keywords are unsupported. `const` cannot be combined with
 //   object/array/string-length/numeric-bound keywords.
 // * `title` / `description` are accepted on any schema node and ignored.
-// * `anyOf` / `oneOf`: supported when every branch is a scalar literal schema
-//   (`enum`/`const`/`boolean`/`null`): the union of the branch literals. For
-//   `oneOf` the branches must be pairwise disjoint by scalar value (numbers
-//   compare mathematically, so `1` and `1.0` overlap); overlapping branches
-//   are rejected because exactly-one semantics cannot be guaranteed by a
-//   positive grammar. `anyOf`/`oneOf` cannot be combined with other constraint
+// * `anyOf` / `oneOf`: every branch must be a scalar literal schema
+//   (`enum`/`const`/`boolean`/`null`) or an object/array schema (round 134;
+//   branches may also be nested `anyOf`/`oneOf`). Literal branches are unioned
+//   into one literal set; object/array branches are compiled as a union of
+//   their branch languages. Unconstrained scalar branches (`type: "string"`,
+//   `"number"`, `"integer"`, `"boolean"` without a literal set) are still
+//   rejected (400). `anyOf`/`oneOf` cannot be combined with other constraint
 //   keywords in the supported subset.
-// * `allOf`: supported for scalar schemas. Literal branches are intersected
-//   (optionally filtered by plain `type` branches); same-type scalar branches
-//   are merged: string `minLength`/`maxLength`/`pattern`/`format` (all
-//   patterns/formats must match), numeric bounds (tightest wins) and
-//   `multipleOf` (exact rational LCM, e.g. `0.5` + `0.3` -> `1.5`), and
-//   boolean/null literal intersection. Object/array merging is unsupported
-//   (400).
+//   For `oneOf` the branch languages must be **pairwise disjoint**, because a
+//   positive grammar guarantees exactly-one only by provable disjointness;
+//   ambiguous branches are rejected at compile time (400 "may overlap",
+//   never silently accepted). Disjointness is decided conservatively (a
+//   `false` is a proof, a `true` may be a false positive that yields a 400):
+//   - scalar literals: disjoint by mathematical value (numbers compare
+//     mathematically, so `1` and `1.0` overlap);
+//   - object branches: a value emitted by branch A is checked against branch
+//     B's *real* JSON-Schema acceptance (explicit `required` only;
+//     `additionalProperties` true/absent allows extra keys, false forbids
+//     them): disjoint when B requires a key A never emits, when a closed B
+//     forbids a key A is forced to emit, when A's emitted-size range and B's
+//     `minProperties`/`maxProperties` cannot agree, or when a key both
+//     branches force (or A forces and B also declares) has provably disjoint
+//     value schemas (e.g. different literal values, or different JSON types);
+//   - array branches: disjoint when length ranges (`minItems`..`maxItems`)
+//     do not intersect or the item schemas are provably disjoint;
+//   - different JSON types (object vs array vs scalar literals) are disjoint.
+//   A common discriminator pattern (every branch has a required property with
+//   disjoint literal values, e.g. `{"kind":{"const":"a"}}` vs
+//   `{"kind":{"const":"b"}}`) is accepted.
+// * `allOf`: intersection of the branch languages (round 134 extends round
+//   133). Scalar branches: literal intersection (optionally filtered by plain
+//   `type` branches); same-type scalar branches are merged: string
+//   `minLength`/`maxLength`/`pattern`/`format` (all patterns/formats must
+//   match), numeric bounds (tightest wins) and `multipleOf` (exact rational
+//   LCM, e.g. `0.5` + `0.3` -> `1.5`), boolean/null literal intersection.
+//   Object branches: property schemas are intersected per property (properties
+//   are emitted in first-appearance order), `required` is the union (the
+//   documented absent-`required` deviation makes a branch's declared
+//   properties mandatory, so those count as required too),
+//   `additionalProperties` is false if any branch is false, and
+//   `minProperties`/`maxProperties` are tightened (max of mins / min of maxes).
+//   A property that a closed (`additionalProperties:false`) branch does not
+//   declare can never be emitted: it is dropped when no branch requires it,
+//   and the merge is rejected as unsatisfiable when some branch requires it.
+//   An optional property whose intersected schema is empty or not
+//   representable is simply never emitted. Array branches: `items` are
+//   intersected, `minItems` = max, `maxItems` = min, `uniqueItems` = OR
+//   (uniqueItems over merged object/array items is rejected as before).
+//   A branch that is itself an `anyOf`/`oneOf` union is distributed:
+//   `(A|B) & rest = (A&rest) | (B&rest)`; a distributed branch with an empty
+//   intersection drops out. Incompatible branch types (object vs array vs
+//   scalar) are rejected with 400.
 // * `not`: supported to exclude scalar literals from an `enum`/`const`/
-//   `boolean`/`null` schema (or from an `anyOf`/`oneOf` literal union): the
-//   excluded values are removed; excluding all values is rejected as
-//   unsatisfiable. Excluding values from an unconstrained string/number/
-//   integer (or a non-literal `not` schema) is unsupported (400).
+//   `boolean`/`null` schema (or from an `anyOf`/`oneOf`/`allOf` whose result
+//   is a literal union): the excluded values are removed; excluding all
+//   values is rejected as unsatisfiable. Excluding values from an
+//   unconstrained string/number/integer, from an object/array schema, or with
+//   a non-literal `not` schema is unsupported (400).
 // * Trailing whitespace: once the root value is complete only EOS/EOT is
 //   allowed (no whitespace or other tokens may follow), so decoding stops at
 //   the closing value byte. Leading whitespace before the root value is
@@ -1716,11 +1777,25 @@ fn tighten_upper(upper: &mut Option<(Dec, bool)>, v: Dec, incl: bool) {
 // (m,n <= 64), classes `[a-z0-9_]`, negated classes `[^...]`, alternation `|`,
 // groups `(...)` and `(?:...)`, anchors `^` (start of string) and `$` (end of
 // string), escapes `\d \w \s \D \W \S` (ASCII definitions), `\n \r \t \f \v
-// \0`, `\xHH`, `\uHHHH`, and escaped metacharacters. Unsupported: lookaround,
-// flags, named groups, backreferences, `\b`/`\B`, `\p{...}`, lazy/stacked
-// quantifiers, empty classes `[]`/`[^]`, and patterns longer than 1024
-// characters or automata over 4096 states. `pattern` is an unanchored search
-// (use `^...$` to anchor), matching JSON Schema / ECMA-262 semantics.
+// \0`, `\xHH`, `\uHHHH`, escaped metacharacters, Unicode property escapes
+// `\p{...}`/`\P{...}` (general categories + aliases, `gc=`, scripts and binary
+// properties via `regex-syntax` 0.8.12 / Unicode 16.0; also inside classes),
+// and `\b`/`\B` ASCII word-boundary assertions (`\w = [A-Za-z0-9_]`; `\b` inside
+// a class is backspace U+0008). Unsupported: lookaround `(?=...)`, `(?!...)`,
+// `(?<=...)`, `(?<!...)`; flags; named groups; backreferences `\1`..`\9` and
+// `\k<name>`; lazy/stacked quantifiers; empty classes `[]`/`[^]`; patterns
+// longer than 1024 characters or automata over 4096 states.
+//
+// Word boundaries: the NFA state after consuming a code point is the raw set
+// of character-transition targets (not yet epsilon-closed). `\b`/`\B` are
+// zero-width `RTrans::Boundary` edges evaluated during the closure at a
+// position from the ASCII word-ness of the previous code point (stored in
+// `PatState::prev_word`) and the next code point (known when the next
+// character is consumed; non-word at end of string). Liveness pruning ignores
+// boundary conditions, so it is an over-approximation (never prunes a valid
+// completion); exact deadness is caught as soon as a character step yields no
+// target states. `pattern` is an unanchored search (use `^...$` to anchor),
+// matching JSON Schema / ECMA-262 semantics.
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 struct CharSet {
@@ -1841,6 +1916,65 @@ fn space_charset() -> CharSet {
     CharSet::normalize(vec![(0x09, 0x0D), (0x20, 0x20)])
 }
 
+/// Collect the code-point ranges of a single-class HIR produced by
+/// `regex-syntax` (used for `\p{...}`/`\P{...}`). Returns `false` when the HIR
+/// is not a plain Unicode class.
+fn collect_hir_class(h: &regex_syntax::hir::Hir, out: &mut Vec<(u32, u32)>) -> bool {
+    use regex_syntax::hir::{Class, HirKind};
+    match h.kind() {
+        HirKind::Class(Class::Unicode(cu)) => {
+            for r in cu.ranges() {
+                out.push((r.start() as u32, r.end() as u32));
+            }
+            true
+        }
+        HirKind::Class(Class::Bytes(_)) => false,
+        HirKind::Empty => true,
+        HirKind::Concat(xs) | HirKind::Alternation(xs) if !xs.is_empty() => {
+            xs.iter().all(|x| collect_hir_class(x, out))
+        }
+        _ => false,
+    }
+}
+
+/// Resolve a Unicode property escape `\p{name}` / `\P{name}` (round 134) to a
+/// `CharSet` using the cached `regex-syntax` crate's Unicode 16.0 tables.
+/// Supported: general categories (`L`, `Lu`, `Ll`, `Lt`, `Lm`, `Lo`, `N`,
+/// `Nd`, `Nl`, `No`, `P`, `S`, `Z`, `M`, `C`, their sub-categories and long
+/// aliases such as `Letter`, `Decimal_Number`, `Punctuation`), `\p{gc=...}`,
+/// scripts (`Script=Latin`, `sc=Greek`, ...) and the binary properties known to
+/// `regex-syntax` 0.8.12 (e.g. `Alphabetic`, `White_Space`, `ASCII`). Unknown
+/// names are rejected with a 400-style error.
+fn unicode_property_charset(name: &str, negated: bool) -> Result<CharSet, String> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'=' | b'-' | b' '))
+    {
+        return Err(format!(
+            "invalid Unicode property name '{name}' in pattern (expected e.g. \\p{{L}}, \\p{{Lu}}, \\p{{Nd}}, \\p{{P}}, \\p{{Script=Latin}} or a binary property)"
+        ));
+    }
+    // Only the `\p{...}` form is passed to regex-syntax; negation is applied
+    // here over the full Unicode scalar range.
+    let pat = format!("\\p{{{name}}}");
+    let mut parser = regex_syntax::ParserBuilder::new().build();
+    let hir = parser.parse(&pat).map_err(|_| {
+        format!(
+            "unsupported Unicode property '{name}' in pattern (supported: general categories L, Lu, Ll, Lt, Lm, Lo, N, Nd, Nl, No, P, S, Z, M, C and long aliases like Letter/Decimal_Number/Punctuation, scripts like Script=Latin, and binary properties recognised by regex-syntax 0.8 / Unicode 16.0)"
+        )
+    })?;
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    if !collect_hir_class(&hir, &mut ranges) {
+        return Err(format!(
+            "unsupported Unicode property '{name}' in pattern (not a character-class property)"
+        ));
+    }
+    let cs = CharSet::normalize(ranges);
+    Ok(if negated { cs.complement() } else { cs })
+}
+
 const MAX_REGEX_LEN: usize = 1024;
 const MAX_REGEX_STATES: usize = 4096;
 const MAX_REGEX_REPEAT: u32 = 64;
@@ -1854,6 +1988,10 @@ enum RAst {
     Repeat(Box<RAst>, u32, Option<u32>),
     Start,
     End,
+    /// `\b`: zero-width ASCII word boundary (`\w` on exactly one side).
+    WordBoundary,
+    /// `\B`: zero-width non-boundary (`\w` on both sides or neither).
+    NotWordBoundary,
 }
 
 struct RegexParser {
@@ -2010,7 +2148,7 @@ impl RegexParser {
                         self.pos += 1;
                     } else {
                         return Err(
-                            "unsupported group construct in pattern (only (...) and (?:...) are supported; lookarounds/flags/named groups are not)"
+                            "unsupported group construct in pattern (only (...) and (?:...) are supported; lookaround, flags, named groups, atomic groups and conditionals are not supported)"
                                 .into(),
                         );
                     }
@@ -2029,6 +2167,30 @@ impl RegexParser {
             '^' => Ok((RAst::Start, true)),
             '$' => Ok((RAst::End, true)),
             '\\' => {
+                if let Some(next) = self.peek() {
+                    match next {
+                        'b' => {
+                            self.pos += 1;
+                            return Ok((RAst::WordBoundary, true));
+                        }
+                        'B' => {
+                            self.pos += 1;
+                            return Ok((RAst::NotWordBoundary, true));
+                        }
+                        '1'..='9' => {
+                            return Err(format!(
+                                "backreferences (\\{next}...) are not supported in pattern: captures make the language non-regular, so exact prefix pruning / constrained decoding cannot be guaranteed"
+                            ));
+                        }
+                        'k' => {
+                            return Err(
+                                "named backreferences (\\k<...>) are not supported in pattern: captures make the language non-regular, so exact prefix pruning / constrained decoding cannot be guaranteed"
+                                    .into(),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
                 let cs = self.escape()?;
                 Ok((RAst::Char(cs), false))
             }
@@ -2057,14 +2219,40 @@ impl RegexParser {
             '0' => CharSet::single(0),
             'x' => CharSet::single(self.hex(2)?),
             'u' => CharSet::single(self.hex(4)?),
+            'p' => self.property_escape(false)?,
+            'P' => self.property_escape(true)?,
             '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
             | '/' | '-' => CharSet::single(c as u32),
             other => {
                 return Err(format!(
-                    "unsupported escape '\\{other}' in pattern (supported: \\d \\w \\s \\D \\W \\S \\n \\r \\t \\f \\v \\0 \\xHH \\uHHHH and escaped metacharacters)"
+                    "unsupported escape '\\{other}' in pattern (supported: \\d \\w \\s \\D \\W \\S \\b \\B \\p{{...}} \\P{{...}} \\n \\r \\t \\f \\v \\0 \\xHH \\uHHHH and escaped metacharacters)"
                 ))
             }
         })
+    }
+    /// Parse the `{Name}` of `\p{Name}`/`\P{Name}` (the `p`/`P` was already
+    /// consumed) and return the code-point set of that Unicode property.
+    fn property_escape(&mut self, negated: bool) -> Result<CharSet, String> {
+        if self.peek() != Some('{') {
+            return Err(
+                "Unicode property escapes must be written \\p{Name} or \\P{Name} in pattern".into(),
+            );
+        }
+        self.pos += 1;
+        let mut name = String::new();
+        loop {
+            let c = self
+                .bump()
+                .ok_or("unterminated \\p{...} Unicode property escape in pattern")?;
+            if c == '}' {
+                break;
+            }
+            if name.len() > 64 {
+                return Err("Unicode property name is too long in pattern".into());
+            }
+            name.push(c);
+        }
+        unicode_property_charset(&name, negated)
     }
     fn hex(&mut self, n: usize) -> Result<u32, String> {
         let mut v = 0u32;
@@ -2094,6 +2282,10 @@ impl RegexParser {
                 break;
             }
             first = false;
+            // Is this a Unicode property escape (`\p{...}` / `\P{...}`)? Such a
+            // set is not a valid character-range endpoint (`[\p{L}-z]`).
+            let is_prop = c == '\\'
+                && matches!(self.chars.get(self.pos + 1).copied(), Some('p') | Some('P'));
             let (lo, is_set) = if c == '\\' {
                 self.pos += 1;
                 let e = self
@@ -2114,6 +2306,22 @@ impl RegexParser {
                     '0' => (CharSet::single(0), false),
                     'x' => (CharSet::single(self.hex(2)?), false),
                     'u' => (CharSet::single(self.hex(4)?), false),
+                    // In a class, `\b` is backspace (U+0008), matching ECMA-262;
+                    // the word-boundary `\b` is only available outside classes.
+                    'b' => (CharSet::single(0x08), false),
+                    'p' => (self.property_escape(false)?, true),
+                    'P' => (self.property_escape(true)?, true),
+                    'B' => {
+                        return Err(
+                            "unsupported escape '\\B' in pattern class (\\B is a word-boundary assertion and is only valid outside character classes; inside a class \\b means backspace)"
+                                .into(),
+                        )
+                    }
+                    '1'..='9' => {
+                        return Err(format!(
+                            "backreferences (\\{e}...) are not supported in pattern class: captures make the language non-regular, so exact prefix pruning / constrained decoding cannot be guaranteed"
+                        ))
+                    }
                     '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{'
                     | '}' | '|' | '/' | '-' => (CharSet::single(e as u32), false),
                     other => {
@@ -2127,6 +2335,16 @@ impl RegexParser {
                 (CharSet::single(c as u32), false)
             };
             if is_set {
+                if is_prop
+                    && self.peek() == Some('-')
+                    && self.chars.get(self.pos + 1).is_some()
+                    && self.chars.get(self.pos + 1).copied() != Some(']')
+                {
+                    return Err(
+                        "Unicode property escapes cannot be character-range endpoints in pattern class"
+                            .into(),
+                    );
+                }
                 ranges.extend_from_slice(&lo.ranges);
                 continue;
             }
@@ -2151,6 +2369,18 @@ impl RegexParser {
                         '0' => 0,
                         'x' => self.hex(2)?,
                         'u' => self.hex(4)?,
+                        'b' => 0x08,
+                        'p' | 'P' => {
+                            return Err(
+                                "Unicode property escapes cannot be character-range endpoints in pattern class"
+                                    .into(),
+                            )
+                        }
+                        '1'..='9' => {
+                            return Err(format!(
+                                "backreferences (\\{e}...) are not supported in pattern class: captures make the language non-regular, so exact prefix pruning / constrained decoding cannot be guaranteed"
+                            ))
+                        }
                         '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']'
                         | '{' | '}' | '|' | '/' | '-' => e as u32,
                         other => {
@@ -2182,6 +2412,10 @@ enum RTrans {
     Char(CharSet, usize),
     StartAnchor(usize),
     EndAnchor(usize),
+    /// Zero-width word boundary (`\b` when `word_boundary`, `\B` otherwise)
+    /// evaluated at the current position from the ASCII word-ness of the
+    /// previous and next code points.
+    Boundary { word_boundary: bool, to: usize },
 }
 
 #[derive(Clone, Debug)]
@@ -2248,6 +2482,24 @@ impl NfaBuilder {
                 self.states[s].trans.push(RTrans::EndAnchor(e));
                 Ok((s, e))
             }
+            RAst::WordBoundary => {
+                let s = self.state()?;
+                let e = self.state()?;
+                self.states[s].trans.push(RTrans::Boundary {
+                    word_boundary: true,
+                    to: e,
+                });
+                Ok((s, e))
+            }
+            RAst::NotWordBoundary => {
+                let s = self.state()?;
+                let e = self.state()?;
+                self.states[s].trans.push(RTrans::Boundary {
+                    word_boundary: false,
+                    to: e,
+                });
+                Ok((s, e))
+            }
             RAst::Concat(items) => {
                 if items.is_empty() {
                     return self.compile(&RAst::Empty);
@@ -2312,7 +2564,10 @@ fn compute_live(states: &[RState], accept: usize) -> (Vec<bool>, Vec<bool>) {
     for (u, st) in states.iter().enumerate() {
         for tr in &st.trans {
             match tr {
-                RTrans::Eps(t) | RTrans::Char(_, t) | RTrans::EndAnchor(t) => {
+                RTrans::Eps(t)
+                | RTrans::Char(_, t)
+                | RTrans::EndAnchor(t)
+                | RTrans::Boundary { to: t, .. } => {
                     rev_mid[*t].push(u);
                     rev_start[*t].push(u);
                 }
@@ -2365,7 +2620,20 @@ fn compile_regex(pattern: &str) -> Result<Regex, String> {
 }
 
 impl Regex {
-    fn closure(&self, seeds: &[u32], allow_start: bool, allow_end: bool) -> Vec<u32> {
+    /// Epsilon closure at the current position. `allow_start`/`allow_end`
+    /// control `^`/`$`; `prev_word` is the ASCII word-ness of the previous
+    /// code point (false at the start of the string) and `next_word` that of
+    /// the next one (false at the end of the string); `\b`/`\B` are evaluated
+    /// from `prev_word != next_word`.
+    #[allow(clippy::too_many_arguments)]
+    fn closure_ctx(
+        &self,
+        seeds: &[u32],
+        allow_start: bool,
+        allow_end: bool,
+        prev_word: bool,
+        next_word: bool,
+    ) -> Vec<u32> {
         let mut seen = vec![false; self.states.len()];
         let mut stack: Vec<usize> = Vec::new();
         for &s in seeds {
@@ -2381,6 +2649,11 @@ impl Regex {
                     RTrans::Eps(t) => *t,
                     RTrans::StartAnchor(t) if allow_start => *t,
                     RTrans::EndAnchor(t) if allow_end => *t,
+                    RTrans::Boundary { word_boundary, to }
+                        if (prev_word != next_word) == *word_boundary =>
+                    {
+                        *to
+                    }
                     _ => continue,
                 };
                 if !seen[t] {
@@ -2394,26 +2667,49 @@ impl Regex {
             .map(|i| i as u32)
             .collect()
     }
+    /// Raw seed state: the start state before any closure. Closure for the
+    /// current position is computed by `step_ctx` / `accepts_ctx` /
+    /// `allowed_ranges_ctx` (assertions need position context).
     fn initial(&self) -> Vec<u32> {
-        self.closure(&[self.start as u32], true, false)
+        vec![self.start as u32]
     }
-    fn step(&self, set: &[u32], cp: u32) -> Vec<u32> {
-        let mut seeds = Vec::new();
-        for &s in set {
+    /// Consume one code point at the current position. Returns the raw target
+    /// states of the matching character transitions (no closure; the next
+    /// position's closure is computed when the next code point or the end of
+    /// the string is known).
+    fn step_ctx(
+        &self,
+        seeds: &[u32],
+        cp: u32,
+        allow_start: bool,
+        prev_word: bool,
+        next_word: bool,
+    ) -> Vec<u32> {
+        let cl = self.closure_ctx(seeds, allow_start, false, prev_word, next_word);
+        let mut out = Vec::new();
+        for s in cl {
             for tr in &self.states[s as usize].trans {
                 if let RTrans::Char(cs, t) = tr {
                     if cs.contains(cp) {
-                        seeds.push(*t as u32);
+                        out.push(*t as u32);
                     }
                 }
             }
         }
-        self.closure(&seeds, false, false)
+        out.sort_unstable();
+        out.dedup();
+        out
     }
-    fn accepts(&self, set: &[u32], pos0: bool) -> bool {
-        let c = self.closure(set, pos0, true);
+    /// End-of-string acceptance: closure with `$` allowed and the virtual
+    /// next character non-word.
+    fn accepts_ctx(&self, seeds: &[u32], allow_start: bool, prev_word: bool) -> bool {
+        let c = self.closure_ctx(seeds, allow_start, true, prev_word, false);
         c.binary_search(&(self.accept as u32)).is_ok()
     }
+    /// Over-approximate liveness (assertions are ignored when computing
+    /// reachability), used only for pruning/dead-state detection. `false`
+    /// means the state cannot reach the accept state under any suffix;
+    /// `true` may be optimistic.
     fn alive(&self, set: &[u32], pos0: bool) -> bool {
         let live = if pos0 {
             &self.live_start
@@ -2422,9 +2718,15 @@ impl Regex {
         };
         set.iter().any(|&s| live[s as usize])
     }
-    fn allowed_ranges(&self, set: &[u32]) -> CharSet {
+    /// Code points that can be consumed next without immediately leaving the
+    /// live region, at a position whose previous code point has word-ness
+    /// `prev_word` and whose next code point is non-word (used while a raw
+    /// multi-byte UTF-8 sequence is pending: every pending code point is
+    /// >= U+0080 and therefore non-word under the ASCII `\w` definition).
+    fn allowed_ranges_ctx(&self, seeds: &[u32], allow_start: bool, prev_word: bool) -> CharSet {
+        let cl = self.closure_ctx(seeds, allow_start, false, prev_word, false);
         let mut out = CharSet::empty();
-        for &s in set {
+        for s in cl {
             for tr in &self.states[s as usize].trans {
                 if let RTrans::Char(cs, t) = tr {
                     if self.live_mid[*t] {
@@ -2437,45 +2739,63 @@ impl Regex {
     }
 }
 
+/// ECMA-262 `\w` (ASCII word characters: `[A-Za-z0-9_]`) for a code point.
+/// Used for `\b`/`\B` word-boundary context.
+fn is_word_cp(cp: u32) -> bool {
+    matches!(cp, 0x30..=0x39 | 0x41..=0x5A | 0x5F | 0x61..=0x7A)
+}
+
 /// Parallel state of all regexes attached to a string node (`pattern` and/or
 /// `format`); a string is accepted only when every regex accepts it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct PatState {
+    /// Raw NFA states after the last consumed code point (before the current
+    /// position's closure; assertions need the next code point / end-of-string
+    /// context).
     sets: Vec<Vec<u32>>,
     pos0: bool,
+    /// ASCII word-ness of the previous code point (false at string start).
+    prev_word: bool,
 }
 
 fn pat_initial(pats: &[Regex]) -> PatState {
     PatState {
         sets: pats.iter().map(|r| r.initial()).collect(),
         pos0: true,
+        prev_word: false,
     }
 }
 
 fn pat_step(pats: &[Regex], st: &PatState, cp: u32) -> Option<PatState> {
+    let next_word = is_word_cp(cp);
     let mut sets = Vec::with_capacity(pats.len());
     for (r, s) in pats.iter().zip(st.sets.iter()) {
-        let ns = r.step(s, cp);
+        let ns = r.step_ctx(s, cp, st.pos0, st.prev_word, next_word);
         if ns.is_empty() || !r.alive(&ns, false) {
             return None;
         }
         sets.push(ns);
     }
-    Some(PatState { sets, pos0: false })
+    Some(PatState {
+        sets,
+        pos0: false,
+        prev_word: next_word,
+    })
 }
 
 fn pat_accepts(pats: &[Regex], st: &PatState) -> bool {
     pats.iter()
         .zip(st.sets.iter())
-        .all(|(r, s)| r.accepts(s, st.pos0))
+        .all(|(r, s)| r.accepts_ctx(s, st.pos0, st.prev_word))
 }
 
 /// Prefix pruning while a raw multi-byte UTF-8 sequence is still pending: at
-/// least one code point in `[lo, hi]` must keep every regex alive.
+/// least one code point in `[lo, hi]` must keep every regex alive. All pending
+/// code points are >= U+0080, so the next character is non-word for `\b`/`\B`.
 fn pat_pending_alive(pats: &[Regex], st: &PatState, lo: u32, hi: u32) -> bool {
     let mut allowed = CharSet::all();
     for (r, s) in pats.iter().zip(st.sets.iter()) {
-        allowed = allowed.intersect(&r.allowed_ranges(s));
+        allowed = allowed.intersect(&r.allowed_ranges_ctx(s, st.pos0, st.prev_word));
         if allowed.ranges.is_empty() {
             return false;
         }
@@ -3060,6 +3380,16 @@ enum Node {
         props: Vec<Prop>,
         min_props: usize,
         max_props: Option<usize>,
+        /// `additionalProperties` (true when absent/true): whether keys outside
+        /// `properties` are allowed. The grammar never emits such keys; this
+        /// flag is used to reason about whether a value emitted by *another*
+        /// branch of a `oneOf` is accepted by this schema.
+        additional_props: bool,
+        /// Real JSON-Schema `required` set (parallel to `props`): all false
+        /// when `required` was absent (the all-declared-properties-mandatory
+        /// rule is a grammar emission policy, not a JSON-Schema requirement).
+        /// Used by the `oneOf` disjointness analysis.
+        real_required: Vec<bool>,
     },
     Array {
         items: NodeId,
@@ -3076,6 +3406,11 @@ enum Node {
     Number(NumSpec),
     Integer(NumSpec),
     Literals(Vec<LitId>),
+    /// `anyOf`/`oneOf` over object/array branches: the union of the branch
+    /// languages. For `oneOf` the compiler has already verified that the
+    /// branches are pairwise disjoint, so a value accepted by the union is
+    /// accepted by exactly one branch.
+    Union { branches: Vec<NodeId> },
 }
 
 #[derive(Clone, Debug)]
@@ -3439,7 +3774,7 @@ impl Compiler {
             .collect();
         let Node::Literals(cur_lits) = &self.nodes[node] else {
             return Err(
-                "schema.not is only supported to exclude scalar literals from an enum/const/boolean/null schema (excluding values from an unconstrained string/number/integer is not supported)"
+                "schema.not is only supported to exclude scalar literals from an enum/const/boolean/null schema (excluding values from an unconstrained string/number/integer or an object/array schema is not supported)"
                     .into(),
             );
         };
@@ -3465,9 +3800,7 @@ impl Compiler {
         Ok(self.push(Node::Literals(ids)))
     }
 
-    /// `allOf` over scalar schemas: literal intersection, or merging of
-    /// same-type scalar constraints (string lengths/patterns/formats, numeric
-    /// bounds and `multipleOf`).
+    /// `allOf`: compile the branches and intersect their languages.
     fn compile_all_of(&mut self, raw: &Raw, depth: usize) -> Result<NodeId, String> {
         let Some(Raw::Arr(branches)) = raw.get("allOf") else {
             return Err("schema.allOf must be an array of schemas".into());
@@ -3482,9 +3815,130 @@ impl Compiler {
                     .map_err(|e| format!("allOf[{i}]: {e}"))?,
             );
         }
+        self.intersect_nodes(&ids)
+    }
+
+    /// Human-readable node kind for error messages.
+    fn node_kind(&self, id: NodeId) -> &'static str {
+        match &self.nodes[id] {
+            Node::Object { .. } => "object",
+            Node::Array { .. } => "array",
+            Node::String { .. } => "string",
+            Node::Number(_) => "number",
+            Node::Integer(_) => "integer",
+            Node::Literals(_) => "literal",
+            Node::Union { .. } => "anyOf/oneOf union",
+        }
+    }
+
+    /// Intersect the languages of `ids` (an `allOf` of already compiled nodes).
+    ///
+    /// * Scalar literal sets are intersected and same-type scalar constraints
+    ///   are merged (string lengths/patterns/formats, numeric bounds and
+    ///   `multipleOf`), as in round 133.
+    /// * Objects: property schemas are intersected per property, `required` is
+    ///   the union, `additionalProperties` is false if any branch is false, and
+    ///   `minProperties`/`maxProperties` are tightened. A property that a
+    ///   closed (`additionalProperties:false`) branch does not declare can
+    ///   never be emitted: it is dropped when no branch requires it and the
+    ///   intersection is unsatisfiable when some branch requires it. An
+    ///   optional property whose intersected schema is empty/unsupported is
+    ///   never emitted (dropped from the grammar).
+    /// * Arrays: `items` are intersected, `minItems` = max, `maxItems` = min,
+    ///   `uniqueItems` = OR.
+    /// * A `Node::Union` (`anyOf`/`oneOf` over object/array branches) is
+    ///   distributed: `(A|B) & rest = (A&rest) | (B&rest)`; a distributed
+    ///   branch whose intersection is empty/unsupported drops out of the union.
+    fn intersect_nodes(&mut self, ids: &[NodeId]) -> Result<NodeId, String> {
+        if ids.is_empty() {
+            return Err("schema.allOf must not be empty".into());
+        }
+        // Distribute over union branches: (A|B) & rest = (A&rest) | (B&rest).
+        if let Some(pos) = ids
+            .iter()
+            .position(|id| matches!(self.nodes[*id], Node::Union { .. }))
+        {
+            let branches = match &self.nodes[ids[pos]] {
+                Node::Union { branches } => branches.clone(),
+                _ => unreachable!(),
+            };
+            let mut out: Vec<NodeId> = Vec::new();
+            let mut first_err: Option<String> = None;
+            for b in branches {
+                let mut v = ids.to_vec();
+                v[pos] = b;
+                match self.intersect_nodes(&v) {
+                    Ok(r) => {
+                        if !out.contains(&r) {
+                            out.push(r);
+                        }
+                    }
+                    // A branch whose intersection is empty/unsupported drops
+                    // out of the union; only fail if every branch fails.
+                    Err(e) => {
+                        if e.contains("unsatisfiable") || e.contains("incompatible types") {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        } else {
+                            // Unsupported (not merely empty) intersection: do
+                            // not silently drop the branch.
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            if out.is_empty() {
+                return Err(first_err.unwrap_or_else(|| "schema.allOf is unsatisfiable".into()));
+            }
+            if out.len() == 1 {
+                return Ok(out[0]);
+            }
+            return Ok(self.push(Node::Union { branches: out }));
+        }
+        if ids.len() == 1 {
+            return Ok(ids[0]);
+        }
+        // Structural branches: all branches must be objects or all arrays.
+        let mut has_obj = false;
+        let mut has_arr = false;
+        for &id in ids {
+            match &self.nodes[id] {
+                Node::Object { .. } => has_obj = true,
+                Node::Array { .. } => has_arr = true,
+                _ => {}
+            }
+        }
+        if has_obj || has_arr {
+            if has_obj && has_arr {
+                return Err(
+                    "schema.allOf branches have incompatible types 'object' and 'array'".into(),
+                );
+            }
+            let want_obj = has_obj;
+            if let Some(&bad) = ids.iter().find(|&&id| {
+                if want_obj {
+                    !matches!(self.nodes[id], Node::Object { .. })
+                } else {
+                    !matches!(self.nodes[id], Node::Array { .. })
+                }
+            }) {
+                let a = self.node_kind(ids[0]);
+                let b = self.node_kind(bad);
+                return Err(format!(
+                    "schema.allOf branches have incompatible types '{a}' and '{b}' (object/array merging requires all branches to be objects or all arrays)"
+                ));
+            }
+            return if want_obj {
+                self.merge_objects(ids)
+            } else {
+                self.merge_arrays(ids)
+            };
+        }
+        // Scalar branches: literal intersection and same-type scalar merging.
         let mut lit_branches: Vec<Vec<(Vec<u8>, &'static str)>> = Vec::new();
         let mut type_branches: Vec<NodeId> = Vec::new();
-        for &id in &ids {
+        for &id in ids {
             match &self.nodes[id] {
                 Node::Literals(lits) => {
                     let set: Vec<(Vec<u8>, &'static str)> = lits
@@ -3497,11 +3951,8 @@ impl Compiler {
                         .collect();
                     lit_branches.push(set);
                 }
-                Node::Object { .. } | Node::Array { .. } => {
-                    return Err(
-                        "schema.allOf is only supported for scalar schemas (string/number/integer/boolean/null/enum/const); object/array merging is not supported"
-                            .into(),
-                    )
+                Node::Object { .. } | Node::Array { .. } | Node::Union { .. } => {
+                    unreachable!("structural branches handled above")
                 }
                 _ => type_branches.push(id),
             }
@@ -3712,6 +4163,384 @@ impl Compiler {
         }
     }
 
+    /// Merge object branches for `allOf` (intersection). See `intersect_nodes`.
+    fn merge_objects(&mut self, ids: &[NodeId]) -> Result<NodeId, String> {
+        // Snapshot branches: (prop key, emit-required, value node, real-required).
+        type PSnap = Vec<(Vec<u8>, bool, NodeId, bool)>;
+        let mut infos: Vec<(PSnap, usize, Option<usize>, bool)> = Vec::new();
+        for &id in ids {
+            let Node::Object {
+                props,
+                min_props,
+                max_props,
+                additional_props,
+                real_required,
+            } = &self.nodes[id]
+            else {
+                unreachable!("merge_objects on non-object")
+            };
+            let ps: PSnap = props
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    (
+                        p.key.clone(),
+                        p.required,
+                        p.value,
+                        real_required.get(i).copied().unwrap_or(false),
+                    )
+                })
+                .collect();
+            infos.push((ps, *min_props, *max_props, *additional_props));
+        }
+        // Property declaration order: first appearance across branches.
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        for (ps, _, _, _) in &infos {
+            for (k, _, _, _) in ps {
+                if !keys.contains(k) {
+                    keys.push(k.clone());
+                }
+            }
+        }
+        let additional_props = infos.iter().all(|(_, _, _, ap)| *ap);
+        let mut merged_props: Vec<Prop> = Vec::new();
+        let mut merged_real: Vec<bool> = Vec::new();
+        for key in keys {
+            let mut emit_req = false;
+            let mut real_req = false;
+            let mut value_ids: Vec<NodeId> = Vec::new();
+            for (ps, _, _, _) in &infos {
+                if let Some((_, req, vid, rreq)) = ps.iter().find(|(k, _, _, _)| *k == key) {
+                    emit_req |= *req;
+                    real_req |= *rreq;
+                    value_ids.push(*vid);
+                }
+            }
+            // A key can be emitted only if every closed branch declares it.
+            let allowed = infos
+                .iter()
+                .all(|(ps, _, _, ap)| *ap || ps.iter().any(|(k, _, _, _)| *k == key));
+            if !allowed {
+                if emit_req {
+                    return Err(format!(
+                        "schema.allOf is unsatisfiable: property {} is required by one branch but not allowed by a branch with additionalProperties:false",
+                        String::from_utf8_lossy(&key)
+                    ));
+                }
+                continue;
+            }
+            let value = if value_ids.len() == 1 {
+                value_ids[0]
+            } else {
+                match self.intersect_nodes(&value_ids) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let empty =
+                            e.contains("unsatisfiable") || e.contains("incompatible types");
+                        if emit_req || !empty {
+                            return Err(format!(
+                                "schema.allOf property {}: {e}",
+                                String::from_utf8_lossy(&key)
+                            ));
+                        }
+                        // Optional property whose intersected schema is empty
+                        // (e.g. incompatible types or unsatisfiable bounds):
+                        // never emit it. Unsupported intersections above are
+                        // reported as 400 instead of being dropped silently.
+                        continue;
+                    }
+                }
+            };
+            merged_props.push(Prop {
+                key,
+                required: emit_req,
+                value,
+            });
+            merged_real.push(real_req);
+        }
+        let min_props = infos.iter().map(|(_, mn, _, _)| *mn).max().unwrap_or(0);
+        let max_props = infos.iter().filter_map(|(_, _, mx, _)| *mx).min();
+        let n_required = merged_props.iter().filter(|p| p.required).count();
+        if let Some(mx) = max_props {
+            if min_props > mx {
+                return Err(
+                    "schema.allOf is unsatisfiable: minProperties exceeds maxProperties".into(),
+                );
+            }
+        }
+        if min_props > merged_props.len() {
+            return Err(format!(
+                "schema.allOf is unsatisfiable: minProperties ({min_props}) exceeds the number of properties every branch allows to be emitted ({})",
+                merged_props.len()
+            ));
+        }
+        if let Some(mx) = max_props {
+            if n_required > mx {
+                return Err(format!(
+                    "schema.allOf is unsatisfiable: maxProperties ({mx}) is less than the number of required properties ({n_required})"
+                ));
+            }
+        }
+        Ok(self.push(Node::Object {
+            props: merged_props,
+            min_props,
+            max_props,
+            additional_props,
+            real_required: merged_real,
+        }))
+    }
+
+    /// Merge array branches for `allOf` (intersection): items intersect,
+    /// `minItems` = max, `maxItems` = min, `uniqueItems` = OR.
+    fn merge_arrays(&mut self, ids: &[NodeId]) -> Result<NodeId, String> {
+        let mut item_ids: Vec<NodeId> = Vec::new();
+        let mut min_items = 0usize;
+        let mut max_items: Option<usize> = None;
+        let mut unique = false;
+        for &id in ids {
+            let Node::Array {
+                items,
+                min_items: mn,
+                max_items: mx,
+                unique: uq,
+            } = &self.nodes[id]
+            else {
+                unreachable!("merge_arrays on non-array")
+            };
+            item_ids.push(*items);
+            min_items = min_items.max(*mn);
+            max_items = match (max_items, *mx) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            unique |= *uq;
+        }
+        let items = self.intersect_nodes(&item_ids)?;
+        if unique {
+            match &self.nodes[items] {
+                Node::Object { .. } | Node::Array { .. } | Node::Union { .. } => {
+                    return Err(
+                        "schema.allOf/uniqueItems is only supported for arrays of scalar items (string/number/integer/boolean/null/enum/const); arrays of objects/arrays are not supported"
+                            .into(),
+                    )
+                }
+                _ => {}
+            }
+        }
+        if let Some(mx) = max_items {
+            if min_items > mx {
+                return Err(format!(
+                    "schema.allOf is unsatisfiable: minItems ({min_items}) exceeds maxItems ({mx})"
+                ));
+            }
+        }
+        Ok(self.push(Node::Array {
+            items,
+            min_items,
+            max_items,
+            unique,
+        }))
+    }
+
+    /// Does a scalar literal overlap the language of `other`? Used by the
+    /// conservative `oneOf` disjointness test; `true` means "not provably
+    /// disjoint".
+    fn literal_overlaps_node(&self, lit: &[u8], other: NodeId) -> bool {
+        match &self.nodes[other] {
+            Node::String { .. } => literal_type(lit) == "string",
+            // `1.5` and `integer` are actually disjoint, but treating any
+            // numeric literal as overlapping is conservative (sound for
+            // oneOf: it can only cause a 400, never an ambiguous accept).
+            Node::Number(_) | Node::Integer(_) => {
+                matches!(literal_type(lit), "integer" | "number")
+            }
+            _ => false,
+        }
+    }
+
+    /// Conservative overlap test used for `oneOf` disjointness: returns `true`
+    /// when the two node languages may share a value and `false` only when
+    /// they are provably disjoint. A `false` must be sound (never claim
+    /// disjoint when a shared value exists), because `oneOf` relies on
+    /// disjointness for exactly-one semantics; a `true` may be a false
+    /// positive (the schema is then rejected as not provably disjoint).
+    fn nodes_overlap(&self, a: NodeId, b: NodeId) -> bool {
+        if let Node::Union { branches } = &self.nodes[a] {
+            return branches.iter().any(|&x| self.nodes_overlap(x, b));
+        }
+        if let Node::Union { branches } = &self.nodes[b] {
+            return branches.iter().any(|&x| self.nodes_overlap(a, x));
+        }
+        match (&self.nodes[a], &self.nodes[b]) {
+            // A shared value can be emitted by `a` and accepted by `b`, or
+            // emitted by `b` and accepted by `a`; both directions matter
+            // because grammar emission (closed key set) and JSON-Schema
+            // acceptance (open `additionalProperties`) differ.
+            (Node::Object { .. }, Node::Object { .. }) => {
+                self.objects_overlap(a, b) || self.objects_overlap(b, a)
+            }
+            (Node::Array { .. }, Node::Array { .. }) => self.arrays_overlap(a, b),
+            (Node::Literals(la), Node::Literals(lb)) => la.iter().any(|&x| {
+                let xb = &self.lits[x];
+                let xt = literal_type(xb);
+                lb.iter().any(|&y| {
+                    let yb = &self.lits[y];
+                    scalar_values_equal(xt, xb, literal_type(yb), yb)
+                })
+            }),
+            (Node::Literals(ls), _) => ls
+                .iter()
+                .any(|&x| self.literal_overlaps_node(&self.lits[x], b)),
+            (_, Node::Literals(ls)) => ls
+                .iter()
+                .any(|&x| self.literal_overlaps_node(&self.lits[x], a)),
+            (
+                Node::String {
+                    min_len: a0,
+                    max_len: a1,
+                    ..
+                },
+                Node::String {
+                    min_len: b0,
+                    max_len: b1,
+                    ..
+                },
+            ) => {
+                let lo = (*a0).max(*b0);
+                let hi = match (a1, b1) {
+                    (Some(x), Some(y)) => Some((*x).min(*y)),
+                    (Some(x), None) => Some(*x),
+                    (None, Some(y)) => Some(*y),
+                    (None, None) => None,
+                };
+                hi.map_or(true, |h| lo <= h)
+            }
+            (Node::Number(_) | Node::Integer(_), Node::Number(_) | Node::Integer(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// May some value emitted by object branch `a` satisfy object branch `b`
+    /// under real JSON-Schema semantics (branch `b`'s grammar is not used for
+    /// acceptance here: `required` absent means no required key, and
+    /// `additionalProperties` true/absent allows extra keys)? Conservative:
+    /// `false` proves no shared value; `true` means overlap is possible.
+    fn objects_overlap(&self, a: NodeId, b: NodeId) -> bool {
+        let (
+            Node::Object {
+                props: pa,
+                min_props: mina,
+                max_props: maxa,
+                additional_props: _apa,
+                real_required: _rra,
+            },
+            Node::Object {
+                props: pb,
+                min_props: minb,
+                max_props: maxb,
+                additional_props: apb,
+                real_required: rrb,
+            },
+        ) = (&self.nodes[a], &self.nodes[b])
+        else {
+            return true;
+        };
+        let find = |ps: &[Prop], key: &[u8]| ps.iter().position(|p| p.key.as_slice() == key);
+        // Keys a value emitted by A always contains (grammar emission).
+        let req_emit_a: Vec<usize> = (0..pa.len()).filter(|&i| pa[i].required).collect();
+        // Keys B really requires (explicit `required` only).
+        let req_real_b: Vec<usize> = (0..pb.len())
+            .filter(|&i| rrb.get(i).copied().unwrap_or(false))
+            .collect();
+        // B requires a key that A never emits -> disjoint.
+        for &i in &req_real_b {
+            if find(pa, &pb[i].key).is_none() {
+                return false;
+            }
+        }
+        // B is closed: every key A is forced to emit must be declared by B.
+        if !*apb {
+            for &i in &req_emit_a {
+                if find(pb, &pa[i].key).is_none() {
+                    return false;
+                }
+            }
+        }
+        // Distinct keys a shared value is forced to contain.
+        let mut forced: Vec<&[u8]> = Vec::new();
+        for &i in &req_emit_a {
+            if !forced.contains(&pa[i].key.as_slice()) {
+                forced.push(pa[i].key.as_slice());
+            }
+        }
+        for &i in &req_real_b {
+            if !forced.contains(&pb[i].key.as_slice()) {
+                forced.push(pb[i].key.as_slice());
+            }
+        }
+        // Keys A may emit that B accepts.
+        let allowed_count = if *apb {
+            pa.len()
+        } else {
+            pa.iter().filter(|p| find(pb, &p.key).is_some()).count()
+        };
+        // A's emitted-size range (required keys included, min/maxProperties).
+        let a_lo = (*mina).max(req_emit_a.len());
+        let a_hi = maxa.unwrap_or(usize::MAX).min(pa.len());
+        // B's real min/maxProperties and the forced keys must fit.
+        let b_lo = *minb;
+        let b_hi = maxb.unwrap_or(usize::MAX);
+        let lo = a_lo.max(b_lo).max(forced.len());
+        let hi = a_hi.min(b_hi).min(allowed_count);
+        if lo > hi {
+            return false;
+        }
+        // Forced keys that B also constrains need overlapping schemas.
+        for key in &forced {
+            if let (Some(ia), Some(ib)) = (find(pa, key), find(pb, key)) {
+                if !self.nodes_overlap(pa[ia].value, pb[ib].value) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// May some value emitted by array branch `a` satisfy array branch `b`?
+    /// Length ranges must intersect and item schemas must not be provably
+    /// disjoint. `uniqueItems` is ignored (conservative).
+    fn arrays_overlap(&self, a: NodeId, b: NodeId) -> bool {
+        let (
+            Node::Array {
+                items: ia,
+                min_items: mina,
+                max_items: maxa,
+                unique: _,
+            },
+            Node::Array {
+                items: ib,
+                min_items: minb,
+                max_items: maxb,
+                unique: _,
+            },
+        ) = (&self.nodes[a], &self.nodes[b])
+        else {
+            return true;
+        };
+        let lo = (*mina).max(*minb);
+        // Both branches accept the empty array when neither needs an item.
+        if lo == 0 {
+            return true;
+        }
+        let hi = match (maxa, maxb) {
+            (Some(x), Some(y)) => (*x).min(*y),
+            (Some(x), None) => *x,
+            (None, Some(y)) => *y,
+            (None, None) => usize::MAX,
+        };
+        lo <= hi && self.nodes_overlap(*ia, *ib)
+    }
+
     fn compile(&mut self, raw: &Raw, depth: usize) -> Result<NodeId, String> {
         if depth > MAX_SCHEMA_DEPTH {
             return Err(format!(
@@ -3735,13 +4564,22 @@ impl Compiler {
             )?),
         };
 
-        // Combinators: `anyOf`/`oneOf` over scalar literal branches, `allOf`
-        // over scalar constraints. They cannot be combined with other
-        // constraint keywords in the supported subset.
+        // Combinators: `anyOf`/`oneOf` over scalar literal or object/array
+        // branches, `allOf` over scalar/object/array branches. They cannot be
+        // combined with other constraint keywords in the supported subset.
         let has_any = raw.get("anyOf").is_some();
         let has_one = raw.get("oneOf").is_some();
         let has_all = raw.get("allOf").is_some();
         if has_any || has_one || has_all {
+            // Sibling combinators: `anyOf`+`oneOf` and `allOf`+`anyOf`/`oneOf`
+            // are not merged silently. (A branch may itself be an anyOf/oneOf
+            // inside allOf; that is distributed by `intersect_nodes`.)
+            if has_all && (has_any || has_one) {
+                return Err(
+                    "schema cannot combine 'allOf' with 'anyOf'/'oneOf' as sibling keywords in the supported subset"
+                        .into(),
+                );
+            }
             for k in [
                 "type",
                 "enum",
@@ -3785,52 +4623,103 @@ impl Compiler {
             if branches.is_empty() {
                 return Err(format!("schema.{kw} must not be empty"));
             }
-            let mut branch_sets: Vec<Vec<(Vec<u8>, &'static str)>> = Vec::new();
+            // Compile every branch. Literal branches (`enum`/`const`/
+            // `boolean`/`null`) are unioned into one `Node::Literals`;
+            // object/array (and nested union) branches become `Node::Union`
+            // branches. Unconstrained scalar branches are still unsupported.
+            let mut branch_ids: Vec<NodeId> = Vec::new();
+            let mut literal_union: Vec<Vec<u8>> = Vec::new();
+            let mut structural: Vec<NodeId> = Vec::new();
             for (i, b) in branches.iter().enumerate() {
                 let id = self
                     .compile(b, depth + 1)
                     .map_err(|e| format!("{kw}[{i}]: {e}"))?;
-                let Node::Literals(lits) = &self.nodes[id] else {
-                    return Err(format!(
-                        "schema.{kw} is only supported when every branch is a scalar enum/const/boolean/null literal schema (branch {i} is not)"
-                    ));
-                };
-                let set: Vec<(Vec<u8>, &'static str)> = lits
-                    .iter()
-                    .map(|&l| {
-                        let bytes = self.lits[l].clone();
-                        let vty = literal_type(&bytes);
-                        (bytes, vty)
-                    })
-                    .collect();
-                branch_sets.push(set);
-            }
-            if has_one {
-                for i in 0..branch_sets.len() {
-                    for j in (i + 1)..branch_sets.len() {
-                        for (a, ta) in &branch_sets[i] {
-                            for (b, tb) in &branch_sets[j] {
-                                if scalar_values_equal(ta, a, tb, b) {
-                                    return Err(format!(
-                                        "schema.oneOf branches {i} and {j} overlap (value {}); exactly-one semantics cannot be guaranteed",
-                                        String::from_utf8_lossy(a)
-                                    ));
-                                }
+                match &self.nodes[id] {
+                    Node::Literals(lits) => {
+                        let bytes: Vec<Vec<u8>> = lits
+                            .iter()
+                            .map(|&l| self.lits[l].clone())
+                            .collect();
+                        for bytes in bytes {
+                            if !literal_union.contains(&bytes) {
+                                literal_union.push(bytes);
                             }
                         }
                     }
+                    Node::Object { .. } | Node::Array { .. } | Node::Union { .. } => {
+                        if !structural.contains(&id) {
+                            structural.push(id);
+                        }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "schema.{kw} is only supported when every branch is a scalar enum/const/boolean/null literal, or an object/array schema (branch {i} is not; unconstrained scalar branches are unsupported)"
+                        ));
+                    }
                 }
+                branch_ids.push(id);
             }
-            let mut lits: Vec<Vec<u8>> = Vec::new();
-            for set in branch_sets {
-                for (bytes, _) in set {
-                    if !lits.contains(&bytes) {
-                        lits.push(bytes);
+            if has_one {
+                // `oneOf` needs exactly-one semantics. A positive grammar can
+                // only guarantee that when the branch languages are pairwise
+                // disjoint; overlapping or not-provably-disjoint branches are
+                // rejected (no silent ambiguity).
+                for i in 0..branch_ids.len() {
+                    for j in (i + 1)..branch_ids.len() {
+                        if !self.nodes_overlap(branch_ids[i], branch_ids[j]) {
+                            continue;
+                        }
+                        if let (
+                            Node::Literals(la),
+                            Node::Literals(lb),
+                        ) = (&self.nodes[branch_ids[i]], &self.nodes[branch_ids[j]])
+                        {
+                            // Report a concrete shared value for literal branches.
+                            let mut example = String::new();
+                            'outer: for &x in la {
+                                let xb = &self.lits[x];
+                                let xt = literal_type(xb);
+                                for &y in lb {
+                                    let yb = &self.lits[y];
+                                    if scalar_values_equal(xt, xb, literal_type(yb), yb) {
+                                        example = String::from_utf8_lossy(xb).into_owned();
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                            return Err(format!(
+                                "schema.oneOf branches {i} and {j} overlap (value {example}); exactly-one semantics cannot be guaranteed"
+                            ));
+                        }
+                        return Err(format!(
+                            "schema.oneOf branches {i} and {j} may overlap (branch languages are not provably disjoint); exactly-one semantics cannot be guaranteed"
+                        ));
                     }
                 }
             }
-            let ids = self.intern_lits(lits);
-            let node = self.push(Node::Literals(ids));
+            // All-literal case: flattening into a literal set (round 133).
+            if structural.is_empty() {
+                let ids = self.intern_lits(literal_union);
+                let node = self.push(Node::Literals(ids));
+                return self.apply_not(raw, node, depth);
+            }
+            // Structural branches: a union node (plus a literal branch when
+            // mixed literal/structural branches are present).
+            let mut out: Vec<NodeId> = Vec::new();
+            if !literal_union.is_empty() {
+                let lids = self.intern_lits(literal_union);
+                out.push(self.push(Node::Literals(lids)));
+            }
+            for sid in structural {
+                if !out.contains(&sid) {
+                    out.push(sid);
+                }
+            }
+            let node = if out.len() == 1 {
+                out[0]
+            } else {
+                self.push(Node::Union { branches: out })
+            };
             return self.apply_not(raw, node, depth);
         }
 
@@ -3988,14 +4877,16 @@ impl Compiler {
                         ));
                     }
                 }
-                if let Some(ap) = raw.get("additionalProperties") {
-                    if ap.as_bool().is_none() {
+                let additional_props = match raw.get("additionalProperties") {
+                    None => true,
+                    Some(Raw::Bool(b)) => *b,
+                    Some(_) => {
                         return Err(
                             "schema.additionalProperties must be a boolean; schema-valued additionalProperties is not supported"
                                 .into(),
                         );
                     }
-                }
+                };
                 let mut props: Vec<Prop> = Vec::new();
                 let mut keys: Vec<String> = Vec::new();
                 if let Some(p) = raw.get("properties") {
@@ -4048,6 +4939,14 @@ impl Compiler {
                         }
                     }
                 }
+                // Real JSON-Schema `required` set: when `required` is absent
+                // every declared property is grammatically mandatory (a
+                // documented emission deviation) but not JSON-Schema-required.
+                let real_required: Vec<bool> = if raw.get("required").is_some() {
+                    props.iter().map(|p| p.required).collect()
+                } else {
+                    vec![false; props.len()]
+                };
                 let min_props = match raw.get("minProperties") {
                     None => 0,
                     Some(v) => raw_nonneg_int(v, "minProperties")?,
@@ -4077,11 +4976,14 @@ impl Compiler {
                         ));
                     }
                 }
-                Ok(self.push(Node::Object {
+                let node = self.push(Node::Object {
                     props,
                     min_props,
                     max_props,
-                }))
+                    additional_props,
+                    real_required,
+                });
+                self.apply_not(raw, node, depth)
             }
             "array" => {
                 for k in [
@@ -4133,7 +5035,7 @@ impl Compiler {
                 };
                 if unique {
                     match &self.nodes[items] {
-                        Node::Object { .. } | Node::Array { .. } => {
+                        Node::Object { .. } | Node::Array { .. } | Node::Union { .. } => {
                             return Err(
                                 "schema.uniqueItems is only supported for arrays of scalar items (string/number/integer/boolean/null/enum/const); arrays of objects/arrays are not supported"
                                     .into(),
@@ -4157,12 +5059,13 @@ impl Compiler {
                         ));
                     }
                 }
-                Ok(self.push(Node::Array {
+                let node = self.push(Node::Array {
                     items,
                     min_items,
                     max_items,
                     unique,
-                }))
+                });
+                self.apply_not(raw, node, depth)
             }
             "string" | "number" | "integer" | "boolean" | "null" => {
                 for k in [
@@ -4444,24 +5347,33 @@ impl JsonSchema {
 
     /// Pop the continuation for a just-completed value.
     fn finish(mut stack: Vec<SFrame>) -> (Vec<SFrame>, SMode) {
-        match stack.pop() {
-            None => (stack, SMode::Done),
-            Some(SFrame::ObjVal { node, prop, count }) => (
-                stack,
-                SMode::ObjAfter {
-                    node,
-                    prop,
-                    count,
-                },
-            ),
-            Some(SFrame::ArrItem { node, count, seen }) => (
-                stack,
-                SMode::ArrAfter {
-                    node,
-                    count: count + 1,
-                    seen,
-                },
-            ),
+        loop {
+            match stack.pop() {
+                None => return (stack, SMode::Done),
+                // A union branch finished: skip its marker and finish the
+                // enclosing value (which may itself be a union branch).
+                Some(SFrame::ChoiceEnd) => continue,
+                Some(SFrame::ObjVal { node, prop, count }) => {
+                    return (
+                        stack,
+                        SMode::ObjAfter {
+                            node,
+                            prop,
+                            count,
+                        },
+                    )
+                }
+                Some(SFrame::ArrItem { node, count, seen }) => {
+                    return (
+                        stack,
+                        SMode::ArrAfter {
+                            node,
+                            count: count + 1,
+                            seen,
+                        },
+                    )
+                }
+            }
         }
     }
 
@@ -4543,6 +5455,7 @@ impl JsonSchema {
                     props,
                     min_props,
                     max_props,
+                    ..
                 } = &self.nodes[node]
                 else {
                     unreachable!("KeyStart on non-object node");
@@ -4726,6 +5639,20 @@ impl JsonSchema {
                             }
                         }
                     }
+                    Node::Union { branches } => {
+                        // Try every branch; a branch that cannot start with
+                        // this byte dies here. A `ChoiceEnd` marker makes the
+                        // branch's completion resume the enclosing value.
+                        for &bid in branches {
+                            let mut st = stack.clone();
+                            st.push(SFrame::ChoiceEnd);
+                            let v = Cfg {
+                                stack: st,
+                                mode: SMode::Value { node: bid },
+                            };
+                            self.step(&v, b, out);
+                        }
+                    }
                 }
             }
             SMode::KeyStart {
@@ -4846,6 +5773,7 @@ impl JsonSchema {
                     props,
                     min_props,
                     max_props,
+                    ..
                 } = &self.nodes[*node]
                 else {
                     return;
@@ -5514,10 +6442,12 @@ fn utf8_pending_range(state: Utf8) -> (u32, u32) {
             let mut lo = val;
             let mut hi = val;
             for i in 0..rem {
+                // `min`/`max` are raw continuation-byte bounds; the payload
+                // bits that shift into the code point are `b & 0x3F`.
                 let (l, h) = if i == 0 {
-                    (min as u32, max as u32)
+                    ((min & 0x3F) as u32, (max & 0x3F) as u32)
                 } else {
-                    (0x80, 0xBF)
+                    (0, 0x3F)
                 };
                 lo = (lo << 6) | l;
                 hi = (hi << 6) | h;
@@ -5528,8 +6458,8 @@ fn utf8_pending_range(state: Utf8) -> (u32, u32) {
             let mut lo = val;
             let mut hi = val;
             for _ in 0..rem {
-                lo = (lo << 6) | 0x80;
-                hi = (hi << 6) | 0xBF;
+                lo <<= 6;
+                hi = (hi << 6) | 0x3F;
             }
             (lo, hi)
         }
@@ -5552,6 +6482,10 @@ enum SFrame {
         /// For `uniqueItems` arrays: canonical values emitted so far.
         seen: Option<Rc<Vec<ScalarVal>>>,
     },
+    /// Marker pushed when a value is being matched against one branch of a
+    /// `Node::Union`: when the branch value completes, this frame is skipped
+    /// and the enclosing continuation resumes.
+    ChoiceEnd,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -10164,6 +11098,372 @@ mod tests {
         assert!(s.is_complete(&st));
     }
 
+    fn pat_schema(pattern: &str) -> JsonSchema {
+        let text = format!(
+            r#"{{"type":"string","pattern":{}}}"#,
+            serde_json::to_string(pattern).unwrap()
+        );
+        schema_of(&text)
+    }
+
+    #[test]
+    fn schema_pattern_unicode_property_escapes() {
+        // General categories, including non-ASCII code points.
+        let s = pat_schema(r"^\p{Lu}+$");
+        for ok in ["ABC", "É", "Ω", "AÉΩ"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["abc", "Abc", "ǅ", "1", "Éa", "ÀÉ1", ""] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = pat_schema(r"^\p{Ll}+$");
+        for ok in ["abc", "é", "α", "ß"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["ABC", "É", "a1", "1", "ǅ"] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = pat_schema(r"^\p{Lt}+$");
+        check_accept(&s, &jstr("ǅ"));
+        for bad in ["A", "a", "1"] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = pat_schema(r"^\p{Lm}+$");
+        check_accept(&s, &jstr("\u{02B0}")); // MODIFIER LETTER SMALL H
+        for bad in ["a", "1"] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = pat_schema(r"^\p{Lo}+$");
+        for ok in ["日本語", "中"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["A", "1"] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = pat_schema(r"^\p{L}+$");
+        for ok in ["abc", "É", "日本語", "αβ"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["1", "a1", " ", ""] {
+            check_reject(&s, &jstr(bad));
+        }
+        // Numbers: Nd / Nl / No / N.
+        let s = pat_schema(r"^\p{Nd}+$");
+        for ok in ["0123456789", "٠١٢"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a", "½", "Ⅷ"] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = pat_schema(r"^\p{Nl}+$");
+        check_accept(&s, &jstr("Ⅷ"));
+        for bad in ["1", "a"] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = pat_schema(r"^\p{No}+$");
+        for ok in ["½", "②"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["1", "a"] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = pat_schema(r"^\p{N}+$");
+        for ok in ["123", "½", "Ⅷ"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a", "1a"] {
+            check_reject(&s, &jstr(bad));
+        }
+        // Punctuation, symbols, separators, marks, other.
+        let s = pat_schema(r"^\p{P}+$");
+        for ok in ["!,.?", "—", "。"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a", "1"] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = pat_schema(r"^\p{S}+$");
+        for ok in ["+$€", "©"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a", "1"] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = pat_schema(r"^\p{Z}+$");
+        for ok in [" ", "\u{00A0}", "\u{3000}"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a", "\t", "\n"] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = pat_schema(r"^e\p{M}+$");
+        for ok in ["e\u{0301}", "e\u{0301}\u{0302}"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["e", "é", "a\u{0301}"] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = pat_schema(r"^\p{C}+$");
+        for ok in ["\u{0000}", "\u{200B}"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a", " ", "1"] {
+            check_reject(&s, &jstr(bad));
+        }
+        // Negated property escapes.
+        let s = pat_schema(r"^\P{L}+$");
+        for ok in ["123!?", "€"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a", "é", "a1"] {
+            check_reject(&s, &jstr(bad));
+        }
+        // Long aliases and `gc=` / `General_Category=` forms.
+        let s = pat_schema(r"^\p{Letter}+$");
+        check_accept(&s, &jstr("abcÉ"));
+        check_reject(&s, &jstr("1"));
+        let s = pat_schema(r"^\p{Uppercase_Letter}+$");
+        check_accept(&s, &jstr("ABC"));
+        check_reject(&s, &jstr("abc"));
+        let s = pat_schema(r"^\p{Decimal_Number}+$");
+        check_accept(&s, &jstr("123"));
+        check_reject(&s, &jstr("a"));
+        let s = pat_schema(r"^\p{General_Category=Lu}+$");
+        check_accept(&s, &jstr("ABC"));
+        check_reject(&s, &jstr("abc"));
+        let s = pat_schema(r"^\p{gc=Nd}+$");
+        check_accept(&s, &jstr("42"));
+        check_reject(&s, &jstr("a"));
+        // Scripts and binary properties (regex-syntax 0.8 / Unicode 16.0).
+        let s = pat_schema(r"^\p{Script=Greek}+$");
+        check_accept(&s, &jstr("αβγ"));
+        check_reject(&s, &jstr("abc"));
+        let s = pat_schema(r"^\p{sc=Latin}+$");
+        check_accept(&s, &jstr("abc"));
+        check_reject(&s, &jstr("αβ"));
+        let s = pat_schema(r"^\p{Alphabetic}+$");
+        check_accept(&s, &jstr("abcé"));
+        check_reject(&s, &jstr("1"));
+        let s = pat_schema(r"^\p{White_Space}+$");
+        check_accept(&s, &jstr(" \t\n"));
+        check_reject(&s, &jstr("a"));
+        // Inside character classes (union, negation, complement property).
+        let s = pat_schema(r"^[\p{L}\d_]+$");
+        for ok in ["a1_", "é9", "日本語_"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["-", " ", ""] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = pat_schema(r"^[^\p{L}]+$");
+        for ok in ["123", "!?"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a", "a1"] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = pat_schema(r"^[\P{L}]+$");
+        for ok in ["123", "€"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a", "a1"] {
+            check_reject(&s, &jstr(bad));
+        }
+        // A trailing `-` after a property set is a literal dash, not a range.
+        let s = pat_schema(r"^[\p{L}-]+$");
+        for ok in ["a-", "-é"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["1", ""] {
+            check_reject(&s, &jstr(bad));
+        }
+        // Property escapes compose with groups, alternation and quantifiers.
+        let s = pat_schema(r"^(\p{L}|\d)+$");
+        for ok in ["a1é", "ABC9"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["-", "a-1", ""] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = pat_schema(r"^\P{L}*$");
+        for ok in ["", "1!", "€€"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a", "1a"] {
+            check_reject(&s, &jstr(bad));
+        }
+        // Prefix pruning across an incomplete multi-byte UTF-8 character:
+        // U+00C3's lead byte can still become a Lu (e.g. É) but not a Ll (é).
+        let s = pat_schema(r"^\p{Lu}$");
+        assert!(pre(&s, &jpre("É")));
+        assert!(!pre(&s, &jpre("é")));
+        assert!(pre(&s, &jpre("A")));
+        assert!(!pre(&s, &jpre("a")));
+        let s = pat_schema(r"^[\p{L}]+$");
+        check_accept(&s, &jstr("Éé日"));
+        // Invalid / unsupported property escapes are rejected with 400.
+        for (pat, needle) in [
+            (r"\pL", "must be written"),
+            (r"\p{", "unterminated"),
+            (r"\p{L", "unterminated"),
+            (r"\P{L", "unterminated"),
+            (r"\p{NoSuchProperty}", "unsupported Unicode property"),
+            (r"\P{NoSuchProperty}", "unsupported Unicode property"),
+            (r"\p{}", "invalid Unicode property name"),
+            (r"\p{L!}", "invalid Unicode property name"),
+            (r"[a-\p{L}]", "range endpoints"),
+            (r"[\p{L}-z]", "range endpoints"),
+            (r"[\P{L}-z]", "range endpoints"),
+        ] {
+            let text = format!(
+                r#"{{"type":"string","pattern":{}}}"#,
+                serde_json::to_string(pat).unwrap()
+            );
+            let e = schema_err(&text);
+            assert!(
+                e.contains(needle),
+                "pattern {pat:?}: expected error containing {needle:?}, got {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn schema_pattern_word_boundaries() {
+        // Anchored \b: ASCII word boundaries only.
+        let s = pat_schema(r"^\bcat\b$");
+        check_accept(&s, &jstr("cat"));
+        for bad in ["cats", "scat", " cat", "cat ", "ca", "at", "cat2", "2cat", ""] {
+            check_reject(&s, &jstr(bad));
+        }
+        // Unanchored search finds a bounded word inside the string. `é` is a
+        // non-word character under the ASCII `\w` definition.
+        let s = pat_schema(r"\bcat\b");
+        for ok in ["cat", "a cat!", "the cat sat", "écat", "cat."] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["concatenate", "cats", "scat", "cat2", "2cat", "écat2", ""] {
+            check_reject(&s, &jstr(bad));
+        }
+        // \B: non-boundary positions.
+        let s = pat_schema(r"\Bcat\B");
+        for ok in ["scats", "concatenate"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["cat", "a cat", "cats", "scat", "cat.", ""] {
+            check_reject(&s, &jstr(bad));
+        }
+        // ^\B.: the first character must be a non-word character.
+        let s = pat_schema(r"^\B.");
+        for ok in [" a", "!!", "  x"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a", "ab", ""] {
+            check_reject(&s, &jstr(bad));
+        }
+        // Standalone \b: a string with a transition between word and non-word.
+        let s = pat_schema(r"\b");
+        for ok in ["a", "ab", "a b", " cat ", "écat"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["", " ", "  ", "!!"] {
+            check_reject(&s, &jstr(bad));
+        }
+        // Standalone \B: the empty string has no boundary, and "ab"/" "
+        // contain non-boundary positions; "a b" is all boundaries.
+        let s = pat_schema(r"\B");
+        for ok in ["", "ab", " ", "a1"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a", "a b"] {
+            check_reject(&s, &jstr(bad));
+        }
+        // \b + \w + \b.
+        let s = pat_schema(r"^\b\w+\b$");
+        for ok in ["hello", "a1_", "A"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in [" hello", "hello ", "-", "", "a-b", "é"] {
+            check_reject(&s, &jstr(bad));
+        }
+        // Prefix pruning: dead \b prefixes are pruned as soon as a wrong
+        // word-ness is known.
+        let s = pat_schema(r"^\bcat\b$");
+        assert!(pre(&s, &jpre("c")));
+        assert!(pre(&s, &jpre("ca")));
+        assert!(pre(&s, &jpre("cat")));
+        assert!(!pre(&s, &jpre("cat ")));
+        assert!(!pre(&s, &jpre("catx")));
+        assert!(!pre(&s, &jpre(" ")));
+        // Anchored but without `$`: a wrong next character after `\b` is dead.
+        let s = pat_schema(r"^\bcat\b");
+        assert!(pre(&s, &jpre("cat")));
+        assert!(pre(&s, &jpre("cat ")));
+        assert!(pre(&s, &jpre("cat!x")));
+        assert!(!pre(&s, &jpre("catx")));
+        assert!(!pre(&s, &jpre("cat2")));
+        // Unanchored: a later suffix can always start a new bounded word, so
+        // any prefix stays extendable (never wrongly pruned).
+        let s = pat_schema(r"\bcat\b");
+        assert!(pre(&s, &jpre("x")));
+        assert!(pre(&s, &jpre("xca")));
+        assert!(pre(&s, &jpre("xcat")));
+        assert!(pre(&s, &jpre("xcatx")));
+        assert!(pre(&s, &jpre("xcat ")));
+        // Inside a character class \b is backspace (U+0008), as in ECMA-262.
+        let s = pat_schema(r"^[\b]$");
+        check_accept(&s, &jstr("\u{0008}"));
+        check_reject(&s, &jstr("b"));
+        check_reject(&s, &jstr(" "));
+        // \b and ^ / $ combine, and `\b` after a quantifier works.
+        let s = pat_schema(r"^a+\b$");
+        check_accept(&s, &jstr("a"));
+        check_accept(&s, &jstr("aaa"));
+        check_reject(&s, &jstr("a "));
+        // Boundaries inside alternation / groups.
+        let s = pat_schema(r"^(\bcat\b|\bdog\b)$");
+        for ok in ["cat", "dog"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["cats", "cat dog", "dog!", ""] {
+            check_reject(&s, &jstr(bad));
+        }
+        // \B before `cat`: a word character must precede it (word-word is not
+        // a boundary); a non-word predecessor or the string start is a boundary.
+        let s = pat_schema(r"\Bcat");
+        for ok in ["scat", "acat", "1cat", "_cat", "concat"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["cat", " cat", "?cat", "écat", "cat "] {
+            check_reject(&s, &jstr(bad));
+        }
+    }
+
+    #[test]
+    fn schema_pattern_lookaround_and_backrefs_rejected() {
+        // Documented blockers: rejected with a clear 400, never silently
+        // accepted (the engine is a single-pass code-point NFA).
+        for (pat, needle) in [
+            (r"(?=cat)cat", "lookaround"),
+            (r"cat(?!s)", "lookaround"),
+            (r"(?<=x)cat", "lookaround"),
+            (r"(?<!x)cat", "lookaround"),
+            (r"(cat)\1", "backreferences"),
+            (r"(?:cat)\k<word>", "named backreferences"),
+            (r"(?<word>cat)", "unsupported group construct"),
+            (r"(?i)cat", "unsupported group construct"),
+        ] {
+            let text = format!(
+                r#"{{"type":"string","pattern":{}}}"#,
+                serde_json::to_string(pat).unwrap()
+            );
+            let e = schema_err(&text);
+            assert!(
+                e.contains(needle),
+                "pattern {pat:?}: expected error containing {needle:?}, got {e:?}"
+            );
+        }
+    }
+
     #[test]
     fn schema_pattern_unsupported_constructs() {
         for (pat, needle) in [
@@ -10173,10 +11473,11 @@ mod tests {
             ("(?<!a)", "unsupported group construct"),
             ("(?i)a", "unsupported group construct"),
             ("(?P<x>a)", "unsupported group construct"),
-            ("\\b", "unsupported escape"),
-            ("\\B", "unsupported escape"),
-            ("\\p{L}", "unsupported escape"),
-            ("\\1", "unsupported escape"),
+            ("(?<x>a)", "unsupported group construct"),
+            ("(?>a)", "unsupported group construct"),
+            ("\\1", "backreferences"),
+            ("\\9", "backreferences"),
+            ("\\k<x>", "named backreferences"),
             ("a*?", "lazy/stacked"),
             ("a**", "lazy/stacked"),
             ("a{2,1}", "min > max"),
@@ -10192,6 +11493,8 @@ mod tests {
             ("[^]", "unclosed '['"),
             ("[]", "unclosed '['"),
             ("a\\", "trailing backslash"),
+            ("[\\B]", "unsupported escape '\\B'"),
+            ("[a-\\p{L}]", "range endpoints"),
         ] {
             let text = format!(
                 r#"{{"type":"string","pattern":{}}}"#,
@@ -10732,10 +12035,11 @@ mod tests {
                 "case {text}: expected error containing {needle:?}, got {e:?}"
             );
         }
-        // anyOf with a non-literal branch is rejected.
+        // anyOf with an unconstrained scalar branch is rejected (object/array
+        // branches are supported; see the round-134 tests below).
         for (text, needle) in [
             (r#"{"anyOf":[{"type":"string"},{"const":"a"}]}"#, "only supported when every branch"),
-            (r#"{"anyOf":[{"type":"object","properties":{}}]}"#, "only supported when every branch"),
+            (r#"{"anyOf":[{"type":"integer"},{"type":"object","properties":{}}]}"#, "only supported when every branch"),
             (r#"{"anyOf":[]}"#, "must not be empty"),
             (r#"{"anyOf":"x"}"#, "must be an array"),
             (r#"{"oneOf":[]}"#, "must not be empty"),
@@ -10846,8 +12150,6 @@ mod tests {
             (r#"{"allOf":[{"type":"string"},{"type":"integer"}]}"#, "incompatible types"),
             (r#"{"allOf":[{"type":"string","minLength":5},{"type":"string","maxLength":2}]}"#, "unsatisfiable"),
             (r#"{"allOf":[{"type":"integer","minimum":5},{"type":"integer","maximum":2}]}"#, "unsatisfiable"),
-            (r#"{"allOf":[{"type":"object","properties":{}}]}"#, "object/array merging is not supported"),
-            (r#"{"allOf":[{"type":"array","items":{"type":"integer"}}]}"#, "object/array merging is not supported"),
             (r#"{"allOf":[{"enum":["a"]},{"type":"string","minLength":2}]}"#, "mixing enum/const with constrained string"),
             (r#"{"allOf":[{"enum":["a"]},{"type":"integer"}]}"#, "unsatisfiable"),
             (r#"{"allOf":[{"type":"string"}],"type":"string"}"#, "cannot be combined"),
@@ -10859,6 +12161,1146 @@ mod tests {
                 "case {text}: expected error containing {needle:?}, got {e:?}"
             );
         }
+    }
+
+    #[test]
+    fn schema_combinators_object_anyof() {
+        // anyOf over two object branches with different property sets.
+        let s = schema_of(
+            r#"{"anyOf":[
+                {"type":"object","properties":{"kind":{"const":"a"},"x":{"type":"integer"}},"required":["kind","x"]},
+                {"type":"object","properties":{"kind":{"const":"b"},"y":{"type":"string","pattern":"^[a-z]+$"}},"required":["kind","y"]}
+            ]}"#,
+        );
+        for ok in [
+            r#"{"kind":"a","x":1}"#,
+            r#"{"kind":"a","x":-20}"#,
+            r#"{"kind":"b","y":"hello"}"#,
+            " { \"kind\" : \"b\" , \"y\" : \"ok\" }",
+        ] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            r#"{"kind":"a","y":"x"}"#,
+            r#"{"kind":"a","x":1,"y":"hi"}"#,
+            r#"{"kind":"b","y":"HELLO"}"#,
+            r#"{"kind":"c","x":1}"#,
+            r#"{"x":1,"kind":"a"}"#,
+            r#"{"kind":"a","x":1.5}"#,
+            r#"{"kind":"a"}"#,
+            "{}",
+            "[]",
+            r#""a""#,
+            "1",
+            "",
+        ] {
+            check_reject(&s, bad);
+        }
+        // anyOf with optional properties: each branch emits only its own
+        // properties; a property from the other branch cannot be mixed in.
+        let s = schema_of(
+            r#"{"anyOf":[
+                {"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string"}},"required":["a"]},
+                {"type":"object","properties":{"c":{"type":"boolean"}},"required":["c"]}
+            ]}"#,
+        );
+        for ok in [
+            r#"{"a":1}"#,
+            r#"{"a":2,"b":"x"}"#,
+            r#"{"c":true}"#,
+            r#"{"c":false}"#,
+        ] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            r#"{"a":1,"c":true}"#,
+            r#"{"b":"x"}"#,
+            r#"{"a":1,"b":"x","c":true}"#,
+            "{}",
+        ] {
+            check_reject(&s, bad);
+        }
+        // A single object branch is just that branch.
+        let s = schema_of(r#"{"anyOf":[{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}]}"#);
+        check_accept(&s, r#"{"a":1}"#);
+        check_reject(&s, r#"{"a":"x"}"#);
+        check_reject(&s, r#"{"a":1,"b":2}"#);
+        // Mixed literal/object/array branches: disjoint by JSON type.
+        let s = schema_of(
+            r#"{"anyOf":[
+                {"const":"none"},
+                {"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]},
+                {"type":"array","items":{"type":"boolean"},"minItems":1,"maxItems":2}
+            ]}"#,
+        );
+        for ok in [r#""none""#, r#"{"a":1}"#, "[true]", "[true,false]"] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            r#""some""#,
+            "true",
+            "1",
+            r#"{"a":1,"b":2}"#,
+            "[]",
+            "[1]",
+            "{}",
+        ] {
+            check_reject(&s, bad);
+        }
+    }
+
+    #[test]
+    fn schema_combinators_object_oneof_disjoint() {
+        // Discriminator: common required property with disjoint literal values.
+        let s = schema_of(
+            r#"{"oneOf":[
+                {"type":"object","properties":{"kind":{"const":"a"},"value":{"type":"integer"}},"required":["kind","value"]},
+                {"type":"object","properties":{"kind":{"const":"b"},"value":{"type":"integer"}},"required":["kind","value"]}
+            ]}"#,
+        );
+        for ok in [r#"{"kind":"a","value":1}"#, r#"{"kind":"b","value":-2}"#] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            r#"{"kind":"c","value":1}"#,
+            r#"{"kind":"a","value":"x"}"#,
+            r#"{"kind":"a"}"#,
+            r#"{"kind":"b","value":1,"x":2}"#,
+            r#"{"kind":"a","kind":"b","value":1}"#,
+            "{}",
+            "[]",
+        ] {
+            check_reject(&s, bad);
+        }
+        // Disjoint by required key sets (`a`-only vs `b`-only).
+        let s = schema_of(
+            r#"{"oneOf":[
+                {"type":"object","properties":{"a":{"type":"string"}},"required":["a"]},
+                {"type":"object","properties":{"b":{"type":"string"}},"required":["b"]}
+            ]}"#,
+        );
+        for ok in [r#"{"a":"x"}"#, r#"{"b":"y"}"#] {
+            check_accept(&s, ok);
+        }
+        for bad in [r#"{"a":"x","b":"y"}"#, r#"{"a":1}"#, "{}"] {
+            check_reject(&s, bad);
+        }
+        // Disjoint closed objects: each branch allows only its own key.
+        let s = schema_of(
+            r#"{"oneOf":[
+                {"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false},
+                {"type":"object","properties":{"b":{"type":"integer"}},"required":["b"],"additionalProperties":false}
+            ]}"#,
+        );
+        for ok in [r#"{"a":1}"#, r#"{"b":2}"#] {
+            check_accept(&s, ok);
+        }
+        for bad in [r#"{"a":1,"b":2}"#, r#"{"a":1.5}"#, "{}"] {
+            check_reject(&s, bad);
+        }
+        // Disjoint by the value schema of a common required property
+        // (integer vs string, both emitted through the same union).
+        let s = schema_of(
+            r#"{"oneOf":[
+                {"type":"object","properties":{"v":{"type":"integer"}},"required":["v"]},
+                {"type":"object","properties":{"v":{"type":"string"}},"required":["v"]}
+            ]}"#,
+        );
+        for ok in [r#"{"v":1}"#, r#"{"v":"x"}"#] {
+            check_accept(&s, ok);
+        }
+        for bad in [r#"{"v":true}"#, r#"{"v":1.5}"#, r#"{"v":"x","w":1}"#, "{}"] {
+            check_reject(&s, bad);
+        }
+        // Disjoint by the discriminator literal when the other properties
+        // differ as well.
+        let s = schema_of(
+            r#"{"oneOf":[
+                {"type":"object","properties":{"kind":{"const":"a"},"x":{"type":"integer"}},"required":["kind","x"]},
+                {"type":"object","properties":{"kind":{"const":"b"},"y":{"type":"string"}},"required":["kind","y"]}
+            ]}"#,
+        );
+        for ok in [r#"{"kind":"a","x":1}"#, r#"{"kind":"b","y":"z"}"#] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            r#"{"kind":"a","y":"z"}"#,
+            r#"{"kind":"c","x":1}"#,
+            r#"{"kind":"b","x":1}"#,
+        ] {
+            check_reject(&s, bad);
+        }
+        // oneOf mixing a scalar literal and an object branch (disjoint types).
+        let s = schema_of(
+            r#"{"oneOf":[{"const":"none"},{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}]}"#,
+        );
+        for ok in [r#""none""#, r#"{"a":1}"#] {
+            check_accept(&s, ok);
+        }
+        for bad in [r#""some""#, r#"{"a":1,"b":2}"#, r#"{"a":"x"}"#, "1", "{}"] {
+            check_reject(&s, bad);
+        }
+        // Disjoint because the second branch's `maxProperties` (1) can never
+        // accept the first branch's mandatory two keys.
+        let s = schema_of(
+            r#"{"oneOf":[
+                {"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"]},
+                {"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a"],"maxProperties":1}
+            ]}"#,
+        );
+        for ok in [r#"{"a":1,"b":2}"#, r#"{"a":1}"#] {
+            check_accept(&s, ok);
+        }
+        for bad in [r#"{"b":2}"#, r#"{"a":1,"b":2,"c":3}"#, "{}"] {
+            check_reject(&s, bad);
+        }
+        // Closed first branch (only `kind`) vs an open branch that additionally
+        // requires `value`: the closed branch can never emit `value`, so the
+        // branches are disjoint in both directions.
+        let s = schema_of(
+            r#"{"oneOf":[
+                {"type":"object","properties":{"kind":{"const":"a"}},"required":["kind"],"additionalProperties":false},
+                {"type":"object","properties":{"kind":{"const":"a"},"value":{"type":"integer"}},"required":["kind","value"]}
+            ]}"#,
+        );
+        for ok in [r#"{"kind":"a"}"#, r#"{"kind":"a","value":1}"#] {
+            check_accept(&s, ok);
+        }
+        for bad in [r#"{"kind":"b"}"#, r#"{"kind":"a","value":"x"}"#, r#"{"kind":"a","extra":1}"#] {
+            check_reject(&s, bad);
+        }
+        // Both closed with disjoint declared key sets (A: {a,b}, B: {a}): A
+        // emits {a,b}, which closed B rejects, and B emits {a}, which closed
+        // A... accepts in real JSON Schema (required absent), so this pair is
+        // NOT disjoint and must be rejected as ambiguous.
+        let e = schema_err(
+            r#"{"oneOf":[
+                {"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"additionalProperties":false},
+                {"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":false}
+            ]}"#,
+        );
+        assert!(e.contains("may overlap"), "unexpected error {e:?}");
+        // Mixed literal/object/array oneOf branches are disjoint by type.
+        let s = schema_of(
+            r#"{"oneOf":[
+                {"const":"none"},
+                {"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]},
+                {"type":"array","items":{"type":"boolean"},"minItems":1,"maxItems":2}
+            ]}"#,
+        );
+        for ok in [r#""none""#, r#"{"a":1}"#, "[true]", "[true,false]"] {
+            check_accept(&s, ok);
+        }
+        for bad in [r#""some""#, "true", "1", r#"{"a":1,"b":2}"#, "[]", "[1]", "{}"] {
+            check_reject(&s, bad);
+        }
+    }
+
+    #[test]
+    fn schema_combinators_object_allof() {
+        // Disjoint property sets: properties are unioned in first-appearance
+        // order, required is unioned.
+        let s = schema_of(
+            r#"{"allOf":[
+                {"type":"object","properties":{"a":{"type":"string"}},"required":["a"]},
+                {"type":"object","properties":{"b":{"type":"integer"}},"required":["b"]}
+            ]}"#,
+        );
+        for ok in [r#"{"a":"x","b":1}"#, " { \"a\" : \"x\" , \"b\" : -2 }"] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            r#"{"b":1,"a":"x"}"#,
+            r#"{"a":"x"}"#,
+            r#"{"b":1}"#,
+            r#"{"a":"x","b":1,"c":true}"#,
+            r#"{"a":1,"b":1}"#,
+            "{}",
+        ] {
+            check_reject(&s, bad);
+        }
+        // Common property: intersect its schemas (integer bounds [0, 10]).
+        let s = schema_of(
+            r#"{"allOf":[
+                {"type":"object","properties":{"n":{"type":"integer","minimum":0}},"required":["n"]},
+                {"type":"object","properties":{"n":{"type":"integer","maximum":10},"s":{"type":"string"}},"required":["n","s"]}
+            ]}"#,
+        );
+        for ok in [r#"{"n":0,"s":"x"}"#, r#"{"n":10,"s":""}"#] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            r#"{"n":11,"s":"x"}"#,
+            r#"{"n":-1,"s":"x"}"#,
+            r#"{"n":5}"#,
+            r#"{"s":"x"}"#,
+            r#"{"n":5,"s":1}"#,
+            r#"{"s":"x","n":5}"#,
+        ] {
+            check_reject(&s, bad);
+        }
+        // Optional properties: intersection of their schemas; properties
+        // declared by only one branch stay optional; merged order is a, b, c.
+        let s = schema_of(
+            r#"{"allOf":[
+                {"type":"object","properties":{"a":{"type":"string"},"b":{"type":"integer"}},"required":["a"]},
+                {"type":"object","properties":{"a":{"type":"string","minLength":1},"c":{"type":"boolean"}},"required":["a"]}
+            ]}"#,
+        );
+        for ok in [
+            r#"{"a":"x"}"#,
+            r#"{"a":"x","b":1}"#,
+            r#"{"a":"x","c":true}"#,
+            r#"{"a":"x","b":1,"c":false}"#,
+        ] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            r#"{"a":"x","c":true,"b":1}"#,
+            r#"{"a":""}"#,
+            r#"{"b":1}"#,
+            r#"{"a":"x","b":"y"}"#,
+            r#"{"a":"x","b":1,"c":true,"d":0}"#,
+        ] {
+            check_reject(&s, bad);
+        }
+        // additionalProperties:false on one branch: a property it does not
+        // declare is dropped when no branch requires it.
+        let s = schema_of(
+            r#"{"allOf":[
+                {"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false},
+                {"type":"object","properties":{"a":{"type":"string"},"b":{"type":"integer"}},"required":["a"]}
+            ]}"#,
+        );
+        check_accept(&s, r#"{"a":"x"}"#);
+        for bad in [r#"{"a":"x","b":1}"#, r#"{"b":1}"#, r#"{"a":"x","b":1,"c":2}"#] {
+            check_reject(&s, bad);
+        }
+        // minProperties/maxProperties are tightened (max of mins, min of maxes).
+        let s = schema_of(
+            r#"{"allOf":[
+                {"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"},"c":{"type":"integer"}},"required":["a"],"minProperties":2,"maxProperties":3},
+                {"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"},"c":{"type":"integer"}},"required":["a"],"maxProperties":2}
+            ]}"#,
+        );
+        for ok in [r#"{"a":1,"b":2}"#, r#"{"a":1,"c":3}"#] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            r#"{"a":1}"#,
+            r#"{"a":1,"b":2,"c":3}"#,
+            r#"{"b":2,"c":3}"#,
+            r#"{"a":1,"c":3,"b":4}"#,
+        ] {
+            check_reject(&s, bad);
+        }
+        // A single object branch is the branch itself.
+        let s = schema_of(r#"{"allOf":[{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}]}"#);
+        check_accept(&s, r#"{"a":1}"#);
+        check_reject(&s, r#"{"a":"x"}"#);
+
+        // Both branches closed with the same declared properties: required is
+        // the union, all declared properties stay emittable.
+        let s = schema_of(
+            r#"{"allOf":[
+                {"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a"],"additionalProperties":false},
+                {"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"],"additionalProperties":false}
+            ]}"#,
+        );
+        check_accept(&s, r#"{"a":1,"b":2}"#);
+        for bad in [r#"{"a":1}"#, r#"{"b":2}"#, r#"{"a":1,"b":2,"c":3}"#] {
+            check_reject(&s, bad);
+        }
+        // Absent `required` in an allOf branch follows the documented
+        // deviation (all declared properties are mandatory), so required is
+        // the union of those branches too.
+        let s = schema_of(
+            r#"{"allOf":[
+                {"type":"object","properties":{"a":{"type":"integer"}}},
+                {"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string"}}}
+            ]}"#,
+        );
+        check_accept(&s, r#"{"a":1,"b":"x"}"#);
+        for bad in [r#"{"a":1}"#, r#"{"b":"x"}"#] {
+            check_reject(&s, bad);
+        }
+        // Optional property whose intersected schema is empty: dropped (never
+        // emitted), the rest of the object is still merged.
+        let s = schema_of(
+            r#"{"allOf":[
+                {"type":"object","properties":{"p":{"type":"string","minLength":5},"a":{"type":"integer"}},"required":["a"]},
+                {"type":"object","properties":{"p":{"type":"string","maxLength":2},"a":{"type":"integer"}},"required":["a"]}
+            ]}"#,
+        );
+        check_accept(&s, r#"{"a":1}"#);
+        for bad in [r#"{"a":1,"p":"x"}"#, r#"{"p":"x","a":1}"#, r#"{"a":"x"}"#] {
+            check_reject(&s, bad);
+        }
+        // Optional property with incompatible branch schemas (string vs
+        // integer): also dropped.
+        let s = schema_of(
+            r#"{"allOf":[
+                {"type":"object","properties":{"p":{"type":"string"},"a":{"type":"integer"}},"required":["a"]},
+                {"type":"object","properties":{"p":{"type":"integer"},"a":{"type":"integer"}},"required":["a"]}
+            ]}"#,
+        );
+        check_accept(&s, r#"{"a":1}"#);
+        for bad in [r#"{"a":1,"p":"x"}"#, r#"{"a":1,"p":1}"#] {
+            check_reject(&s, bad);
+        }
+    }
+
+    #[test]
+    fn schema_combinators_array_anyof_oneof() {
+        // anyOf over arrays with different item schemas / bounds.
+        let s = schema_of(
+            r#"{"anyOf":[
+                {"type":"array","items":{"type":"integer","minimum":0},"minItems":1,"maxItems":2},
+                {"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":1}
+            ]}"#,
+        );
+        for ok in ["[1]", "[0,5]", r#"["ab"]"#] {
+            check_accept(&s, ok);
+        }
+        for bad in ["[]", "[1,2,3]", r#"["a","b"]"#, r#"[""]"#, "[-1]", "[true]", ""] {
+            check_reject(&s, bad);
+        }
+        // Branch deadness prunes prefixes: after a number starts, the string
+        // branch is dead; a string cannot follow a number item.
+        assert!(pre(&s, "["));
+        assert!(pre(&s, "[1"));
+        assert!(pre(&s, r#"["a"#));
+        assert!(!pre(&s, r#"[1,"a""#));
+        assert!(!pre(&s, "[1,2,3]"));
+
+        // oneOf over arrays disjoint by length range.
+        let s = schema_of(
+            r#"{"oneOf":[
+                {"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":1},
+                {"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}
+            ]}"#,
+        );
+        for ok in ["[1]", "[1,2]"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["[]", "[1,2,3]", r#"["a"]"#, "[1,2,3,4]"] {
+            check_reject(&s, bad);
+        }
+        // oneOf over arrays disjoint by item literal value (non-empty arrays).
+        let s = schema_of(
+            r#"{"oneOf":[
+                {"type":"array","items":{"const":"a"},"minItems":1},
+                {"type":"array","items":{"const":"b"},"minItems":1}
+            ]}"#,
+        );
+        for ok in [r#"["a"]"#, r#"["a","a"]"#, r#"["b"]"#, r#"["b","b"]"#] {
+            check_accept(&s, ok);
+        }
+        for bad in [r#"["a","b"]"#, r#"["c"]"#, "[]", r#"["a","b","a"]"#] {
+            check_reject(&s, bad);
+        }
+        // oneOf over arrays with different item types (integer vs string).
+        let s = schema_of(
+            r#"{"oneOf":[
+                {"type":"array","items":{"type":"integer"},"minItems":1},
+                {"type":"array","items":{"type":"string"},"minItems":1}
+            ]}"#,
+        );
+        for ok in ["[1,2]", r#"["a","b"]"#] {
+            check_accept(&s, ok);
+        }
+        for bad in ["[]", r#"[1,"a"]"#, "[true]", r#"["a",1]"#] {
+            check_reject(&s, bad);
+        }
+        // A single array branch is the branch itself.
+        let s = schema_of(r#"{"oneOf":[{"type":"array","items":{"type":"integer"},"minItems":1}]}"#);
+        for ok in ["[1]", "[1,2,3]"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["[]", r#"["a"]"#] {
+            check_reject(&s, bad);
+        }
+    }
+
+    #[test]
+    fn schema_combinators_array_allof() {
+        // Items schemas intersect; minItems = max, maxItems = min.
+        let s = schema_of(
+            r#"{"allOf":[
+                {"type":"array","items":{"type":"integer","minimum":0},"minItems":1,"maxItems":5},
+                {"type":"array","items":{"type":"integer","maximum":10},"minItems":2,"maxItems":4}
+            ]}"#,
+        );
+        for ok in ["[0,10]", "[1,2,3,4]", "[0,0,0,0]"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["[]", "[1]", "[1,2,3,4,5]", "[11,2]", r#"["a",1]"#, "[1,-1]", ""] {
+            check_reject(&s, bad);
+        }
+        // uniqueItems is the OR of the branches; items intersect.
+        let s = schema_of(
+            r#"{"allOf":[
+                {"type":"array","items":{"type":"integer"},"uniqueItems":true,"minItems":2},
+                {"type":"array","items":{"type":"integer","minimum":0},"maxItems":3}
+            ]}"#,
+        );
+        for ok in ["[1,2]", "[0,1,2]"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["[1,1]", "[0]", "[0,1,2,3]", "[-1,2]", r#"["a","b"]"#] {
+            check_reject(&s, bad);
+        }
+        // Nested: intersect an array whose items are anyOf object branches
+        // with another array whose items are a different anyOf.
+        let s = schema_of(
+            r#"{"allOf":[
+                {"type":"array","items":{"anyOf":[
+                    {"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]},
+                    {"type":"object","properties":{"b":{"type":"string"}},"required":["b"]}
+                ]},"minItems":1},
+                {"type":"array","items":{"anyOf":[
+                    {"type":"object","properties":{"a":{"type":"integer","minimum":5}},"required":["a"]},
+                    {"type":"object","properties":{"c":{"type":"boolean"}},"required":["c"]}
+                ]},"maxItems":2}
+            ]}"#,
+        );
+        for ok in [
+            r#"[{"a":5}]"#,
+            r#"[{"a":6,"c":true}]"#,
+            r#"[{"b":"x","a":7}]"#,
+            r#"[{"b":"x","c":false}]"#,
+            r#"[{"a":5},{"b":"x","c":true}]"#,
+        ] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            "[]",
+            r#"[{"a":4}]"#,
+            r#"[{"b":"x"}]"#,
+            r#"[{"a":5,"b":"x"}]"#,
+            r#"[{"a":6,"c":true,"b":"x"}]"#,
+            r#"[{"a":5},{"a":5},{"a":5}]"#,
+        ] {
+            check_reject(&s, bad);
+        }
+        // A single array branch is the branch itself.
+        let s = schema_of(r#"{"allOf":[{"type":"array","items":{"type":"integer"}}]}"#);
+        check_accept(&s, "[1,2]");
+        check_reject(&s, r#"["a"]"#);
+    }
+
+    #[test]
+    fn schema_combinators_object_array_errors() {
+        for (text, needle) in [
+            // oneOf: overlapping / not provably disjoint object branches.
+            (
+                r#"{"oneOf":[
+                    {"type":"object","properties":{"a":{"type":"string"}},"required":["a"]},
+                    {"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}
+                ]}"#,
+                "may overlap",
+            ),
+            (
+                r#"{"oneOf":[
+                    {"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]},
+                    {"type":"object","properties":{"a":{"type":"number"}},"required":["a"]}
+                ]}"#,
+                "may overlap",
+            ),
+            (
+                r#"{"oneOf":[
+                    {"type":"object","properties":{"a":{"enum":["x","y"]}},"required":["a"]},
+                    {"type":"object","properties":{"a":{"const":"y"}},"required":["a"]}
+                ]}"#,
+                "may overlap",
+            ),
+            // No required keys: real JSON Schema accepts the other branch's
+            // object when additionalProperties is absent (true).
+            (
+                r#"{"oneOf":[
+                    {"type":"object","properties":{"a":{"type":"string"}}},
+                    {"type":"object","properties":{"b":{"type":"string"}}}
+                ]}"#,
+                "may overlap",
+            ),
+            // Optional shared key: {kind:"a"} satisfies both branches.
+            (
+                r#"{"oneOf":[
+                    {"type":"object","properties":{"kind":{"const":"a"},"x":{"type":"integer"}},"required":["kind"]},
+                    {"type":"object","properties":{"kind":{"const":"a"},"x":{"type":"string"}},"required":["kind"]}
+                ]}"#,
+                "may overlap",
+            ),
+            // oneOf arrays: overlapping length ranges / item schemas.
+            (
+                r#"{"oneOf":[
+                    {"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":3},
+                    {"type":"array","items":{"type":"number"},"minItems":2,"maxItems":4}
+                ]}"#,
+                "may overlap",
+            ),
+            // Empty arrays satisfy both item schemas when minItems is absent.
+            (
+                r#"{"oneOf":[
+                    {"type":"array","items":{"const":"a"}},
+                    {"type":"array","items":{"const":"b"}}
+                ]}"#,
+                "may overlap",
+            ),
+            // Literal branches still report the shared value.
+            (
+                r#"{"oneOf":[{"const":"a"},{"const":"a"}]}"#,
+                "overlap (value \"a\")",
+            ),
+            // anyOf/oneOf cannot be combined with other constraint keywords.
+            (
+                r#"{"anyOf":[{"type":"object","properties":{}}],"type":"object"}"#,
+                "cannot be combined",
+            ),
+            // Sibling combinators are not merged silently.
+            (
+                r#"{"allOf":[{"type":"string"}],"anyOf":[{"const":"a"}]}"#,
+                "cannot combine 'allOf' with 'anyOf'/'oneOf'",
+            ),
+            (
+                r#"{"allOf":[{"type":"string"}],"oneOf":[{"const":"a"}]}"#,
+                "cannot combine 'allOf' with 'anyOf'/'oneOf'",
+            ),
+            // Unconstrained scalar branches are still rejected.
+            (
+                r#"{"oneOf":[{"type":"object","properties":{}},{"type":"string"}]}"#,
+                "only supported when every branch",
+            ),
+            // allOf: incompatible branch types.
+            (
+                r#"{"allOf":[{"type":"object","properties":{}},{"type":"string"}]}"#,
+                "incompatible types",
+            ),
+            (
+                r#"{"allOf":[{"type":"object","properties":{}},{"type":"array","items":{"type":"integer"}}]}"#,
+                "incompatible types 'object' and 'array'",
+            ),
+            // allOf object: an intersection of a required property's schemas
+            // is unsatisfiable.
+            (
+                r#"{"allOf":[
+                    {"type":"object","properties":{"p":{"type":"string","minLength":5}},"required":["p"]},
+                    {"type":"object","properties":{"p":{"type":"string","maxLength":2}},"required":["p"]}
+                ]}"#,
+                "unsatisfiable",
+            ),
+            // allOf object: unsupported property-schema intersection is not
+            // silently dropped, even for an optional property.
+            (
+                r#"{"allOf":[
+                    {"type":"object","properties":{"p":{"enum":["ab","cd"]}},"required":[]},
+                    {"type":"object","properties":{"p":{"type":"string","minLength":2}},"required":[]}
+                ]}"#,
+                "mixing enum/const with constrained string",
+            ),
+            // allOf object: a required property forbidden by a closed branch.
+            (
+                r#"{"allOf":[
+                    {"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false},
+                    {"type":"object","properties":{"a":{"type":"string"},"b":{"type":"integer"}},"required":["a","b"]}
+                ]}"#,
+                "additionalProperties:false",
+            ),
+            // allOf object: minProperties exceeds the number of emittable
+            // properties after dropping a property forbidden by a closed branch.
+            (
+                r#"{"allOf":[
+                    {"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["a"],"additionalProperties":false,"minProperties":2},
+                    {"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}
+                ]}"#,
+                "unsatisfiable",
+            ),
+            // allOf object: maxProperties below the number of required properties.
+            (
+                r#"{"allOf":[
+                    {"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"]},
+                    {"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a"],"maxProperties":1}
+                ]}"#,
+                "unsatisfiable",
+            ),
+            // allOf array: minItems > maxItems.
+            (
+                r#"{"allOf":[{"type":"array","items":{"type":"integer"},"minItems":3},{"type":"array","items":{"type":"integer"},"maxItems":2}]}"#,
+                "unsatisfiable",
+            ),
+            // allOf array: uniqueItems with merged object items is unsupported.
+            (
+                r#"{"allOf":[
+                    {"type":"array","items":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]},"uniqueItems":true},
+                    {"type":"array","items":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}
+                ]}"#,
+                "only supported for arrays of scalar items",
+            ),
+            // not against object/array schemas (or a union of them).
+            (
+                r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"not":{"const":"a"}}"#,
+                "only supported to exclude scalar literals",
+            ),
+            (
+                r#"{"type":"array","items":{"type":"integer"},"not":{"const":"a"}}"#,
+                "only supported to exclude scalar literals",
+            ),
+            (
+                r#"{"anyOf":[{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}],"not":{"const":"a"}}"#,
+                "only supported to exclude scalar literals",
+            ),
+            (
+                r#"{"allOf":[{"type":"object","properties":{}}],"not":{"const":"a"}}"#,
+                "only supported to exclude scalar literals",
+            ),
+            (
+                r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"not":{"type":"string"}}"#,
+                "only supported when its schema is a scalar",
+            ),
+        ] {
+            let e = schema_err(text);
+            assert!(
+                e.contains(needle),
+                "case {text}: expected error containing {needle:?}, got {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn schema_combinators_object_array_mask_and_streaming() {
+        let s = schema_of(
+            r#"{"anyOf":[
+                {"type":"object","properties":{"kind":{"const":"a"},"x":{"type":"integer"}},"required":["kind","x"]},
+                {"type":"object","properties":{"kind":{"const":"b"},"y":{"type":"string"}},"required":["kind","y"]}
+            ]}"#,
+        );
+        let eos = [900u32, 901u32];
+        let vocab: Vec<Vec<u8>> = [
+            "{",
+            "\"kind\":",
+            "\"kind\":\"",
+            "a\"",
+            "b\"",
+            "c\"",
+            "a\",\"x\":",
+            "a\",\"y\":",
+            "b\",\"y\":",
+            "b\",\"x\":",
+            ",\"x\":",
+            ",\"y\":",
+            "1",
+            "z\"",
+            "}",
+        ]
+        .iter()
+        .map(|t| t.as_bytes().to_vec())
+        .collect();
+        // Inside the discriminator literal both branches are still alive.
+        let st = state_after(&s, r#"{"kind":""#);
+        assert_allowed(
+            &s,
+            &st,
+            &vocab,
+            &eos,
+            &["a\"", "b\"", "a\",\"x\":", "b\",\"y\":"],
+            &["c\"", "a\",\"y\":", "b\",\"x\":", "}"],
+        );
+        // After `"a"` only branch `a` survives: `x` is allowed, `y` is not,
+        // and the object cannot close before its required `x`.
+        let st = state_after(&s, r#"{"kind":"a""#);
+        assert_allowed(&s, &st, &vocab, &eos, &[",\"x\":"], &[",\"y\":", "}"]);
+        // Inside `x`'s integer value only a number can start.
+        let st = state_after(&s, r#"{"kind":"a","x":"#);
+        assert_allowed(&s, &st, &vocab, &eos, &["1"], &["z\"", "}"]);
+        // After the integer: `}` completes; EOS is not offered yet.
+        let st = state_after(&s, r#"{"kind":"a","x":1"#);
+        let ids = allowed_ids(&s, &st, &vocab, &eos);
+        assert!(ids.contains(&tid(&vocab, "}")), "`}}` should be allowed");
+        assert!(!ids.contains(&eos[0]), "EOS must not be allowed before `}}`");
+        assert_allowed(&s, &st, &vocab, &eos, &["}"], &[",\"x\":", ",\"y\":", "z\""]);
+        // Complete object: EOS is offered and no further value token is.
+        let st = state_after(&s, r#"{"kind":"a","x":1}"#);
+        let ids = allowed_ids(&s, &st, &vocab, &eos);
+        assert!(ids.contains(&eos[0]) && ids.contains(&eos[1]), "EOS should be allowed");
+        assert_allowed(&s, &st, &vocab, &eos, &[], &["}", "1", ",\"y\":"]);
+        // Branch `b` takes the `y` string path.
+        let st = state_after(&s, r#"{"kind":"b""#);
+        assert_allowed(&s, &st, &vocab, &eos, &[",\"y\":"], &[",\"x\":", "}"]);
+        let st = state_after(&s, r#"{"kind":"b","y":"z""#);
+        assert_allowed(&s, &st, &vocab, &eos, &["}"], &[",\"y\":", "1"]);
+    }
+
+    /// Numeric-aware JSON value equality for the test oracle (serde_json's
+    /// `Number` equality distinguishes `1` from `1.0`; JSON Schema does not).
+    fn json_values_equal(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+        use serde_json::Value;
+        match (a, b) {
+            (Value::Number(x), Value::Number(y)) => {
+                if let (Some(i), Some(j)) = (x.as_i64(), y.as_i64()) {
+                    i == j
+                } else if let (Some(i), Some(j)) = (x.as_u64(), y.as_u64()) {
+                    i == j
+                } else {
+                    x.as_f64()
+                        .zip(y.as_f64())
+                        .is_some_and(|(f, g)| f == g)
+                }
+            }
+            _ => a == b,
+        }
+    }
+
+    /// Independent real JSON-Schema acceptance oracle for the branch family
+    /// used by `schema_combinators_oneof_disjointness_oracle`:
+    /// object/array/integer/string/boolean, `properties`, explicit `required`
+    /// (absent = nothing required), boolean `additionalProperties`,
+    /// `minProperties`/`maxProperties`, `items`, `minItems`/`maxItems`,
+    /// `uniqueItems`, `const`, `enum`.
+    fn real_accepts(schema: &serde_json::Value, v: &serde_json::Value) -> bool {
+        use serde_json::Value;
+        let o = schema.as_object().expect("branch schema object");
+        if let Some(c) = o.get("const") {
+            return json_values_equal(c, v);
+        }
+        if let Some(e) = o.get("enum") {
+            return e
+                .as_array()
+                .expect("enum array")
+                .iter()
+                .any(|x| json_values_equal(x, v));
+        }
+        let ty = o.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        match ty {
+            "object" => {
+                let Some(vm) = v.as_object() else {
+                    return false;
+                };
+                let props = o.get("properties").and_then(|p| p.as_object());
+                let closed = o.get("additionalProperties") == Some(&Value::Bool(false));
+                if let Some(req) = o.get("required").and_then(|r| r.as_array()) {
+                    for rk in req {
+                        if !vm.contains_key(rk.as_str().expect("required string")) {
+                            return false;
+                        }
+                    }
+                }
+                if closed {
+                    for k in vm.keys() {
+                        if !props.is_some_and(|p| p.contains_key(k)) {
+                            return false;
+                        }
+                    }
+                }
+                if let Some(ps) = props {
+                    for (k, val) in vm {
+                        if let Some(psch) = ps.get(k) {
+                            if !real_accepts(psch, val) {
+                                return false;
+                            }
+                        } else if closed {
+                            return false;
+                        }
+                    }
+                }
+                let n = vm.len();
+                if let Some(mn) = o.get("minProperties").and_then(|x| x.as_u64()) {
+                    if n < mn as usize {
+                        return false;
+                    }
+                }
+                if let Some(mx) = o.get("maxProperties").and_then(|x| x.as_u64()) {
+                    if n > mx as usize {
+                        return false;
+                    }
+                }
+                true
+            }
+            "array" => {
+                let Some(va) = v.as_array() else {
+                    return false;
+                };
+                let n = va.len();
+                if let Some(mn) = o.get("minItems").and_then(|x| x.as_u64()) {
+                    if n < mn as usize {
+                        return false;
+                    }
+                }
+                if let Some(mx) = o.get("maxItems").and_then(|x| x.as_u64()) {
+                    if n > mx as usize {
+                        return false;
+                    }
+                }
+                if let Some(it) = o.get("items") {
+                    for x in va {
+                        if !real_accepts(it, x) {
+                            return false;
+                        }
+                    }
+                }
+                if o.get("uniqueItems") == Some(&Value::Bool(true)) {
+                    for i in 0..n {
+                        for j in (i + 1)..n {
+                            if json_values_equal(&va[i], &va[j]) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            "integer" => {
+                v.is_i64()
+                    || v.is_u64()
+                    || v.as_f64()
+                        .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+            }
+            "number" => v.is_number(),
+            "string" => v.is_string(),
+            "boolean" => v.is_boolean(),
+            "null" => v.is_null(),
+            _ => true,
+        }
+    }
+
+    #[test]
+    fn schema_combinators_oneof_disjointness_oracle() {
+        // Brute-force soundness check of the `oneOf` disjointness analysis on
+        // a family of object/array/literal branches: whenever
+        // `oneOf: [A, B]` compiles, no value emitted by branch A's or branch
+        // B's grammar may be accepted by BOTH branches under real JSON-Schema
+        // semantics (independent oracle above); every branch-emitted value
+        // must also be accepted by the compiled union grammar. This guards
+        // against silently accepting an ambiguous `oneOf`.
+        let branches: &[&str] = &[
+            r#"{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}"#,
+            r#"{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false}"#,
+            r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}"#,
+            r#"{"type":"object","properties":{"a":{"type":"integer"}}}"#,
+            r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"]}"#,
+            r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a"]}"#,
+            r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a"],"additionalProperties":false}"#,
+            r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string"}},"required":["a","b"]}"#,
+            r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string"}},"required":["a"]}"#,
+            r#"{"type":"object","properties":{"a":{"enum":[1,2]}},"required":["a"]}"#,
+            r#"{"type":"object","properties":{"a":{"const":1}},"required":["a"]}"#,
+            r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a"],"maxProperties":1}"#,
+            r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a"],"minProperties":2}"#,
+            r#"{"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":2}"#,
+            r#"{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":3}"#,
+            r#"{"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":1}"#,
+            r#"{"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":2,"uniqueItems":true}"#,
+            r#"{"type":"array","items":{"const":1},"minItems":1}"#,
+            r#"{"type":"array","items":{"const":2},"minItems":1}"#,
+            r#"{"type":"array","items":{"enum":[1,2]},"minItems":1}"#,
+            r#"{"type":"array","items":{"type":"string"},"minItems":1}"#,
+            r#"{"type":"array","items":{"type":"integer"}}"#,
+            r#"{"const":"x"}"#,
+            r#"{"const":1}"#,
+        ];
+        let candidates: &[&str] = &[
+            "{}",
+            r#"{"a":1}"#,
+            r#"{"a":2}"#,
+            r#"{"a":"x"}"#,
+            r#"{"a":true}"#,
+            r#"{"a":1,"b":2}"#,
+            r#"{"a":1,"b":"x"}"#,
+            r#"{"a":"x","b":2}"#,
+            r#"{"a":"x","b":"x"}"#,
+            r#"{"b":2}"#,
+            r#"{"b":"x"}"#,
+            "[]",
+            "[1]",
+            "[2]",
+            "[1,2]",
+            "[2,1]",
+            "[1,1]",
+            "[1,2,3]",
+            r#"["x"]"#,
+            r#"[1,"x"]"#,
+            "[true]",
+            r#""x""#,
+            r#""y""#,
+            "1",
+            "true",
+        ];
+        let parsed: Vec<serde_json::Value> = candidates
+            .iter()
+            .map(|c| serde_json::from_str(c).expect("candidate JSON"))
+            .collect();
+        let mut compiled = 0usize;
+        let mut rejected = 0usize;
+        for (i, a) in branches.iter().enumerate() {
+            for (j, b) in branches.iter().enumerate().skip(i + 1) {
+                let text = format!(r#"{{"oneOf":[{a},{b}]}}"#);
+                let ga = schema_of(a);
+                let gb = schema_of(b);
+                let av: serde_json::Value = serde_json::from_str(a).unwrap();
+                let bv: serde_json::Value = serde_json::from_str(b).unwrap();
+                let combined = match JsonSchema::from_json_text(&text) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        rejected += 1;
+                        assert!(
+                            e.contains("overlap"),
+                            "oneOf[{i},{j}] rejected for a non-overlap reason: {e} ({text})"
+                        );
+                        continue;
+                    }
+                };
+                compiled += 1;
+                for (ci, ctext) in candidates.iter().enumerate() {
+                    let emitted_a = ga.accepts_full(ctext.as_bytes());
+                    let emitted_b = gb.accepts_full(ctext.as_bytes());
+                    let in_union = combined.accepts_full(ctext.as_bytes());
+                    assert_eq!(
+                        in_union,
+                        emitted_a || emitted_b,
+                        "union grammar must emit exactly the branch languages: \
+                         oneOf[{i},{j}] candidate {ctext:?} ({text})"
+                    );
+                    if !in_union {
+                        continue;
+                    }
+                    let v = &parsed[ci];
+                    let ra = real_accepts(&av, v);
+                    let rb = real_accepts(&bv, v);
+                    assert!(
+                        ra || rb,
+                        "value emitted by oneOf[{i},{j}] satisfies neither real branch: \
+                         {ctext:?} ({text})"
+                    );
+                    assert!(
+                        !(ra && rb),
+                        "oneOf[{i},{j}] compiled but value {ctext:?} satisfies BOTH branches \
+                         under real JSON-Schema semantics ({text})"
+                    );
+                }
+            }
+        }
+        assert!(compiled > 0 && rejected > 0, "oracle must exercise both outcomes (compiled={compiled}, rejected={rejected})");
+    }
+
+
+    #[test]
+    fn schema_combinators_simulated_generation() {
+        // Drive random walks through the token mask for object/array
+        // anyOf/oneOf/allOf schemas; every emitted value must be valid JSON
+        // satisfying the intended semantics, EOS must be offered iff the
+        // root value is complete, and the mask must never dead-end.
+        let vocab = fake_vocab();
+        let eos = [300u32, 301u32];
+        let mut rng = Rng::new(0x1340_0B1E_C7A5);
+
+        // oneOf: exactly one branch accepts (disjoint discriminator `kind`).
+        let one = schema_of(
+            r#"{"oneOf":[
+                {"type":"object","properties":{"kind":{"const":"a"},"x":{"type":"integer"}},"required":["kind","x"]},
+                {"type":"object","properties":{"kind":{"const":"b"},"y":{"type":"boolean"}},"required":["kind","y"]}
+            ]}"#,
+        );
+        // anyOf: at least one array branch accepts.
+        let any = schema_of(
+            r#"{"anyOf":[
+                {"type":"array","items":{"type":"integer","minimum":0},"minItems":1,"maxItems":2},
+                {"type":"array","items":{"const":true},"minItems":1,"maxItems":1}
+            ]}"#,
+        );
+        // allOf: merged object constraints.
+        let all = schema_of(
+            r#"{"allOf":[
+                {"type":"object","properties":{"a":{"enum":["x","z"]}},"required":["a"]},
+                {"type":"object","properties":{"a":{"enum":["x","z"]},"b":{"type":"integer"}},"required":["a","b"]}
+            ]}"#,
+        );
+        let mut completions = [0usize; 3];
+        // `-0` is an integer value but serde_json stores it as a float; accept
+        // any numeric JSON value with a zero fractional part.
+        let is_int = |v: &serde_json::Value| {
+            v.is_i64()
+                || v.is_u64()
+                || v.as_f64().is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+        };
+        for (which, schema) in [&one, &any, &all].into_iter().enumerate() {
+            for _ in 0..50 {
+                let mut st = schema.initial();
+                let mut text = Vec::<u8>::new();
+                for _step in 0..60 {
+                    let ids = allowed_ids(schema, &st, &vocab, &eos);
+                    assert!(
+                        !ids.is_empty(),
+                        "mask dead-end for schema {which} at {:?}",
+                        show(&text)
+                    );
+                    assert_eq!(
+                        ids.iter().any(|id| eos.contains(id)),
+                        schema.is_complete(&st),
+                        "EOS availability must match completion at {:?}",
+                        show(&text)
+                    );
+                    if ids.iter().any(|id| eos.contains(id)) {
+                        break;
+                    }
+                    let single: Vec<u32> = ids.iter().copied().filter(|&i| i < 128).collect();
+                    let pick_from: &[u32] = if single.is_empty() || rng.below(4) == 0 {
+                        &ids
+                    } else {
+                        &single
+                    };
+                    let id = pick_from[rng.below(pick_from.len())];
+                    text.extend_from_slice(&vocab[id as usize]);
+                    let mut next = st.clone();
+                    assert!(
+                        schema.advance_bytes(&mut next, &vocab[id as usize]),
+                        "masked token must advance"
+                    );
+                    st = next;
+                }
+                if !schema.is_complete(&st) {
+                    continue;
+                }
+                completions[which] += 1;
+                let s = String::from_utf8(text.clone()).expect("ASCII fake vocab walk");
+                let v: serde_json::Value =
+                    serde_json::from_str(&s).unwrap_or_else(|e| panic!("invalid JSON {s:?}: {e}"));
+                match which {
+                    0 => {
+                        let o = v.as_object().expect("oneOf root object");
+                        let kind = o.get("kind").and_then(|x| x.as_str()).unwrap_or("");
+                        let branch_a = kind == "a"
+                            && o.contains_key("x")
+                            && o.get("x").is_some_and(&is_int);
+                        let branch_b = kind == "b"
+                            && o.get("y").is_some_and(|y| y.is_boolean());
+                        let matches = usize::from(branch_a) + usize::from(branch_b);
+                        assert_eq!(matches, 1, "oneOf must match exactly one branch: {s}");
+                    }
+                    1 => {
+                        let a = v.as_array().expect("anyOf root array");
+                        let ints = !a.is_empty()
+                            && a.len() <= 2
+                            && a.iter().all(&is_int);
+                        let bools = a.len() == 1 && a[0] == serde_json::Value::Bool(true);
+                        assert!(ints || bools, "anyOf array must match a branch: {s}");
+                    }
+                    _ => {
+                        let o = v.as_object().expect("allOf root object");
+                        let keys: Vec<&str> = o.keys().map(|k| k.as_str()).collect();
+                        assert_eq!(keys, ["a", "b"], "allOf merged order: {s}");
+                        let a = o.get("a").and_then(|x| x.as_str()).unwrap_or("");
+                        assert!(matches!(a, "x" | "z"), "allOf merged enum: {s}");
+                        assert!(
+                            o.get("b").is_some_and(&is_int),
+                            "allOf merged integer: {s}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            completions.iter().all(|&c| c > 0),
+            "random masked walks should reach completion for each schema: {completions:?}"
+        );
     }
 
     #[test]

@@ -141,6 +141,15 @@ pub struct GenParams {
     pub logprobs: bool,
     /// Number of top alternatives per token (0 = chosen token only, max 20).
     pub top_logprobs: usize,
+    /// Also capture per-prompt-token logprobs (completions `echo:true` +
+    /// `logprobs`, round 134). Prompt token 0 has no preceding context
+    /// (`None`); prompt token `j >= 1` is
+    /// `log_softmax(logits after token j-1)[prompt[j]]` with the same
+    /// `top_logprobs` alternatives as a generated token. This forces a full
+    /// prompt replay through `Runner::decode_token` (no prefix reuse, no
+    /// snapshot restore/save) because batched prefill only exposes the final
+    /// position's logits; see `Session::generate_with_prompt_logprobs`.
+    pub prompt_logprobs: bool,
     /// Constrain generation to a JSON object (`response_format: json_object`).
     pub json_object: bool,
     /// Constrain generation to a value satisfying this schema
@@ -162,6 +171,7 @@ impl Default for GenParams {
             stop_on_eos: true,
             logprobs: false,
             top_logprobs: 0,
+            prompt_logprobs: false,
             json_object: false,
             json_schema: None,
             logit_bias: Vec::new(),
@@ -215,6 +225,24 @@ fn log_softmax_topk(logits: &[f32], top_n: usize) -> (f64, Vec<(u32, f32)>) {
     (lse, top)
 }
 
+/// Logprob entry for the prompt token `token` given the raw logits after the
+/// preceding prompt token: log-softmax over `logits` plus the `top_n` highest
+/// alternatives (same construction as a generated-token entry in the baseline
+/// loop). Prompt token 0 never calls this (it has no preceding context; its
+/// entry is `None`).
+fn prompt_token_logprob(logits: &[f32], token: u32, top_n: usize) -> TokenLogprob {
+    let (lse, top) = log_softmax_topk(logits, top_n);
+    let v = logits
+        .get(token as usize)
+        .copied()
+        .unwrap_or(f32::NEG_INFINITY);
+    TokenLogprob {
+        token,
+        logprob: (v as f64 - lse) as f32,
+        top,
+    }
+}
+
 /// Additive `logit_bias`: add each `(token_id, bias)` to the raw logits in
 /// place. Unknown token ids are ignored (validated at the API boundary).
 pub fn apply_logit_bias(logits: &mut [f32], bias: &[(u32, f32)]) {
@@ -244,6 +272,11 @@ pub struct GenResult {
     pub spec_accepted: usize,
     /// Per-generated-token logprobs (`logprobs: true`); empty otherwise.
     pub logprobs: Vec<TokenLogprob>,
+    /// Per-prompt-token logprobs when `GenParams::prompt_logprobs` is set:
+    /// one entry per prompt token, `None` for prompt token 0 (no preceding
+    /// context) and `Some` for tokens `1..`; empty otherwise. The `token`
+    /// field of each `Some` entry is the prompt token being scored.
+    pub prompt_logprobs: Vec<Option<TokenLogprob>>,
 }
 
 /// Length of the longest common prefix of two token sequences.
@@ -1466,6 +1499,32 @@ impl Session {
         params: &GenParams,
         on_token: &mut dyn FnMut(u32, &str, Option<&TokenLogprob>),
     ) -> Result<GenResult, String> {
+        self.generate_capture(prompt, params, on_token, &mut |_| {})
+    }
+
+    /// Like [`Session::generate_with_logprobs`], and additionally invokes
+    /// `on_prompt_logprobs` once with the per-prompt-token entries (see
+    /// [`GenParams::prompt_logprobs`]) right after the prompt has been replayed
+    /// and before any generated token is emitted. The entries are also returned
+    /// in [`GenResult::prompt_logprobs`]. Called only when
+    /// `params.prompt_logprobs` is set.
+    pub fn generate_with_prompt_logprobs(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        on_token: &mut dyn FnMut(u32, &str, Option<&TokenLogprob>),
+        on_prompt_logprobs: &mut dyn FnMut(&[Option<TokenLogprob>]),
+    ) -> Result<GenResult, String> {
+        self.generate_capture(prompt, params, on_token, on_prompt_logprobs)
+    }
+
+    fn generate_capture(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        on_token: &mut dyn FnMut(u32, &str, Option<&TokenLogprob>),
+        on_prompt_logprobs: &mut dyn FnMut(&[Option<TokenLogprob>]),
+    ) -> Result<GenResult, String> {
         if prompt.is_empty() {
             return Err("prompt is empty".into());
         }
@@ -1490,7 +1549,7 @@ impl Session {
                 SpecMode::Mtp => greedy_sampling && self.runner.mtp_available(),
                 _ => false,
             };
-        if params.logprobs && spec_active {
+        if (params.logprobs || params.prompt_logprobs) && spec_active {
             return Err(
                 "logprobs are not supported with speculative decoding; run with --spec off".into(),
             );
@@ -1512,7 +1571,7 @@ impl Session {
                     "response_format {what} is not supported with speculative decoding; run with --spec off"
                 ));
             }
-            if params.logprobs {
+            if params.logprobs || params.prompt_logprobs {
                 return Err(format!(
                     "response_format {what} is not supported together with logprobs"
                 ));
@@ -1550,7 +1609,11 @@ impl Session {
         // cached_tokens=0). CPU femto and the other engines are unchanged.
         let no_rewind_state = matches!(self.cfg.arch.as_str(), "inkling2_loop" | "inkling2")
             && !self.runner.supports_state_snapshot();
-        let mut reuse = if no_rewind_state {
+        // Prompt-position logprobs need every prompt position's logits, which
+        // batched prefill does not expose; force a full token-by-token replay
+        // (no prefix reuse, no snapshot restore/save) for this request.
+        let force_prompt_replay = params.prompt_logprobs;
+        let mut reuse = if force_prompt_replay || no_rewind_state {
             0
         } else if lcp >= prompt.len() {
             prompt.len().saturating_sub(1)
@@ -1569,7 +1632,7 @@ impl Session {
         let snap_keep = env_usize("INF_SNAP_KEEP", 8).clamp(1, 16);
         let mut restored = false;
         let mut restored_logits: Option<Vec<f32>> = None;
-        if hybrid && self.runner.supports_state_snapshot() {
+        if !force_prompt_replay && hybrid && self.runner.supports_state_snapshot() {
             // Multi-track: restore the longest retained full-state snapshot
             // whose token prefix matches the new prompt (any conversation
             // track). With a draft model attached, only snapshots along the
@@ -1628,7 +1691,10 @@ impl Session {
         // Snapshot points in the suffix being prefilled: assistant headers first
         // (chat reuse), then periodic points every `INF_SNAP_STRIDE` tokens
         // (arbitrary prefix branches). At most `INF_SNAP_KEEP` points are saved.
-        let snap_points: Vec<usize> = if hybrid && self.runner.supports_state_snapshot() {
+        let snap_points: Vec<usize> = if !force_prompt_replay
+            && hybrid
+            && self.runner.supports_state_snapshot()
+        {
             let headers: Vec<usize> = assistant_header_ends(&self.tok, prompt, &self.cfg.arch)
                 .into_iter()
                 .filter(|&p| p > reuse && p < prompt.len())
@@ -1645,93 +1711,135 @@ impl Session {
         };
         let snap_after: Vec<usize> = snap_points.iter().map(|&p| p - reuse).collect();
         let t0 = Instant::now();
-        let mut boundary_snaps: Vec<StateSnapshot> = Vec::new();
-        if dflash && spec_active {
-            let _ = self.runner.take_taps()?;
-        }
-        if !prefill_ids.is_empty() {
-            match self.runner.prefill_with_snapshots(prefill_ids, &snap_after) {
-                Ok(states) => {
-                    for (pos, data) in states {
-                        boundary_snaps.push(StateSnapshot {
-                            pos,
+        let mut prompt_logprobs: Vec<Option<TokenLogprob>> = Vec::new();
+        let mut logits: Vec<f32>;
+        let prefill_ms;
+        if params.prompt_logprobs {
+            // Prompt-position logprobs (`echo:true` + `logprobs`, round 134):
+            // replay the prompt token-by-token through `decode_token` so the
+            // logits after every prompt token are available (batched prefill
+            // only exposes the final position). `reuse` was forced to 0 above,
+            // so `runner.reset()` already ran and `kv_tokens` is empty.
+            //   prompt token 0: no preceding context -> `None`;
+            //   prompt token j>=1: log_softmax(logits after token j-1)[prompt[j]].
+            // The logits after the final prompt token drive generation exactly
+            // as a normal prefill would.
+            prompt_logprobs.reserve(prompt.len());
+            prompt_logprobs.push(None);
+            let mut prev_logits: Vec<f32> = Vec::new();
+            for (j, &t) in prompt.iter().enumerate() {
+                if j > 0 {
+                    prompt_logprobs.push(Some(prompt_token_logprob(
+                        &prev_logits,
+                        t,
+                        params.top_logprobs,
+                    )));
+                }
+                if let Err(e) = self.runner.decode_token(t) {
+                    self.reset_state();
+                    return Err(e);
+                }
+                if let Some(d) = self.draft.as_mut() {
+                    if let Err(e) = d.decode_token(t) {
+                        self.reset_state();
+                        return Err(format!("draft decode: {e}"));
+                    }
+                }
+                prev_logits = self.runner.logits();
+            }
+            logits = prev_logits;
+            prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            // Deliver prompt entries before any generated token is emitted.
+            on_prompt_logprobs(&prompt_logprobs);
+        } else {
+            let mut boundary_snaps: Vec<StateSnapshot> = Vec::new();
+            if dflash && spec_active {
+                let _ = self.runner.take_taps()?;
+            }
+            if !prefill_ids.is_empty() {
+                match self.runner.prefill_with_snapshots(prefill_ids, &snap_after) {
+                    Ok(states) => {
+                        for (pos, data) in states {
+                            boundary_snaps.push(StateSnapshot {
+                                pos,
+                                data,
+                                logits: Vec::new(),
+                                tokens: prompt[..pos as usize].to_vec(),
+                                kind: SnapKind::Boundary,
+                                last_used: 0,
+                                file: None,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        self.reset_state();
+                        return Err(e);
+                    }
+                }
+                // Keep the draft model's KV in lockstep with the target (it is loaded only
+                // when --spec draft/auto with --draft; all tokens share the target tokenizer).
+                if let Some(d) = self.draft.as_mut() {
+                    if let Err(e) = d.prefill(prefill_ids) {
+                        self.reset_state();
+                        return Err(format!("draft prefill: {e}"));
+                    }
+                }
+                if dflash && spec_active {
+                    let taps = self.runner.take_taps()?;
+                    let n = taps.len() / DFLASH_TAP_ROW;
+                    if n != prompt.len() {
+                        self.reset_state();
+                        return Err(format!(
+                            "dflash prompt taps: got {n} tokens, expected {}",
+                            prompt.len()
+                        ));
+                    }
+                    let positions: Vec<usize> = (0..n).collect();
+                    let enc = match (&self.runner, self.muse_draft.as_mut()) {
+                        (Runner::MuseCpu(t), Some(md)) => md.encode_inject(t, &taps, &positions),
+                        _ => Ok(()),
+                    };
+                    if let Err(e) = enc {
+                        self.reset_state();
+                        return Err(format!("dflash prompt encode: {e}"));
+                    }
+                }
+            }
+            // Retain the new boundary/periodic checkpoints in the multi-track pool
+            // (dedup same token prefix + kind inside store_snapshot; LRU cap).
+            for s in boundary_snaps {
+                self.store_snapshot(s);
+            }
+            prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            logits = match restored_logits {
+                Some(lg) => lg,
+                None => self.runner.logits(),
+            };
+            // Save the post-prefill state (position must equal the full prompt length).
+            if self.runner.supports_state_snapshot() && self.runner.pos() as usize == prompt.len() {
+                let ts = Instant::now();
+                match self.runner.snapshot_state() {
+                    Ok(data) => {
+                        if std::env::var("INF_SNAP_DEBUG").is_ok() {
+                            eprintln!(
+                                "[snap] prefill save pos={} {:.1} ms ({} bytes)",
+                                self.runner.pos(),
+                                ts.elapsed().as_secs_f64() * 1000.0,
+                                data.len()
+                            );
+                        }
+                        self.store_snapshot(StateSnapshot {
+                            pos: self.runner.pos(),
                             data,
-                            logits: Vec::new(),
-                            tokens: prompt[..pos as usize].to_vec(),
-                            kind: SnapKind::Boundary,
+                            logits: logits.clone(),
+                            tokens: prompt[..self.runner.pos() as usize].to_vec(),
+                            kind: SnapKind::Prefill,
                             last_used: 0,
                             file: None,
                         });
                     }
+                    Err(e) => eprintln!("[snapshot] prefill save failed: {e}"),
                 }
-                Err(e) => {
-                    self.reset_state();
-                    return Err(e);
-                }
-            }
-            // Keep the draft model's KV in lockstep with the target (it is loaded only
-            // when --spec draft/auto with --draft; all tokens share the target tokenizer).
-            if let Some(d) = self.draft.as_mut() {
-                if let Err(e) = d.prefill(prefill_ids) {
-                    self.reset_state();
-                    return Err(format!("draft prefill: {e}"));
-                }
-            }
-            if dflash && spec_active {
-                let taps = self.runner.take_taps()?;
-                let n = taps.len() / DFLASH_TAP_ROW;
-                if n != prompt.len() {
-                    self.reset_state();
-                    return Err(format!(
-                        "dflash prompt taps: got {n} tokens, expected {}",
-                        prompt.len()
-                    ));
-                }
-                let positions: Vec<usize> = (0..n).collect();
-                let enc = match (&self.runner, self.muse_draft.as_mut()) {
-                    (Runner::MuseCpu(t), Some(md)) => md.encode_inject(t, &taps, &positions),
-                    _ => Ok(()),
-                };
-                if let Err(e) = enc {
-                    self.reset_state();
-                    return Err(format!("dflash prompt encode: {e}"));
-                }
-            }
-        }
-        // Retain the new boundary/periodic checkpoints in the multi-track pool
-        // (dedup same token prefix + kind inside store_snapshot; LRU cap).
-        for s in boundary_snaps {
-            self.store_snapshot(s);
-        }
-        let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let mut logits = match restored_logits {
-            Some(lg) => lg,
-            None => self.runner.logits(),
-        };
-        // Save the post-prefill state (position must equal the full prompt length).
-        if self.runner.supports_state_snapshot() && self.runner.pos() as usize == prompt.len() {
-            let ts = Instant::now();
-            match self.runner.snapshot_state() {
-                Ok(data) => {
-                    if std::env::var("INF_SNAP_DEBUG").is_ok() {
-                        eprintln!(
-                            "[snap] prefill save pos={} {:.1} ms ({} bytes)",
-                            self.runner.pos(),
-                            ts.elapsed().as_secs_f64() * 1000.0,
-                            data.len()
-                        );
-                    }
-                    self.store_snapshot(StateSnapshot {
-                        pos: self.runner.pos(),
-                        data,
-                        logits: logits.clone(),
-                        tokens: prompt[..self.runner.pos() as usize].to_vec(),
-                        kind: SnapKind::Prefill,
-                        last_used: 0,
-                        file: None,
-                    });
-                }
-                Err(e) => eprintln!("[snapshot] prefill save failed: {e}"),
             }
         }
         let mut history: Vec<u32> = prompt.to_vec();
@@ -2440,7 +2548,10 @@ impl Session {
         // often not fed, matching the baseline bookkeeping).
         self.kv_tokens.clear();
         self.kv_tokens.extend_from_slice(&kv_tokens);
-        if self.runner.supports_state_snapshot() {
+        // Prompt-logprob requests force a token-by-token replay and do not
+        // populate the snapshot pool (round 134); normal requests keep the
+        // existing end-state snapshot behavior.
+        if !params.prompt_logprobs && self.runner.supports_state_snapshot() {
             let ts = Instant::now();
             match self.runner.snapshot_state() {
                 Ok(data) => {
@@ -2494,6 +2605,7 @@ impl Session {
             spec_drafted,
             spec_accepted,
             logprobs: token_logprobs,
+            prompt_logprobs,
         })
     }
 }
@@ -2579,8 +2691,8 @@ mod spec_tests {
 use super::{
     apply_logit_bias,
     decode_snapshot_file, encode_snapshot_file, pick_spread, prompt_lookup_draft, prune_snapshots,
-    log_softmax_topk, select_snapshot_points, snap_file_name, snapshot_candidates, SnapKind,
-    SpecMode, StateSnapshot,
+    log_softmax_topk, prompt_token_logprob, select_snapshot_points, snap_file_name,
+    snapshot_candidates, SnapKind, SpecMode, StateSnapshot, TokenLogprob,
 };
 
 fn snap_entry(pos: usize, tokens: &[u32], kind: SnapKind, last_used: u64, bytes: usize) -> StateSnapshot {
@@ -2788,6 +2900,62 @@ fn snap_entry(pos: usize, tokens: &[u32], kind: SnapKind, last_used: u64, bytes:
         assert!(none.is_empty());
         let (_, all) = log_softmax_topk(&logits, 99);
         assert_eq!(all.len(), logits.len());
+    }
+
+    #[test]
+    fn prompt_token_logprob_uses_log_softmax_of_preceding_logits() {
+        // Synthetic raw logits after the preceding prompt token (4-token vocab).
+        let logits = [1.0f32, 2.0, 0.0, -1.0];
+        let (lse, _) = log_softmax_topk(&logits, 0);
+        // Chosen prompt token 1 (logit 2.0): logprob = 2.0 - logsumexp.
+        let e = prompt_token_logprob(&logits, 1, 2);
+        assert_eq!(e.token, 1);
+        assert!((e.logprob - (2.0 - lse as f32)).abs() < 1e-6);
+        // top-2 alternatives: token 1 then token 0, highest-first.
+        assert_eq!(e.top.len(), 2);
+        assert_eq!(e.top[0].0, 1);
+        assert_eq!(e.top[1].0, 0);
+        assert!((e.top[0].1 - e.logprob).abs() < 1e-6);
+        // top_n = 0 -> no alternatives, chosen logprob still valid.
+        let none = prompt_token_logprob(&logits, 2, 0);
+        assert!(none.top.is_empty());
+        assert!((none.logprob - (0.0 - lse as f32)).abs() < 1e-6);
+        // The scored token need not appear in the top-N alternatives.
+        let low = prompt_token_logprob(&logits, 3, 1);
+        assert_eq!(low.token, 3);
+        assert_eq!(low.top.len(), 1);
+        assert_eq!(low.top[0].0, 1);
+        assert!((low.logprob - (-1.0 - lse as f32)).abs() < 1e-6);
+        // Full-vocab probabilities sum to 1 (entry logprobs are normalized).
+        let mut sum = 0f64;
+        for t in 0..logits.len() as u32 {
+            sum += (prompt_token_logprob(&logits, t, 3).logprob as f64).exp();
+        }
+        // logprobs are stored as f32, so the f64 sum is only ~1e-7 accurate.
+        assert!((sum - 1.0).abs() < 1e-6, "sum={sum}");
+
+        // Prompt-position convention used by the replay loop: token 0 has no
+        // preceding context (`None`); entry j>=1 scores prompt[j] against the
+        // logits after prompt[j-1].
+        let prompt = [3u32, 1, 0];
+        let after = |j: usize| -> Vec<f32> {
+            match j {
+                0 => vec![0.0, 0.0, 0.0, 0.0], // uniform after prompt[0]
+                _ => vec![10.0, 1.0, 0.0, -5.0], // after prompt[1]
+            }
+        };
+        let mut lps: Vec<Option<TokenLogprob>> = vec![None];
+        for j in 1..prompt.len() {
+            lps.push(Some(prompt_token_logprob(&after(j - 1), prompt[j], 1)));
+        }
+        assert!(lps[0].is_none(), "first prompt token has no logprob");
+        let e1 = lps[1].as_ref().unwrap();
+        assert_eq!(e1.token, 1);
+        assert!((e1.logprob + (4.0f32).ln()).abs() < 1e-5, "uniform: {}", e1.logprob);
+        let e2 = lps[2].as_ref().unwrap();
+        assert_eq!(e2.token, 0, "entry j scores prompt[j], not prompt[j-1]");
+        let (lse2, _) = log_softmax_topk(&after(1), 0);
+        assert!((e2.logprob - (10.0 - lse2 as f32)).abs() < 1e-5);
     }
 
     #[test]

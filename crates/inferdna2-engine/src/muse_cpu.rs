@@ -2504,6 +2504,25 @@ fn attention_par(
 
 // ------------------------------------------------------------------- engine
 
+/// One operation recorded by the round-134 rollback journal (see
+/// `MuseCpu::verify_journal`): a forward that ran on a state that may already
+/// differ from the CPU-verify baseline. Chunks keep their full original token
+/// list so the replay uses the same batch width (CPU GEMM numerics depend on
+/// `m`); `set_pos` drops ops that were rolled back completely.
+#[derive(Clone, Debug)]
+enum VerifyOp {
+    /// Batched chunk. `verify = true`: baseline is a CPU verify chunk (replayed
+    /// with the GPU chunk path disabled); `verify = false`: baseline is a normal
+    /// prefill chunk (replayed with its normal GPU/CPU prefill mode).
+    Chunk {
+        start: usize,
+        tokens: Vec<u32>,
+        verify: bool,
+    },
+    /// Single-token decode: baseline is `forward_one` (normal GPU layer path).
+    Decode { start: usize, token: u32 },
+}
+
 pub struct MuseCpu {
     cfg: ModelConfig,
     p: MuseParams,
@@ -2566,22 +2585,119 @@ pub struct MuseCpu {
     /// the GPU attention shaders run. `usize::MAX` disables GPU attention
     /// (`INF_MUSE_GPU_ATTN=0`); `INF_MUSE_GPU_ATTN_MIN` overrides (default 64).
     gpu_attn_min: usize,
-    /// Opt-in round-131 batched GPU chunk path: run offloaded layers' matmuls
-    /// on GPU for prompt prefill chunks (`INF_MUSE_GPU_PREFILL=1`) and/or for
-    /// DFlash / prompt-lookup verify chunks (`INF_MUSE_GPU_VERIFY=1`). Both
-    /// default off; the CPU paths are unchanged when false.
+    /// Round-131 batched GPU chunk path: run offloaded layers' matmuls on GPU
+    /// for prompt prefill chunks (`INF_MUSE_GPU_PREFILL=1`, default off) and/or
+    /// for DFlash / prompt-lookup verify chunks. Round 134: verify is **on by
+    /// default** (`INF_MUSE_GPU_VERIFY=0/off/false/no/empty` opts out, which
+    /// also keeps `MuseGpu::open` batch staging allocation-free), gated to
+    /// chunks `start >= gpu_verify_min_ctx` (auto default 32; explicit `=1`
+    /// forces all chunks) with the near-tie fallback below keeping CPU-greedy
+    /// parity. The CPU paths are unchanged when the flags are off.
     /// Round-132: GPU prefill is gated to chunks `m <= gpu_prefill_max`
     /// (`INF_MUSE_GPU_PREFILL_MAX`, default 16) because r131 measured a win
     /// for short chunks and a small loss at p2's 55-token chunk; `64` restores
     /// the old all-chunks behaviour.
     gpu_prefill: bool,
     gpu_verify: bool,
+    /// Minimum chunk start position (context length before the verify chunk)
+    /// that uses the GPU path in auto mode (round 134). Auto default
+    /// (`INF_MUSE_GPU_VERIFY` unset) is 32: the measured short-prompt cases
+    /// (context 2-19) were near-tie prone and DFlash is a net loss there, so
+    /// they stay on the CPU baseline (no regression); p2 (context 55) is the
+    /// measured GPU win. Explicit `INF_MUSE_GPU_VERIFY=1/on/...` forces all
+    /// chunks (`min_ctx = 0`); `INF_MUSE_GPU_VERIFY_MIN_CTX` overrides either.
+    gpu_verify_min_ctx: usize,
+    /// Near-tie fallback threshold for GPU verify chunks (round 134): top-1
+    /// minus top-2 margin of each GPU-logit row. If any row is below it, the
+    /// whole chunk is replayed on the CPU path so logits, KV, taps and the
+    /// resulting greedy tokens are the exact CPU-verify path.
+    /// `INF_MUSE_GPU_VERIFY_MARGIN` overrides; `0` disables the fallback.
+    gpu_verify_margin: f32,
+    /// Round-134 rollback journal: ops applied since `verify_dirty_from`, the
+    /// first position whose host KV/taps may differ from the CPU-verify
+    /// baseline. Empty/None while the state matches the baseline. A near-tie
+    /// fallback replays this journal on the CPU-baseline path before replaying
+    /// the risky chunk, so the chunk starts from the exact CPU state (the plain
+    /// "replay the chunk on the current state" was measured NOT to be enough:
+    /// r131 had verify1-GPU rows 0.05 logit off, which still flipped the r131
+    /// verify2 near-tie even though verify2 itself was replayed on the CPU).
+    verify_journal: Vec<VerifyOp>,
+    verify_dirty_from: Option<usize>,
+    /// Number of GPU verify chunks replayed on the CPU by the near-tie
+    /// fallback (round 134; diagnostic + ignored-test assertion).
+    verify_fallbacks: u64,
     gpu_prefill_max: usize,
 }
 
 /// 0-based layer indices whose residual **inputs** (before attn_norm) are the
 /// DFlash target features (GGUF `dflash.target_layers = [2,14,26,38,50]`).
 pub(crate) const TARGET_TAP_LAYERS: [usize; 5] = [2, 14, 26, 38, 50];
+
+/// Default near-tie fallback threshold for GPU verify chunks: a row whose
+/// GPU-logit top-1/top-2 gap is below this is treated as unsafe and the chunk
+/// is replayed on the CPU. GPU f32 accumulation vs CPU tiled Q8_K integer dot
+/// moves scaled logits by up to ~1.6 (r131), and the r134 sweep's flipped
+/// rows had GPU margins 0.0413/0.0480/0.0765 (CPU margins 0.0018-0.0985), so
+/// 0.5 keeps a ~6.5x safety factor over the worst measured flip margin while
+/// staying rare: all p2 chunks had min margins >= 2.41, and most rows are
+/// 2-16.
+pub(crate) const DEFAULT_GPU_VERIFY_MARGIN: f32 = 0.5;
+
+/// `(top-1 token, top-1 value, top-1 minus top-2 margin)` of one logits row.
+fn top1_margin(row: &[f32]) -> (u32, f32, f32) {
+    let (mut i1, mut v1, mut v2) = (0u32, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for (i, &x) in row.iter().enumerate() {
+        if x > v1 {
+            v2 = v1;
+            v1 = x;
+            i1 = i as u32;
+        } else if x > v2 {
+            v2 = x;
+        }
+    }
+    (i1, v1, v1 - v2)
+}
+
+/// The least-safe row of `rows` whose top-1/top-2 margin is below `threshold`,
+/// as `(row index, margin, top-1 token)`; `None` when every row is safe or
+/// `threshold <= 0` (fallback disabled). Shared by the verify chunk path and
+/// the unit test.
+fn worst_near_tie(rows: &[Vec<f32>], threshold: f32) -> Option<(usize, f32, u32)> {
+    if !(threshold > 0.0) {
+        return None;
+    }
+    let mut worst: Option<(usize, f32, u32)> = None;
+    for (i, row) in rows.iter().enumerate() {
+        let (top1, _, margin) = top1_margin(row);
+        if margin < threshold && worst.map(|(_, wm, _)| margin < wm).unwrap_or(true) {
+            worst = Some((i, margin, top1));
+        }
+    }
+    worst
+}
+
+#[inline]
+fn gpu_verify_debug_on() -> bool {
+    std::env::var_os("INF_MUSE_GPU_VERIFY_DEBUG").is_some()
+}
+
+/// One diagnostic line per verify chunk (`INF_MUSE_GPU_VERIFY_DEBUG=1`):
+/// `path=cpu` on the CPU baseline, `path=gpu` on a GPU chunk (and again as
+/// `path=cpu` for the replay when the near-tie fallback triggers). Used by the
+/// r134 sweep to tune the margin threshold and record fallback rates.
+fn verify_rows_debug(start: usize, m: usize, path: &str, rows: &[Vec<f32>]) {
+    let mut top1 = Vec::with_capacity(rows.len());
+    let mut margins = Vec::with_capacity(rows.len());
+    for row in rows {
+        let (t, _, mg) = top1_margin(row);
+        top1.push(t);
+        margins.push(format!("{mg:.4}"));
+    }
+    eprintln!(
+        "[muse-verify-dbg] start={start} m={m} path={path} top1={top1:?} margins=[{}]",
+        margins.join(", ")
+    );
+}
 
 /// Round-131 opt-in chunk-path stage timers in microseconds, printed when
 /// `INF_MUSE_GPU_CHUNK_PROF=1`: 0 qkv, 1 attn, 2 wo, 3 ffn (GPU offloaded
@@ -2798,14 +2914,32 @@ impl MuseCpu {
         let gpu_prefill = std::env::var("INF_MUSE_GPU_PREFILL")
             .map(|v| v != "0")
             .unwrap_or(false);
-        let gpu_verify = std::env::var("INF_MUSE_GPU_VERIFY")
-            .map(|v| v != "0")
-            .unwrap_or(false);
+        // Round 134: GPU verify defaults ON (`INF_MUSE_GPU_VERIFY=0/off/false/
+        // no/empty` opts out); the near-tie fallback keeps CPU-greedy output.
+        let gpu_verify = crate::muse_gpu::gpu_verify_env_on();
+        let verify_explicit = std::env::var_os("INF_MUSE_GPU_VERIFY").is_some();
+        let gpu_verify_min_ctx = std::env::var("INF_MUSE_GPU_VERIFY_MIN_CTX")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(if verify_explicit { 0 } else { 32 });
+        let gpu_verify_margin = std::env::var("INF_MUSE_GPU_VERIFY_MARGIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(DEFAULT_GPU_VERIFY_MARGIN);
         let gpu_prefill_max = std::env::var("INF_MUSE_GPU_PREFILL_MAX")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(16)
             .clamp(1, crate::muse_gpu::BATCH_M);
+        if gpu.is_some() && gpu_verify {
+            eprintln!(
+                "[muse] GPU verify: on (chunks start>={}, {}; near-tie fallback margin {:.2})",
+                gpu_verify_min_ctx,
+                if verify_explicit { "explicit env" } else { "default auto gate" },
+                gpu_verify_margin
+            );
+        }
         Ok(Self {
             cfg,
             p,
@@ -2850,6 +2984,11 @@ impl MuseCpu {
             gpu_attn_min,
             gpu_prefill,
             gpu_verify,
+            gpu_verify_min_ctx,
+            gpu_verify_margin,
+            verify_journal: Vec::new(),
+            verify_dirty_from: None,
+            verify_fallbacks: 0,
             gpu_prefill_max,
         })
     }
@@ -2857,6 +2996,31 @@ impl MuseCpu {
     /// Effective number of Vulkan-offloaded decoder layers (0 = CPU-only).
     pub fn gpu_ngl(&self) -> usize {
         self.ngl
+    }
+
+    /// Round-134 GPU verify knobs as resolved at open (`INF_MUSE_GPU_VERIFY`
+    /// default on; `INF_MUSE_GPU_VERIFY_MARGIN` near-tie threshold).
+    pub fn gpu_verify_enabled(&self) -> bool {
+        self.gpu_verify
+    }
+
+    /// Near-tie fallback threshold in scaled-logit top-1/top-2 margin units
+    /// (`0` = fallback disabled).
+    pub fn gpu_verify_margin(&self) -> f32 {
+        self.gpu_verify_margin
+    }
+
+    /// Minimum verify-chunk start position (context length) that uses the GPU
+    /// path (`0` when forced by an explicit `INF_MUSE_GPU_VERIFY=1`; `32` on
+    /// the default auto gate).
+    pub fn gpu_verify_min_ctx(&self) -> usize {
+        self.gpu_verify_min_ctx
+    }
+
+    /// Number of GPU verify chunks replayed on the CPU by the near-tie
+    /// fallback so far (`INF_MUSE_GPU_VERIFY_MARGIN=0` keeps this at 0).
+    pub fn verify_fallback_count(&self) -> u64 {
+        self.verify_fallbacks
     }
 
     /// Enable/disable the opt-in batched GPU chunk path per chunk kind (tests
@@ -2995,12 +3159,62 @@ impl MuseCpu {
         self.pos = 0;
         self.gpu_kv_pos = 0;
         self.rope_pos = u32::MAX;
+        self.verify_journal.clear();
+        self.verify_dirty_from = None;
     }
 
     pub fn set_pos(&mut self, pos: u32) {
         if pos <= self.max_ctx {
             self.pos = pos;
+            self.trim_verify_journal(pos as usize);
         }
+    }
+
+    /// Trim the rollback journal when the session rewinds `pos` past rejected
+    /// drafts: ops starting at/after `pos` are dropped. A chunk that starts
+    /// before `pos` keeps its **full** original token list: the CPU batch GEMM
+    /// numerics depend on the batch width (m=2 vs m=7 picks different
+    /// kernels/padding), so replaying only the retained prefix would not
+    /// reproduce the baseline rows bit-for-bit (measured 0.05 logit shift).
+    /// Replaying the full chunk writes later rows too, but the following
+    /// journal ops and the current chunk overwrite `[pos, ..)` just like the
+    /// original run did. Rewinding to/before the first dirty position makes
+    /// the state clean again.
+    fn trim_verify_journal(&mut self, pos: usize) {
+        let Some(dirty) = self.verify_dirty_from else {
+            return;
+        };
+        if pos <= dirty {
+            self.verify_journal.clear();
+            self.verify_dirty_from = None;
+            return;
+        }
+        let mut keep: Vec<VerifyOp> = Vec::with_capacity(self.verify_journal.len());
+        for op in self.verify_journal.drain(..) {
+            match op {
+                VerifyOp::Chunk {
+                    start,
+                    tokens,
+                    verify,
+                } => {
+                    if start >= pos {
+                        continue;
+                    }
+                    keep.push(VerifyOp::Chunk {
+                        start,
+                        tokens,
+                        verify,
+                    });
+                }
+                VerifyOp::Decode { start, token } => {
+                    if start >= pos {
+                        continue;
+                    }
+                    keep.push(VerifyOp::Decode { start, token });
+                }
+            }
+        }
+        self.verify_journal = keep;
     }
 
     pub fn prefill(&mut self, prompt: &[u32]) -> Result<(), String> {
@@ -3194,6 +3408,10 @@ impl MuseCpu {
         // next decode (even if the position happens to match).
         self.gpu_kv_pos = usize::MAX;
         self.rope_pos = u32::MAX;
+        // Snapshots are treated as the baseline state; the rollback journal
+        // does not cross a restore.
+        self.verify_journal.clear();
+        self.verify_dirty_from = None;
         Ok(())
     }
 
@@ -3449,6 +3667,24 @@ impl MuseCpu {
         want_logits: bool,
         all_logits: bool,
     ) -> Result<(), String> {
+        self.forward_chunk_impl(tokens, want_logits, all_logits, true)
+    }
+
+    /// Row index, top-1 token and top-1/top-2 margin of the least-safe row
+    /// when at least one GPU verify row's margin is below `gpu_verify_margin`.
+    fn gpu_verify_near_tie(&self) -> Option<(usize, f32, u32)> {
+        worst_near_tie(&self.verify_logits, self.gpu_verify_margin)
+    }
+
+    /// `allow_gpu_chunk = false` forces the CPU path for this chunk; the
+    /// near-tie fallback uses it to replay a risky verify chunk.
+    fn forward_chunk_impl(
+        &mut self,
+        tokens: &[u32],
+        want_logits: bool,
+        all_logits: bool,
+        allow_gpu_chunk: bool,
+    ) -> Result<(), String> {
         let m = tokens.len();
         if m == 0 {
             return Ok(());
@@ -3540,17 +3776,19 @@ impl MuseCpu {
             t_emb += ts.elapsed().as_secs_f64();
         }
 
-        // Round-131 opt-in batched GPU chunk path: offloaded layers `0..ngl`
-        // run their projections/FFN on the GPU for prefill chunks
-        // (`INF_MUSE_GPU_PREFILL=1`, gated to `m <= gpu_prefill_max`, default
-        // 16; `INF_MUSE_GPU_PREFILL_MAX` overrides) and/or verify chunks
-        // (`INF_MUSE_GPU_VERIFY=1`); everything else in this function is
-        // unchanged. Requires the batch staging allocated in `MuseGpu::open`.
-        let gpu_chunk = self.gpu.as_ref().map(|gpu| gpu.has_batch()).unwrap_or(false)
+        // Round-131 batched GPU chunk path: offloaded layers `0..ngl` run their
+        // projections/FFN on the GPU for prefill chunks (`INF_MUSE_GPU_PREFILL=1`,
+        // gated to `m <= gpu_prefill_max`, default 16; `INF_MUSE_GPU_PREFILL_MAX`
+        // overrides) and/or verify chunks (round 134: `INF_MUSE_GPU_VERIFY`
+        // default ON, auto-gated to `start >= gpu_verify_min_ctx`, with the
+        // near-tie fallback below); everything else is unchanged. Requires the
+        // batch staging allocated in `MuseGpu::open`.
+        let gpu_chunk = allow_gpu_chunk
+            && self.gpu.as_ref().map(|gpu| gpu.has_batch()).unwrap_or(false)
             && m <= crate::muse_gpu::BATCH_M
             && self.ngl > 0
             && if all_logits {
-                self.gpu_verify
+                self.gpu_verify && start >= self.gpu_verify_min_ctx
             } else {
                 self.gpu_prefill && m <= self.gpu_prefill_max
             };
@@ -3942,6 +4180,109 @@ impl MuseCpu {
             self.x.copy_from_slice(&x[(m - 1) * h..m * h]);
             self.head_from_x(pos_last);
         }
+        if all_logits && gpu_verify_debug_on() {
+            verify_rows_debug(
+                start,
+                m,
+                if gpu_chunk { "gpu" } else { "cpu" },
+                &self.verify_logits,
+            );
+        }
+        // Round-134 near-tie fallback: a GPU verify row whose top-1/top-2
+        // margin is below `gpu_verify_margin` can resolve a near-tie
+        // differently from the CPU path (r131 short DFlash: GPU margin 0.0765
+        // on the flipped row, CPU margin 0.0018). Roll the chunk back and
+        // replay the same tokens with the GPU chunk path disabled: `self.pos`
+        // is still `start`, the replay overwrites the host KV rows
+        // `start..start+m`, `self.taps` is truncated to its pre-chunk length so
+        // the replayed taps land in the same slots, and `verify_logits` is
+        // replaced by the CPU rows. Everything else in the chunk (embedding,
+        // norms, attention, head, pos) then follows the exact CPU verify path.
+        if all_logits && gpu_chunk && self.gpu_verify_margin > 0.0 {
+            if let Some((row, margin, top1)) = self.gpu_verify_near_tie() {
+                let taps_base = tap_tok0 * TARGET_TAP_LAYERS.len() * h;
+                if self.tap_capture {
+                    self.taps.truncate(taps_base);
+                }
+                self.verify_logits.clear();
+                self.verify_fallbacks += 1;
+                eprintln!(
+                    "[muse-gpu-verify] near-tie fallback: m={m} start={start} row={row} gpu_top1={top1} gpu_margin={margin:.4} < threshold {:.4}; replaying on CPU",
+                    self.gpu_verify_margin
+                );
+                // 1. Restore the exact CPU-verify prefix state. A GPU verify
+                //    chunk leaves GPU-derived rows in the host KV cache/taps;
+                //    replaying only the current chunk on that state was measured
+                //    NOT to be enough (r131: verify2 replayed on verify1-GPU
+                //    rows picked 26049, margin 0.0516, while exact CPU verify
+                //    picks 11698, margin 0.0018). Replay every op journaled
+                //    since the state first became dirty on its CPU-baseline
+                //    path, so KV/taps/`gpu_kv_pos` match an all-CPU-verify run.
+                let journal = std::mem::take(&mut self.verify_journal);
+                let dirty = self.verify_dirty_from.take().is_some();
+                if dirty {
+                    let t_replay = Instant::now();
+                    self.gpu_kv_pos = usize::MAX;
+                    for op in journal {
+                        match op {
+                            VerifyOp::Chunk {
+                                start: op_start,
+                                tokens: op_tokens,
+                                verify,
+                            } => {
+                                self.pos = op_start as u32;
+                                if self.tap_capture {
+                                    self.taps.truncate(taps_base);
+                                }
+                                self.forward_chunk_impl(&op_tokens, false, false, !verify)?;
+                            }
+                            VerifyOp::Decode {
+                                start: op_start,
+                                token: op_token,
+                            } => {
+                                self.pos = op_start as u32;
+                                if self.tap_capture {
+                                    self.taps.truncate(taps_base);
+                                }
+                                self.forward_one(op_token, false)?;
+                            }
+                        }
+                    }
+                    self.pos = start as u32;
+                    if self.tap_capture {
+                        self.taps.truncate(taps_base);
+                    }
+                    eprintln!(
+                        "[muse-gpu-verify] rollback replay: restored CPU-verify prefix up to start={start} in {:.1} ms",
+                        t_replay.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                // 2. Replay the risky chunk itself on the exact CPU path.
+                self.forward_chunk_impl(tokens, false, true, false)?;
+                return Ok(());
+            }
+        }
+        // Journal bookkeeping for ops that ran on a state that may now differ
+        // from the CPU-verify baseline (internal replays pass
+        // `allow_gpu_chunk=false` and skip this).
+        if allow_gpu_chunk {
+            if all_logits && gpu_chunk {
+                if self.verify_dirty_from.is_none() {
+                    self.verify_dirty_from = Some(start);
+                }
+                self.verify_journal.push(VerifyOp::Chunk {
+                    start,
+                    tokens: tokens.to_vec(),
+                    verify: true,
+                });
+            } else if self.verify_dirty_from.is_some() {
+                self.verify_journal.push(VerifyOp::Chunk {
+                    start,
+                    tokens: tokens.to_vec(),
+                    verify: all_logits,
+                });
+            }
+        }
         self.pos += m as u32;
         if prof {
             let tot = t_all.elapsed().as_secs_f64();
@@ -4001,6 +4342,12 @@ impl MuseCpu {
                 self.max_ctx
             ));
         }
+        // Round-134 rollback journal: a decode executed on an already-dirty
+        // state (after a GPU verify chunk) must be replayed when a later
+        // near-tie fallback restores the CPU-baseline prefix. Decode baseline
+        // is this same `forward_one` path.
+        let dirty_before = self.verify_dirty_from.is_some();
+        let start_pos = self.pos as usize;
         let base = self.g.tensor_data_section().as_ptr();
         let prof = std::env::var_os("INF_MUSE_PROF").is_some();
         let t_all = Instant::now();
@@ -4190,6 +4537,12 @@ impl MuseCpu {
             self.gpu_kv_pos = if gpu_attn_on { pos + 1 } else { usize::MAX };
         }
         self.pos += 1;
+        if dirty_before {
+            self.verify_journal.push(VerifyOp::Decode {
+                start: start_pos,
+                token,
+            });
+        }
         Ok(())
     }
 }
@@ -4778,12 +5131,59 @@ mod tests {
         assert!(maxe <= 1e-6, "restore single-token logits diff {maxe}");
     }
 
-    /// Round-131 GPU DFlash verify parity: replay the short-prompt DFlash
-    /// sequence (`--spec draft --spec-k 14`, greedy) twice through the same
-    /// offloaded `MuseCpu` — CPU verify vs GPU verify — and compare the verify
-    /// logits row by row (top-1 agreement + near-tie margins). Ignored: needs
-    /// the Muse model and Vulkan (`cargo test --release -p inferdna2-engine
-    /// muse_gpu_verify_matches_cpu -- --ignored --nocapture`).
+    /// Round-134 near-tie fallback detector + env parsing (no model/GPU).
+    #[test]
+    fn verify_near_tie_and_env_defaults() {
+        // top1_margin / worst_near_tie: least-safe row below the threshold,
+        // strict `<`, `0` disables the fallback.
+        let rows = vec![
+            vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 9.5], // top1 9, margin 0.5
+            vec![1.0, 0.875, 0.0],                                         // top1 0, margin 0.125
+            vec![2.0, 1.75, 0.0],                                          // top1 0, margin 0.25
+        ];
+        assert_eq!(top1_margin(&rows[0]), (9, 10.0, 0.5));
+        assert_eq!(top1_margin(&rows[1]), (0, 1.0, 0.125));
+        assert_eq!(worst_near_tie(&rows, 0.0), None);
+        assert_eq!(worst_near_tie(&rows, 0.5), Some((1, 0.125, 0)));
+        assert_eq!(worst_near_tie(&rows, 0.125), None, "strict <: margin == threshold is safe");
+        assert_eq!(worst_near_tie(&rows, 0.26), Some((1, 0.125, 0)));
+        // A tie (margin 0) at the top; first index wins.
+        let tie = vec![1.0, 1.0, 0.0, 0.0];
+        assert_eq!(top1_margin(&tie), (0, 1.0, 0.0));
+        assert_eq!(worst_near_tie(&[tie], 0.5), Some((0, 0.0, 0)));
+        // Large-vocab row with top-1 and top-2 at the two ends.
+        let mut sparse = vec![0.0f32; 202_048];
+        sparse[1234] = 3.0;
+        sparse[202_047] = 2.5;
+        assert_eq!(top1_margin(&sparse), (1234, 3.0, 0.5));
+        // `INF_MUSE_GPU_VERIFY` defaults ON; explicit falsy values opt out.
+        use crate::muse_gpu::verify_env_value;
+        assert!(verify_env_value(None), "unset INF_MUSE_GPU_VERIFY means default ON");
+        for v in ["1", "on", "ON", "true", "yes", "anything"] {
+            assert!(verify_env_value(Some(v)), "{v:?} should keep verify on");
+        }
+        for v in ["0", "off", "OFF", "false", "False", "no", "NO", "", "  "] {
+            assert!(!verify_env_value(Some(v)), "{v:?} should opt out");
+        }
+    }
+
+    /// Round-134 GPU verify parity + near-tie fallback (the r131 `/muse/` case):
+    ///
+    /// 1. Forced mode (`INF_MUSE_GPU_VERIFY=1`): verify1 runs on the GPU
+    ///    (margins 0.87..16, no fallback), verify2 hits the r131 near tie
+    ///    (GPU top1 `26049` margin 0.0765 vs CPU top1 `11698` margin 0.0018).
+    ///    The fallback must roll back verify1's retained rows and replay the
+    ///    prefix on the CPU path, so verify2's logits are bit-identical to the
+    ///    CPU-verify run and pick `11698`.
+    /// 2. Opt-out (`INF_MUSE_GPU_VERIFY=0`): no batch staging allocated and the
+    ///    logits equal the CPU-verify baseline.
+    /// 3. Default (env unset): verify is ON with the auto gate `start >= 32`,
+    ///    so these short DFlash chunks (start=6, start=9) stay on the CPU
+    ///    path, the fallback count is 0 and logits are bit-identical to the
+    ///    baseline.
+    ///
+    /// Ignored: needs the Muse model and Vulkan (`cargo test --release
+    /// -p inferdna2-engine muse_gpu_verify_matches_cpu -- --ignored --nocapture`).
     #[test]
     #[ignore]
     fn muse_gpu_verify_matches_cpu() {
@@ -4794,17 +5194,27 @@ mod tests {
             eprintln!("skip: {path} missing");
             return;
         }
-        unsafe { std::env::set_var("INF_MUSE_GPU_VERIFY", "1") };
-        let g = Gguf::open(&path).expect("open model");
+        let clear_env = || unsafe {
+            for k in [
+                "INF_MUSE_GPU_VERIFY",
+                "INF_MUSE_GPU_VERIFY_MIN_CTX",
+                "INF_MUSE_GPU_VERIFY_MARGIN",
+                "INF_MUSE_GPU_PREFILL",
+                "INF_MUSE_GPU_PREFILL_MAX",
+            ] {
+                std::env::remove_var(k);
+            }
+        };
         // Optional `INF_MUSE_TEST_NGL` shrinks the offloaded layer count for
         // diagnostics (how fast the CPU/GPU divergence grows with ngl).
         let ngl = std::env::var("INF_MUSE_TEST_NGL")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(31);
-        let mut m = MuseCpu::new_with_ngl(g, 2048, ngl).expect("MuseCpu");
-        unsafe { std::env::remove_var("INF_MUSE_GPU_VERIFY") };
-        assert!(m.gpu_ngl() > 0, "no GPU layers fit");
+        let open = || {
+            MuseCpu::new_with_ngl(Gguf::open(&path).expect("open model"), 2048, ngl)
+                .expect("MuseCpu")
+        };
         // "The capital of France is" (BOS + 5 tokens).
         let prompt = [200000u32, 954, 7963, 323, 11698, 373];
         // Short-prompt DFlash step 1 and step 2 (from the debug trace).
@@ -4840,48 +5250,118 @@ mod tests {
             let v2 = m.verify_anchor_drafts(anchor2, &drafts2).expect("verify2");
             (v1, v2)
         };
-        let (c1, c2) = run(&mut m, false);
-        let (g1, g2) = run(&mut m, true);
-        for (label, cpu, gpu) in [("verify1", &c1, &g1), ("verify2", &c2, &g2)] {
+        // (label, max allowed |gpu-cpu|, require argmax agreement)
+        let compare = |label: &str, cpu: &[Vec<f32>], gpu: &[Vec<f32>]| -> f32 {
             assert_eq!(cpu.len(), gpu.len(), "{label}: row count");
             let mut maxd = 0f32;
-            let mut sumd = 0f64;
-            let mut nd = 0usize;
-            let mut mism = 0usize;
             for (i, (a, b)) in cpu.iter().zip(gpu.iter()).enumerate() {
                 let (ta, va1, va2) = top2(a);
                 let (tb, vb1, vb2) = top2(b);
                 let mut rowd = 0f32;
                 for (x, y) in a.iter().zip(b.iter()) {
-                    let d = (x - y).abs();
-                    rowd = rowd.max(d);
-                    sumd += d as f64;
-                    nd += 1;
+                    rowd = rowd.max((x - y).abs());
                 }
                 maxd = maxd.max(rowd);
                 println!(
-                    "[{label}] row {i}: cpu top1={ta} ({va1:.6}, margin {:.6}) gpu top1={tb} ({vb1:.6}, margin {:.6}) row_maxdiff={rowd:.4}",
+                    "[{label}] row {i}: cpu top1={ta} ({va1:.6}, margin {:.6}) gpu top1={tb} ({vb1:.6}, margin {:.6}) row_maxdiff={rowd:.6}",
                     va1 - va2,
                     vb1 - vb2
                 );
-                if ta != tb {
-                    mism += 1;
-                    assert!(
-                        (va1 - va2).abs() < 0.5 || (vb1 - vb2).abs() < 0.5,
-                        "{label} row {i}: argmax differs on a non-near-tie"
-                    );
-                }
+                assert_eq!(ta, tb, "{label} row {i}: argmax must match CPU verify");
             }
-            println!(
-                "[{label}] rows={} argmax_mismatch={mism} max_abs_diff={maxd:.6e} mean_abs_diff={:.3e}",
-                cpu.len(),
-                sumd / nd.max(1) as f64
-            );
-            // GPU f32 accumulation vs CPU tiled Q8_K integer dot: the scaled
-            // logits track closely (f32 accumulation order through 52 layers
-            // plus the tanh softcap); only near-ties may flip argmax.
-            assert!(maxd < 3.0, "{label}: logits differ by {maxd}");
+            println!("[{label}] rows={} max_abs_diff={maxd:.6e}", cpu.len());
+            maxd
+        };
+
+        // --- 1. Forced mode: INF_MUSE_GPU_VERIFY=1 -> all chunks GPU + fallback.
+        clear_env();
+        unsafe { std::env::set_var("INF_MUSE_GPU_VERIFY", "1") };
+        let mut m = open();
+        unsafe { std::env::remove_var("INF_MUSE_GPU_VERIFY") };
+        assert!(m.gpu_ngl() > 0, "no GPU layers fit");
+        assert!(m.gpu_verify_enabled(), "explicit INF_MUSE_GPU_VERIFY=1 must enable verify");
+        assert_eq!(m.gpu_verify_min_ctx(), 0, "explicit env forces every verify chunk");
+        assert!((m.gpu_verify_margin() - DEFAULT_GPU_VERIFY_MARGIN).abs() < 1e-6);
+        assert!(
+            m.gpu.as_ref().map(|g| g.has_batch()).unwrap_or(false),
+            "batch staging must be allocated when verify is on"
+        );
+        let (c1, c2) = run(&mut m, false);
+        let (g1, g2) = run(&mut m, true);
+        let d1 = compare("verify1", &c1, &g1);
+        assert!(d1 > 0.1, "verify1 must have run on the GPU path (maxdiff {d1})");
+        assert!(d1 < 3.0, "verify1 GPU vs CPU logit gap too large: {d1}");
+        // verify2 hits the r131 near tie: the fallback rolls back verify1's
+        // retained rows and replays verify2 (and the decode) on the CPU path,
+        // so its logits must be bit-identical to the CPU-verify run.
+        let d2 = compare("verify2", &c2, &g2);
+        assert_eq!(
+            top2(&g2[1]).0,
+            11698,
+            "verify2 row 1 must be the CPU-verify token 11698, not GPU 26049"
+        );
+        assert!(
+            d2 <= 1e-6,
+            "verify2 fallback logits must match CPU verify exactly (maxdiff {d2})"
+        );
+        assert_eq!(
+            m.verify_fallback_count(),
+            1,
+            "exactly verify2 should take the near-tie fallback"
+        );
+        drop(m);
+
+        // --- 2. Opt-out: INF_MUSE_GPU_VERIFY=0 -> no batch staging, CPU verify.
+        clear_env();
+        unsafe {
+            std::env::set_var("INF_MUSE_GPU_VERIFY", "0");
+            std::env::set_var("INF_MUSE_GPU_VERIFY_MARGIN", "0.25");
         }
+        let mut off = open();
+        clear_env();
+        assert!(off.gpu_ngl() > 0);
+        assert!(!off.gpu_verify_enabled(), "INF_MUSE_GPU_VERIFY=0 must opt out");
+        assert!(
+            (off.gpu_verify_margin() - 0.25).abs() < 1e-6,
+            "INF_MUSE_GPU_VERIFY_MARGIN override must be parsed"
+        );
+        assert!(
+            !off.gpu.as_ref().map(|g| g.has_batch()).unwrap_or(false),
+            "INF_MUSE_GPU_VERIFY=0 must keep the batch staging allocation-free"
+        );
+        let (o1, o2) = run(&mut off, false);
+        let od1 = compare("optout1", &c1, &o1);
+        let od2 = compare("optout2", &c2, &o2);
+        assert!(od1 <= 1e-6 && od2 <= 1e-6, "opt-out CPU verify must match baseline");
+        assert_eq!(off.verify_fallback_count(), 0);
+        drop(off);
+
+        // --- 3. Default (env unset): on, auto gate start >= 32 -> short chunks CPU.
+        clear_env();
+        let mut def = open();
+        assert!(def.gpu_verify_enabled(), "INF_MUSE_GPU_VERIFY must default ON");
+        assert_eq!(
+            def.gpu_verify_min_ctx(),
+            32,
+            "auto gate keeps short-context (start < 32) verify chunks on CPU"
+        );
+        assert!((def.gpu_verify_margin() - DEFAULT_GPU_VERIFY_MARGIN).abs() < 1e-6);
+        assert!(
+            def.gpu.as_ref().map(|g| g.has_batch()).unwrap_or(false),
+            "batch staging must be allocated by default"
+        );
+        let (d1v, d2v) = run(&mut def, true);
+        assert_eq!(
+            def.verify_fallback_count(),
+            0,
+            "start=6/9 chunks stay on the CPU path under the auto gate"
+        );
+        let dd1 = compare("default1", &c1, &d1v);
+        let dd2 = compare("default2", &c2, &d2v);
+        assert!(
+            dd1 <= 1e-6 && dd2 <= 1e-6,
+            "auto-gated default must equal the CPU baseline exactly"
+        );
     }
 
     #[test]

@@ -32,6 +32,25 @@ use super::{
 /// Max rows in one opt-in GPU chunk (prefill chunk / verify batch) and the
 /// token tile of the batched GEMM kernels (16 tokens x 64 outputs per WG).
 pub(crate) const BATCH_M: usize = 64;
+
+/// Round-134: `INF_MUSE_GPU_VERIFY` now defaults **ON**. Explicit
+/// `0/off/false/no/empty` (trimmed, case-insensitive) opts out; an unset
+/// variable or any other non-empty value enables it. Shared by
+/// `MuseGpu::open` (batch staging allocation) and `MuseCpu::new_with_ngl`
+/// (verify chunk path) so the two can never disagree.
+pub(crate) fn verify_env_value(v: Option<&str>) -> bool {
+    match v {
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "off" | "false" | "no"
+        ),
+        None => true,
+    }
+}
+
+pub(crate) fn gpu_verify_env_on() -> bool {
+    verify_env_value(std::env::var("INF_MUSE_GPU_VERIFY").ok().as_deref())
+}
 const BATCH_TILE: usize = 16;
 
 #[derive(Clone, Copy)]
@@ -394,16 +413,16 @@ impl MuseGpu {
         }
 
         let max_dim = p.hidden.max(p.q_dim).max(p.ffn);
-        // Opt-in batched chunk path: GPU prompt prefill (INF_MUSE_GPU_PREFILL)
-        // and/or GPU DFlash / prompt-lookup verify (INF_MUSE_GPU_VERIFY).
-        // Off by default so the decode-only VRAM fit and default behavior are
-        // unchanged when neither flag is set.
+        // Batched chunk path: GPU prompt prefill (INF_MUSE_GPU_PREFILL, default
+        // off) and GPU DFlash / prompt-lookup verify (INF_MUSE_GPU_VERIFY,
+        // default ON since round 134; `0/off/false/no/empty` disables it and
+        // keeps this staging allocation-free). The staging is ~36 MB of
+        // host-visible buffers, so the default 31-layer + head VRAM fit is
+        // unchanged when verify is enabled by default.
         let batch_on = std::env::var("INF_MUSE_GPU_PREFILL")
             .map(|v| v != "0")
             .unwrap_or(false)
-            || std::env::var("INF_MUSE_GPU_VERIFY")
-                .map(|v| v != "0")
-                .unwrap_or(false);
+            || gpu_verify_env_on();
         let gemm_iq3 = if batch_on {
             Some(vk.create_kernel(
                 inferdna2_vulkan::shaders::MUSE_GEMM_IQ3_SOA,

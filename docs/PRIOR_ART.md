@@ -493,7 +493,17 @@ and the resulting follow-ups (ranked; no experiments run yet):
    echo, tool-call history; JSON Schema pattern/format/multipleOf/
    uniqueItems/scalar unions + whitespace cap (live 53/53); Qwen3 128-gen
    6144 validation (ids identical, misses −18 %); Qwen35 MTP rollback fix +
-   batched verify negative/reverted. *Closed/parked:* Qwen4 MTP/DFlash2
+   batched verify negative/reverted. *Round 134:* Muse GPU verify default-on with auto gate + near-tie rollback
+   fallback (19/19 exact; p2 DFlash n16 gen −10.8 %/verify −14.7 %); completions
+   `echo`+`logprobs` prompt-position logprobs (token-by-token replay; first
+   prompt null; drift ≤0.036/≤0.002, greedy/top-1 equal); Qwen3/Qwen3-MoE
+   think-turn raw full-turn history (ON cached 168 vs OFF 22; Qwen4/Qwen3.5
+   excluded by template evidence); JSON Schema object/array anyOf/oneOf/allOf
+   + `\p{...}`/`\b` (live 54/54 + 16/16); donor snapshot sharing measured not
+   worth it (restore 14.8 ms/4.4 % wall); femto 64-gen/pool validation (4096
+   unsafe; 3584 0 evictions no gain; keep 3072); Qwen35-MoE batched-MTP retry
+   negative (+7.6 % aggregate; k-adaptation/resident/catch-up patch saved;
+   default sequential). *Closed/parked:* Qwen4 MTP/DFlash2
    (blk.40 + batched verify + no oracle), grouped MoE/mHC-down/u64 cache
    offsets, Muse verify default-on (near-tie) / draft-on-GPU (VRAM), donor
    snapshot sharing, prompt-position logprobs.

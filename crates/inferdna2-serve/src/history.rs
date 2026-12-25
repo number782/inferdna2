@@ -212,6 +212,22 @@ impl TokenHistory {
         Some(e.ids.clone())
     }
 
+    /// Like [`TokenHistory::sanitize_messages`], but for raw full-turn thinking
+    /// history (round 134): assistant contents may contain `...` tags and are
+    /// not required to be trimmed, because the recorded ids are the exact full
+    /// generated turn (reasoning + close + answer) and the Qwen3 history
+    /// renderer emits `<|im_start|>assistant\n` directly before the content
+    /// position. Only exact content matches from [`TokenHistory::record`] are
+    /// rewritten, so callers must use a separate history map that records
+    /// thinking turns only.
+    pub fn sanitize_messages_allow_think(
+        &self,
+        msgs: &[ChatMessage],
+    ) -> (Vec<ChatMessage>, Vec<(String, Vec<u32>)>) {
+        let base = NEXT_NONCE.fetch_add(1, Ordering::Relaxed);
+        self.sanitize_with_nonce(msgs, base, true)
+    }
+
     /// Replace matching assistant history contents with unique sentinels and
     /// return `(rewritten_messages, overrides)` where each override is
     /// `(sentinel, exact_content_ids)` for
@@ -228,7 +244,7 @@ impl TokenHistory {
         msgs: &[ChatMessage],
     ) -> (Vec<ChatMessage>, Vec<(String, Vec<u32>)>) {
         let base = NEXT_NONCE.fetch_add(1, Ordering::Relaxed);
-        self.sanitize_with_nonce(msgs, base)
+        self.sanitize_with_nonce(msgs, base, false)
     }
 
     /// Deterministic-nonce variant of [`TokenHistory::sanitize_messages`]
@@ -238,6 +254,7 @@ impl TokenHistory {
         &self,
         msgs: &[ChatMessage],
         base_nonce: u64,
+        allow_think: bool,
     ) -> (Vec<ChatMessage>, Vec<(String, Vec<u32>)>) {
         let mut out = msgs.to_vec();
         let mut overrides: Vec<(String, Vec<u32>)> = Vec::new();
@@ -258,11 +275,13 @@ impl TokenHistory {
             if m.role != "assistant" || !m.tool_calls.is_empty() || m.images != 0 {
                 continue;
             }
-            if m.content.is_empty() || m.content.trim() != m.content {
+            if m.content.is_empty() || (!allow_think && m.content.trim() != m.content) {
                 continue;
             }
-            if m.content.contains("\u{3c}think\u{3e}")
+            if !allow_think
+                && (m.content.contains("\u{3c}think\u{3e}")
                 || m.content.contains("\u{3c}/think\u{3e}")
+                )
             {
                 continue;
             }
@@ -366,6 +385,69 @@ pub fn derive_content_ids(
     None
 }
 
+/// Answer part of a thinking-mode assistant message as the Qwen3 template's
+/// history branch renders it: the text after the last `-response` close tag
+/// with leading newlines stripped (reasoning omitted). Returns `None` when the
+/// content has no close tag (the template renders such content verbatim and
+/// never calls `str.split`). Used as the server-side fallback for unmatched
+/// think-tagged history when the template's Python string methods are not
+/// enabled (non-tool minijinja); matched think-history turns are replaced by a
+/// sentinel before this and are not touched.
+pub fn think_history_answer(content: &str) -> Option<&str> {
+    content
+        .rsplit_once("\u{3c}/think\u{3e}")
+        .map(|(_, after)| after.trim_start_matches('\n'))
+}
+
+/// Runtime compatibility check for thinking-turn raw full-turn history replay.
+/// The replay relies on two Qwen3-template properties:
+/// 1. with `enable_thinking=true`, the generation prompt ends exactly at
+///    `<|im_start|>assistant\n` (no think scaffold after the header), so the
+///    history header + replayed raw ids reproduce the generation-time KV
+///    prefix;
+/// 2. history rendering strips `...` reasoning from an assistant message
+///    (answer only), which is why replacing the content with a sentinel and
+///    splicing the raw full turn back in is needed.
+///
+/// The check renders a synthetic conversation; tool mode is used for the
+/// history probe because that is where minijinja enables the template's Python
+/// string methods. Returns `false` on any error or mismatch so the server
+/// disables the think history map (canonical fallback still applies).
+pub fn think_template_compatible(tok: &Tokenizer) -> bool {
+    let user = ChatMessage {
+        role: "user".into(),
+        content: "ping".into(),
+        ..Default::default()
+    };
+    let Ok(p1) = tok.render_chat(&[user.clone()], true) else {
+        return false;
+    };
+    if !p1.ends_with("<|im_start|>assistant\n") {
+        return false;
+    }
+    let raw = "\u{3c}think\u{3e}reasoning\u{3c}/think\u{3e}\n\nanswer";
+    let msgs = vec![
+        user.clone(),
+        ChatMessage {
+            role: "assistant".into(),
+            content: raw.into(),
+            ..Default::default()
+        },
+        user,
+    ];
+    let tool = serde_json::json!({
+        "type": "function",
+        "function": {"name": "f", "description": "d",
+                     "parameters": {"type": "object", "properties": {}}}
+    });
+    let Ok(p2) = tok.render_chat_with_tools(&msgs, true, &[tool]) else {
+        return false;
+    };
+    p2.contains("<|im_start|>assistant\nanswer<|im_end|>")
+        && p2.ends_with("<|im_start|>assistant\n")
+        && !p2.contains("\u{3c}think\u{3e}reasoning")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,7 +534,7 @@ mod tests {
             msg("user", "q4"),
             msg("assistant", "tail reply"), // after last user: continuation
         ];
-        let (out, ov) = h.sanitize_with_nonce(&msgs, 0);
+        let (out, ov) = h.sanitize_with_nonce(&msgs, 0, false);
         // Only first reply (index 2) and second reply? second reply isn't in the
         // message list above (only recorded); first reply at index 2 and
         // img_assistant skipped (images), tool reply skipped (tool_calls),
@@ -477,7 +559,7 @@ mod tests {
             msg("user", "u3"),
             msg("assistant", "A"),
         ];
-        let (out2, ov2) = h2.sanitize_with_nonce(&msgs2, 7);
+        let (out2, ov2) = h2.sanitize_with_nonce(&msgs2, 7, false);
         // Last message is after last user -> untouched; two history matches.
         assert_eq!(ov2.len(), 2);
         assert_eq!(ov2[0].1, vec![1]);
@@ -493,7 +575,7 @@ mod tests {
         assert!(ov3.is_empty());
         assert_eq!(o3[1].content, "A");
         // No user message -> no rewrite.
-        let (o4, ov4) = h2.sanitize_with_nonce(&[msg("assistant", "A")], 0);
+        let (o4, ov4) = h2.sanitize_with_nonce(&[msg("assistant", "A")], 0, false);
         assert!(ov4.is_empty());
         assert_eq!(o4[0].content, "A");
     }
@@ -508,7 +590,7 @@ mod tests {
             msg("assistant", "A"),
             msg("user", "next"),
         ];
-        let (out, ov) = h.sanitize_with_nonce(&msgs, 0);
+        let (out, ov) = h.sanitize_with_nonce(&msgs, 0, false);
         assert_eq!(ov.len(), 1);
         assert_ne!(ov[0].0, colliding);
         assert_eq!(ov[0].0, sentinel_for(1, 0));
@@ -527,7 +609,7 @@ mod tests {
             },
         });
         let msgs2 = vec![tc, msg("assistant", "A"), msg("user", "u")];
-        let (_, ov2) = h2.sanitize_with_nonce(&msgs2, 3);
+        let (_, ov2) = h2.sanitize_with_nonce(&msgs2, 3, false);
         assert_eq!(ov2[0].0, sentinel_for(4, 0));
     }
 
@@ -633,5 +715,223 @@ mod tests {
             mixed.push(extra[0]);
             assert_eq!(derive_content_ids(&tok, &mixed, &text, "stop"), None);
         }
+    }
+
+    // ---- round 134: raw full-turn thinking history (Qwen3 thinking mode) ----
+
+    #[test]
+    fn sanitize_allow_think_replays_full_think_turn_only_for_think_map() {
+        // A separate history map holds raw full-turn ids keyed by the full
+        // generated text (including reasoning tags).
+        let raw = "\u{3c}think\u{3e}reasoning text\u{3c}/think\u{3e}\n\n42";
+        let ids = vec![900u32, 901, 902, 903, 904];
+        let think = TokenHistory::new(8);
+        think.record(raw, &ids);
+        let plain = TokenHistory::new(8);
+        // Plain history (no think record) never rewrites think content.
+        let msgs = vec![
+            msg("user", "q1"),
+            msg("assistant", raw),
+            msg("user", "q2"),
+        ];
+        let (po, pov) = plain.sanitize_messages(&msgs);
+        assert!(pov.is_empty(), "plain sanitize must skip think-tagged content");
+        assert_eq!(po[1].content, raw);
+        // Think sanitize rewrites the history turn before the last user only.
+        let (out, ov) = think.sanitize_messages_allow_think(&msgs);
+        assert_eq!(ov.len(), 1);
+        assert_eq!(ov[0].1, ids);
+        assert_eq!(out[1].content, ov[0].0);
+        assert!(out[1].content.starts_with('\u{E000}'));
+        assert_eq!(out[0].content, "q1");
+        assert_eq!(out[2].content, "q2");
+        // A trailing assistant think message (continuation) is not rewritten.
+        let tail = vec![msg("user", "q1"), msg("assistant", raw)];
+        let (o2, ov2) = think.sanitize_messages_allow_think(&tail);
+        assert!(ov2.is_empty());
+        assert_eq!(o2[1].content, raw);
+        // A non-think message matching nothing stays untouched even when raw
+        // content is not trimmed (leading/trailing whitespace allowed only in
+        // the think map; the key is exact).
+        let raw_ws = format!("\u{3c}think\u{3e}r\u{3c}/think\u{3e} answer \n");
+        think.record(&raw_ws, &[77, 78]);
+        let msgs3 = vec![
+            msg("user", "q"),
+            msg("assistant", &raw_ws),
+            msg("user", "q2"),
+        ];
+        let (o3, ov3) = think.sanitize_messages_allow_think(&msgs3);
+        assert_eq!(ov3.len(), 1);
+        assert_eq!(ov3[0].1, vec![77, 78]);
+        assert_eq!(o3[1].content, ov3[0].0);
+        // Plain sanitize still rejects leading/trailing whitespace content.
+        let plain2 = TokenHistory::new(8);
+        plain2.record(" ws ", &[1]);
+        let msgs4 = vec![msg("user", "q"), msg("assistant", " ws "), msg("user", "q2")];
+        let (_, ov4) = plain2.sanitize_messages(&msgs4);
+        assert!(ov4.is_empty());
+    }
+
+    #[test]
+    fn qwen3_think_history_extends_prefix_through_raw_reasoning() {
+        let Some(tok) = qwen3_tokenizer() else {
+            return;
+        };
+        let q1 = "What is 17 * 23? Answer with the number only.";
+        let q2 = "Double that result.";
+        // The model's raw thinking-mode generation (reasoning + close + answer).
+        let raw = "\u{3c}think\u{3e}\n17 * 23 = 391.\u{3c}/think\u{3e}\n\n391";
+        let raw_ids = tok.encode(raw);
+        assert_eq!(tok.decode(&raw_ids), raw, "raw generation round-trips");
+        let raw_ids = derive_content_ids(&tok, &raw_ids, raw, "stop").expect("ids derive");
+
+        // Turn 1: thinking=true generation prompt ends with the assistant
+        // header only (no `\n\n` scaffold).
+        let t1 = vec![msg("user", q1)];
+        let t1_text = tok.render_chat_with_tools(&t1, true, &[]).unwrap();
+        assert!(
+            t1_text.ends_with("<|im_start|>assistant\n"),
+            "think generation prompt must end at the assistant header: {t1_text:?}"
+        );
+        let t1_ids = tok.encode(&t1_text);
+        let previous_kv = {
+            let mut v = t1_ids.clone();
+            v.extend_from_slice(&raw_ids);
+            v
+        };
+
+        // Turn 2 history: the template strips the reasoning from the
+        // assistant history message when no override is used. Note that the
+        // Qwen3 template calls Python `str.split('')` for think-tagged
+        // history, which plain (non-tool) minijinja does not enable, so the
+        // raw message currently fails to render; the server fallback
+        // normalizes it to the answer the template intends (next test).
+        let msgs = vec![msg("user", q1), msg("assistant", raw), msg("user", q2)];
+        let err = tok.render_chat_with_tools(&msgs, true, &[]).unwrap_err();
+        assert!(
+            err.contains("split"),
+            "plain Qwen3 think history currently fails in template split: {err}"
+        );
+        let mut norm = msgs.clone();
+        norm[1].content = think_history_answer(raw).unwrap().to_string();
+        assert_eq!(norm[1].content, "391");
+        let canonical_text = tok.render_chat_with_tools(&norm, true, &[]).unwrap();
+        assert!(
+            !canonical_text.contains("17 * 23 = 391"),
+            "template must strip historical reasoning: {canonical_text:?}"
+        );
+        let canonical_ids = tok.encode(&canonical_text);
+        assert!(
+            !canonical_ids.starts_with(&previous_kv),
+            "canonical stripped history cannot reuse tokens through the think turn"
+        );
+
+        // With raw full-turn replay: assistant content -> sentinel, template
+        // renders `assistant\n` + sentinel, encode_with_overrides splices the
+        // raw generated ids back in, so the new prompt starts with the exact
+        // previous prompt + generated thinking turn.
+        let think_hist = TokenHistory::new(8);
+        think_hist.record(raw, &raw_ids);
+        let (san, ov) = think_hist.sanitize_messages_allow_think(&msgs);
+        assert_eq!(ov.len(), 1);
+        assert_eq!(ov[0].1, raw_ids);
+        assert_eq!(san[1].content, ov[0].0);
+        let text2 = tok.render_chat_with_tools(&san, true, &[]).unwrap();
+        assert!(
+            text2.contains(&ov[0].0),
+            "sentinel must pass through the template: {text2:?}"
+        );
+        let ids2 = tok.encode_with_overrides(&text2, &ov);
+        assert!(
+            ids2.starts_with(&previous_kv),
+            "replayed prompt must start with prompt1 + raw generated think turn"
+        );
+        // The reused prefix covers the whole thinking turn (reasoning, close,
+        // and answer); the next token is the template's `<|im_end|>`.
+        assert!(
+            ids2.len() > previous_kv.len(),
+            "expected trailing <|im_end|> + next user turn after the reused prefix"
+        );
+        assert_eq!(
+            ids2[previous_kv.len()..],
+            tok.encode("\u{3c}|im_end|\u{3e}\n<|im_start|>user\nDouble that result.\u{3c}|im_end|\u{3e}\n<|im_start|>assistant\n"),
+            "suffix after the replayed turn is the normal template remainder"
+        );
+
+        // The plain map (not the think map) would never rewrite think content.
+        let plain_hist = TokenHistory::new(8);
+        plain_hist.record(raw, &raw_ids);
+        let (plain_san, plain_ov) = plain_hist.sanitize_messages(&msgs);
+        assert!(plain_ov.is_empty());
+        assert_eq!(plain_san[1].content, raw);
+    }
+
+    #[test]
+    fn qwen3_think_fallback_matches_tool_mode_canonical_history() {
+        let Some(tok) = qwen3_tokenizer() else {
+            return;
+        };
+        let q1 = "What is 17 * 23? Answer with the number only.";
+        let q2 = "Double that result.";
+        let raw = "\u{3c}think\u{3e}\nLet me multiply step by step.\u{3c}/think\u{3e}\n\n391";
+        let msgs = vec![msg("user", q1), msg("assistant", raw), msg("user", q2)];
+
+        // With tools present, minijinja enables Python string methods and the
+        // template itself strips the reasoning down to the answer.
+        let tool = serde_json::json!({
+            "type": "function",
+            "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}
+        });
+        let with_tools = tok
+            .render_chat_with_tools(&msgs, true, &[tool.clone()])
+            .expect("tool mode renders split");
+        assert!(
+            with_tools.contains("<|im_start|>assistant\n391<|im_end|>"),
+            "template canonical history keeps only the answer: {with_tools:?}"
+        );
+        assert!(!with_tools.contains("Let me multiply"));
+
+        // Fallback normalization (no tools) produces the same assistant span:
+        // `assistant\n` + answer (the tool-mode prompt differs only in the
+        // system/tool block it prepends).
+        let mut norm = msgs.clone();
+        for m in norm.iter_mut() {
+            if m.role == "assistant" {
+                if let Some(a) = think_history_answer(&m.content) {
+                    m.content = a.to_string();
+                }
+            }
+        }
+        assert_eq!(norm[1].content, "391");
+        let fallback = tok.render_chat_with_tools(&norm, true, &[]).unwrap();
+        assert!(fallback.contains("<|im_start|>assistant\n391<|im_end|>"));
+        assert!(!fallback.contains("Let me multiply"));
+        // The assistant span and the following user turn are identical to the
+        // tool-mode render.
+        let tail = "<|im_start|>assistant\n391<|im_end|>\n<|im_start|>user\n";
+        assert!(with_tools.contains(tail));
+        assert!(fallback.contains(tail));
+        // Open-tag-only content (no close tag) is rendered verbatim by the
+        // template and must NOT be normalized.
+        assert_eq!(
+            think_history_answer("\u{3c}think\u{3e}no close yet"),
+            None
+        );
+        // Multiple close tags: template uses the last one.
+        assert_eq!(
+            think_history_answer("a\u{3c}/think\u{3e}b\u{3c}/think\u{3e}\n\nc"),
+            Some("c")
+        );
+        // No leading-newline strip beyond '\n' (mirrors lstrip('\n')).
+        assert_eq!(
+            think_history_answer("r\u{3c}/think\u{3e}\n\n\n  x"),
+            Some("  x")
+        );
+        // Runtime gate: the stock Qwen3 template is compatible with raw
+        // full-turn think history; a template without the think shape (built-in
+        // fallback / no template would still pass? no: the fallback formatter
+        // ends with `assistant\n` when thinking and renders think content
+        // verbatim, so the strip check fails) must be rejected.
+        assert!(think_template_compatible(&tok));
     }
 }

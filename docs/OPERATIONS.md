@@ -188,61 +188,48 @@ Endpoints:
   random/mutation/chunking) found no FSM bug; three **value-layer gaps** are
   intentional syntax-only behaviour: raw non-UTF-8 bytes in strings (partial
   UTF-8 tokens), unpaired `\uXXXX` surrogates, and f64-overflowing numbers.
-- **Schema-constrained JSON (round 129; r132/r133 extensions):** `response_format:
-  {"type":"json_schema","json_schema":{"name":str?,"schema":{...},"strict":bool?}}`
-  compiles the schema to an order-preserving byte NFA + token mask (same loop
-  as `json_object`; streaming chat+completions). Supported: root/nested
-  `object` (declaration-order emission, `required`, boolean
-  `additionalProperties`), `array` (single `items`, `minItems`/`maxItems`),
-  `string`/`number`/`integer`/`boolean`/`null`; scalar `enum` + scalar `const`
-  (canonical JSON bytes; `const`+`enum` intersection; escape-equivalents
-  rejected); **`minLength`/`maxLength`** in Unicode code points (raw UTF-8,
-  simple escapes, `\uXXXX`/valid surrogate pair = 1; strict UTF-8, no lone
-  surrogates); **exact-decimal** `minimum`/`maximum`/`exclusiveMinimum`/
-  `exclusiveMaximum` (draft-07 numeric + draft-04 boolean; tightest wins;
-  integer bounds normalized; arbitrary precision, no f64); **`minProperties`/
-  `maxProperties`** (emitted count); **`pattern`** (regex subset: literals
-  incl. non-ASCII, `.`, `* + ? {m,n}` ≤64, classes/negated, `|`, groups,
-  `^`/`$`, `\d \w \s \D \W \S`, `\n \r \t \f \v \0 \xHH
-  \uHHHH`, escaped metas; code-point NFA over decoded content; lookaround/
-  backrefs/flags/`\p`/lazy/`[]` rejected 400; ≤1024 chars/≤4096 states);
-  **`format`** date-time (RFC3339), date (calendar), time (no leap second
-  :60), email (practical), uuid, ipv4, ipv6 (no IPv4-mapped/zone), hostname
-  (RFC1123, no trailing dot); unknown format 400; **`multipleOf`** exact
-  decimal (0/negative 400; ≤12 significant digits/exponent ±12; with bounds
-  bounds also limited); **`uniqueItems`** for scalar arrays (decoded strings,
-  exact numbers 1==1.0==1e0, bool/null; objects/arrays 400); **`anyOf`/
-  `oneOf`** over scalar literal branches (oneOf disjointness enforced;
-  overlap 400), **`allOf`** scalar-only merge (string lengths/pattern/format,
-  numeric bounds/multipleOf exact LCM, enums/consts), **`not`** only to
-  exclude scalar literals; object/array/mixed unions → 400 clear. `title`/
-  `description` ignored. `required` absent ⇒ all declared props mandatory
-  (documented deviation); optional props may be skipped in order. Exact
-  prefix-reachability pruning in the token mask for numbers/bounds/
-  multipleOf. **Leading-whitespace guard (r133):** at most **32 whitespace
-  bytes** before the root in both `json_object` and `json_schema` (then only
-  tokens starting the root are allowed; whitespace between tokens uncapped;
-  normal leading spaces/newlines unchanged) — fixes the r132 live case where
-  Qwen3 emitted 130 spaces until `max_tokens`. Rejected 400: `oneOf`/`anyOf`/
-  `allOf`/`not` outside the subsets above, `$ref`/`$defs`/`definitions`,
-  `nullable`/`default`/`examples`/`$schema`/`prefixItems`/`contains`/
-  `propertyNames`/`if`-`then`-`else`/`dependent*`, tuple items, schema-valued
-  `additionalProperties`, unknown keywords; `const`/`enum`+constraints;
-  unsatisfiable bounds/counts; missing `type`; array without `items`; nesting
-  >32; invalid wrapper. Behavior change: `{"type":"integer","enum":[1.0]}` /
-  `const: 1.0` now 400 (r129 emitted `1.0` under integer). Also 400:
-  `tools`+json_schema, `logprobs`+json_schema, `stop`/`stop_token_ids`+
-  json_schema; greedy `--spec`+schema 500 `--spec off` (non-greedy `--spec
-  prompt` works). No trailing whitespace after the completed root (EOS/EOT
-  only). **Live r133 (Qwen3-0.6B): 53/53 checks pass** (pattern/format/
-  multipleOf/uniqueItems/anyOf/allOf/not + whitespace guard + 10 400 cases;
-  r132 live 79 checks 77 ok: 9/10 generation requests stop with constraints
-  verified incl. streaming; 2 fails were the whitespace-loop prompt). Tests:
-  json_grammar **46** (32 old + 14 new; serve total 98). Limits: fixed
-  declaration order, canonical keys/enums/const, no regex lookaround/
-  backrefs/Unicode properties, simple email, no object/array anyOf/allOf/
-  not; same value-layer gaps as `json_object` (raw UTF-8/surrogates/f64
-  overflow not validated). Reports `json_schema_r133.md`, `json_schema_r132.md`.
+- **Schema-constrained JSON (round 129; r132/r133/r134 extensions):**
+  `response_format: {"type":"json_schema","json_schema":{"name":str?,"schema":{...},
+  "strict":bool?}}` compiles the schema to an order-preserving byte NFA + token
+  mask (streaming chat+completions). Supported: root/nested `object`
+  (declaration-order emission, `required`, boolean `additionalProperties`),
+  `array` (single `items`, `minItems`/`maxItems`), scalar
+  `string`/`number`/`integer`/`boolean`/`null`; scalar `enum`/`const`;
+  Unicode `minLength`/`maxLength`; exact-decimal numeric bounds (draft-07 +
+  draft-04 boolean); `minProperties`/`maxProperties`; **`pattern`** (regex
+  subset: literals incl. non-ASCII, `.`, `* + ? {m,n}` ≤64, classes/negated,
+  `|`, groups, `^`/`$`, `\d \w \s \D \W \S`, `\n \r \t \f \v \0
+  \xHH \uHHHH`, escaped metas, **`\p{...}`/`\P{...}`** general categories/
+  scripts/binary props Unicode 16, **`\b`/`\B`**; lookaround/backrefs/flags/
+  named groups/`\p` invalid names/lazy/stacked/`[]` → 400; ≤1024 chars/≤4096
+  states); **`format`** date-time/date/time/email/uuid/ipv4/ipv6/hostname;
+  **`multipleOf`** exact decimal (0/negative 400; ≤12 sig digits/exp ±12);
+  **`uniqueItems`** scalar arrays (objects/arrays 400); **`anyOf`/`oneOf`**:
+  scalar literals **or object/array branches** (union machine; `oneOf` only
+  when branches provably disjoint, else 400 `may overlap`; mixed literal+
+  object+array unions allowed; unconstrained scalar branch 400); **`allOf`**:
+  scalar merge or object/array merge (object: property union in first-
+  appearance order, recursive property intersection, `required` union,
+  `additionalProperties` AND, min/maxProperties tighten; array: items
+  intersection, min/maxItems; `anyOf`/`oneOf` branches distributed; closed-
+  branch forbidden required property / incompatible property intersection →
+  400; no schema-valued `additionalProperties`/`patternProperties`); **`not`**:
+  scalar literal exclusion only (object/array/non-literal → 400); **leading
+  whitespace cap 32 bytes** in both json_object/json_schema. `title`/
+  `description` ignored. Unsupported keywords (400): `$ref`, `$defs`/
+  `definitions`, `nullable`, `default`, `examples`, `$schema`, `prefixItems`,
+  `contains`, `propertyNames`, `if`/`then`/`else`, `dependent*`, tuple items,
+  schema-valued `additionalProperties`, unknown keywords; `const`/`enum`+
+  constraints; unsatisfiable bounds/counts; missing `type`; array without
+  `items`; nesting >32; invalid wrapper; `anyOf`+`oneOf`; `allOf`+`anyOf`/
+  `oneOf`; `not` on object/array; lookaround/backrefs. Also 400: `tools`+
+  json_schema, `logprobs`+json_schema, `stop`/`stop_token_ids`+json_schema;
+  greedy `--spec`+schema 500 `--spec off`. No trailing whitespace after root.
+  **Tests:** json_grammar **58** (46+12), serve **116**; **live r134:**
+  `r133_schema_live.py` **54/54** (`r134_schema_live_run.log`) + new
+  `r134_schema_live2.py` **16/16** (`r134_schema_live2_run2.log`: object
+  anyOf/oneOf/allOf, array anyOf/allOf, `^\p{L}+$`, `^\bcat\b$`, 400
+  matrix). Reports `json_schema_r134.md`, `json_schema_r133.md`.
 - **Assistant token-id history (rounds 131–133):** chat requests remember
   exact generated content ids keyed by assistant text (`INF_TOKEN_HISTORY`
   cap default 64; `0` disables; `INF_TOKEN_HISTORY_DEBUG=1` logs
@@ -256,9 +243,17 @@ Endpoints:
   replacing content with sentinels + clearing tool_calls; applies before the
   last user and for tool-result follow-ups; safety: caller-edited content/
   order never matches, and `tool_history_order_safe` skips the only case
-  where clearing tool_calls would reorder tool results. Think turns remain
-  excluded (Qwen3 strips/relocates the think scaffold; Qwen4 high-effort
-  reasoning is not returned → raw-id splice would corrupt). **Live r133
+  where clearing tool_calls would reorder tool results. **Round-134 think
+  turns:** Qwen3/Qwen3-MoE thinking turns record/replay full raw turn ids
+  incl. hidden reasoning (runtime-gated by `think_template_compatible`;
+  replay at assistant content when current request thinks and content
+  matches exactly; unmatched/edited → canonical fallback; fixes pre-existing
+  Qwen3 plain-template split render error). Qwen3 live: turn1 146 gen,
+  turn2 prompt 188 cached **168** ON vs 22 OFF; edited → cached 22 fallback.
+  **Qwen4 effort-high and Qwen3.5 remain excluded** with template evidence
+  (Qwen4 history emits `assistant\n thinking` + fixed ` réponse` while
+  generation has reasoning then ` resposta`; Qwen3.5 history strips think
+  scaffold) — `serve_r134.md`. **Live r133
   Qwen4 3-turn tool conversation:** `record tool ids=37/35/59`,
   `tool sanitize total_overrides=1/2/1`, answers and calls identical ON/OFF
   (`The current weather in Paris is: ...`; `I'll get the weather for Rome
@@ -312,15 +307,25 @@ Endpoints:
   (...); retrying`. Live r133 Qwen3 and Qwen4: required/named/auto/none
   non-stream+stream pass; failure matrix (max_tokens=1) returns 500 / SSE
   error; auto prose stays prose; none suppresses calls.
-- **`echo` (round 133, completions):** `echo:true` prepends the prompt text
-  (string / first string / decoded token-ids) to each choice's `text`, and as
-  the first per-choice chunk in streaming; works with n>1 and stop strings;
-  `usage` counts generated tokens only. `echo:true` + `logprobs`/`top_logprobs`
-  → **400** `echo is not supported together with logprobs (prompt-position
-  logits are not available; omit echo or omit logprobs)`; `echo+logprobs:0`
-  allowed; `echo:false` unchanged. Prompt-position logprobs are **not**
-  implemented (not faked). Live r133: non-stream, stream n=1/n=2, echo+stop
-  (`stop:["Paris"]`), 400 matrix pass.
+- **`echo` + prompt-position logprobs (round 134, completions):** `echo:true`
+  prepends prompt text (string / first string / decoded token-ids) to each
+  choice's `text`, and as the first per-choice chunk in streaming; works with
+  n>1 and stop strings; `usage` counts generated tokens only. **`echo:true` +
+  `logprobs`/`top_logprobs` is now 200** (was 400): prompt entries + generated
+  entries in `tokens`/`token_logprobs`/`top_logprobs`; first prompt token
+  `null` (token text present); prompt token j≥1 = `log_softmax(logits after
+  prompt[j-1])[prompt[j]]`; `top_logprobs` maps aligned. Implemented by
+  forcing a token-by-token prompt replay (`reuse=0`, `logprobs`-like replay
+  path; batched prefill not used) and then normal generation from the final
+  prompt logits. Generated logprobs are self-consistent with that replay and
+  greedy tokens/top-1 equal normal prefill; numeric drift first 0.003858 /
+  max 0.036059 (Qwen3-0.6B), Qwen4 short 0 / long 0.001982; replay repeat
+  byte-identical; prompt logprobs identical across max_tokens. Cost: 44-tok
+  prompt 28 ms batched vs 278 ms replay (~10×; wall 53→303 ms). `echo+logprobs:0`
+  off; `echo:false` + logprobs generated-only unchanged; `echo` text-only
+  unchanged; chat unaffected; constrained+logprobs and tools+stream+logprobs
+  remain 400. Live r134: A1–A9 + streaming n=1/n=2 echo chunks + kept 400s
+  (`r134_serve_live_root.log`).
 - Error responses: JSON `{"error":{"code":400,"message":"…","type":"invalid_request_error"}}`.
 
 Behaviour and limits:
@@ -362,25 +367,27 @@ Behaviour and limits:
   disables prefix reuse; prompt-lookup reuses; `--spec mtp` qwen35 only.
 - **Vision:** Muse only; `image_url` accepts `data:image/...;base64,`,
   `file://`, or a local path; **no HTTP fetch** server-side.
-- **Not implemented / closed:** general JSON Schema beyond the subsets above
-  (object/array unions `oneOf`/`anyOf`/`allOf`, non-literal `not`, regex
-  lookaround/backrefs/Unicode properties, schema-valued `additionalProperties`,
-  tuple items); arbitrary grammar / tool-call grammar; prompt-position
-  logprobs (`echo+logprobs` 400); think-turn token history (unsafe; excluded);
-  multi-user auth/rate limiting; Qwen4 MTP/DFlash2 (blk.40 464 MiB 41st layer
-  + batched verify; no local oracle — research backlog), Qwen4 grouped/async
-  MoE and multi-row mHC-down kernel (concrete blockers in `qwen4_batch_r133.md`),
-  Qwen4 cache slots >90 (hard u32 4 GiB offset cap); Muse verify default-on
-  (short-DFlash near-tie flip; opt-in), Muse draft-on-GPU (VRAM 1.75 GB doesn't
-  fit free ~1.2 GB), Muse chunk attention on GPU (~30 ms only); Qwen35-MoE
-  batched MTP verify (reverted: verify −19.5 % but catch-up/acceptance net
-  flat/worse; patch saved in `qwen35_mtp_r133.md`); multi-track snapshot donor
-  sharing. Supported now: `json_object` (123), `json_schema` subset
-  (129/132/133), `tools`/`tool_calls` non-stream + incremental stream
+- **Not implemented / closed (round 134):** general JSON Schema beyond the
+  subsets above (lookaround/backrefs, schema-valued `additionalProperties`/
+  `patternProperties`, tuple items, `not` on objects/arrays, `uniqueItems`
+  objects/arrays); arbitrary grammar / tool-call grammar; Qwen4 effort-high
+  and Qwen3.5 think-turn history (template scaffold evidence); multi-user
+  auth/rate limiting; Qwen4 MTP/DFlash2 (blk.40 464 MiB 41st layer + batched
+  verify; no local oracle — research backlog), Qwen4 grouped/async MoE and
+  multi-row mHC-down kernel, cache slots >90 (hard u32 4 GiB cap); Muse
+  draft-on-GPU (VRAM 1.75 GB > free ~1.2 GB), faster IQ3_XXS GEMM variants
+  (all tested parity-clean but slower/noise); Qwen35-MoE batched MTP
+  (r134 retry with k adaptation/resident/catch-up still net slower: P1 +3.7 %,
+  P2 +22.7 %, P3 −7.1 %, aggregate +7.6 %; patch saved in
+  `qwen35_mtp_r134.md`); multi-track donor snapshot sharing (measured:
+  restore 14.8 ms / 4.4 % wall → not worth it); prompt-logprob replay cost
+  (token-by-token; no batched prompt scoring). Supported now: `json_object`
+  (123), `json_schema` subset (129/132/133/134 incl. object/array unions,
+  `\p{...}`, `\b`), `tools`/`tool_calls` non-stream + incremental stream
   (126/127/131), `tool_choice` enforcement (133), `logit_bias` (127), `n`
-  choices non-stream (130) and **stream (133)**, streaming logprobs (132),
-  `echo` completions (133), token history content (131/132) + Qwen4 tool-call
-  turns (133).
+  choices non-stream (130) and stream (133), streaming logprobs (132),
+  `echo` + prompt-position logprobs (133/134), token history content
+  (131/132), Qwen4 tool-call turns (133), Qwen3 think turns (134).
 Typical timings on the dev box (loaded desktop): Qwen3-0.6B 17-token chat +
 8 gen ≈ 0.10 s (repeat ≈ 0.096 s, 16/17 cached); Qwen3-30B IQ3 8-gen ≈ 0.4 s
 after prompt; Qwen4 28-token chat + 8 gen ≈ 1.55 s cold / 0.30 s warm (repeat
@@ -506,36 +513,40 @@ The full set is large; the ones worth knowing (defaults in parentheses):
 **Qwen35 / Qwen35-MoE**
 - `INF_QWEN35_CPU=1`, `INF_Q35_BATCH` (default 16; 0 token-by-token),
   `INF_Q35MOE_BATCH=0`, `INF_Q35MOE_CACHE_MB` (default 4096, max 4096),
-  `INF_Q35MOE_GROUP=0` (disable grouped routed MoE).
+  `INF_Q35MOE_GROUP=0` (disable grouped routed MoE). **Batched MTP
+  (r134):** not landed — opt-in `INF_Q35MOE_MTP_BATCH=1` patch tested net
+  slower (P1 +3.7 %, P2 +22.7 %, P3 −7.1 %; aggregate +7.6 %; batched verify
+  only wins at block m≥6, batched rollback replay flat 99–128 ms vs 35–40
+  ms/token; default-cache 86 slots cannot fit resident slab + rollback
+  backups → silently degraded); default sequential MTP unchanged; patch
+  saved at `r134_q35mtp/r134_qwen35_mtp_batch.patch`.
 
 **Muse**
 - `INF_MUSE_THREADS` (default all logical CPUs, max 16), `INF_MUSE_BATCH`
   (16), `INF_MUSE_PROF=1`, `INF_MUSE_TILED=0`, `INF_MUSE_TILE_R`,
   `INF_MUSE_ECOQOS=1`, `INF_MUSE_Q8K=0`, `INF_MUSE_GPU_ATTN=0`,
   `INF_MUSE_GPU_ATTN_MIN` (64), `INF_MUSE_GPU_HEAD=0`, `INF_MUSE_ATTN_PAR=0`,
-  `INF_MUSE_SILU_PAR=0`. **GPU chunk paths (opt-in, default off):**
-  `INF_MUSE_GPU_VERIFY=1` (DFlash/prompt-lookup verify chunks m≤16: offloaded
-  layers' 8 matmuls + head on GPU), `INF_MUSE_GPU_PREFILL=1` (prompt chunks
-  **m≤16 by default since round 132**, `INF_MUSE_GPU_PREFILL_MAX` 1..64; 64 =
-  r131 all-chunks), `INF_MUSE_GPU_CHUNK_PROF=1` stage timers. Default/off
-  allocates no new buffers. r132 back-to-back on 55-tok p2: verify
-  1916.0→1350.9 ms, 16-gen 2729.0→2163.4 ms, 14/14 ids identical;
-  prompt-lookup gen 2927.1→2391.1, verify 1302.5→1048.3; short prefill
-  1401.7→1157.1 ms (−17.4 %); p2 55-tok stays CPU (`gpu_layers=0`). r132
-  LDS/SoA GEMM variant parity-clean but noise-level → reverted to r131
-  shader; r133 aligned/n32/m8 GEMM variants bit-exact but slower e2e
-  (n32 ffn +10–18 %, gen 2260 vs 2292) → reverted. Verify stays **opt-in**:
-  exact failing short-DFlash case (CPU `[13796,26,589,7963,323,11698,373,
-  13796]` vs GPU `[13796,26,589,7963,323,26049,373,30827]`, GPU == base
-  greedy; token-5 near-tie 0.0018 vs 0.0765). Draft-on-GPU not attempted
-  (1.75 GB draft doesn't fit free ~1.2 GB); chunk attention only ~30 ms; CPU
-  21 layers ~560 ms.
-- **Packed Q4_K DFlash draft (round 133, automatic, default on):**
-  `muse_dflash.rs`/`muse_cpu.rs` keep Q4_K draft weights packed (raw GGUF rows
-  1.44 GiB) + RG8 tiled dequant + AVX2 dot; BF16 selector tables raw; RAM
-  ~2.5 GiB vs ~11 GiB. Draft 778.6→604.7 ms (−22 %); 16-gen 2168→1990 ms
-  (−8.2 %); root A/B base 2177.4 → new 1789.2/1765.8 ms; ids identical
-  `[589,…,290]`, 14/14. Reports `muse_gpu_r133.md`.
+  `INF_MUSE_SILU_PAR=0`. **GPU verify is default ON since r134:**
+  `INF_MUSE_GPU_VERIFY` unset/empty → on; `0/off/false/no/empty` → CPU
+  baseline (allocation-free). Auto gate: GPU verify only for chunks
+  `start >= 32` by default (`INF_MUSE_GPU_VERIFY_MIN_CTX` overrides; explicit
+  `=1/on/...` forces all chunks `min_ctx=0`). Near-tie fallback: GPU row
+  top1−top2 margin threshold **0.5** (`INF_MUSE_GPU_VERIFY_MARGIN`; 0
+  disables) triggers a rollback-journal replay on the CPU-baseline path (full
+  original token lists + `forward_one` decodes + normal prefill) so CPU-greedy
+  is preserved (r131 case: verify2 CPU==GPU maxdiff 0.0, top1 11698 margin
+  0.001802; fallback log `[muse-gpu-verify] near-tie fallback: ...`). r134
+  19/19 sweep exact; p2 DFlash n16 gen 1960.4→1748.5 ms (−10.8 %), verify
+  1413→1206 ms (−14.7 %), ids identical; short prompts (<32 ctx) run CPU
+  baseline (near-tie prone, DFlash net loss); forced `=1` exact but slower on
+  short near-tie prompts. `INF_MUSE_GPU_VERIFY_DEBUG=1` logs per-chunk
+  margins. `INF_MUSE_GPU_PREFILL=1` prompt chunks **m≤16 by default**
+  (`INF_MUSE_GPU_PREFILL_MAX` 1..64); `INF_MUSE_GPU_CHUNK_PROF=1` stage
+  timers. Packed Q4_K DFlash draft (r133, automatic): 2.5 GiB RAM vs ~11,
+  draft −22 %, 16-gen −8.2 %; GEMM variants aligned/n32/m8/LDS parity-clean
+  but slower/noise → r131 kernel kept. Draft-on-GPU blocked by VRAM (1.75 GB
+  > free ~1.2 GB); chunk attention ~30 ms. Reports `muse_verify_r134.md`,
+  `muse_gpu_r133.md`.
 - DFlash2: `INF_DFLASH_THREADS`, `INF_DFLASH_PROGRESS=1`,
   `INF_DFLASH_DEBUG=1`.
 
@@ -568,8 +579,13 @@ The full set is large; the ones worth knowing (defaults in parentheses):
   (`cached_tokens=0`; repeated identical serve requests deterministic);
   `--femto-gpu`/`--femto-cpu` are not `serve` CLI flags (use env). 7/7 ignored
   GPU tests pass serialized (`--test-threads=1`; parallel opens OOM).
-  Pool 4096 not default (leaves <1 GiB at ctx4096; c3072 already 0 evictions
-  on Hello16/prompt1). CPU reference remains 4.04 s/tok CLI.
+  **r134 64-gen/pool validation:** 64-gen ctx128 @3072 gen 5771–5905 ms,
+  217 evictions, 3.43 GB upload, ids identical 3×; @3584 (2157 slots) **0
+  evictions**, 5960 ms, same 64 ids (no speed gain); 3840/4096 pools
+  **alloc-fail** (`vkAllocateMemory size=800232 type=3`) at token 4/load;
+  ctx4096+3072 failed at load in this window (r133 earlier succeeded;
+  co-tenant-sensitive). Keep default 3072; 4096 unsafe. CPU reference remains
+  4.04 s/tok CLI. Report `femto_gpu_r134.md`.
 
 ## Troubleshooting
 

@@ -43,6 +43,27 @@ replayed accepted drafts while `self.pos` was still at `base + m` instead of `ba
 (74 slots) to load under co-tenant VRAM. Report
 [qwen35_mtp_r133.md](../../tools/ref/qwen35_mtp_r133.md).
 
+**Round-134 batched-MTP retry (negative; not landed).** In a worktree based on
+9936388, r133's batched target verify was retried with `INF_Q35MOE_MTP_BATCH=1`
+(opt-in), k adaptation (`adapt_spec_k`: grow +1 on full acceptance, shrink to
+`max(1, accepted)` on rejection), per-prompt `spec_k_cur` reset, cheap catch-up
+(skip redundant j=0 MTP forward → keep−1 forwards, 0 at keep=1), and resident
+MTP Q3_K experts (330 MiB). Same-window ABBA (3 prompts, 32-gen,
+`INF_Q35MOE_CACHE_MB=3072`/74 slots): off 34.0/32.6/37.8 ms/tok; sequential MTP
+47.5/68.3/57.3; batched 49.2/83.8/53.2 → **batch vs seq +3.7 % P1, +22.7 % P2,
+−7.1 % P3; aggregate 5960 vs 5538 ms = +7.6 % slower**. Batched verify wins
+only at block m≥6; batched rollback replay is flat 99–128 ms (keep 1–5) vs
+token replay 35–40 ms/token, and P2 has 8 rollbacks keep 1–4. k adaptation
+worked (P2 drafted 32 vs r133 76, acceptance 68.8 % vs 28.9 %; P3 30 vs 45,
+90.0 % vs 62.2 %); resident experts help sequential MTP too (−7–11 %), but MTP
+(both modes) remains slower than `--spec off` on all 3 prompts. Default-cache
+caveat: at 86 slots the 330 MiB resident slab + 84 MiB rollback backups don't
+fit → batched runs silently degraded to sequential. Parity exact across all
+14 runs + r133 off ids (rollback keep 1–5 + full accepts); ignored rollback
+test passed (97.7 s, max|dlogit| ≤1e-5). **Default stays sequential MTP; no
+main-tree change**; patch `tools/ref/scan_work/r134_q35mtp/r134_qwen35_mtp_batch.patch`
+(44 KB, qwen35moe.rs + session.rs) and report `qwen35_mtp_r134.md`.
+
 **Prompt-lookup and draft models.** `--spec prompt --spec-k 4|8` (adaptive, 1..8) uses n-gram prompt lookup on `qwen35` dense and preserves greedy ids; p2 16-gen ngram3/k4 took 635.9 ms (14/14 accepted) vs ~525 ms baseline and ngram1 1009.9 ms (12/16) — exact but not a win (small-m verify). `qwen35moe` rejects prompt/draft/auto; it accepts only `--spec off|mtp`. **Draft-model speculation is rejected for the whole qwen35 family** (`--draft` / `--spec draft|auto + --draft`); the local `Qwen3.5-4B-DFlash-Q8_0.gguf` is not wired for qwen35. `--spec auto` without `--draft` resolves to prompt on dense `qwen35` and is rejected on `qwen35moe`.
 
 ## Running

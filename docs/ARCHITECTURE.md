@@ -953,6 +953,20 @@ attention head_dim 256 + partial RoPE, IQ2_S MoE, MTP; see M6_ROUNDS 2.30).
   **pattern/format/multipleOf/uniqueItems/oneOf/anyOf/allOf/not** +
   **32-byte leading-whitespace guard**, and streaming-logprobs/tool-stream
   paths unchanged.
+- **Round-134 additions (Tier 1):** Muse **GPU verify default-on** with
+  auto gate (`start>=32`) + near-tie fallback (margin 0.5) and rollback-journal
+  CPU replay (p2 DFlash n16 gen −10.8 %/verify −14.7 %, 19/19 exact; short
+  prompts CPU baseline); completions **`echo`+`logprobs` prompt-position
+  logprobs** via token-by-token replay (first prompt token null; generated
+  logprobs self-consistent, greedy/top-1 equal; max Δ 0.036 Qwen3 / 0.002
+  Qwen4); **Qwen3/Qwen3-MoE think-turn raw full-turn history** (ON cached 168
+  vs OFF 22; Qwen4 effort-high/Qwen3.5 excluded by template evidence); JSON
+  Schema **object/array `anyOf`/`oneOf`/`allOf`**, regex **`\p{...}`/`\b`**
+  (Unicode 16 via regex-syntax), UTF-8 pending-range fix, `not` object/array
+  + sibling combinator soundness 400s; donor snapshot sharing measured not
+  worth it (restore 14.8 ms / 4.4 % wall); femto 64-gen/pool 4096 validation
+  (4096 unsafe; 3584 0 evictions no gain; keep 3072); Qwen35-MoE batched MTP
+  retry negative (+7.6 % aggregate; patch saved, default sequential).
 - **CLI (`inferdna2-cli`, implemented):**
   - `inferdna2 info` — device/features/queues/heap; `inferdna2 m0` — M0 microbenchmarks.
   - `inferdna2 gguf <model>` / `inferdna2 tok <model> <text...> [--chat] [--think]`.

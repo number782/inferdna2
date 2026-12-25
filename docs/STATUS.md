@@ -18,10 +18,10 @@ numbers below are single-stream, greedy unless noted, on that machine; treat
 | Qwen3-30B-A3B (`qwen3moe`) | `models\Qwen3-30B-A3B-IQ3_XXS.gguf` (11.38 GiB; profile auto) / `-Q4_K_M` (17.28 GiB) | Vulkan MoE streaming + expert cache | 16384 | Mature; greedy ids exact vs llama on validation prompts | ~33 ms/step (30 tok/s 8-gen; 26–28 tok/s 64-gen) |
 | ERNIE-4.5-21B-A3B (`ernie4_5-moe`) | `S:\qwen4\ERNIE-4.5-21B-A3B-Thinking-UD-IQ3_XXS.gguf` (not currently on disk) | Vulkan MoE streaming | 16384 | Supported/tested round 23; tokenizer/chat templates exact | ~18.7 tok/s |
 | Qwen35 dense (`qwen35`) | `S:\qwen4\Qwen3.5-4B-UD-Q5_K_XL.gguf` (3.08 GiB); `Ornith-1.5-9B` same arch | Vulkan hybrid (GDN+full attn), CPU fallback `INF_QWEN35_CPU=1` | 4096 | Mature; snapshots/prefix reuse; MTP when block present | ~24.5 ms/step (40.8 tok/s); prompt ~115 ms |
-| Qwen35-MoE (`qwen35moe`) | `S:\qwen4\Cyber-Tiel-Coder-35B-A3B-MTP-UD-IQ3_XXS.gguf` (12.67 GiB) | Vulkan hybrid MoE + host arena | 16384 (tested 4096) | Mature; grouped prefill, snapshots, MTP wired | ~39.0 ms/step (25.7 tok/s); prompt ~304 ms short |
-| Muse-Glimmer-1.5-30B (`muse-glimmer`) | `S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf` (10.42 GiB) + `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (1.75 GiB) + `mmproj-muse-glimmer-1.5-30b-f16.gguf` (3.58 GiB) | CPU AVX2 + Vulkan layer offload (`--ngl`, default 31/52 + GPU head) | 4096 default; 2048/4096 tested for offload | Mature; DFlash2/prompt-lookup, vision, serve, snapshots | 230–250 ms/step (measured 233.7 ms short 8-gen); DFlash2 k14 14/14, ~2.0–2.4 s/16 gen after prompt |
+| Qwen35-MoE (`qwen35moe`) | `S:\qwen4\Cyber-Tiel-Coder-35B-A3B-MTP-UD-IQ3_XXS.gguf` (12.67 GiB) | Vulkan hybrid MoE + hybrid GDN/attention + native MTP | Mature; ~39 ms/step; **r134 batched-MTP opt-in retry negative** (P1 +3.7 %, P2 +22.7 %, P3 −7.1 %; aggregate +7.6 % slower than sequential MTP; k-adaptation/resident-MTP/catch-up patch saved, default sequential MTP unchanged; MTP still slower than `--spec off` on all 3 test prompts) |
+| Muse-Glimmer-1.5-30B (`muse-glimmer`) | `S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf` (10.42 GiB) + `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` + `mmproj` | CPU AVX2 + Vulkan offload (`--ngl`), **GPU verify default ON since r134** (auto gate start≥32 + margin-0.5 rollback fallback), GPU prefill opt-in; packed Q4_K DFlash draft (r133) | Mature; 230–250 ms/step; **r134 verify default: p2 DFlash n16 gen 1960→1749 ms (−10.8 %), verify 1413→1206 ms (−14.7 %), 19/19 exact**; short prompts (<32 ctx) CPU baseline; packed draft −22 % draft/−8.2 % 16-gen, 2.5 GiB RAM |
 | Qwen4-35B-A3B (`qwen4exp`) | `S:\qwen4\qwen4-35b-iq3\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (+ shard 2; 34.7 GB total) | Vulkan dense+MoE+head, GPU QSA/GDN/PLE/mHC; one host wait/token | 16384; QSA GPU up to 32768 | Mature; prefix snapshots, q8/f16 QSA K/V, host fallbacks | **32.5–33 ms/step** 48-gen (q8; f16 32.8–32.9); prompt ~284 ms |
-| femto-mini-1.0_26B (`inkling2_loop`) | `S:\qwen4\femto-mini-1.0_26B.gguf` (5.76 GiB) | CPU reference only (`FemtoCpu`) | 4096 default | Phase 1: gguf/tok/run/chat-raw; greedy ids match oracle | ~4.25 s/token warm (16 threads); cold first prefill ~125 s |
+| femto-mini-1.0_26B (`inkling2_loop`) | `S:\qwen4\femto-mini-1.0_26B.gguf` (5.76 GiB) | CPU reference (`FemtoCpu`) + **GPU default for run/chat/serve since r133** (`--femto-cpu`/`INF_FEMTO_GPU=0` CPU ref) | Oracle ids; GPU Hello16 120.9 ms/tok (−16.3 % vs r132); **r134 64-gen: 5771–5905 ms, 217 evictions @3072, ids identical; @3584 0 evictions but same speed; 3840/4096 alloc-fail → keep 3072**; 1849 slots/3072 MiB; replay cached 0 |
 
 Unsupported local GGUFs (arch/quant not implemented): `deepseek2` (MLA),
 `llama`/Devstral, `gemma4`/Nemotron-Bolt, `laguna`, `lfm3`, `minicpm5_moe`,
@@ -35,7 +35,7 @@ unimplemented-architecture assessments.
 | Capability | Status |
 |---|---|
 | `info`, `m0`, `gguf`, `tok`, `q4`, `flow`, `run`, `chat`, `bench`/`profile`, `calibrate`, `serve` | Implemented; per-arch availability below |
-| OpenAI-compatible serve: `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, diagnostics `/slots` + `/metrics`, SSE streaming; `logprobs`/`top_logprobs` non-stream + streaming (r132; one entry per generated token); `json_object` + `json_schema` subset (r129/132/133: `const`, Unicode `minLength`/`maxLength`, exact-decimal numeric bounds incl. draft-04 boolean, `minProperties`/`maxProperties`, `pattern`, `format` date-time/date/time/email/uuid/ipv4/ipv6/hostname, `multipleOf`, scalar `uniqueItems`, `anyOf`/`oneOf`/`allOf`/`not` scalar subsets, 32-byte leading-whitespace cap; live 53/53); `tools`/`tool_choice` with incremental streaming tool deltas (r131) + **`tool_choice` enforcement** (r133: `required`/named, 3 attempts, Qwen3 JSON + Qwen4 XML, non-stream + stream, failure 500/SSE error); `n` 1..=8 non-stream (r130) and **streaming (r133)**; **`echo`** completions (r133; `echo+logprobs` 400); `logit_bias`; assistant token-id history (r131/132/133: content + Qwen4 tool-call turns, canonical delta 0, non-canonical demo +23 cached, think excluded) | Yes; single-flight worker, no auth; no general JSON Schema beyond subset; prompt-position logprobs not available (`echo+logprobs` 400); tools+stream+logprobs, constrained+logprobs, spec+logprobs 400; n>1+stream supported; one model per process |
+| OpenAI-compatible serve: `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, diagnostics `/slots` + `/metrics`, SSE streaming; `logprobs`/`top_logprobs` non-stream + streaming (r132; one entry per generated token); `json_object` + `json_schema` subset (r129/132/133/134: `const`, Unicode lengths, exact-decimal bounds, property counts, `pattern`, `format`, `multipleOf`, scalar `uniqueItems`, scalar+object/array `anyOf`/`oneOf`/`allOf`, `not` literal exclusion, regex `\p{...}`/`\b`, 32-byte leading-whitespace cap; live 54/54 + 16/16); `tools`/`tool_choice` incremental stream + enforcement (r131/133); `n` 1..=8 non-stream/stream (r130/133); **`echo` completions incl. prompt-position logprobs (r134)**; `logit_bias`; assistant token-id history: content (r131/132), Qwen4 tool-call turns (r133), **Qwen3 think turns (r134)**; donor snapshot sharing measured not worth it (restore 14.8 ms/4.4 % wall) | Yes; single-flight worker, no auth; no general JSON Schema beyond subset; lookaround/backrefs 400; Qwen4 effort-high/Qwen3.5 think history excluded; tools+stream+logprobs, constrained+logprobs, spec+logprobs 400; prompt logprobs use token-by-token replay (~10× prompt cost) |
 | Chat templates | GGUF Jinja (Qwen3/Qwen35/ERNIE/Muse/Qwen4) + Inkling template; Qwen4 real template renders since round 114 (generic `.get` rewrite), Muse effort fixed round 113, Inkling effort `0.9` only for `inkling2`; tool branches approximate; fallback Qwen3 template |
 | Speculative decoding | `--spec prompt` (n-gram lookup: Muse, dense/Qwen3), `--spec draft` (dense draft; Muse DFlash2 `dflash` GGUF), `--spec mtp` (qwen35 dense + qwen35moe where block present; greedy; snapshots disabled; qwen35moe verify sequential = exact but no speedup yet). Not supported for Qwen4. |
 | Prefix reuse / snapshots | Legacy KV rollback for Qwen3/30B; full-state snapshots for Qwen35/Qwen35-MoE/Muse; **Qwen4** `Q4SN` snapshots (GDN conv/delta, PLE hist, QSA K/V+pool, tokens; save ~40 ms, restore ~15 ms). Identical prompts: full reuse; multi-turn: LCP/assistant-header boundary. Round 114/115 with the real Qwen4 template: identical prompt 1548 → 297 ms (`cached_tokens=28`); short turn-2 `cached_tokens=35/53` (971 vs 2430 ms); long-prefix turn `cached_tokens=77/95` (989 vs 3864 ms). **Round 118:** multi-track self-keyed snapshot pool (LRU `INF_SNAP_CACHE_MIB` 2048 / `INF_SNAP_MAX` 48) — tracks coexist and restore across switches (A 28/28 298 ms; B 16/28 704 ms; A turn-2 35/53 873 ms; B turn-2 35/52 715 ms). **Round 120:** optional `INF_SNAP_DIR` persists prefill/end snapshots (4 files / ~270 MB for A+B) and reloads them after restart (A 28/28, B 28/28, A turn-2 35/53 cached). Round-111 17/17, 13/40, 64/90 used the earlier ChatML fallback prompt. |
@@ -742,37 +742,106 @@ unimplemented-architecture assessments.
     tokenizer 11 → **184 passed / 25 ignored / 0 failed**; release build
     green. Logs `r133_final_tests4.log`, `r133_final_build3.log`.
 
+  - **134 — Tier 1 completion: Muse verify default-on, prompt logprobs, Qwen3 think history, schema unions/Unicode, Qwen35 MTP negative, femto pool:**
+  - **Muse GPU verify default-on (`muse_cpu.rs`, `muse_gpu.rs`):** unset env
+    → GPU verify ON; `0/off/false/no/empty` → CPU baseline (allocation-free).
+    Auto gate: GPU verify only for chunks `start >= 32`; explicit `=1` forces
+    all chunks (`INF_MUSE_GPU_VERIFY_MIN_CTX` overrides). Near-tie fallback
+    margin **0.5** (`INF_MUSE_GPU_VERIFY_MARGIN`, 0 disables) with a
+    rollback-journal replay on the CPU-baseline path (plain same-chunk replay
+    measured insufficient). **19/19 sweep exact** incl. r131 short-DFlash
+    case; p2 DFlash n16 off 1960.4/1413 ms → default **1748.5/1206 ms
+    (−10.8 % gen, −14.7 % verify)**, ids identical; short prompts stay CPU
+    baseline; forced `=1` exact (14 fallbacks/35 chunks, 40 %, all short
+    prompts; slower short cases); opt-out ids equal CPU. Ignored parity test
+    on main build passed (38.4 s; verify2 CPU==GPU maxdiff 0.0, top1 11698
+    margin 0.001802). Report `muse_verify_r134.md`.
+  - **Serving (`session.rs`, `server.rs`, `history.rs`):** (a) completions
+    `echo:true`+`logprobs`/`top_logprobs` now 200: prompt-position logprobs
+    (first prompt token null; prompt j≥1 exact log-softmax from token-by-token
+    replay; forced `reuse=0`; streaming echo chunk carries prompt entries;
+    n>1 per-choice echo chunks; echo+logprobs:0 off; echo:false unchanged).
+    Generated logprobs self-consistent with replay; greedy tokens/top-1 equal
+    normal prefill; first Δ 0.003858 / max Δ 0.036059 Qwen3, Qwen4 short 0 /
+    long 0.001982; replay deterministic; cost 44-tok 28→278 ms. (b) **Qwen3/
+    Qwen3-MoE think-turn raw full-turn history** (full raw ids incl. hidden
+    reasoning; runtime-gated by `think_template_compatible`; ON turn2 cached
+    **168** vs OFF 22; edited content → canonical fallback; `think=false`
+    follow-up fallback; Qwen4 effort-high/Qwen3.5 excluded with template
+    evidence). (c) donor sharing measured: 9 restores median **14.8 ms /
+    63.9 MiB** (~4.5 GB/s), saves ~53 ms, restore 4.4 % full-reuse wall /
+    0.6–1.3 % cold/turn-2 → **not worth it, no code**. Live: `r134_serve_live.py`
+    A1–A9 + think ON/OFF/ON-edit/OFF PASS; updated `r133_serve_live.py`
+    matrix PASS (echo+logprobs 200, echo+top_logprobs 200, n>1+stream+logprobs
+    200); `r134_serve_donor.py` PASS. Report `serve_r134.md`.
+  - **JSON Schema (`json_grammar.rs`, `regex-syntax 0.8` cached):** object/
+    array `anyOf`/`oneOf`/`allOf` (union machine; oneOf only when branches
+    provably disjoint; object/array merge; union distribution under allOf);
+    regex `\p{...}`/`\P{...}` (categories/scripts/binary props Unicode 16),
+    `\b`/`\B`; fixed latent `utf8_pending_range` bug; soundness fixes (`not`
+    on object/array and sibling allOf+anyOf/oneOf now clear 400). Lookaround/
+    backrefs stay 400 with documented blockers. json_grammar **58** tests
+    (46+12), serve **116**; live `r133_schema_live.py` **54/54** + new
+    `r134_schema_live2.py` **16/16** (object anyOf/oneOf/allOf, array anyOf/
+    allOf, `^\p{L}+$`, `^\bcat\b$`, 400 matrix). Report `json_schema_r134.md`.
+  - **Qwen35-MoE batched MTP retry — negative, not landed:** opt-in
+    `INF_Q35MOE_MTP_BATCH=1` patch (k adaptation, per-prompt reset, cheap
+    catch-up keep−1, resident MTP experts 330 MiB). ABBA 3 prompts 32-gen
+    @3072 cache: batch vs seq **+3.7 % P1, +22.7 % P2, −7.1 % P3; aggregate
+    +7.6 % slower**; batched verify only wins at block m≥6; batched rollback
+    replay flat 99–128 ms vs 35–40 ms/token; P2 has 8 rollbacks keep 1–4;
+    at default 86 slots resident+backups don't fit → silently degraded. k
+    adaptation worked (P2 drafted 32 vs 76, acceptance 68.8 % vs 28.9 %; P3
+    30 vs 45, 90.0 % vs 62.2 %); MTP still slower than `--spec off` on all 3.
+    Parity exact (14 runs + r133 off ids; rollback keep 1–5 + full accepts);
+    ignored test passed 97.7 s. Patch saved
+    `r134_q35mtp/r134_qwen35_mtp_batch.patch`; report `qwen35_mtp_r134.md`.
+  - **femto 64-gen/pool validation (no code):** 64-gen ctx128 @3072 gen
+    5771–5905 ms, 217 evictions, 3.43 GB upload, ids identical 3×; @3584
+    (2157 slots) 0 evictions, 5960 ms, same ids (no speed gain); 3840/4096
+    alloc-fail (`vkAllocateMemory 800232 type=3`); ctx4096+3072 failed at
+    load in this window; keep 3072, 4096 unsafe. Report `femto_gpu_r134.md`.
+  - **Tests/build (merged main):** engine **63 passed + 25 ignored**, gguf 10,
+    model 3, **serve 116**, tokenizer 11 → **203 passed / 25 ignored / 0
+    failed**; release build green. Logs `r134_main_tests1.log`,
+    `r134_main_build1.log`. Worktrees removed; no lock/processes.
+
 Full round index: [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md). Handoffs for these
-rounds: `tools/ref/round108_handoff.md` … `round133_handoff.md`; details for
-114–133: `tools/ref/round114_handoff.md` … `round133_handoff.md`; research:
+rounds: `tools/ref/round108_handoff.md` … `round134_handoff.md`; details for
+114–134: `tools/ref/round114_handoff.md` … `round134_handoff.md`; research:
 [PRIOR_ART.md](PRIOR_ART.md) §6 + `tools/ref/engine_list_scan.md` + round-117
 verified deep reads `tools/ref/scan_{qwen4_prefill_spec,magnitude_llama,femto_prior}.md`.
 
 ## Residual / not done (explicit decisions — no rolling promise list)
 
-Everything from the round-132 "Next" list was either landed or closed with
-evidence in round 133; what remains is deliberately parked, not pending:
+Round 134 completed the Tier-1 list (Muse verify default-on, prompt logprobs,
+Qwen3 think history, object/array schema unions + Unicode properties, Qwen35
+batched-MTP retry, donor measurement, femto 64-gen/pool validation). What
+remains is deliberately parked, not pending:
 
-1. **Qwen4 MTP / DFlash2 — research backlog (not scheduled):** needs the 41st
-   layer `blk.40` (464 MiB Q4_K QSA+MoE+nextn), a batched verify/rollback path,
-   and has no local oracle (llama.cpp MTP produced wrong tokens on this
-   conversion). Est. 1–2 weeks. See `qwen4_batch_mtp_assessment.md`.
+1. **Qwen4 MTP / DFlash2 — research backlog (not scheduled):** 41st layer
+   `blk.40` (464 MiB Q4_K QSA+MoE+nextn), batched verify/rollback, no local
+   oracle (llama.cpp MTP produced wrong tokens on this conversion). Est. weeks.
 2. **Qwen4 grouped/async MoE, multi-row mHC-down, cache slots >90:** concrete
    blockers measured (≈660k per-row MoE dispatches at 2058; mHC-down 9-WG/low
    occupancy + per-row copies; hard u32 4 GiB−1 MiB cache offset cap at 90
-   slots). They need new multi-row kernels/u64 offsets; QSA fast path already
-   captured the r133 prefill win. `qwen4_batch_r133.md`.
-3. **Muse verify default-on / draft-on-GPU / GEMM variants:** verify stays
-   opt-in because short-DFlash has a real near-tie flip (CPU `11698` margin
-   0.0018 vs GPU `26049` 0.0765; GPU == base greedy); draft-on-GPU does not
-   fit VRAM (1.75 GB > free ~1.2 GB); LDS/aligned/n32/m8 GEMM variants were
-   parity-clean but slower/noise → r131 kernel kept; chunk attention ~30 ms.
-4. **Qwen35-MoE batched MTP verify:** reverted negative (batch verify faster
-   per block but catch-up/acceptance net flat/worse); rollback-position fix
-   landed. Revisit only opt-in with k adaptation (`qwen35_mtp_r133.md`).
-5. **Serving limits (by design):** prompt-position logprobs unavailable
-   (`echo+logprobs` 400); think-turn token history unsafe/excluded;
-   object/array unions & non-literal `not`/regex lookaround/backrefs 400;
-   multi-track donor snapshot sharing not attempted.
-6. **Qwen3 6144 default** validated on 128-gen; layout near-tie caveat
-   documented (`--expert-cache-mib 5632` for exact old long-greedy output).
+   slots). Needs new multi-row kernels/u64 offsets.
+3. **Muse:** draft-on-GPU does not fit VRAM (1.75 GB > free ~1.2 GB); IQ3_XXS
+   GEMM variants (LDS/aligned/n32/m8) all parity-clean but slower/noise →
+   r131 kernel kept; chunk attention ~30 ms. Verify default-on is landed, with
+   empirical margin 0.5 and auto gate start≥32 (context 20–54 untested; dirty
+   snapshot cross-reuse caveat in `muse_verify_r134.md`).
+4. **Qwen35-MoE batched MTP:** retry with k adaptation/resident/catch-up still
+   net slower (+7.6 % aggregate; P2 +22.7 %); patch saved. Only worth
+   revisiting if rollback replay becomes cheaper than flat 99–128 ms or
+   acceptance at k≥6 rises. Default sequential MTP; MTP still slower than
+   `--spec off` on tested prompts.
+5. **Regex lookaround/backrefs** stay 400 (backrefs non-regular; lookahead
+   product construction; lookbehind reverse automaton). **Qwen4 effort-high /
+   Qwen3.5 think history** excluded by template evidence. **Prompt logprobs**
+   use token-by-token replay (~10× prompt cost; generated-logprob drift ≤0.036
+   Qwen3 / ≤0.002 Qwen4, greedy/top-1 equal). **Donor snapshot sharing** closed
+   by measurement (restore 14.8 ms/4.4 % wall).
+6. **Qwen3 6144 default** validated on 128-gen; near-tie layout caveat
+   documented (`--expert-cache-mib 5632` for exact old long-greedy output);
+   prefetch wiring remains do-not-wire per r129 held-out calibration.

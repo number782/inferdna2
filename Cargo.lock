@@ -196,6 +196,7 @@ dependencies = [
  "inferdna2-model",
  "inferdna2-tokenizer",
  "inferdna2-vulkan",
+ "regex-syntax",
  "serde_json",
 ]
 

@@ -12,3 +12,4 @@ inferdna2-vulkan = { path = "../inferdna2-vulkan" }
 inferdna2-engine = { path = "../inferdna2-engine" }
 serde_json.workspace = true
 base64 = "0.22"
+regex-syntax = "0.8"
