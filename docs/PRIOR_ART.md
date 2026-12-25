@@ -485,7 +485,18 @@ and the resulting follow-ups (ranked; no experiments run yet):
    cached). *Next:* Qwen4 QSA wq+wo with device-local prep/BF16 batch GEMM,
    multi-row mHC-down, grouped MoE; femto head/readback + upload overlap; Muse
    aligned/8-token-tile GEMM + near-tie sweep; tool_choice / n>1 streaming /
-   echo / general schema; MTP verify.
+   echo / general schema; MTP verify. *Round 133:* Qwen4 QSA fast path
+   landed (2058 45.0→41.5 s −7.8 %, 4096 96.9→86.9 s −10.3 %, snapshots
+   PASS); femto upload overlap + default GPU (Hello16 144.8→120.9 ms/tok
+   −16.3 %, replay fix); Muse packed Q4_K DFlash draft (draft −22 %, 16-gen
+   −8.2 %, 2.5 GiB RAM); serving n>1 streaming, tool_choice enforcement,
+   echo, tool-call history; JSON Schema pattern/format/multipleOf/
+   uniqueItems/scalar unions + whitespace cap (live 53/53); Qwen3 128-gen
+   6144 validation (ids identical, misses −18 %); Qwen35 MTP rollback fix +
+   batched verify negative/reverted. *Closed/parked:* Qwen4 MTP/DFlash2
+   (blk.40 + batched verify + no oracle), grouped MoE/mHC-down/u64 cache
+   offsets, Muse verify default-on (near-tie) / draft-on-GPU (VRAM), donor
+   snapshot sharing, prompt-position logprobs.
 4. **Qwen4 speculation alternatives are moving outside `blk.40` MTP.** DFlash2
    for Qwen4 is real: RadixArk `Qwen4-35B-A3B-Dflash2` 0.8 GB (Apache-2.0, pin
    `162f0a55…`, config/LICENSE verified), gufo-org GGUF conversion

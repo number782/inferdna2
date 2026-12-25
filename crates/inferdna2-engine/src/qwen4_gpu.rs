@@ -208,6 +208,16 @@ struct QsaGpu {
     merge_set: vk::DescriptorSet,
     rows_set: vk::DescriptorSet,
     rows_merge_set: vk::DescriptorSet,
+    /// Round 133: device-local per-row QSA input block (five `O_SLOT` slots:
+    /// idx_q, idx_k, qg, kraw, vraw) and cached per-row descriptor sets for
+    /// the batch path: prep reads row `r`'s block; attention outputs write
+    /// row `r` directly into `batch_x` (packed `[rows, 4096]` for batched wo).
+    qsa_in: Buffer,
+    prep_row_sets: Vec<vk::DescriptorSet>,
+    out_attend_row_sets: Vec<vk::DescriptorSet>,
+    out_gqa_row_sets: Vec<vk::DescriptorSet>,
+    out_merge_row_sets: Vec<vk::DescriptorSet>,
+    out_rows_merge_row_sets: Vec<vk::DescriptorSet>,
 }
 /// Batch slots: X slots hold input vectors (`X_SLOT` f32 each; slot 0 shared
 /// by gate/up batches, slots 0..8 the selected experts' h for down, slot 8
@@ -221,6 +231,12 @@ const N_OSLOT: usize = 20;
 pub(crate) const BATCH_M: usize = 16;
 const BATCH_X_CAP: usize = 8192;
 const BATCH_O_CAP: usize = 12288;
+/// Round 133: per-row QSA input block in `qsa_in` (5 O slots) for the batched
+/// QSA path; lets wq batch output and BF16 projections land device-local.
+const QSA_IN_ROW: usize = 5 * O_SLOT;
+/// Kinds of BF16 QSA projections written into `qsa_in` slots (indices into
+/// `qsa_mats`: idx_q, idx_k, wk, wv -> prep slots 0, 1, 3, 4).
+const QSA_BF16_SLOTS: [usize; 4] = [0, 1, 3, 4];
 /// Per-layer VRAM expert cache slots (selected experts are copied here from
 /// the host arena on misses; LRU eviction). Round 102 sizes the slot count
 /// from the free device-local budget at open (bounded by `CACHE_SLOTS_MAX`),
@@ -493,6 +509,9 @@ pub struct Qwen4Gpu {
     batch_x_host: Buffer,
     batch_o_host: Buffer,
     batch_gemm_sets: std::cell::RefCell<std::collections::HashMap<(u8, u8), vk::DescriptorSet>>,
+    /// Round 133: cached batch-GEMM sets reading X from `batch_xn` (attention
+    /// output rows) for the batched QSA `wo` projection.
+    batch_xn_gemm_sets: std::cell::RefCell<std::collections::HashMap<(u8, u8), vk::DescriptorSet>>,
     /// Round-130 layer-major batch prefill (experimental, `INF_QWEN4_BATCH`):
     /// per-row residual buffers (up to `BATCH_M`) used by the batch layer
     /// recorders, which swap each row through the single-token `mhc_res`
@@ -509,6 +528,10 @@ pub struct Qwen4Gpu {
     /// (`batch_xn`) and low-rank activations (`batch_lo`).
     batch_xn: Buffer,
     batch_lo: Buffer,
+    /// Round 133: device-local per-row QSA input blocks (`BATCH_M × QSA_IN_ROW`)
+    /// and cached per-row BF16 projection sets (X = `batch_x` row, O = qsa_in).
+    qsa_in: Buffer,
+    qsa_bf16_row_sets: Vec<[vk::DescriptorSet; 4]>,
     /// Fixed `silu_mul` sets for the fused MoE submit: O slot 2k (gate) and
     /// O slot 2k+1 (up) -> X slot k (h); k=0..8 (8 experts + shared at k=8).
     silu_sets: Vec<vk::DescriptorSet>,
@@ -566,6 +589,9 @@ pub struct Qwen4Gpu {
     wo_out: Buffer,
     wo_sets: std::cell::RefCell<std::collections::HashMap<u8, vk::DescriptorSet>>,
     mhc_combine_wo_set: vk::DescriptorSet,
+    /// Round 133: per-row combine(wo) reading `wo` row `r` directly from
+    /// device-local `batch_o` (no `wo_out` copy in the batched QSA path).
+    mhc_combine_wo_row_sets: Vec<vk::DescriptorSet>,
     mhc_lo_set: vk::DescriptorSet,
     mhc_mixed_set: vk::DescriptorSet,
     mhc_down_set: vk::DescriptorSet,
@@ -955,6 +981,7 @@ impl Qwen4Gpu {
         let batch_res_host = alloc_f32(&vk, (BATCH_M * mhc_dim) as u64, true)?;
         let batch_xn = alloc_f32(&vk, (BATCH_M * mhc_dim) as u64, false)?;
         let batch_lo = alloc_f32(&vk, (BATCH_M * lo_rank) as u64, false)?;
+        let qsa_in = alloc_f32(&vk, (BATCH_M * QSA_IN_ROW) as u64, false)?;
         let mhc_xn = alloc_f32(&vk, mhc_dim as u64, false)?;
         let mhc_proj = alloc_f32(&vk, (lo_rank + hc) as u64, false)?;
         let mhc_lo = alloc_f32(&vk, lo_rank as u64, false)?;
@@ -1060,6 +1087,30 @@ impl Qwen4Gpu {
             &kernels.mhc_combine,
             &[(&mhc_res, 0), (&wo_out, 0), (&mhc_inj, 0)],
         );
+        // Round 133: per-row descriptor sets for the batched QSA path.
+        let mut qsa_bf16_row_sets: Vec<[vk::DescriptorSet; 4]> = Vec::with_capacity(BATCH_M);
+        for r in 0..BATCH_M {
+            let x_off = (r * hidden * 4) as u64;
+            let mut row = [vk::DescriptorSet::null(); 4];
+            for (k, &slot) in QSA_BF16_SLOTS.iter().enumerate() {
+                let o_off = ((r * QSA_IN_ROW + slot * O_SLOT) * 4) as u64;
+                row[k] = mk_set(
+                    &vk,
+                    &kernels.gemv_bf16,
+                    &[(&dense_wb.buf, 0), (&batch_x, x_off), (&qsa_in, o_off)],
+                );
+            }
+            qsa_bf16_row_sets.push(row);
+        }
+        let mhc_combine_wo_row_sets: Vec<vk::DescriptorSet> = (0..BATCH_M)
+            .map(|r| {
+                mk_set(
+                    &vk,
+                    &kernels.mhc_combine,
+                    &[(&mhc_res, 0), (&batch_o, (r * hidden * 4) as u64), (&mhc_inj, 0)],
+                )
+            })
+            .collect();
         let moe_silu_set = mk_set(
             &vk,
             &kernels.silu_mul_multi,
@@ -1780,6 +1831,7 @@ impl Qwen4Gpu {
         batch_x_host,
         batch_o_host,
             batch_gemm_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
+            batch_xn_gemm_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
             extra_tab,
             x_cap,
             o_cap,
@@ -1809,6 +1861,8 @@ impl Qwen4Gpu {
             batch_inj,
             batch_xn,
             batch_lo,
+            qsa_in,
+            qsa_bf16_row_sets,
             mhc_xn,
             mhc_proj,
             mhc_lo,
@@ -1833,6 +1887,7 @@ impl Qwen4Gpu {
             wo_out,
             wo_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
             mhc_combine_wo_set,
+            mhc_combine_wo_row_sets,
             mhc_lo_set,
             mhc_mixed_set,
             mhc_down_set,
@@ -4211,6 +4266,64 @@ impl Qwen4Gpu {
             &self.kernels.qsa_attend_rows_merge,
             &[(&self.qsa_tmp, 0), (&part, 0), (&self.qsa_attn, 0)],
         );
+        // Round 133: per-row sets for the batched QSA path. `prep_row_sets[r]`
+        // reads the row's qsa_in block; attention output sets write row `r`
+        // into `batch_x` at `r * 4096` (packed input for batched wo).
+        let attn_len = QSA_NH * QSA_HD;
+        let mut prep_row_sets = Vec::with_capacity(BATCH_M);
+        let mut out_attend_row_sets = Vec::with_capacity(BATCH_M);
+        let mut out_gqa_row_sets = Vec::with_capacity(BATCH_M);
+        let mut out_merge_row_sets = Vec::with_capacity(BATCH_M);
+        let mut out_rows_merge_row_sets = Vec::with_capacity(BATCH_M);
+        for r in 0..BATCH_M {
+            let in_off = (r * QSA_IN_ROW * 4) as u64;
+            let out_off = (r * attn_len * 4) as u64;
+            prep_row_sets.push(mk_set(
+                &self.vk,
+                prep_kernel,
+                &[
+                    (&self.qsa_in, in_off),
+                    (&khist, 0),
+                    (&vhist, 0),
+                    (&pool, 0),
+                    (&self.qsa_tmp, 0),
+                    (&self.qsa_norms, 0),
+                    (&self.qsa_rope_inv, 0),
+                ],
+            ));
+            out_attend_row_sets.push(mk_set(
+                &self.vk,
+                attend_kernel,
+                &[
+                    (&self.qsa_tmp, 0),
+                    (&khist, 0),
+                    (&vhist, 0),
+                    (&self.qsa_sel, 0),
+                    (&self.batch_xn, out_off),
+                ],
+            ));
+            out_gqa_row_sets.push(mk_set(
+                &self.vk,
+                &self.kernels.qsa_attend_gqa,
+                &[
+                    (&self.qsa_tmp, 0),
+                    (&khist, 0),
+                    (&vhist, 0),
+                    (&self.qsa_sel, 0),
+                    (&self.batch_xn, out_off),
+                ],
+            ));
+            out_merge_row_sets.push(mk_set(
+                &self.vk,
+                &self.kernels.qsa_attend_merge,
+                &[(&self.qsa_tmp, 0), (&part, 0), (&self.batch_xn, out_off)],
+            ));
+            out_rows_merge_row_sets.push(mk_set(
+                &self.vk,
+                &self.kernels.qsa_attend_rows_merge,
+                &[(&self.qsa_tmp, 0), (&part, 0), (&self.batch_xn, out_off)],
+            ));
+        }
         *self.qsa_state.borrow_mut() = Some(QsaGpu {
             ctx,
             maxpools,
@@ -4230,6 +4343,12 @@ impl Qwen4Gpu {
             merge_set,
             rows_set,
             rows_merge_set,
+            qsa_in: self.qsa_in,
+            prep_row_sets,
+            out_attend_row_sets,
+            out_gqa_row_sets,
+            out_merge_row_sets,
+            out_rows_merge_row_sets,
         });
         self.qsa_ctx.set(ctx);
         self.qsa_on.set(true);
@@ -4723,6 +4842,19 @@ impl Qwen4Gpu {
         l: usize,
         pos: usize,
     ) -> Result<(), String> {
+        self.record_qsa_attn_row(cmd, l, pos, None)
+    }
+
+    /// `row = Some(r)`: round-133 batch variant reading the row's device-local
+    /// `qsa_in` block for prep and writing attention output into `batch_x` row
+    /// `r` (no host-visible O-buffer round trip, no `qsa_attn` copy).
+    fn record_qsa_attn_row(
+        &self,
+        cmd: vk::CommandBuffer,
+        l: usize,
+        pos: usize,
+        row: Option<usize>,
+    ) -> Result<(), String> {
         let st = self.qsa_state.borrow();
         let q = st
             .as_ref()
@@ -4747,10 +4879,14 @@ impl Qwen4Gpu {
         } else {
             &self.kernels.qsa_attend
         };
+        let prep_set = match row {
+            Some(r) => q.prep_row_sets[r],
+            None => q.prep_set,
+        };
         prep_kernel.dispatch(
             &self.vk,
             cmd,
-            q.prep_set,
+            prep_set,
             &push_u32s(&[
                 l as u32,
                 slot as u32,
@@ -4798,15 +4934,23 @@ impl Qwen4Gpu {
         barrier(&self.vk, cmd);
         let push = push_u32s(&[slot as u32, ctx as u32, n_cells as u32, n_sel as u32]);
         if q.fmt == 0 && qsa_use_gqa(n_cells) {
+            let set = match row {
+                Some(r) => q.out_gqa_row_sets[r],
+                None => q.gqa_set,
+            };
             self.kernels.qsa_attend_gqa.dispatch(
                 &self.vk,
                 cmd,
-                q.gqa_set,
+                set,
                 &push,
                 [QSA_NKV as u32, 1, 1],
             );
         } else if q.fmt == 0 && qsa_rows_on() && n_sel >= QSA_ROWS_MIN_SEL {
             let splits = qsa_rows_splits(n_sel);
+            let merge_set = match row {
+                Some(r) => q.out_rows_merge_row_sets[r],
+                None => q.rows_merge_set,
+            };
             self.kernels.qsa_attend_rows.dispatch(
                 &self.vk,
                 cmd,
@@ -4824,12 +4968,16 @@ impl Qwen4Gpu {
             self.kernels.qsa_attend_rows_merge.dispatch(
                 &self.vk,
                 cmd,
-                q.rows_merge_set,
+                merge_set,
                 &push_u32s(&[splits as u32, 0, 0, 0]),
                 [QSA_NH as u32, 1, 1],
             );
         } else if q.fmt == 0 && qsa_split_on() && n_sel >= QSA_SPLIT_MIN_SEL {
             let splits = qsa_split_count();
+            let merge_set = match row {
+                Some(r) => q.out_merge_row_sets[r],
+                None => q.merge_set,
+            };
             self.kernels.qsa_attend_split.dispatch(
                 &self.vk,
                 cmd,
@@ -4847,12 +4995,16 @@ impl Qwen4Gpu {
             self.kernels.qsa_attend_merge.dispatch(
                 &self.vk,
                 cmd,
-                q.merge_set,
+                merge_set,
                 &push_u32s(&[splits as u32, 0, 0, 0]),
                 [QSA_NH as u32, 1, 1],
             );
         } else {
-            attend_kernel.dispatch(&self.vk, cmd, q.attend_set, &push, [QSA_NH as u32, 1, 1]);
+            let set = match row {
+                Some(r) => q.out_attend_row_sets[r],
+                None => q.attend_set,
+            };
+            attend_kernel.dispatch(&self.vk, cmd, set, &push, [QSA_NH as u32, 1, 1]);
         }
         Ok(())
     }
@@ -5232,6 +5384,65 @@ impl Qwen4Gpu {
         Ok(())
     }
 
+    /// Round 133: batched projection reading X from device-local `batch_xn`
+    /// (rows packed `[m, in_dim]`) instead of `batch_x`; used by batched QSA
+    /// `wo` after per-row attention wrote rows straight into `batch_xn`.
+    fn record_batch_proj_xn(
+        &self,
+        cmd: vk::CommandBuffer,
+        kind: WKind,
+        mat: &MatRef,
+        m: usize,
+    ) -> Result<(), String> {
+        let force_n32 = mat.ty == GgmlType::Q5_K;
+        let (kern, _, tag) = self.gemm_batch_kernel_mode(mat.ty, force_n32)?;
+        let key = (kind.id(), tag);
+        let set = if let Some(&s) = self.batch_xn_gemm_sets.borrow().get(&key) {
+            s
+        } else {
+            let wb = self.wbuf(kind);
+            let s = mk_set(
+                &self.vk,
+                kern,
+                &[(&wb.buf, 0), (&self.batch_xn, 0), (&self.batch_o, 0)],
+            );
+            self.batch_xn_gemm_sets.borrow_mut().insert(key, s);
+            s
+        };
+        let wb = self.wbuf(kind);
+        if force_n32 && iq_ty_code(mat.ty).is_none() {
+            let k = match mat.ty {
+                GgmlType::Q4_K => &self.kernels.gemm_q4k,
+                GgmlType::Q5_K => &self.kernels.gemm_q5k,
+                GgmlType::Q6_K => &self.kernels.gemm_q6k,
+                GgmlType::Q8_0 => &self.kernels.gemm_q8k0,
+                t => return Err(format!("batch n32 GEMM: unsupported type {}", t.name())),
+            };
+            k.dispatch(
+                &self.vk,
+                cmd,
+                set,
+                &push_u32s(&[mat.off, mat.in_dim, mat.out_dim, m as u32]),
+                [
+                    mat.out_dim.div_ceil(32).max(1),
+                    (m as u32).div_ceil(16).max(1),
+                    1,
+                ],
+            );
+        } else {
+            dispatch_gemm(
+                &self.vk,
+                &self.kernels,
+                cmd,
+                set,
+                mat,
+                m as u32,
+                wb.tab_word,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Batched GDN layer: batched qkv_gate + ssm_out projections and per-row
     /// built-in mHC reads are per-row; GDN recurrence / router / routed MoE
     /// advance sequentially per row in one ring command buffer. The last row of
@@ -5401,10 +5612,162 @@ impl Qwen4Gpu {
         Ok(())
     }
 
-    /// Batched QSA layer: all `rows` in one ring submit, layer-major, with
-    /// each row's QSA attention replayed at `pos_base + r` against the shared
-    /// K/V + pool state. Same `head_last` convention as the GDN batch layer.
+    /// Round-133 batched QSA layer, device-local fast path: batched `wq` into
+    /// `batch_o` (staged once per chunk into `qsa_in` slot 2), per-row BF16
+    /// `idx_q/idx_k/wk/wv` reading the row's `batch_x` mixed vector directly
+    /// into the row's `qsa_in` block (no copies, no host-visible `o_buf`),
+    /// per-row prep/select/attend writing attention output straight into
+    /// `batch_xn` rows, batched `wo` from `batch_xn` into `batch_o`, then
+    /// per-row combine(wo row) + FFN mHC/router/MoE. Falls back to the r130
+    /// per-row loop when shapes/types/QSA format differ.
     pub fn qsa_layer_batch_gpu(
+        &self,
+        l: usize,
+        qsa_mats: [MatRef; 6],
+        mhc_mats: (MatRef, MatRef),
+        pos_base: usize,
+        ff: usize,
+        rows: usize,
+        head_last: bool,
+    ) -> Result<(), String> {
+        if rows == 0 || rows > BATCH_M {
+            return Err(format!("qsa_layer_batch_gpu: rows {rows} not in 1..={BATCH_M}"));
+        }
+        let ffn_mats = self.mhc_mats(l, false);
+        let wo = qsa_mats[5];
+        let wq = qsa_mats[2];
+        let hidden = self.gdn_hidden;
+        let hc = self.mhc_hc;
+        let attn_len = QSA_NH * QSA_HD;
+        let fast = {
+            let st = self.qsa_state.borrow();
+            match st.as_ref() {
+                Some(q) => {
+                    q.fmt == 0
+                        && q.prep_row_sets.len() == BATCH_M
+                        && q.out_attend_row_sets.len() == BATCH_M
+                        && q.out_gqa_row_sets.len() == BATCH_M
+                        && q.out_merge_row_sets.len() == BATCH_M
+                        && q.out_rows_merge_row_sets.len() == BATCH_M
+                }
+                None => false,
+            }
+        } && wq.in_dim as usize == hidden
+            && wq.out_dim as usize <= BATCH_O_CAP
+            && wo.in_dim as usize == attn_len
+            && wo.out_dim as usize == hidden
+            && qsa_mats[0].ty == GgmlType::BF16
+            && qsa_mats[1].ty == GgmlType::BF16
+            && qsa_mats[3].ty == GgmlType::BF16
+            && qsa_mats[4].ty == GgmlType::BF16
+            && self.batch_proj_supported(WKind::Dense, &wq)
+            && self.batch_proj_supported(WKind::Dense, &wo);
+        if !fast {
+            return self.qsa_layer_batch_gpu_rows(
+                l, qsa_mats, mhc_mats, pos_base, ff, rows, head_last,
+            );
+        }
+        if std::env::var_os("INF_QWEN4_BATCH_DEBUG").is_some() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                eprintln!(
+                    "[qwen4-batch] QSA fast path: device-local qsa_in rows, batched wq/wo, per-row BF16 + attention output sets"
+                );
+            });
+        }
+        let roff = *self
+            .router_off
+            .get(l)
+            .ok_or_else(|| format!("qsa_layer_batch_gpu: layer {l} out of range"))?;
+        let wq_out = wq.out_dim as usize;
+        let (ridx, cmd) = self.ring_acquire();
+
+        // Phase A (per row): attn mHC read -> batch_x[r] mixed + batch_inj[r].
+        for r in 0..rows {
+            self.batch_copy_in(cmd, r);
+            self.mhc_stage(cmd, mhc_mats, self.mhc_norm_sets[l][0], true)?;
+            barrier(&self.vk, cmd);
+            self.batch_pre_transfer(cmd);
+            self.batch_copy_slice(cmd, &self.mhc_mix_dev, 0, &self.batch_x, r * hidden, hidden);
+            self.batch_copy_slice(cmd, &self.mhc_inj, 0, &self.batch_inj, r * hc, hc);
+            self.batch_post_transfer(cmd);
+        }
+        // Batched wq: batch_x [rows, hidden] -> batch_o [rows, 8192]; stage the
+        // rows into qsa_in slot 2 in one transfer burst.
+        self.record_batch_proj(cmd, WKind::Dense, &wq, rows)?;
+        barrier(&self.vk, cmd);
+        self.batch_pre_transfer(cmd);
+        for r in 0..rows {
+            self.batch_copy_slice(
+                cmd,
+                &self.batch_o,
+                r * wq_out,
+                &self.qsa_in,
+                r * QSA_IN_ROW + 2 * O_SLOT,
+                wq_out,
+            );
+        }
+        self.batch_post_transfer(cmd);
+
+        // Per row: BF16 projections (batch_x row -> qsa_in row) + attention
+        // output directly into batch_xn row (packed [rows, 4096] for wo).
+        for r in 0..rows {
+            for (k, &mi) in [0usize, 1usize, 3usize, 4usize].iter().enumerate() {
+                let set = self.qsa_bf16_row_sets[r][k];
+                dispatch_gemv(
+                    &self.vk,
+                    &self.kernels,
+                    cmd,
+                    set,
+                    &qsa_mats[mi],
+                    self.dense.tab_word,
+                )?;
+            }
+            barrier(&self.vk, cmd);
+            self.record_qsa_attn_row(cmd, l, pos_base + r, Some(r))?;
+            barrier(&self.vk, cmd);
+        }
+        // Batched wo: batch_xn [rows, 4096] -> batch_o [rows, hidden].
+        self.record_batch_proj_xn(cmd, WKind::Dense, &wo, rows)?;
+        barrier(&self.vk, cmd);
+
+        // Phase C (per row): combine(wo row from batch_o), FFN mHC, router,
+        // MoE; head_last leaves the last row's pre-MoE state for finish_head.
+        for r in 0..rows {
+            self.batch_pre_transfer(cmd);
+            self.batch_copy_slice(cmd, &self.batch_res[r], 0, &self.mhc_res, 0, hc * hidden);
+            self.batch_copy_slice(cmd, &self.batch_inj, r * hc, &self.mhc_inj, 0, hc);
+            self.batch_post_transfer(cmd);
+            self.dispatch_combine(cmd, self.mhc_combine_wo_row_sets[r]);
+            barrier(&self.vk, cmd);
+            self.mhc_stage(cmd, ffn_mats, self.mhc_norm_sets[l][1], true)?;
+            barrier(&self.vk, cmd);
+            self.kernels.gemv_f32.dispatch(
+                &self.vk,
+                cmd,
+                self.mhc_router_logits_set,
+                &push_u32s(&[roff, self.gdn_hidden as u32, self.router_n as u32]),
+                [self.router_n as u32, 1, 1],
+            );
+            barrier(&self.vk, cmd);
+            self.record_moe_gpu(cmd, l, self.gdn_hidden, ff)?;
+            barrier(&self.vk, cmd);
+            if head_last && r + 1 == rows {
+                continue;
+            }
+            self.dispatch_combine(cmd, self.mhc_combine_moe_set);
+            barrier(&self.vk, cmd);
+            self.batch_copy_out(cmd, r);
+        }
+        self.ring_submit(ridx);
+        self.calls.set(self.calls.get() + (rows * 18) as u64);
+        Ok(())
+    }
+
+    /// Per-row QSA batch fallback (r130/r131 path): all `rows` in one ring
+    /// submit, layer-major, each row's QSA attention replayed at `pos_base + r`
+    /// against the shared K/V + pool state.
+    fn qsa_layer_batch_gpu_rows(
         &self,
         l: usize,
         qsa_mats: [MatRef; 6],

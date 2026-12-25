@@ -18,11 +18,16 @@
 //!   predecessor/successor embeddings + selector_hidden gate; greedy lattice
 //!   walk `S(a,b) = U_t(b) + <A(a) * g, B(b)>`.
 //!
-//! Weights are dequantized to row-major f32 at load (Q4_K -> f32, BF16 -> f32,
-//! F32 copied) and matmuls use `matrixmultiply::sgemm` across `MusePool`
-//! (output-row split). This is a bring-up path optimized for correctness and
-//! reasonable speed; Q4_K stays in RAM as f32 (~10 GiB) plus ~0.9 GiB BF16
-//! tables. The target verify remains the source of truth for greedy output.
+//! Q4_K weights stay packed (raw GGUF rows, ~1.44 GiB) and draft matmuls use
+//! the Muse CPU `q4k_dot` AVX2 kernel via `muse_cpu::dflash_q4k_gemm`; small
+//! BF16 conv projections and the selector hidden gate are dequantized to f32
+//! at load, and the two large BF16 selector tables stay raw BF16 (only the
+//! top-k candidate rows are converted during the greedy walk). This replaces
+//! round-131's f32-dequantized draft (~10 GiB, `sgemm`): the draft forward was
+//! reading ~10 GiB of f32 per block and took ~760 ms (attn 102 + ffn 567 + emb
+//! 0.7 + head/selector ~91) for a 14-draft block. The target verify remains
+//! the source of truth for greedy output; draft proposals only affect which
+//! rows are verified.
 
 use crate::muse_cpu::{
     disable_power_throttling, f16_to_f32, Job, MuseCpu, MusePool, SendPtr,
@@ -57,19 +62,61 @@ const BLOCK_SIZE: usize = 16;
 const DFLASH_EPS: f32 = 1e-5;
 const ROPE_BASE: f32 = 500000.0;
 
+/// Packed Q4_K matrix: raw GGUF rows `[out_dim][in_dim/256 * 144]`.
+#[derive(Debug)]
+struct Q4Mat {
+    data: Vec<u8>,
+    out_dim: usize,
+    in_dim: usize,
+}
+
+impl Q4Mat {
+    fn gemm(
+        &self,
+        pool: &MusePool,
+        x: &[f32],
+        tokens: usize,
+        out: &mut [f32],
+    ) {
+        crate::muse_cpu::dflash_q4k_gemm(pool, &self.data, self.out_dim, self.in_dim, x, tokens, out);
+    }
+}
+
+/// Raw little-endian BF16 rows `[rows][rank]` (selector predecessor/successor
+/// tables: only the `top_k` candidate rows and the predecessor row are read).
+#[derive(Debug)]
+struct Bf16Rows {
+    data: Vec<u8>,
+    rows: usize,
+    rank: usize,
+}
+
+impl Bf16Rows {
+    fn row_into(&self, r: usize, out: &mut [f32]) {
+        debug_assert!(r < self.rows);
+        debug_assert!(out.len() >= self.rank);
+        let base = r * self.rank * 2;
+        let d = &self.data[base..base + self.rank * 2];
+        for (i, c) in d.chunks_exact(2).enumerate() {
+            let h = u16::from_le_bytes([c[0], c[1]]);
+            out[i] = f32::from_bits((h as u32) << 16);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct DraftLayer {
     attn_norm: Vec<f32>,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
-    wq: Vec<f32>, // [4096][6656]
-    wk: Vec<f32>, // [1024][6656]
-    wv: Vec<f32>, // [1024][6656]
-    wo: Vec<f32>, // [6656][4096]
+    wq: Q4Mat, // [4096][6656]
+    wk: Q4Mat, // [1024][6656]
+    wv: Q4Mat, // [1024][6656]
+    wo: Q4Mat, // [6656][4096]
     ffn_norm: Vec<f32>,
-    ffn_gate: Vec<f32>, // [19968][6656]
-    ffn_up: Vec<f32>,   // [19968][6656]
-    ffn_down: Vec<f32>, // [6656][19968]
+    ffn_gate: Q4Mat, // [19968][6656]
+    ffn_up: Q4Mat,   // [19968][6656]
+    ffn_down: Q4Mat, // [6656][19968]
     attn_conv_proj: Vec<f32>, // [1664][6656]
     attn_conv_base: Vec<f32>, // [6656][2][2] (ch + 6656*(tap+2*side))
     ffn_conv_proj: Vec<f32>,
@@ -77,13 +124,13 @@ struct DraftLayer {
 }
 
 struct DraftWeights {
-    fc: Vec<f32>, // [6656][33280]
+    fc: Q4Mat, // [6656][33280]
     enc_norm: Vec<f32>,
     out_norm: Vec<f32>,
     layers: Vec<DraftLayer>,
     sel_hidden: Vec<f32>, // [256][6656]
-    sel_prev: Vec<f32>,   // [202048][256]
-    sel_next: Vec<f32>,   // [202048][256]
+    sel_prev: Bf16Rows,   // [202048][256]
+    sel_next: Bf16Rows,   // [202048][256]
 }
 
 /// Dequantize one Q4_K row (144 B per 256 values) to f32.
@@ -181,6 +228,75 @@ fn load_dense(g: &Gguf, name: &str, dims: &[u64]) -> Result<Vec<f32>, String> {
 
 fn load_vec(g: &Gguf, name: &str, n: usize) -> Result<Vec<f32>, String> {
     load_dense(g, name, &[n as u64])
+}
+
+/// Load a 2D Q4_K tensor as raw packed rows `[out_dim][in_dim/256 * 144]`.
+fn load_q4k_mat(g: &Gguf, name: &str, dims: &[u64]) -> Result<Q4Mat, String> {
+    let t = g
+        .tensor(name)
+        .ok_or_else(|| format!("draft: missing tensor '{name}'"))?;
+    if t.dims != dims {
+        return Err(format!(
+            "draft: tensor '{name}' dims {:?} != expected {:?}",
+            t.dims, dims
+        ));
+    }
+    if t.ty != GgmlType::Q4_K {
+        return Err(format!(
+            "draft: tensor '{name}' expected Q4_K, got {}",
+            t.ty.name()
+        ));
+    }
+    let in_dim = dims[0] as usize;
+    let out_dim = dims[1] as usize;
+    if in_dim % 256 != 0 {
+        return Err(format!("draft: Q4_K tensor '{name}' in_dim {in_dim} % 256"));
+    }
+    let rb = in_dim / 256 * 144;
+    let need = out_dim * rb;
+    let data = g.tensor_data_section();
+    let off = t.offset as usize;
+    if off + need > data.len() || t.byte_size < need as u64 {
+        return Err(format!("draft: Q4_K tensor '{name}' out of data section"));
+    }
+    Ok(Q4Mat {
+        data: data[off..off + need].to_vec(),
+        out_dim,
+        in_dim,
+    })
+}
+
+/// Load a BF16 table as raw little-endian rows `[rows][rank]` (row-major in
+/// file order: `rows = dims[1]`, `rank = dims[0]`).
+fn load_bf16_rows(g: &Gguf, name: &str, dims: &[u64]) -> Result<Bf16Rows, String> {
+    let t = g
+        .tensor(name)
+        .ok_or_else(|| format!("draft: missing tensor '{name}'"))?;
+    if t.dims != dims {
+        return Err(format!(
+            "draft: tensor '{name}' dims {:?} != expected {:?}",
+            t.dims, dims
+        ));
+    }
+    if t.ty != GgmlType::BF16 {
+        return Err(format!(
+            "draft: tensor '{name}' expected BF16, got {}",
+            t.ty.name()
+        ));
+    }
+    let rank = dims[0] as usize;
+    let rows = dims[1] as usize;
+    let need = rows * rank * 2;
+    let data = g.tensor_data_section();
+    let off = t.offset as usize;
+    if off + need > data.len() || t.byte_size < need as u64 {
+        return Err(format!("draft: BF16 tensor '{name}' out of data section"));
+    }
+    Ok(Bf16Rows {
+        data: data[off..off + need].to_vec(),
+        rows,
+        rank,
+    })
 }
 
 fn rmsnorm_w(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
@@ -410,7 +526,7 @@ impl MuseDraft {
             return Err("draft: draft-local LM head/d2t is not supported".into());
         }
 
-        let fc = load_dense(&g, "fc.weight", &[ENC_IN as u64, H as u64])?;
+        let fc = load_q4k_mat(&g, "fc.weight", &[ENC_IN as u64, H as u64])?;
         let enc_norm = load_vec(&g, "enc.output_norm.weight", H)?;
         let out_norm = load_vec(&g, "output_norm.weight", H)?;
         let sel_hidden = load_dense(
@@ -418,12 +534,12 @@ impl MuseDraft {
             "selector_hidden.weight",
             &[H as u64, SEL_RANK as u64],
         )?;
-        let sel_prev = load_dense(
+        let sel_prev = load_bf16_rows(
             &g,
             "selector_predecessor.weight",
             &[SEL_RANK as u64, VOCAB as u64],
         )?;
-        let sel_next = load_dense(
+        let sel_next = load_bf16_rows(
             &g,
             "selector_successor.weight",
             &[SEL_RANK as u64, VOCAB as u64],
@@ -435,14 +551,14 @@ impl MuseDraft {
                 attn_norm: load_vec(&g, &format!("{b}attn_norm.weight"), H)?,
                 q_norm: load_vec(&g, &format!("{b}attn_q_norm.weight"), HD)?,
                 k_norm: load_vec(&g, &format!("{b}attn_k_norm.weight"), HD)?,
-                wq: load_dense(&g, &format!("{b}attn_q.weight"), &[H as u64, QDIM as u64])?,
-                wk: load_dense(&g, &format!("{b}attn_k.weight"), &[H as u64, KVDIM as u64])?,
-                wv: load_dense(&g, &format!("{b}attn_v.weight"), &[H as u64, KVDIM as u64])?,
-                wo: load_dense(&g, &format!("{b}attn_output.weight"), &[QDIM as u64, H as u64])?,
+                wq: load_q4k_mat(&g, &format!("{b}attn_q.weight"), &[H as u64, QDIM as u64])?,
+                wk: load_q4k_mat(&g, &format!("{b}attn_k.weight"), &[H as u64, KVDIM as u64])?,
+                wv: load_q4k_mat(&g, &format!("{b}attn_v.weight"), &[H as u64, KVDIM as u64])?,
+                wo: load_q4k_mat(&g, &format!("{b}attn_output.weight"), &[QDIM as u64, H as u64])?,
                 ffn_norm: load_vec(&g, &format!("{b}ffn_norm.weight"), H)?,
-                ffn_gate: load_dense(&g, &format!("{b}ffn_gate.weight"), &[H as u64, FF as u64])?,
-                ffn_up: load_dense(&g, &format!("{b}ffn_up.weight"), &[H as u64, FF as u64])?,
-                ffn_down: load_dense(&g, &format!("{b}ffn_down.weight"), &[FF as u64, H as u64])?,
+                ffn_gate: load_q4k_mat(&g, &format!("{b}ffn_gate.weight"), &[H as u64, FF as u64])?,
+                ffn_up: load_q4k_mat(&g, &format!("{b}ffn_up.weight"), &[H as u64, FF as u64])?,
+                ffn_down: load_q4k_mat(&g, &format!("{b}ffn_down.weight"), &[FF as u64, H as u64])?,
                 attn_conv_proj: load_dense(
                     &g,
                     &format!("{b}attn_conv_proj.weight"),
@@ -561,7 +677,7 @@ impl MuseDraft {
                     .copy_from_slice(&taps[src..src + ENC_IN]);
             }
             let mut g = vec![0f32; m * H];
-            gemm(&self.pool, &self.w.fc, H, ENC_IN, &feat, m, &mut g);
+            self.w.fc.gemm(&self.pool, &feat, m, &mut g);
             for t in 0..m {
                 let row = g[t * H..(t + 1) * H].to_vec();
                 rmsnorm_w(
@@ -576,8 +692,8 @@ impl MuseDraft {
             let mut kn = vec![0f32; HD];
             for l in 0..NL {
                 let layer = &self.w.layers[l];
-                gemm(&self.pool, &layer.wk, KVDIM, H, &g, m, &mut k);
-                gemm(&self.pool, &layer.wv, KVDIM, H, &g, m, &mut v);
+                layer.wk.gemm(&self.pool, &g, m, &mut k);
+                layer.wv.gemm(&self.pool, &g, m, &mut v);
                 for t in 0..m {
                     let pos = positions[off + t];
                     let slot = pos % RING;
@@ -683,9 +799,9 @@ impl MuseDraft {
             );
             conv_dflash(&normed, &dyn_buf, &layer.attn_conv_base, 0, n, &mut conv_buf);
             // Q/K/V
-            gemm(&self.pool, &layer.wq, QDIM, H, &conv_buf, n, &mut q);
-            gemm(&self.pool, &layer.wk, KVDIM, H, &conv_buf, n, &mut kb);
-            gemm(&self.pool, &layer.wv, KVDIM, H, &conv_buf, n, &mut vb);
+            layer.wq.gemm(&self.pool, &conv_buf, n, &mut q);
+            layer.wk.gemm(&self.pool, &conv_buf, n, &mut kb);
+            layer.wv.gemm(&self.pool, &conv_buf, n, &mut vb);
             for t in 0..n {
                 let pos = base + t;
                 for h in 0..NHEAD {
@@ -766,7 +882,7 @@ impl MuseDraft {
                 }
             }
             // Wo + conv side 1 + residual
-            gemm(&self.pool, &layer.wo, H, QDIM, &attn, n, &mut curv);
+            layer.wo.gemm(&self.pool, &attn, n, &mut curv);
             conv_dflash(
                 &curv,
                 &dyn_buf,
@@ -800,13 +916,13 @@ impl MuseDraft {
                 &mut dyn_buf,
             );
             conv_dflash(&normed, &dyn_buf, &layer.ffn_conv_base, 0, n, &mut conv_buf);
-            gemm(&self.pool, &layer.ffn_gate, FF, H, &conv_buf, n, &mut gate);
-            gemm(&self.pool, &layer.ffn_up, FF, H, &conv_buf, n, &mut up);
+            layer.ffn_gate.gemm(&self.pool, &conv_buf, n, &mut gate);
+            layer.ffn_up.gemm(&self.pool, &conv_buf, n, &mut up);
             for i in 0..n * FF {
                 let g = gate[i];
                 act[i] = (g / (1.0 + (-g).exp())) * up[i];
             }
-            gemm(&self.pool, &layer.ffn_down, H, FF, &act, n, &mut down);
+            layer.ffn_down.gemm(&self.pool, &act, n, &mut down);
             conv_dflash(
                 &down,
                 &dyn_buf,
@@ -848,11 +964,12 @@ impl MuseDraft {
         let mut pred_idx = 0usize;
         let mut pred_id = anchor;
         let mut wd = vec![0f32; SEL_RANK];
+        let mut a = vec![0f32; SEL_RANK];
+        let mut b = vec![0f32; SEL_RANK];
         for i in 1..=n_draft {
             let r = i - 1;
             let g = &gates[r * SEL_RANK..(r + 1) * SEL_RANK];
-            let a = &self.w.sel_prev[pred_id as usize * SEL_RANK
-                ..(pred_id as usize + 1) * SEL_RANK];
+            self.w.sel_prev.row_into(pred_id as usize, &mut a);
             for d in 0..SEL_RANK {
                 wd[d] = a[d] * g[d];
             }
@@ -860,8 +977,7 @@ impl MuseDraft {
             let mut best_s = f32::NEG_INFINITY;
             for k in 0..self.top_k {
                 let cid = cand[r][k].0;
-                let b = &self.w.sel_next[cid as usize * SEL_RANK
-                    ..(cid as usize + 1) * SEL_RANK];
+                self.w.sel_next.row_into(cid as usize, &mut b);
                 let mut corr = 0f32;
                 for d in 0..SEL_RANK {
                     corr += wd[d] * b[d];

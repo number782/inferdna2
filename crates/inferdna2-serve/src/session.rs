@@ -874,12 +874,22 @@ impl Session {
         }
         let native_ctx = cfg.context_length.max(1);
         let ctx = o.ctx.unwrap_or(4096).max(1).min(native_ctx);
-        let eng = FemtoCpu::open(g, ctx as usize)?;
+        // Round 133: GPU forward is the CLI/serve default for inkling2_loop
+        // (`INF_FEMTO_GPU=0` / CLI `--femto-cpu` selects the CPU reference);
+        // GPU init/allocation failures fall back to CPU inside open_default_gpu.
+        let eng = FemtoCpu::open_default_gpu(g, ctx as usize)?;
         let nthreads = eng.nthreads();
-        eprintln!(
-            "[inferdna2] inkling2_loop CPU reference (f32; 48 cache slots; {} threads); ctx={} (SWA 1024); sample 200006 is EOS",
-            nthreads, ctx
-        );
+        if eng.gpu_enabled() {
+            eprintln!(
+                "[inferdna2] inkling2_loop GPU forward (f32 glue; 48 cache slots; {} threads); ctx={} (SWA 1024); snapshots disabled (replay); sample 200006 is EOS",
+                nthreads, ctx
+            );
+        } else {
+            eprintln!(
+                "[inferdna2] inkling2_loop CPU reference (f32; 48 cache slots; {} threads); ctx={} (SWA 1024); sample 200006 is EOS",
+                nthreads, ctx
+            );
+        }
         let spec_k = o.spec_k.max(1).min(SPEC_MAX_DRAFTS as u32);
         let mut s = Self {
             model: model.to_string(),
@@ -1532,7 +1542,17 @@ impl Session {
         // prefill snapshot at `prompt.len()` also allows fully-reused identical
         // prompts (the snapshot carries the prefill logits).
         let lcp = common_prefix_len(&self.kv_tokens, prompt);
-        let mut reuse = if lcp >= prompt.len() {
+        // Engines that cannot rewind their recurrent state on `set_pos` (the
+        // GPU femto forward: `inkling2_loop` with `supports_state_snapshot() ==
+        // false`; its per-slot K/V + short-conv state is only valid at the
+        // current position, and `set_pos(reuse != pos)` resets it) must not
+        // resume from a partial prefix: force full replay (`reset`, reuse=0,
+        // cached_tokens=0). CPU femto and the other engines are unchanged.
+        let no_rewind_state = matches!(self.cfg.arch.as_str(), "inkling2_loop" | "inkling2")
+            && !self.runner.supports_state_snapshot();
+        let mut reuse = if no_rewind_state {
+            0
+        } else if lcp >= prompt.len() {
             prompt.len().saturating_sub(1)
         } else {
             lcp

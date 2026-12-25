@@ -938,6 +938,21 @@ attention head_dim 256 + partial RoPE, IQ2_S MoE, MTP; see M6_ROUNDS 2.30).
   whitespace kept raw. Sampling also accepts `logit_bias` (added to
   raw logits before logprobs/masking/sampling; baseline loop only, rejected with
   speculation).
+- **Round-133 engine/serving additions:** Qwen4 batch **QSA fast path**
+  (device-local `qsa_in` rows, batched wq/wo, per-row BF16 GEMVs + attention
+  output sets; 2058 45.0→41.5 s −7.8 %, 4096 96.9→86.9 s −10.3 %, snapshots
+  PASS); femto **GPU default for CLI/serve** + **upload-overlap** double
+  buffer (`HOST_CACHED` staging, async transfer ∥ host memcpy; Hello16
+  144.8→120.9 ms/tok −16.3 %) + full replay for non-rewindable state
+  (`cached_tokens=0`); Muse **packed Q4_K DFlash draft** (2.5 GiB RAM, draft
+  −22 %, 16-gen −8.2 %); Qwen35-MoE **MTP rollback-position fix** (`self.pos =
+  vs.base` before replay; batched verify reverted negative); serving **n>1
+  streaming** (per-choice chunks + final usage), **tool_choice enforcement**
+  (`required`/named, 3 attempts, Qwen3/Qwen4), **echo** (completions text;
+  echo+logprobs 400), Qwen4 tool-call token history, JSON Schema
+  **pattern/format/multipleOf/uniqueItems/oneOf/anyOf/allOf/not** +
+  **32-byte leading-whitespace guard**, and streaming-logprobs/tool-stream
+  paths unchanged.
 - **CLI (`inferdna2-cli`, implemented):**
   - `inferdna2 info` — device/features/queues/heap; `inferdna2 m0` — M0 microbenchmarks.
   - `inferdna2 gguf <model>` / `inferdna2 tok <model> <text...> [--chat] [--think]`.

@@ -94,9 +94,10 @@ fn print_help() {
     println!("                                   6144 -> 69-70 slots/layer on Qwen3-30B IQ3_XXS, 41 slots on Q4_K_M (auto-capped)");
     println!("                                   qwen35moe uses INF_Q35MOE_CACHE_MB (default 4096; max 4096 due 4 GiB offsets;");
     println!("                                   oversized requests reduce in 256 MiB steps)");
-    println!("      --femto-gpu                  inkling2_loop: run the GPU forward (round 131; default CPU reference;");
-    println!("                                   env INF_FEMTO_GPU=1; GPU expert cache size INF_FEMTO_GPU_EXPERT_MB, default auto;");
-    println!("                                   falls back to CPU if Vulkan/alloc fails; snapshots are CPU-only)");
+    println!("      --femto-gpu                  inkling2_loop: force the GPU forward (default since r133 for run/chat/serve;");
+    println!("      --femto-cpu                  force the CPU reference (same as INF_FEMTO_GPU=0; oracle/slow path);");
+    println!("                                   GPU expert cache INF_FEMTO_GPU_EXPERT_MB (default auto); Vulkan/alloc failure falls back to CPU;");
+    println!("                                   GPU snapshots unsupported (prefix reuse replays from 0));");
     println!("      --yarn-factor <f>            force YaRN RoPE scaling with factor f (default: auto on when ctx > native)");
     println!("      --yarn-orig-max <n>          YaRN original max position (default 32768)");
     println!("      --yarn-beta-fast <f>         YaRN beta_fast (default 32)");
@@ -660,6 +661,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 // the Vulkan device/alloc is unavailable.
                 std::env::set_var("INF_FEMTO_GPU", "1");
             },
+            "--femto-cpu" => unsafe {
+                // Round 133: GPU is the default for inkling2_loop in
+                // run/chat/serve; force the CPU reference.
+                std::env::set_var("INF_FEMTO_GPU", "0");
+            },
             _ => {
                 if try_sampling_flag(&mut sampling, args, &mut i)? {
                     i += 1;
@@ -904,6 +910,9 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
             }
             "--femto-gpu" => unsafe {
                 std::env::set_var("INF_FEMTO_GPU", "1");
+            },
+            "--femto-cpu" => unsafe {
+                std::env::set_var("INF_FEMTO_GPU", "0");
             },
             _ => {
                 if try_sampling_flag(&mut sampling, args, &mut i)? {

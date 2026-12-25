@@ -1,4 +1,4 @@
-# Round index — rounds 1–112 + follow-ups 113–132
+# Round index — rounds 1–112 + follow-ups 113–133
 
 > **Historical index.** Current state lives in [STATUS.md](../STATUS.md) and
 > [MODELS/](../MODELS/); the map of all docs is [INDEX.md](../INDEX.md). This
@@ -1094,3 +1094,87 @@ startup log no longer says "no prompt-prefix reuse yet".
   `qwen4_batch_r132.md`, `femto_gpu_r132.md`, `muse_gpu_r132.md`,
   `qwen3_cache_r132.md`, `json_schema_r132.md`, `streamlogprobs_r132.md`,
   `token_history_r132.md`; `session.rs` serve default 6144.
+
+## Round 133 — Qwen4 QSA fast path, femto upload overlap + default GPU, Muse packed draft, serving n>1/tool_choice/echo, JSON Schema pattern/format/etc, Qwen3 128-gen, Qwen35 MTP rollback fix
+
+- **Process:** user ordered no parallel `inferdna2`/GPU runs (one GPU, bad
+  cross-contamination); all subagent GPU jobs cancelled ~20:24 and every
+  inference/GPU check below run sequentially by root (`round133_verify.md`).
+- **Qwen4 QSA fast path (landed after clean sequential A/B):** `qwen4_gpu.rs`
+  only (+371/−8 from saved WIP patch): device-local per-row `qsa_in` rows (5
+  O slots), per-row prep/attention-output descriptor sets → attention writes
+  `batch_x` rows, batched `wo`, per-row BF16 `idx_q/idx_k/wk/wv`, batched
+  `wq`→`batch_o`→`qsa_in` copy burst, per-row combine reads `batch_o`; old
+  loop fallback; log `QSA fast path`. 2058 ctx8192: base 45,176.8/45,039.9 →
+  new **41,632.5/41,535.0 ms (−7.8 %)**, identical `The capital`; 4096
+  default-on **86,900.8 ms** vs r132 96,945.8 (**−10.3 %**), `is Paris`; 32
+  ids `[11751,13]` same; snapshot/default serve PASS (long1 cached 16/46,
+  long2 62/62 0 ms, follow-up 67/21 token path). 4096/default batch/snapshot
+  verified. Closed: cache slots >90 hard u32 4 GiB cap; grouped/async MoE;
+  mHC-down; MTP/DFlash2 (research backlog).
+- **femto GPU default + upload overlap + replay fix:** `FemtoCpu::
+  open_default_gpu` (CLI/serve default GPU; `--femto-cpu`/`INF_FEMTO_GPU=0`
+  CPU ref; `--femto-gpu` force; fallback); `upload_regions` double-buffered
+  HOST_CACHED staging (4 MiB chunks, split >3 MiB), async transfer ∥ host
+  memcpy, parallel 4 threads (`INF_FEMTO_GPU_UPLOAD_{THREADS,CHUNK_KB,
+  SPLIT_MIN_KB}`, `_PIPE=0`, `_TRACE=1`). Clean sequential A/B Hello16 ctx64:
+  **144.8/144.5 → 120.9/121.0 ms/tok (−16.3 %)**, exact ids; prompt1 148.0
+  ms/tok exact 8/8; ctx4096 Hello4 141.2 exact. Serve replay fix
+  (`session.rs`): `inkling2*` without state snapshots forces full replay
+  (`cached_tokens=0`); before fix cached-33 stale state changed greedy output
+  (`The user asks "And France` → `The user asks: "What`); now deterministic.
+  7/7 ignored GPU tests pass serialized (`--test-threads=1`); alloc fallback
+  live 1849→924. Trace warm: emb 0.24, layers 137.5 (sub1 54.5, upload 72.7),
+  out+head 5.24, read 0.99 ms/fwd; cold 758 ms/fwd (upload 678, disk-bound).
+  Pool 4096 not default.
+- **Muse packed Q4_K DFlash draft:** `muse_dflash.rs` + `muse_cpu.rs`: Q4_K
+  weights stay packed (1.44 GiB) + RG8 tiled dequant + AVX2 dot; BF16
+  selector tables raw; RAM **2.5 GiB vs ~11 GiB**; draft 778.6→604.7 ms
+  (−22 %), 16-gen 2168→1990 ms (−8.2 %); root base 2177.4 → new 1789.2/
+  1765.8 ms, ids identical `[589,…,290]`, 14/14. GEMM variants aligned/n32/m8
+  bit-exact but slower e2e (n32 ffn +10–18 %) → reverted; r132 LDS variant
+  noise → r131 kernel. Verify stays opt-in: short-DFlash near-tie (CPU 11698
+  margin 0.0018 vs GPU 26049 0.0765; GPU == base greedy); draft-on-GPU
+  blocked VRAM; chunk attention ~30 ms; CPU 21 layers ~560 ms.
+- **Serving (`server.rs` + `session.rs`):** n>1 streaming chat/completions
+  (sequential choices, per-choice indexed chunks/finish, final `choices:[]`
+  usage + `[DONE]`; n=1 unchanged); `tool_choice` enforcement required/named
+  (3 attempts, directive + validate Qwen3/Qwen4, stream buffered per attempt
+  then incremental; failure 500 / SSE error + `[DONE]`; auto/none unchanged);
+  `echo` completions (non-stream + first stream chunk per choice; n>1/stop;
+  echo+logprobs/top_logprobs 400, not faked); Qwen4 tool-call token history
+  (tool sanitize overrides 1/2/1, answers/calls identical ON/OFF, cached
+  ON==OFF 245/308 canonical; think excluded unsafe). Live Qwen3 + Qwen4 all
+  assertions passed (`r133_serve_live_run4.log`, `r133_serve_qwen4_live_run2.log`).
+- **JSON Schema (`json_grammar.rs` only; 7,766→10,931 lines):** `pattern`
+  (code-point NFA over decoded content; regex subset; lookaround/backrefs/
+  flags/`\p`/lazy/`[]` 400), `format` (date-time/date/time/email/uuid/ipv4/
+  ipv6/hostname), `multipleOf` exact decimal, `uniqueItems` scalar arrays,
+  `anyOf`/`oneOf`/`allOf`/`not` scalar-literal subsets, **leading-whitespace
+  cap 32 bytes** in json_object+json_schema. Still 400: object/array unions,
+  non-literal not, etc. Tests json_grammar **46** (32+14), serve **98**; live
+  Qwen3 **53/53** (`r133_schema_live_run.log`; r132 77/79). Report
+  `json_schema_r133.md`.
+- **Qwen3 128-gen closeout (33 runs, no code change):** IQ3 5632/65 32.2
+  ms, 18.90 misses/tok, 5245.5 MB → 6144/69 **31.3 ms, 15.46 (−18.2 %),
+  4332.1 MB (−17.4 %)**, 128/128 ids identical to r130; Q4 40→42 43.3→
+  **41.1 ms**, misses 43.24→37.72 (−12.8 %), upload 18.8→16.7 GB (−11.3 %),
+  128/128 identical; clean Q4 decode 42–46 ms/step. Near-tie: 24-gen 11/11
+  identical; Q4 64-gen 41-slot flips at 61–63 (5/5); IQ3 p2 67/68-slot flips
+  at 124/36 — layout-deterministic/coherent. `--expert-cache-mib 5632` if
+  exact old long-greedy output needed; auto-fit stays opt-in. Report
+  `qwen3_cache_r133.md`.
+- **Qwen35-MoE MTP:** batched verify implemented, parity-exact on 3 prompts
+  (32/32 ids), 15–27 % faster per block, but MTP catch-up + high k → net
+  flat/worse vs sequential → **reverted**; **rollback-position fix landed**
+  (`set_pos`: `self.pos = vs.base` before replay; latent HEAD bug). After
+  fix, MTP k4 ids == off ids on P1/P2/P3 (32/32 each); MTP runs on this card
+  sometimes need `INF_Q35MOE_CACHE_MB=3072` under co-tenant VRAM. Report
+  `qwen35_mtp_r133.md`; patch saved.
+- **Tests/build:** engine **62 passed + 25 ignored**, gguf 10, model 3,
+  **serve 98**, tokenizer 11 → **184 passed / 25 ignored / 0 failed**; build
+  green. Logs `r133_final_tests4.log`, `r133_final_build3.log`.
+- **Docs/files:** README, OPERATIONS, ARCHITECTURE, qwen3/qwen4/qwen35/femto/
+  muse, STATUS (milestone 133 + residual decisions), PLAN, PRIOR_ART, ROUNDS,
+  tools README, `round133_handoff.md`, `round133_verify.md`, reports
+  `{qwen4_batch,femto_gpu,muse_gpu,qwen35_mtp,qwen3_cache,json_schema,serve}_r133.md`.

@@ -26,6 +26,23 @@ Current-state reference for the Qwen3.5 hybrid backends (Qwen3.5-4B dense and Cy
 | `qwen35` `blk.32` | Separate `nextn.eh_proj` (Q8_0) plus attention/FFN weights (Q4_K/Q5_K/Q6_K/Q8_0 accepted), own f32 KV `[max_ctx][1024]`, `pending`/`hidden` chain; verify batched ≤16; rollback replays the accepted prefix (checkpointed GDN state is not per-draft, so a rejection at `r` costs a replay). | Round 47 (ctx 256, p2 54-token, 16-gen): baseline gen 525.4 ms / 30.5 t/s; **MTP k15 373.1 ms / 42.9 t/s (1.41×), 16/16 accepted**, ids exact. Round 65 re-check: baseline 516.1 ms / 31.0 t/s; MTP k15 **382.3 ms / 41.9 t/s (1.35×)**, 16/16 accepted. p2 32-gen: 1085.1 ms / 29.5 t/s → 970.7 ms / 33.0 t/s (**1.12×**), 35 drafted / 29 accepted. Short 8-gen is slower with MTP (996 ms vs 242 ms). |
 | `qwen35moe` `blk.40` | `MtpMoe` with Q8_0 attention/shared expert, F32 router, Q3_K experts; verification is **sequential** (exact at parity, no speedup yet); verify snapshot is recurrent-only, no KV copy (62.8 MiB vs 85.9 MiB at pos 54, round 63). | Round 49: 16-gen baseline gen 1754.0 ms / 9.1 t/s vs MTP k4 1815.7 ms / 8.8 t/s, 13/16 accepted. Round 65: k4 8-gen ids exact, 10 drafted / 7 accepted, gen 1155.4 ms. Ids exact incl. rollback path. |
 
+**Round-133 MTP findings/fix.** `qwen35moe` batched MTP verify was implemented and is
+greedy-exact on 3 prompts (32/32/32 ids/text == `--spec off`, 19 steps, 10 rollbacks), and
+batched target verify alone is 15–27 % faster per block than sequential per-draft
+`forward_token`; but MTP catch-up (`m × mtp_forward` 5–9 ms) + high k from bench momentum
+(P2 28.9 % / P3 62.2 % acceptance; P1 16.9 tok/s flat vs actual sequential 16.9) made it
+**net flat/worse vs sequential** → **reverted, not landed** (full patch
+`tools/ref/scan_work/r133_q35mtp/qwen35moe_batched_verify.patch`; baseline `--spec off`
+P1 1941.8 ms/15.96 tok/s, P2 2249.6/13.78, P3 1114.3/27.82; batched k4 P1 1893.2/16.9,
+P2 3938.6/8.12, P3 2506.3/12.77). **Latent rollback-position bug fixed in HEAD:** `set_pos`
+replayed accepted drafts while `self.pos` was still at `base + m` instead of `base`; now
+`self.pos = vs.base` before replay. Greedy parity after fix: `--spec off` vs `--spec mtp
+--spec-k 4` (ctx16384, 32 gen) ids identical on P1 `[11751,13,198,760,6511,314,9338,369,
+…]` ×4, P2 `[1017,11815,264,3777,855,6725,8105,13,…]`, P3 `[271,71093,12305,198,727,884,
+2784,11,…]` (32/32 each); MTP runs on this card sometimes need `INF_Q35MOE_CACHE_MB=3072`
+(74 slots) to load under co-tenant VRAM. Report
+[qwen35_mtp_r133.md](../../tools/ref/qwen35_mtp_r133.md).
+
 **Prompt-lookup and draft models.** `--spec prompt --spec-k 4|8` (adaptive, 1..8) uses n-gram prompt lookup on `qwen35` dense and preserves greedy ids; p2 16-gen ngram3/k4 took 635.9 ms (14/14 accepted) vs ~525 ms baseline and ngram1 1009.9 ms (12/16) — exact but not a win (small-m verify). `qwen35moe` rejects prompt/draft/auto; it accepts only `--spec off|mtp`. **Draft-model speculation is rejected for the whole qwen35 family** (`--draft` / `--spec draft|auto + --draft`); the local `Qwen3.5-4B-DFlash-Q8_0.gguf` is not wired for qwen35. `--spec auto` without `--draft` resolves to prompt on dense `qwen35` and is rejected on `qwen35moe`.
 
 ## Running

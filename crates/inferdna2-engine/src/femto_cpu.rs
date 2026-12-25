@@ -83,7 +83,9 @@ pub struct FemtoCpu {
     /// Print per-stage timings (`INF_FEMTO_TRACE=1`).
     pub trace: bool,
     /// Round-131 optional GPU forward backend (`INF_FEMTO_GPU=1` or CLI
-    /// `--femto-gpu`; default off = CPU reference). When `Some`, the token
+    /// `--femto-gpu`; round-133 CLI/serve default = GPU via
+    /// `open_default_gpu`, while direct `open` stays CPU reference for
+    /// oracle/unit tests; `INF_FEMTO_GPU=0`/`--femto-cpu` forces CPU). When `Some`, the token
     /// loop/logits/position dispatch to `FemtoGpuForward`; snapshots are
     /// CPU-only (the GPU path reports `supports_state_snapshot() == false` and
     /// the session replays prefixes instead of restoring).
@@ -1103,14 +1105,31 @@ impl FemtoCpu {
     /// Build the CPU reference for an `inkling2_loop` / `inkling2` GGUF.
     /// With `INF_FEMTO_GPU=1` (or CLI `--femto-gpu`) the GPU forward is opened
     /// instead; any GPU init/allocation failure logs and falls back to the CPU
-    /// reference. Default is CPU.
+    /// reference. Unset env stays CPU here (`open_default_gpu` is the
+    /// CLI/serve default-GPU entry point; oracle tests call `open`).
     pub fn open(g: Gguf, ctx: usize) -> Result<Self, String> {
+        Self::open_impl(g, ctx, false)
+    }
+
+    /// Round-133 CLI/serve entry: the GPU forward is the default unless
+    /// `INF_FEMTO_GPU=0/off/false/no` (or empty) is set; any GPU init/allocation
+    /// failure logs and falls back to the CPU reference.
+    pub fn open_default_gpu(g: Gguf, ctx: usize) -> Result<Self, String> {
+        Self::open_impl(g, ctx, true)
+    }
+
+    /// Whether the GPU forward backend is active (CLI/serve default since r133).
+    pub fn gpu_enabled(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    fn open_impl(g: Gguf, ctx: usize, default_gpu: bool) -> Result<Self, String> {
         let want_gpu = match std::env::var("INF_FEMTO_GPU") {
             Ok(v) => !matches!(
                 v.trim().to_ascii_lowercase().as_str(),
                 "" | "0" | "off" | "false" | "no"
             ),
-            Err(_) => false,
+            Err(_) => default_gpu,
         };
         if want_gpu {
             let path = g.path.clone();

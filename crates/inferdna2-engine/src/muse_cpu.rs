@@ -2060,6 +2060,151 @@ fn gemm_q4k_batch(
     });
 }
 
+/// Round-133: tiled packed-Q4_K GEMM for the DFlash draft (`muse_dflash.rs`).
+/// Raw GGUF rows `[out_dim][in_dim/256 * 144]` times f32 activations
+/// `[tokens][in_dim]` -> `[tokens][out_dim]` row-major (`out_stride = out_dim`).
+/// Per row: each 256-value Q4_K block is dequantized once into a 1 KiB scratch
+/// and dotted (AVX2 FMA, 4 accumulators) against all `tokens <= 16` rows, so a
+/// weight block is unpacked once instead of once per token (`q4k_dot` per token
+/// was no faster than the f32 sgemm it replaced: ~110 GF both, 0.56 s ffn).
+/// Weights stay packed: ~1.4 GiB per draft block instead of ~10 GiB f32.
+pub(crate) fn dflash_q4k_gemm(
+    pool: &MusePool,
+    w: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    xs: &[f32],
+    tokens: usize,
+    out: &mut [f32],
+) {
+    if out_dim == 0 || in_dim == 0 || tokens == 0 {
+        return;
+    }
+    let rb = (in_dim / 256) * 144;
+    let nb = in_dim / 256;
+    assert!(tokens <= 16, "dflash_q4k_gemm tokens {tokens} > 16");
+    debug_assert!(w.len() >= out_dim * rb);
+    debug_assert!(xs.len() >= tokens * in_dim);
+    debug_assert!(out.len() >= tokens * out_dim);
+    let nt = pool.threads().max(1);
+    let chunk = out_dim.div_ceil(nt).max(1);
+    let wp = SendPtr(w.as_ptr() as *mut u8);
+    let xp = SendPtr(xs.as_ptr() as *mut f32);
+    let op = SendPtr(out.as_mut_ptr());
+    let mut jobs: Vec<Job> = Vec::with_capacity(nt);
+    let mut r0 = 0usize;
+    while r0 < out_dim {
+        let r1 = (r0 + chunk).min(out_dim);
+        jobs.push(Box::new(move || unsafe {
+            // 8 output rows at a time: the 15-token x block stays hot in L1
+            // and is reused by all 8 rows instead of being re-read per row.
+            const RG: usize = 8;
+            for rg in (r0..r1).step_by(RG) {
+                let nr = (r1 - rg).min(RG);
+                let mut acc = [[0f32; 16]; RG];
+                let mut wbuf = [[0f32; 256]; RG];
+                for b in 0..nb {
+                    for rr in 0..nr {
+                        let row = std::slice::from_raw_parts(wp.get().add((rg + rr) * rb + b * 144), 144);
+                        dequant_q4k_block(row, &mut wbuf[rr]);
+                    }
+                    let bptr = xp.get().add(b * 256);
+                    for t in 0..tokens {
+                        let xrow = bptr.add(t * in_dim);
+                        for rr in 0..nr {
+                            acc[rr][t] += dot_256_avx2(&wbuf[rr], xrow);
+                        }
+                    }
+                }
+                for rr in 0..nr {
+                    for t in 0..tokens {
+                        *op.get().add(t * out_dim + rg + rr) = acc[rr][t];
+                    }
+                }
+            }
+        }));
+        r0 = r1;
+    }
+    pool.run(jobs);
+}
+
+/// Dequantize one Q4_K block (144 bytes -> 256 f32) into `ob` (scalar; the
+/// measured round-133 variant; an AVX2-nibble version was written but not
+/// A/B-measured before the halt, so it is not carried).
+#[inline]
+fn dequant_q4k_block(row: &[u8], ob: &mut [f32; 256]) {
+    let d = f16_to_f32(u16::from_le_bytes([row[0], row[1]]));
+    let dmin = f16_to_f32(u16::from_le_bytes([row[2], row[3]]));
+    let sc = &row[4..16];
+    let qs = &row[16..144];
+    for j in 0..8usize {
+        let (s, mn) = if j < 4 {
+            ((sc[j] & 63) as f32, (sc[j + 4] & 63) as f32)
+        } else {
+            (
+                (((sc[j - 4] >> 6) << 4) | (sc[j + 4] & 0xF)) as f32,
+                (((sc[j] >> 6) << 4) | (sc[j + 4] >> 4)) as f32,
+            )
+        };
+        let q = &qs[(j / 2) * 32..(j / 2) * 32 + 32];
+        let mul = d * s;
+        let add = dmin * mn;
+        let o = &mut ob[j * 32..(j + 1) * 32];
+        if j % 2 == 0 {
+            for l in 0..32usize {
+                o[l] = mul * (q[l] & 0xF) as f32 - add;
+            }
+        } else {
+            for l in 0..32usize {
+                o[l] = mul * (q[l] >> 4) as f32 - add;
+            }
+        }
+    }
+}
+
+/// 256-float dot product (AVX2 FMA, 4 accumulators) with scalar fallback.
+#[inline]
+unsafe fn dot_256_avx2(a: &[f32; 256], b: *const f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            return unsafe { dot_256_avx2_fma(a, b) };
+        }
+    }
+    let bs = std::slice::from_raw_parts(b, 256);
+    let mut s = 0f32;
+    for i in 0..256 {
+        s += a[i] * bs[i];
+    }
+    s
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_256_avx2_fma(a: &[f32; 256], b: *const f32) -> f32 {
+    use core::arch::x86_64::*;
+    let ap = a.as_ptr();
+    let mut s0 = _mm256_setzero_ps();
+    let mut s1 = _mm256_setzero_ps();
+    let mut s2 = _mm256_setzero_ps();
+    let mut s3 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i < 256 {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(b.add(i)), s0);
+        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i + 8)), _mm256_loadu_ps(b.add(i + 8)), s1);
+        s2 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i + 16)), _mm256_loadu_ps(b.add(i + 16)), s2);
+        s3 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i + 24)), _mm256_loadu_ps(b.add(i + 24)), s3);
+        i += 32;
+    }
+    let s = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+    let lo = _mm256_castps256_ps128(s);
+    let hi = _mm256_extractf128_ps(s, 1);
+    let q = _mm_add_ps(lo, hi);
+    let q = _mm_add_ps(q, _mm_movehl_ps(q, q));
+    let q = _mm_add_ss(q, _mm_shuffle_ps(q, q, 1));
+    _mm_cvtss_f32(q)
+}
+
 // ---------------------------------------------------------------- attention
 
 /// Causal GQA attention for one token at `pos`. `q` is [n_heads*hd]; caches are

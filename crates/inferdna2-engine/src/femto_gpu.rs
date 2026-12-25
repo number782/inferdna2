@@ -147,12 +147,27 @@ pub struct FemtoGpu {
     fence: vk::Fence,
 }
 
-struct UploadScratch {
+/// Round-133 pipelined expert upload: two staging buffers + two transfer
+/// command buffers/fences, both persistently mapped, so the host memcpy of
+/// chunk k+1 overlaps the PCIe transfer of chunk k. `cap` is the per-slot
+/// capacity (>= 16 MiB; grows if a single chunk needs more).
+const UPLOAD_SLOTS: usize = 2;
+
+struct UploadSlot {
     staging: Buffer,
-    cap: usize,
-    pool: vk::CommandPool,
+    /// Persistently mapped host address of `staging` (`vkMapMemory` once at
+    /// creation; unmapped before destroy).
+    map: usize,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
+    in_flight: bool,
+}
+
+struct UploadScratch {
+    slots: [UploadSlot; UPLOAD_SLOTS],
+    cap: usize,
+    pool: vk::CommandPool,
+    trace: bool,
 }
 
 impl Drop for FemtoGpu {
@@ -163,12 +178,18 @@ impl Drop for FemtoGpu {
             self.vk.device.destroy_command_pool(self.pool, None);
         }
         if let Some(u) = self.upload.borrow_mut().take() {
+            let UploadScratch { slots, pool, .. } = u;
             unsafe {
                 let _ = self.vk.device.device_wait_idle();
-                self.vk.device.destroy_fence(u.fence, None);
-                self.vk.device.destroy_command_pool(u.pool, None);
+                for s in &slots {
+                    self.vk.unmap(&s.staging);
+                    self.vk.device.destroy_fence(s.fence, None);
+                }
+                self.vk.device.destroy_command_pool(pool, None);
             }
-            self.vk.destroy_buffer(u.staging);
+            for s in slots {
+                self.vk.destroy_buffer(s.staging);
+            }
         }
     }
 }
@@ -644,11 +665,20 @@ impl FemtoGpu {
         (a + b - 1) / b
     }
 
-    /// Upload several `(dst buffer, dst byte offset, bytes)` regions in one
-    /// transfer submission (one staging buffer + one command buffer). The
-    /// staging buffer / transfer cmd / fence are reused across calls (grow on
-    /// demand, 16 MB minimum), so the per-visit expert upload only costs the
-    /// memcpy + PCIe transfer. Used per layer visit for the 8 routed expert
+    /// One destination copy within a chunk: `region` index, source byte offset
+    /// in that region's slice, destination device offset, staging offset and
+    /// length.
+    ///
+    /// Upload several `(dst buffer, dst byte offset, bytes)` regions using one
+    /// or more chunks over two persistently-mapped staging buffers + transfer
+    /// command buffers. Chunk k+1 is copied on the host while chunk k is still
+    /// in flight on the transfer queue (`submit_async` + per-slot fence wait),
+    /// overlapping host memcpy with PCIe transfer. Small uploads (<
+    /// `INF_FEMTO_GPU_UPLOAD_SPLIT_MIN_KB`, default 3072 KiB) stay a single
+    /// chunk to avoid extra submissions; `INF_FEMTO_GPU_UPLOAD_CHUNK_KB`
+    /// (default 4096, min 256) sets the chunk target; `INF_FEMTO_GPU_UPLOAD_PIPE=0`
+    /// disables pipelining (single chunk) for A/B; `INF_FEMTO_GPU_UPLOAD_TRACE=1`
+    /// prints copy/submit/wait timings. Used per layer visit for the expert
     /// slices.
     pub fn upload_regions(&self, regions: &[(&Buffer, u64, &[u8])]) -> Result<(), String> {
         let mut total = 0u64;
@@ -666,77 +696,248 @@ impl FemtoGpu {
         if total == 0 {
             return Ok(());
         }
+        let t_all = std::time::Instant::now();
+        let env_u64 = |name: &str, default: u64| -> u64 {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(default)
+        };
+        let pipe = !matches!(
+            std::env::var("INF_FEMTO_GPU_UPLOAD_PIPE")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "off" | "false" | "no"
+        );
+        let target = env_u64("INF_FEMTO_GPU_UPLOAD_CHUNK_KB", 4096).max(256) * 1024;
+        let split_min = env_u64("INF_FEMTO_GPU_UPLOAD_SPLIT_MIN_KB", 3072) * 1024;
+        // Default 4: same-window Hello16 A/B on this box: 1 thread 116.9 ms/tok,
+        // 2 threads 107.8-111.1, 4 threads 106.1-107.5, 8 threads 110.7 (no
+        // further gain); 4 also cuts prompt time ~40% vs the r132 single-thread
+        // upload. `=1` restores single-thread memcpy for A/B.
+        let copy_threads = env_u64("INF_FEMTO_GPU_UPLOAD_THREADS", 4).clamp(1, 8) as usize;
+        let n_chunks = if pipe && total > split_min {
+            ((total + target - 1) / target).clamp(2, 6) as usize
+        } else {
+            1
+        };
+        let chunk_bytes = (total + n_chunks as u64 - 1) / n_chunks as u64;
+        // Persistent staging: at least 16 MiB per slot (as before); grow only if
+        // a chunk needs more than that.
+        let min_cap = (chunk_bytes as usize).max(16 << 20);
         let mut guard = self.upload.borrow_mut();
         let need_new = match guard.as_ref() {
-            Some(u) => (u.cap as u64) < total,
+            Some(u) => u.cap < min_cap,
             None => true,
         };
         if need_new {
-            if let Some(u) = guard.take() {
+            let trace = femto_env_flag("INF_FEMTO_GPU_UPLOAD_TRACE");
+            if let Some(old) = guard.take() {
+                let UploadScratch { slots, pool, .. } = old;
                 unsafe {
                     let _ = self.vk.device.device_wait_idle();
-                    self.vk.device.destroy_fence(u.fence, None);
-                    self.vk.device.destroy_command_pool(u.pool, None);
+                    for s in &slots {
+                        self.vk.unmap(&s.staging);
+                        self.vk.device.destroy_fence(s.fence, None);
+                    }
+                    self.vk.device.destroy_command_pool(pool, None);
                 }
-                self.vk.destroy_buffer(u.staging);
+                for s in slots {
+                    self.vk.destroy_buffer(s.staging);
+                }
             }
-            let cap = (total as usize).max(16 << 20);
-            let staging = self.vk.create_buffer(
-                cap as u64,
-                vk::BufferUsageFlags::TRANSFER_SRC,
-                // HOST_CACHED staging: the host memcpy into write-combined
-                // memory is the slow part of the per-visit expert upload
-                // (~6.7 ms -> ~4.5-5 ms for 13.9 MB on this host).
-                vk::MemoryPropertyFlags::HOST_VISIBLE
-                    | vk::MemoryPropertyFlags::HOST_COHERENT
-                    | vk::MemoryPropertyFlags::HOST_CACHED,
-            )?;
             let pool = self.vk.create_command_pool(self.vk.transfer.family);
-            let cmd = self.vk.allocate_command_buffers(pool, 1)[0];
-            let fence = self.vk.create_fence();
+            let cmds = self.vk.allocate_command_buffers(pool, UPLOAD_SLOTS as u32);
+            let mut slots = Vec::with_capacity(UPLOAD_SLOTS);
+            for (i, cmd) in cmds.into_iter().enumerate() {
+                let staging = self.vk.create_buffer(
+                    min_cap as u64,
+                    vk::BufferUsageFlags::TRANSFER_SRC,
+                    // HOST_CACHED staging: the host memcpy into write-combined
+                    // memory was the slow part of the per-visit upload (~6.7 ms
+                    // -> ~4.5-5 ms for 13.9 MB on this host).
+                    vk::MemoryPropertyFlags::HOST_VISIBLE
+                        | vk::MemoryPropertyFlags::HOST_COHERENT
+                        | vk::MemoryPropertyFlags::HOST_CACHED,
+                )?;
+                let map = unsafe { self.vk.map_raw(&staging) as usize };
+                let fence = self.vk.create_fence();
+                let _ = i;
+                slots.push(UploadSlot {
+                    staging,
+                    map,
+                    cmd,
+                    fence,
+                    in_flight: false,
+                });
+            }
             *guard = Some(UploadScratch {
-                staging,
-                cap,
+                slots: slots.try_into().map_err(|_| "upload slots".to_string())?,
+                cap: min_cap,
                 pool,
-                cmd,
-                fence,
+                trace,
             });
         }
-        let u = guard.as_ref().unwrap();
-        unsafe {
-            let p = self.vk.map_raw(&u.staging) as *mut u8;
-            let mut so = 0usize;
-            for (_, _, data) in regions {
-                if !data.is_empty() {
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), p.add(so), data.len());
-                }
-                so += data.len();
-            }
-            self.vk.unmap(&u.staging);
+        let u = guard.as_mut().unwrap();
+        // Split the regions into `n_chunks` byte chunks at chunk boundaries
+        // (a single slice may span two chunks).
+        struct Unit {
+            r: usize,
+            so: usize,
+            doff: u64,
+            soff: usize,
+            len: usize,
         }
-        self.vk.reset_cmd(u.cmd);
-        self.vk.begin_cmd(u.cmd);
-        let mut so = 0u64;
-        for (b, off, data) in regions {
-            if data.is_empty() {
+        let mut chunks: Vec<Vec<Unit>> = (0..n_chunks).map(|_| Vec::new()).collect();
+        {
+            let mut pos = 0u64;
+            for (ri, (_, dst_off, data)) in regions.iter().enumerate() {
+                let mut so = 0usize;
+                while so < data.len() {
+                    let ci = (pos / chunk_bytes) as usize;
+                    let in_chunk = (pos % chunk_bytes) as usize;
+                    let room = (chunk_bytes as usize) - in_chunk;
+                    let take = (data.len() - so).min(room);
+                    chunks[ci].push(Unit {
+                        r: ri,
+                        so,
+                        doff: *dst_off + so as u64,
+                        soff: in_chunk,
+                        len: take,
+                    });
+                    so += take;
+                    pos += take as u64;
+                }
+            }
+        }
+        let mut t_copy = 0f64;
+        let mut t_submit = 0f64;
+        let mut t_wait = 0f64;
+        for (ci, units) in chunks.iter().enumerate() {
+            if units.is_empty() {
                 continue;
             }
-            unsafe {
-                self.vk.device.cmd_copy_buffer(
-                    u.cmd,
-                    u.staging.buffer,
-                    b.buffer,
-                    &[vk::BufferCopy {
-                        src_offset: so,
-                        dst_offset: *off,
-                        size: data.len() as u64,
-                    }],
-                );
+            let slot = ci % UPLOAD_SLOTS;
+            let s = &mut u.slots[slot];
+            if s.in_flight {
+                let t = std::time::Instant::now();
+                self.vk.wait_fence(s.fence);
+                t_wait += t.elapsed().as_secs_f64() * 1000.0;
+                s.in_flight = false;
             }
-            so += data.len() as u64;
+            let t = std::time::Instant::now();
+            unsafe {
+                let base = s.map as *mut u8;
+                let chunk_total: usize = units.iter().map(|u| u.len).sum();
+                let nt = copy_threads.min(units.len().max(1));
+                if nt > 1 && chunk_total >= 256 * 1024 {
+                    // Split the chunk's bytes into `nt` balanced tasks and copy
+                    // in parallel (single-thread mmap->HOST_CACHED copy is
+                    // ~2.3-3 GB/s here; 2-4 threads scale it on this host).
+                    let target_b = (chunk_total + nt - 1) / nt;
+                    let mut tasks: Vec<Vec<(usize, usize, usize)>> =
+                        (0..nt).map(|_| Vec::new()).collect();
+                    let mut ti = 0usize;
+                    let mut room = target_b;
+                    for unit in units {
+                        let mut so = unit.so;
+                        let mut soff = unit.soff;
+                        let mut rem = unit.len;
+                        let src0 = regions[unit.r].2.as_ptr() as usize;
+                        while rem > 0 {
+                            if room == 0 {
+                                ti += 1;
+                                room = target_b;
+                            }
+                            let take = rem.min(room).min(rem);
+                            if take == 0 {
+                                break;
+                            }
+                            tasks[ti].push((src0 + so, s.map + soff, take));
+                            so += take;
+                            soff += take;
+                            rem -= take;
+                            room -= take;
+                        }
+                    }
+                    let tasks: Vec<Vec<(usize, usize, usize)>> = tasks
+                        .into_iter()
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    std::thread::scope(|sc| {
+                        for t in &tasks {
+                            sc.spawn(move || {
+                                for &(src, dst, len) in t {
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            src as *const u8,
+                                            dst as *mut u8,
+                                            len,
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    for unit in units {
+                        let (_, _, data) = regions[unit.r];
+                        if unit.len > 0 {
+                            std::ptr::copy_nonoverlapping(
+                                data.as_ptr().add(unit.so),
+                                base.add(unit.soff),
+                                unit.len,
+                            );
+                        }
+                    }
+                }
+            }
+            t_copy += t.elapsed().as_secs_f64() * 1000.0;
+            let t = std::time::Instant::now();
+            self.vk.reset_cmd(s.cmd);
+            self.vk.begin_cmd(s.cmd);
+            for unit in units {
+                let (b, _, _) = regions[unit.r];
+                unsafe {
+                    self.vk.device.cmd_copy_buffer(
+                        s.cmd,
+                        s.staging.buffer,
+                        b.buffer,
+                        &[vk::BufferCopy {
+                            src_offset: unit.soff as u64,
+                            dst_offset: unit.doff,
+                            size: unit.len as u64,
+                        }],
+                    );
+                }
+            }
+            self.vk.end_cmd(s.cmd);
+            self.vk.submit_async(self.vk.transfer.handle, s.cmd, s.fence);
+            s.in_flight = true;
+            t_submit += t.elapsed().as_secs_f64() * 1000.0;
         }
-        self.vk.end_cmd(u.cmd);
-        self.vk.submit_wait(self.vk.transfer.handle, u.cmd, u.fence);
+        for s in &mut u.slots {
+            if s.in_flight {
+                let t = std::time::Instant::now();
+                self.vk.wait_fence(s.fence);
+                t_wait += t.elapsed().as_secs_f64() * 1000.0;
+                s.in_flight = false;
+            }
+        }
+        if u.trace {
+            let all = t_all.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "[femto_gpu] upload: bytes={:.2}MB n_chunks={} copy={:.2} submit={:.2} wait={:.2} total={:.2} ms",
+                total as f64 / 1e6,
+                n_chunks,
+                t_copy,
+                t_submit,
+                t_wait,
+                all
+            );
+        }
         Ok(())
     }
 

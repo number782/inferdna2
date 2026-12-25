@@ -27,7 +27,7 @@ use crate::session::{
     GenParams, GenResult, ModelConfigOpts, SendSession, Session, SnapshotSlot, TokenLogprob,
 };
 use crate::json_grammar::{JsonSchema, ResponseFormat};
-use crate::history::{TokenHistory, derive_content_ids};
+use crate::history::{TokenHistory, derive_content_ids, env_cap};
 
 #[derive(Clone, Debug)]
 pub struct ServerOpts {
@@ -135,6 +135,13 @@ struct Shared {
     /// architectures whose templates do not insert assistant content verbatim
     /// (`INF_TOKEN_HISTORY=0` also disables).
     history: Arc<TokenHistory>,
+    /// Token-id history for assistant tool-call turns (round 133). Separate
+    /// map keyed by the canonical `(content, calls)` key; enabled only for
+    /// Qwen4 (`qwen4exp`) effort-off generations, where the recorded raw
+    /// generated ids (prose + tool-call markup) splice back at the assistant
+    /// content position of the next request's history. `INF_TOKEN_HISTORY`
+    /// (cap; `0` disables) gates it as well.
+    tool_history: Arc<TokenHistory>,
     state: Arc<Mutex<ServerState>>,
 }
 
@@ -264,6 +271,15 @@ pub fn run_server(opts: ServerOpts) -> Result<(), String> {
     // assistant history content verbatim (qwen3*/qwen35*/qwen4exp/ernie4_5-moe);
     // Muse/Inkling/unknown stay disabled.
     let history = Arc::new(TokenHistory::from_env_for_arch(&sess.cfg.arch));
+    // Tool-call-turn history: only Qwen4 effort-off replays generated tool
+    // markup exactly (`assistant\n<think></think>` generation prompt ==
+    // history prefix, markup rendered from our recorded raw ids). Other
+    // architectures keep it disabled (empty map).
+    let tool_history = Arc::new(if sess.cfg.arch == "qwen4exp" {
+        TokenHistory::for_arch(env_cap(), "qwen4exp")
+    } else {
+        TokenHistory::new(0)
+    });
     let send = SendSession(sess);
     let worker_state = Arc::clone(&state);
     std::thread::Builder::new()
@@ -311,6 +327,7 @@ pub fn run_server(opts: ServerOpts) -> Result<(), String> {
         image_max_tokens: opts.image_max_tokens.max(4),
         image_cache: Arc::new(Mutex::new(HashMap::new())),
         history,
+        tool_history,
         state,
     });
     let addr = format!("{}:{}", opts.host, opts.port);
@@ -878,18 +895,20 @@ impl StreamText {
     }
 }
 
-/// `choices[0]` for a chat content chunk carrying `delta` text and the logprob
-/// entries of every generated token whose text first becomes visible in it.
-/// When `want_logprobs` is false the chunk has no `logprobs` key (unchanged
-/// legacy shape).
-fn chat_stream_choice(
+/// `choices[index]` for a chat content chunk carrying `delta` text and the
+/// logprob entries of every generated token whose text first becomes visible
+/// in it. When `want_logprobs` is false the chunk has no `logprobs` key
+/// (unchanged legacy shape). `index` is the choice index (`0` for `n=1`, `i`
+/// for the i-th of `n` streaming choices).
+fn chat_stream_choice_at(
+    index: usize,
     delta: &str,
     entries: &[TokenLogprob],
     decode: &dyn Fn(u32) -> String,
     want_logprobs: bool,
 ) -> Value {
     let mut choice = json!({
-        "index": 0,
+        "index": index,
         "delta": {"content": delta},
         "finish_reason": null
     });
@@ -899,11 +918,34 @@ fn chat_stream_choice(
     choice
 }
 
-/// `choices[0]` for a completions content chunk carrying `text` delta and
+/// `choices[index]` for a chat content chunk (single-choice / `n=1` wrapper;
+/// index 0).
+fn chat_stream_choice(
+    delta: &str,
+    entries: &[TokenLogprob],
+    decode: &dyn Fn(u32) -> String,
+    want_logprobs: bool,
+) -> Value {
+    chat_stream_choice_at(0, delta, entries, decode, want_logprobs)
+}
+
+/// `choices[index]` for the role-only chat chunk that opens a choice's stream
+/// (`delta: {"role":"assistant"}`; `logprobs: null` when logprobs requested so
+/// the chunk carries the same keys as the content chunks that follow).
+fn chat_stream_role_choice(index: usize, want_logprobs: bool) -> Value {
+    let mut choice = json!({"index": index, "delta": {"role": "assistant"}, "finish_reason": null});
+    if want_logprobs {
+        choice["logprobs"] = Value::Null;
+    }
+    choice
+}
+
+/// `choices[index]` for a completions content chunk carrying `text` delta and
 /// (when requested) the same `{tokens, token_logprobs, top_logprobs}` object
 /// shape as non-streaming [`completion_logprobs`], for the tokens first
-/// visible in this chunk.
-fn completion_stream_choice(
+/// visible in this chunk. `index` is the choice index.
+fn completion_stream_choice_at(
+    index: usize,
     delta: &str,
     entries: &[TokenLogprob],
     decode: &dyn Fn(u32) -> String,
@@ -911,7 +953,7 @@ fn completion_stream_choice(
 ) -> Value {
     let mut choice = json!({
         "text": delta,
-        "index": 0,
+        "index": index,
         "logprobs": null,
         "finish_reason": null
     });
@@ -919,6 +961,17 @@ fn completion_stream_choice(
         choice["logprobs"] = completion_logprobs_with(entries, decode);
     }
     choice
+}
+
+/// `choices[index]` for a completions content chunk (single-choice / `n=1`
+/// wrapper; index 0).
+fn completion_stream_choice(
+    delta: &str,
+    entries: &[TokenLogprob],
+    decode: &dyn Fn(u32) -> String,
+    want_logprobs: bool,
+) -> Value {
+    completion_stream_choice_at(0, delta, entries, decode, want_logprobs)
 }
 
 fn think_of(v: &Value, default: bool) -> bool {
@@ -960,6 +1013,28 @@ fn submit(
         return Err("generation worker stopped".to_string());
     }
     Ok(rx)
+}
+
+/// Consume a generation's event stream to completion, ignoring token events
+/// (non-streaming, and buffered tool_choice enforcement attempts). Returns the
+/// generation result or the generation/worker error.
+fn collect_generation(rx: Receiver<Event>) -> Result<GenResult, String> {
+    let mut result: Option<GenResult> = None;
+    let mut err: Option<String> = None;
+    for ev in rx {
+        match ev {
+            Event::Token { .. } => {}
+            Event::Done(r) => result = Some(r),
+            Event::Error(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    if let Some(e) = err {
+        return Err(e);
+    }
+    result.ok_or_else(|| "generation ended without a result".to_string())
 }
 
 fn usage_of(r: &GenResult) -> Value {
@@ -1193,6 +1268,213 @@ fn parse_tool_choice(v: &Value, tools: &[Value]) -> Result<ToolChoice, String> {
 /// Tools are active for rendering/parsing unless absent or `tool_choice:"none"`.
 fn tools_enabled(tools: &[Value], choice: &ToolChoice) -> bool {
     !tools.is_empty() && !matches!(choice, ToolChoice::None)
+}
+
+// ------------------------------------------------------------------ tool_choice enforcement
+//
+// Round 133: `tool_choice:"required"` and a named function object are now
+// enforced (previously validated only and passed to the template). The engine
+// exposes no per-step tool-call grammar hook, so enforcement is
+// prompt + validate + bounded retry:
+//   * attempt 0 renders the request exactly as `tool_choice:"auto"` would;
+//   * if the parsed response does not satisfy the choice, retry (up to
+//     `TOOL_ENFORCE_ATTEMPTS` total) with a directive appended to the last
+//     user message telling the model which tool call is mandatory;
+//   * on exhaustion a clear error is returned: non-streaming -> 500 JSON error;
+//     streaming -> SSE error event (then `[DONE]`, no finish/usage chunk).
+// `required` = at least one call and every emitted call must name one of the
+// supplied tools; named function = at least one call and every emitted call
+// must be that function. `auto` / `none` / absent are unchanged (no retries).
+// Streaming `auto` with tools stays incremental; enforced streaming buffers
+// each attempt and emits the parsed chunks only after validation, because a
+// retry cannot retract SSE deltas already written.
+
+/// Total attempts for an enforced `tool_choice` (attempt 0 + two nudged retries).
+const TOOL_ENFORCE_ATTEMPTS: usize = 3;
+
+/// Whether `tool_choice` demands a tool call (`required` or a named function).
+fn tool_choice_enforced(choice: &ToolChoice) -> bool {
+    matches!(choice, ToolChoice::Required | ToolChoice::Function(_))
+}
+
+/// User-turn directive appended for enforcement attempt `attempt` (>= 1).
+fn tool_choice_directive(choice: &ToolChoice, attempt: usize) -> String {
+    match choice {
+        ToolChoice::Required => {
+            if attempt <= 1 {
+                "[Tool choice: required] You must call one of the available tools now. Do not answer in plain text; respond only with a tool call in the required format.".to_string()
+            } else {
+                "[Tool choice: required - mandatory] Do not write a normal answer. Your entire response must be a tool call. Call one of the available tools now.".to_string()
+            }
+        }
+        ToolChoice::Function(name) => {
+            if attempt <= 1 {
+                format!(
+                    "[Tool choice: required] You must call the function `{name}` now, and no other function. Do not answer in plain text; respond only with a tool call to `{name}` in the required format."
+                )
+            } else {
+                format!(
+                    "[Tool choice: required - mandatory] Your response must be a single tool call to the function `{name}`. Do not call any other function and do not write a normal answer. Call `{name}` now."
+                )
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+fn tool_name(t: &Value) -> Option<&str> {
+    t.get("function")
+        .and_then(|f| f.get("name"))
+        .and_then(|n| n.as_str())
+}
+
+/// Validate an enforced `tool_choice` against the parsed response.
+fn check_tool_choice(
+    choice: &ToolChoice,
+    tools: &[Value],
+    parsed: Option<&ParsedToolCalls>,
+) -> Result<(), String> {
+    match choice {
+        ToolChoice::Auto | ToolChoice::None => Ok(()),
+        ToolChoice::Required => {
+            let Some(p) = parsed else {
+                return Err("no tool call was emitted".into());
+            };
+            if p.calls.is_empty() {
+                return Err("no tool call was emitted".into());
+            }
+            let known: Vec<&str> = tools.iter().filter_map(tool_name).collect();
+            for c in &p.calls {
+                if !known.contains(&c.name.as_str()) {
+                    return Err(format!(
+                        "emitted unknown tool '{}' (available: {})",
+                        c.name,
+                        known.join(", ")
+                    ));
+                }
+            }
+            Ok(())
+        }
+        ToolChoice::Function(name) => {
+            let Some(p) = parsed else {
+                return Err(format!("no tool call was emitted (expected '{name}')"));
+            };
+            if p.calls.is_empty() {
+                return Err(format!("no tool call was emitted (expected '{name}')"));
+            }
+            for c in &p.calls {
+                if c.name != *name {
+                    return Err(format!(
+                        "emitted tool '{}' instead of the required function '{name}'",
+                        c.name
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Clear error after all enforcement attempts failed.
+fn tool_enforce_error(choice: &ToolChoice, attempts: usize, last_reason: &str) -> String {
+    match choice {
+        ToolChoice::Function(name) => format!(
+            "tool_choice function '{name}' was not satisfied after {attempts} attempts (last failure: {last_reason})"
+        ),
+        _ => format!(
+            "tool_choice 'required' was not satisfied after {attempts} attempts (last failure: {last_reason})"
+        ),
+    }
+}
+
+/// One completed enforcement attempt. `visibles` holds the cumulative visible
+/// text of every generated token (only collected for the streaming path, to
+/// replay the tool parser after validation).
+struct EnforcedAttempt {
+    result: GenResult,
+    visibles: Vec<String>,
+}
+
+/// Run an enforced `tool_choice`: generate `prompts[0]` (the normal prompt),
+/// validate, and retry subsequent prompt variants (directive-nudged) up to
+/// `prompts.len()` attempts. Returns the first valid attempt and its non-stream
+/// parse, or a clear error (exhaustion, generation/worker error).
+fn run_enforced_tool_choice(
+    sh: &Shared,
+    prompts: &[(Vec<u32>, Vec<(usize, Vec<f32>)>)],
+    params: &GenParams,
+    tools: &[Value],
+    choice: &ToolChoice,
+    collect_visibles: bool,
+) -> Result<(EnforcedAttempt, Option<ParsedToolCalls>), String> {
+    let mut last_reason = String::from("no attempt was made");
+    for (attempt, (prompt, image_ranges)) in prompts.iter().enumerate() {
+        let rx = submit(sh, prompt.clone(), params.clone(), image_ranges.clone())?;
+        let mut visibles: Vec<String> = Vec::new();
+        let mut result: Option<GenResult> = None;
+        let mut err: Option<String> = None;
+        for ev in rx {
+            match ev {
+                Event::Token { text, .. } => {
+                    if collect_visibles {
+                        visibles.push(text);
+                    }
+                }
+                Event::Done(r) => result = Some(r),
+                Event::Error(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = err {
+            return Err(format!(
+                "generation failed during tool_choice enforcement: {e}"
+            ));
+        }
+        let Some(r) = result else {
+            return Err(
+                "generation ended without a result during tool_choice enforcement".into(),
+            );
+        };
+        let parsed = parse_tool_response(&r.text);
+        if let Err(reason) = check_tool_choice(choice, tools, parsed.as_ref()) {
+            if !sh.quiet {
+                eprintln!(
+                    "[serve] tool_choice enforcement: attempt {}/{} failed ({}); retrying",
+                    attempt + 1,
+                    prompts.len(),
+                    reason
+                );
+            }
+            last_reason = reason;
+            continue;
+        }
+        if collect_visibles {
+            let events = tool_stream_events_for_generation(&visibles, &r.text);
+            let streamed = event_call_names(&events);
+            let parsed_names: Vec<&str> = parsed
+                .as_ref()
+                .map(|p| p.calls.iter().map(|c| c.name.as_str()).collect())
+                .unwrap_or_default();
+            if streamed != parsed_names {
+                last_reason = format!(
+                    "the streaming parser emitted calls {streamed:?} but the response parse found {parsed_names:?}"
+                );
+                if !sh.quiet {
+                    eprintln!(
+                        "[serve] tool_choice enforcement: attempt {}/{} stream parse mismatch ({}); retrying",
+                        attempt + 1,
+                        prompts.len(),
+                        last_reason
+                    );
+                }
+                continue;
+            }
+        }
+        return Ok((EnforcedAttempt { result: r, visibles }, parsed));
+    }
+    Err(tool_enforce_error(choice, prompts.len(), &last_reason))
 }
 
 /// Parse assistant message `tool_calls` (OpenAI array) into [`ToolCall`]s for
@@ -1481,6 +1763,246 @@ fn tool_calls_json(calls: &[ParsedToolCall], stamp_us: u128) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+// ------------------------------------------------------------------ tool-call-turn token-id history
+//
+// Round 133: extend assistant token-id history to tool-call turns for Qwen4
+// (`qwen4exp`, effort off, the serve default). Qwen4 renders an assistant turn
+// as `assistant\n thinking` + effort-off `</think>` + content + rendered
+// tool-call markup + `<|im_end|>`, and the preceding generation prompt ended
+// with the same `assistant\n thinking` + `</think>`. Recording the exact raw
+// generated ids (prose + markup as the model emitted them) lets the next
+// request splice them back at the assistant content position, so prefix reuse
+// can extend through the whole tool call (the template's re-rendered XML /
+// JSON arguments differ textually from the generated tokens). Only our own
+// generations are replayed: the key is the canonical `(content, calls)` pair,
+// so a caller-edited assistant message never matches.
+//
+// Deliberately not enabled for other families: Qwen3 non-think generation
+// prompts append a think scaffold (`\n\n`) that history rendering omits, and
+// thinking-mode generations start from `assistant\n` + `` while history
+// renders `assistant\n` + `  r` + content, so raw ids would not splice
+// safely. Think-enabled turns are therefore never recorded (effort off only).
+
+/// Append the enforcement directive to the last `user` message (or add one) so
+/// the retry prompt keeps the rest of the conversation unchanged.
+fn messages_with_directive(msgs: &[ChatMessage], directive: &str) -> Vec<ChatMessage> {
+    let mut out = msgs.to_vec();
+    if let Some(last_user) = out.iter_mut().rev().find(|m| m.role == "user") {
+        last_user.content.push_str("\n\n");
+        last_user.content.push_str(directive);
+    } else {
+        out.push(ChatMessage {
+            role: "user".into(),
+            content: directive.to_string(),
+            ..Default::default()
+        });
+    }
+    out
+}
+
+/// Canonical key for a tool-call assistant turn: prose content plus the
+/// ordered `(name, canonical arguments)` pairs. Call ids are ignored because
+/// the Qwen4 template never renders them.
+fn tool_history_key(content: &str, calls: &[(String, Value)]) -> String {
+    let pairs: Vec<Value> = calls
+        .iter()
+        .map(|(name, args)| json!([name, args]))
+        .collect();
+    serde_json::to_string(&json!({"content": content, "calls": pairs})).unwrap_or_default()
+}
+
+fn parsed_tool_history_key(p: &ParsedToolCalls) -> String {
+    let calls: Vec<(String, Value)> = p
+        .calls
+        .iter()
+        .map(|c| (c.name.clone(), c.arguments.clone()))
+        .collect();
+    tool_history_key(p.content.as_deref().unwrap_or(""), &calls)
+}
+
+fn message_tool_history_key(m: &ChatMessage) -> String {
+    let calls: Vec<(String, Value)> = m
+        .tool_calls
+        .iter()
+        .map(|c| (c.function.name.clone(), c.function.arguments.clone()))
+        .collect();
+    tool_history_key(&m.content, &calls)
+}
+
+fn tool_history_sentinel(nonce: u64, index: usize) -> String {
+    format!("\u{E000}DSHTOOL{nonce}_{index}\u{E001}")
+}
+
+/// `true` if `candidate` occurs in any serialized field of `m` (content, role,
+/// name, tool-call ids/names/arguments). Mirrors `history.rs`'s collision check.
+fn sentinel_in_message(candidate: &str, m: &ChatMessage) -> bool {
+    m.role.contains(candidate)
+        || m.content.contains(candidate)
+        || m.name.as_deref().is_some_and(|s| s.contains(candidate))
+        || m
+            .tool_call_id
+            .as_deref()
+            .is_some_and(|s| s.contains(candidate))
+        || m.tool_calls.iter().any(|tc| {
+            tc.id.contains(candidate)
+                || tc.kind.contains(candidate)
+                || tc.function.name.contains(candidate)
+                || tc.function.arguments.to_string().contains(candidate)
+        })
+}
+
+/// Whether clearing `msgs[i].tool_calls` leaves the Qwen4 template's
+/// tool-result ordering unchanged. The template sorts a contiguous run of
+/// `tool` messages after an assistant call by matching `tool_call_id` against
+/// the assistant's call ids; if any id is missing/unmatched it keeps the
+/// original order (which is also what happens once `tool_calls` is cleared).
+/// Reordering only differs when every following tool message resolves and the
+/// matched positions are not already non-decreasing; skip the rewrite then.
+fn tool_history_order_safe(msgs: &[ChatMessage], i: usize) -> bool {
+    let call_ids: Vec<&str> = msgs[i].tool_calls.iter().map(|c| c.id.as_str()).collect();
+    let mut last_pos: Option<usize> = None;
+    let mut j = i + 1;
+    while j < msgs.len() && msgs[j].role == "tool" {
+        let Some(cid) = msgs[j].tool_call_id.as_deref() else {
+            return true;
+        };
+        let Some(pos) = call_ids.iter().position(|id| *id == cid) else {
+            return true;
+        };
+        if let Some(prev) = last_pos {
+            if pos < prev {
+                return false;
+            }
+        }
+        last_pos = Some(pos);
+        j += 1;
+    }
+    true
+}
+
+/// Replace matched assistant tool-call turns with private-use sentinels and
+/// append overrides that splice the recorded raw generated ids back in (see
+/// [`maybe_record_tool_history`]). Unlike plain assistant history, tool-call
+/// turns are rewritten anywhere except as the final message: the common
+/// tool-result follow-up `[user, assistant(tool_calls), tool]` has the
+/// assistant call after the last `user`, and replaying the raw generated
+/// markup there extends the cached prefix through the whole tool call. Only
+/// assistant messages with non-empty `tool_calls`, no images, a recorded key
+/// match, and a template-order-safe tool-result run are rewritten; the
+/// sentinels are verified absent from every field of every message (including
+/// plain-history sentinels already inserted).
+fn sanitize_tool_history(
+    history: &TokenHistory,
+    msgs: &mut Vec<ChatMessage>,
+    overrides: &mut Vec<(String, Vec<u32>)>,
+) {
+    if !history.is_enabled() || msgs.is_empty() {
+        return;
+    }
+    let mut cands: Vec<(usize, Vec<u32>)> = Vec::new();
+    for i in 0..msgs.len().saturating_sub(1) {
+        let m = &msgs[i];
+        if m.role != "assistant" || m.tool_calls.is_empty() || m.images != 0 {
+            continue;
+        }
+        if !tool_history_order_safe(msgs, i) {
+            continue;
+        }
+        let key = message_tool_history_key(m);
+        if let Some(ids) = history.lookup(&key) {
+            if !ids.is_empty() {
+                cands.push((i, ids));
+            }
+        }
+    }
+    if cands.is_empty() {
+        return;
+    }
+    let mut nonce: u64 = 0;
+    loop {
+        let collides = cands.iter().enumerate().any(|(k, _)| {
+            let cand = tool_history_sentinel(nonce, k);
+            msgs.iter().any(|m| sentinel_in_message(&cand, m))
+        });
+        if !collides {
+            break;
+        }
+        nonce = nonce.wrapping_add(1);
+    }
+    for (k, (i, ids)) in cands.into_iter().enumerate() {
+        let sentinel = tool_history_sentinel(nonce, k);
+        msgs[i].content = sentinel.clone();
+        msgs[i].tool_calls.clear();
+        overrides.push((sentinel, ids));
+    }
+}
+
+/// Remember the raw generated token ids of a plain assistant reply (no tool
+/// calls) for later plain-history prefix reuse. Used for plain chat and for
+/// prose-only replies inside tool-active requests (the tool-call turns
+/// themselves go through [`maybe_record_tool_history`]).
+fn record_plain_history(sh: &Shared, r: &GenResult, history_dbg: bool) {
+    if let Some(ids) = derive_content_ids(&sh.tok, &r.tokens, &r.text, &r.finish_reason) {
+        if history_dbg {
+            let re = sh.tok.encode(&r.text);
+            eprintln!(
+                "[history] record: ids={} reencode={} equal={} content={:?}",
+                ids.len(),
+                re.len(),
+                ids == re,
+                r.text
+            );
+        }
+        sh.history.record(&r.text, &ids);
+    }
+}
+
+/// Remember the raw generated token ids of a tool-call assistant turn for
+/// later prefix reuse. `eligible` is computed by the caller (tools active,
+/// non-thinking single choice, no images/stop strings). The response must
+/// parse into tool calls, the raw text must be recoverable exactly from the
+/// generated tokens (no truncated stop text), and — for streamed responses —
+/// the calls emitted by the streaming parser must match the non-stream parse.
+fn maybe_record_tool_history(
+    sh: &Shared,
+    r: &GenResult,
+    eligible: bool,
+    streamed_calls: Option<&[String]>,
+) {
+    if !eligible || !sh.tool_history.is_enabled() {
+        return;
+    }
+    let Some(p) = parse_tool_response(&r.text) else {
+        return;
+    };
+    if p.calls.is_empty() {
+        return;
+    }
+    if let Some(names) = streamed_calls {
+        let parsed_names: Vec<&str> = p.calls.iter().map(|c| c.name.as_str()).collect();
+        let streamed: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        if streamed != parsed_names {
+            return;
+        }
+    }
+    // `derive_content_ids` with a non-tool finish reason accepts exact
+    // decode(tokens) == text or a trailing EOS/EOT bookkeeping tail.
+    let Some(ids) = derive_content_ids(&sh.tok, &r.tokens, &r.text, "stop") else {
+        return;
+    };
+    let key = parsed_tool_history_key(&p);
+    if std::env::var_os("INF_TOKEN_HISTORY_DEBUG").is_some() {
+        eprintln!(
+            "[history] record tool: ids={} key={} content={:?} calls={}",
+            ids.len(),
+            key,
+            r.text,
+            p.calls.len()
+        );
+    }
+    sh.tool_history.record(&key, &ids);
 }
 
 /// Envelope shared by every streamed chat chunk.
@@ -2596,8 +3118,17 @@ fn scan_json_prefix(s: &str) -> JsonPrefixScan {
 }
 
 /// Encode one parser event as an OpenAI `chat.completion.chunk` (the envelope
-/// is `base`: id/object/created/model). Returns `None` for no-op events.
-fn tool_stream_chunk(base: &Value, event: &ToolStreamEvent, stamp_us: u128) -> Option<Value> {
+/// is `base`: id/object/created/model). `choice_index` is the top-level
+/// `choices[i].index` (0 for single-choice; `i` for the i-th of `n` streaming
+/// choices); `stamp_us` distinguishes tool-call ids across choices
+/// (`stamp + choice_index`, matching non-stream `tool_calls_json`). Returns
+/// `None` for no-op events.
+fn tool_stream_chunk(
+    base: &Value,
+    event: &ToolStreamEvent,
+    stamp_us: u128,
+    choice_index: usize,
+) -> Option<Value> {
     let mut chunk = base.clone();
     match event {
         ToolStreamEvent::Content(text) => {
@@ -2605,14 +3136,14 @@ fn tool_stream_chunk(base: &Value, event: &ToolStreamEvent, stamp_us: u128) -> O
                 return None;
             }
             chunk["choices"] = json!([{
-                "index": 0,
+                "index": choice_index,
                 "delta": {"content": text},
                 "finish_reason": null
             }]);
         }
         ToolStreamEvent::ToolStart { index, name } => {
             chunk["choices"] = json!([{
-                "index": 0,
+                "index": choice_index,
                 "delta": {"tool_calls": [{
                     "index": index,
                     "id": tool_call_id(stamp_us, *index),
@@ -2627,7 +3158,7 @@ fn tool_stream_chunk(base: &Value, event: &ToolStreamEvent, stamp_us: u128) -> O
                 return None;
             }
             chunk["choices"] = json!([{
-                "index": 0,
+                "index": choice_index,
                 "delta": {"tool_calls": [{
                     "index": index,
                     "function": {"arguments": fragment}
@@ -2648,16 +3179,17 @@ fn write_tool_stream_events(
     base: &Value,
     events: &[ToolStreamEvent],
     stamp_us: u128,
+    choice_index: usize,
     role_sent: &mut bool,
 ) -> Result<(), String> {
     for event in events {
-        let Some(chunk) = tool_stream_chunk(base, event, stamp_us) else {
+        let Some(chunk) = tool_stream_chunk(base, event, stamp_us, choice_index) else {
             continue;
         };
         if !*role_sent {
             let mut first = base.clone();
             first["choices"] = json!([{
-                "index": 0,
+                "index": choice_index,
                 "delta": {"role": "assistant", "content": null},
                 "finish_reason": null
             }]);
@@ -2669,26 +3201,116 @@ fn write_tool_stream_events(
     Ok(())
 }
 
-/// Stream a `stream:true` chat completion with active tools incrementally.
-/// Token deltas are parsed as they arrive: prose outside `<tool_call>` blocks
-/// becomes content chunks immediately, tool-call start/argument chunks are
-/// emitted as soon as they are known (see [`ToolStreamParser`]), then a finish
-/// chunk (`finish_reason: "tool_calls"` if any call was emitted, else the
-/// engine's `finish_reason`) with `usage`, and `[DONE]`. Errors use the
-/// existing SSE error event followed by `[DONE]`.
-fn handle_chat_tool_stream(
+/// Outcome of consuming one streaming choice from the worker.
+enum ChoiceOutcome {
+    Done(GenResult),
+    /// Generation failed; the caller emits the SSE error event / stops.
+    GenError(String),
+}
+
+/// Result of an incremental tool-stream choice: the generation plus the tool
+/// names the streaming parser emitted (used to gate tool-turn history
+/// recording on stream/non-stream parse agreement).
+struct ToolStreamDone {
+    result: GenResult,
+    call_names: Vec<String>,
+}
+
+enum ToolChoiceOutcome {
+    Done(ToolStreamDone),
+    GenError(String),
+}
+
+/// Collect the tool names of `ToolStart` events, in call order.
+fn event_call_names(events: &[ToolStreamEvent]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            ToolStreamEvent::ToolStart { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn push_call_names(events: &[ToolStreamEvent], out: &mut Vec<String>) {
+    for e in events {
+        if let ToolStreamEvent::ToolStart { name, .. } = e {
+            out.push(name.clone());
+        }
+    }
+}
+
+/// Replay buffered per-token visible texts through the streaming tool parser.
+/// Used by enforced `tool_choice` streaming, where the whole attempt is
+/// buffered and validated before any chunk is written. Mirrors the incremental
+/// loop exactly, including the final `r.text` reconciliation and `finish`.
+fn tool_stream_events_for_generation(
+    visibles: &[String],
+    final_text: &str,
+) -> Vec<ToolStreamEvent> {
+    let mut parser = ToolStreamParser::new();
+    let mut events: Vec<ToolStreamEvent> = Vec::new();
+    let mut prev_clean = String::new();
+    for vis in visibles {
+        let clean = crate::session::stream_visible(vis);
+        let delta = crate::session::stream_delta(&prev_clean, clean);
+        prev_clean = clean.to_string();
+        if delta.is_empty() {
+            continue;
+        }
+        events.extend(parser.push_append(&delta));
+    }
+    let final_clean = crate::session::stream_visible(final_text);
+    let delta = crate::session::stream_delta(&prev_clean, final_clean);
+    if !delta.is_empty() {
+        events.extend(parser.push_append(&delta));
+    }
+    let mut tail = Vec::new();
+    parser.finish(&mut tail);
+    events.extend(tail);
+    events
+}
+
+/// Write the role chunk lazily (as `content: null`) if no content/tool chunk
+/// has been written for this choice yet.
+fn write_lazy_role_chunk(
     stream: &mut TcpStream,
-    rx: Receiver<Event>,
-    id: &str,
-    created: u64,
-    model: &str,
-    quiet: bool,
+    base: &Value,
+    choice_index: usize,
+    role_sent: &mut bool,
 ) -> Result<(), String> {
-    let base = chat_chunk_base(id, created, model);
-    let stamp = unix_us();
+    if !*role_sent {
+        let mut first = base.clone();
+        first["choices"] = json!([{
+            "index": choice_index,
+            "delta": {"role": "assistant", "content": null},
+            "finish_reason": null
+        }]);
+        write_sse(stream, &first)?;
+        *role_sent = true;
+    }
+    Ok(())
+}
+
+/// Stream one tool-active `auto` choice incrementally: token deltas are parsed
+/// as they arrive (prose immediately, tool-call start/argument chunks as soon
+/// as known), then a finish chunk (`finish_reason: "tool_calls"` if any call
+/// was emitted, else the engine's `finish_reason`). `include_usage` adds the
+/// `usage` object to the finish chunk (single-choice / `n=1`); for `n>1` the
+/// caller emits a final aggregate usage chunk after all choices.
+fn emit_chat_tool_choice_stream(
+    stream: &mut TcpStream,
+    base: &Value,
+    stamp: u128,
+    choice_index: usize,
+    rx: Receiver<Event>,
+    include_usage: bool,
+    quiet: bool,
+) -> Result<ToolChoiceOutcome, String> {
     let mut parser = ToolStreamParser::new();
     let mut role_sent = false;
     let mut prev_clean = String::new();
+    let mut call_names: Vec<String> = Vec::new();
     let mut err: Option<String> = None;
     let mut done: Option<GenResult> = None;
 
@@ -2702,7 +3324,8 @@ fn handle_chat_tool_stream(
                     continue;
                 }
                 let out = parser.push_append(&delta);
-                write_tool_stream_events(stream, &base, &out, stamp, &mut role_sent)?;
+                push_call_names(&out, &mut call_names);
+                write_tool_stream_events(stream, base, &out, stamp, choice_index, &mut role_sent)?;
             }
             Event::Done(r) => {
                 done = Some(r);
@@ -2716,68 +3339,155 @@ fn handle_chat_tool_stream(
     }
 
     if let Some(e) = err {
-        let _ = write_sse(stream, &sse_error_event(&e));
-    } else if let Some(r) = done {
-        // Reconcile the final visible text (stop-string trim / held-back FFFD)
-        // the same way the no-tools streaming path does.
-        let final_clean = crate::session::stream_visible(&r.text);
-        let delta = crate::session::stream_delta(&prev_clean, final_clean);
-        if !delta.is_empty() {
-            let out = parser.push_append(&delta);
-            write_tool_stream_events(stream, &base, &out, stamp, &mut role_sent)?;
-        }
-        let mut tail = Vec::new();
-        parser.finish(&mut tail);
-        write_tool_stream_events(stream, &base, &tail, stamp, &mut role_sent)?;
-        // Ensure the role chunk exists even for an empty generation.
-        if !role_sent {
-            let mut first = base.clone();
-            first["choices"] = json!([{
-                "index": 0,
-                "delta": {"role": "assistant", "content": null},
-                "finish_reason": null
-            }]);
-            write_sse(stream, &first)?;
-        }
-        let any_call = parser.call_count() > 0;
-        if !quiet {
-            let tool_note = if any_call {
-                format!(" [tool_calls={}]", parser.call_count())
-            } else {
-                String::new()
-            };
-            eprintln!(
-                "[serve] chat {} (stream, tools): {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s){}{}",
-                id,
-                r.prompt_tokens,
-                r.cached_tokens,
-                r.prefill_tokens,
-                r.tokens.len(),
-                r.prefill_ms,
-                r.decode_ms,
-                r.tokens.len() as f64 / (r.decode_ms / 1000.0).max(1e-9),
-                if r.finish_reason == "length" { " [length]" } else { "" },
-                tool_note
-            );
-        }
-        let mut fin = base.clone();
-        let finish_reason: &str = if any_call {
-            "tool_calls"
-        } else {
-            r.finish_reason.as_str()
-        };
-        fin["choices"] = json!([{
-            "index": 0,
-            "delta": {},
-            "finish_reason": finish_reason
-        }]);
-        fin["usage"] = usage_of(&r);
-        write_sse(stream, &fin)?;
+        return Ok(ToolChoiceOutcome::GenError(e));
     }
+    let Some(r) = done else {
+        return Ok(ToolChoiceOutcome::GenError(
+            "generation ended without a result".into(),
+        ));
+    };
+    // Reconcile the final visible text (stop-string trim / held-back FFFD)
+    // the same way the no-tools streaming path does.
+    let final_clean = crate::session::stream_visible(&r.text);
+    let delta = crate::session::stream_delta(&prev_clean, final_clean);
+    if !delta.is_empty() {
+        let out = parser.push_append(&delta);
+        push_call_names(&out, &mut call_names);
+        write_tool_stream_events(stream, base, &out, stamp, choice_index, &mut role_sent)?;
+    }
+    let mut tail = Vec::new();
+    parser.finish(&mut tail);
+    push_call_names(&tail, &mut call_names);
+    write_tool_stream_events(stream, base, &tail, stamp, choice_index, &mut role_sent)?;
+    write_lazy_role_chunk(stream, base, choice_index, &mut role_sent)?;
+    let any_call = parser.call_count() > 0;
+    let id = base.get("id").and_then(|x| x.as_str()).unwrap_or("");
+    if !quiet {
+        let tool_note = if any_call {
+            format!(" [tool_calls={}]", parser.call_count())
+        } else {
+            String::new()
+        };
+        eprintln!(
+            "[serve] chat {} (stream, tools): {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s){}{}",
+            id,
+            r.prompt_tokens,
+            r.cached_tokens,
+            r.prefill_tokens,
+            r.tokens.len(),
+            r.prefill_ms,
+            r.decode_ms,
+            r.tokens.len() as f64 / (r.decode_ms / 1000.0).max(1e-9),
+            if r.finish_reason == "length" { " [length]" } else { "" },
+            tool_note
+        );
+    }
+    let mut fin = base.clone();
+    let finish_reason: &str = if any_call {
+        "tool_calls"
+    } else {
+        r.finish_reason.as_str()
+    };
+    fin["choices"] = json!([{
+        "index": choice_index,
+        "delta": {},
+        "finish_reason": finish_reason
+    }]);
+    if include_usage {
+        fin["usage"] = usage_of(&r);
+    }
+    write_sse(stream, &fin)?;
+    Ok(ToolChoiceOutcome::Done(ToolStreamDone {
+        result: r,
+        call_names,
+    }))
+}
+
+/// Emit a validated, buffered enforced-`tool_choice` choice: parser events
+/// already computed from the successful attempt, role chunk lazily, then a
+/// `finish_reason: "tool_calls"` chunk (with `usage` for `n=1`). The caller
+/// has validated that at least one call was emitted, so the finish reason is
+/// always `"tool_calls"`; `r.finish_reason` is only used for the debug line.
+fn emit_chat_tool_events_buffered(
+    stream: &mut TcpStream,
+    base: &Value,
+    stamp: u128,
+    choice_index: usize,
+    r: &GenResult,
+    events: &[ToolStreamEvent],
+    include_usage: bool,
+    quiet: bool,
+) -> Result<(), String> {
+    let mut role_sent = false;
+    write_tool_stream_events(stream, base, events, stamp, choice_index, &mut role_sent)?;
+    write_lazy_role_chunk(stream, base, choice_index, &mut role_sent)?;
+    let names = event_call_names(events);
+    let id = base.get("id").and_then(|x| x.as_str()).unwrap_or("");
+    if !quiet {
+        let tool_note = if names.is_empty() {
+            String::new()
+        } else {
+            format!(" [tool_calls={}]", names.len())
+        };
+        eprintln!(
+            "[serve] chat {} (stream, tools, enforced): {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s){}{}",
+            id,
+            r.prompt_tokens,
+            r.cached_tokens,
+            r.prefill_tokens,
+            r.tokens.len(),
+            r.prefill_ms,
+            r.decode_ms,
+            r.tokens.len() as f64 / (r.decode_ms / 1000.0).max(1e-9),
+            if r.finish_reason == "length" { " [length]" } else { "" },
+            tool_note
+        );
+    }
+    let mut fin = base.clone();
+    let finish_reason: &str = if names.is_empty() {
+        r.finish_reason.as_str()
+    } else {
+        "tool_calls"
+    };
+    fin["choices"] = json!([{
+        "index": choice_index,
+        "delta": {},
+        "finish_reason": finish_reason
+    }]);
+    if include_usage {
+        fin["usage"] = usage_of(r);
+    }
+    write_sse(stream, &fin)
+}
+
+/// Stream a `stream:true` chat completion with active tools incrementally
+/// (`n=1`, `tool_choice` auto/absent). Kept as the single-choice wrapper used
+/// by the handler and tests: one choice at index 0, usage on the finish chunk,
+/// then `[DONE]`; generation errors become an SSE error event before `[DONE]`.
+fn handle_chat_tool_stream(
+    stream: &mut TcpStream,
+    rx: Receiver<Event>,
+    id: &str,
+    created: u64,
+    model: &str,
+    quiet: bool,
+) -> Result<Option<ToolStreamDone>, String> {
+    let base = chat_chunk_base(id, created, model);
+    let stamp = unix_us();
+    let outcome =
+        emit_chat_tool_choice_stream(stream, &base, stamp, 0, rx, true, quiet)?;
+    let res = match outcome {
+        ToolChoiceOutcome::Done(done) => Some(done),
+        ToolChoiceOutcome::GenError(e) => {
+            let _ = write_sse(stream, &sse_error_event(&e));
+            None
+        }
+    };
     stream
         .write_all(b"data: [DONE]\n\n")
         .and_then(|_| stream.flush())
-        .map_err(|e| format!("write: {e}"))
+        .map_err(|e| format!("write: {e}"))?;
+    Ok(res)
 }
 
 fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), String> {
@@ -2931,24 +3641,47 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
     }
     let think = think_of(&v, sh.default_think);
     // `tool_choice:"none"` renders as if no tools were supplied; otherwise the
-    // validated tools go into the GGUF template context.
-    let effective_tools: &[Value] = if tools_on { &tools } else { &[] };
+    // validated tools go into the GGUF template context. For a named function
+    // `tool_choice` the forced tool is the only function the model may call, so
+    // the prompt exposes only that tool (a constrained prompt; enforced again
+    // by response validation + retries). `auto` / `required` keep all tools.
+    let forced_tools: Vec<Value> = match &tool_choice {
+        ToolChoice::Function(name) if tools_on => tools
+            .iter()
+            .filter(|t| tool_name(t) == Some(name.as_str()))
+            .cloned()
+            .collect(),
+        _ => tools.clone(),
+    };
+    let effective_tools: &[Value] = if tools_on { &forced_tools } else { &[] };
     // Assistant token-id history (round 131): replace matching plain assistant
     // history contents with sentinels before rendering, then splice the exact
     // recorded generated content ids back after template rendering. Skipped for
     // image requests (placeholder expansion rewrites the token stream).
     let history_dbg = std::env::var_os("INF_TOKEN_HISTORY_DEBUG").is_some();
-    let (render_msgs, overrides) = if images.is_empty() {
+    let (mut render_msgs, mut overrides) = if images.is_empty() {
         sh.history.sanitize_messages(&msgs)
     } else {
         (msgs.clone(), Vec::new())
     };
+    // Tool-call-turn history (round 133, Qwen4 effort off): splice recorded raw
+    // generated ids for matching assistant `tool_calls` history messages.
+    if images.is_empty() {
+        sanitize_tool_history(&sh.tool_history, &mut render_msgs, &mut overrides);
+    }
     if history_dbg {
         eprintln!(
             "[history] sanitize: enabled={} overrides={}",
             sh.history.is_enabled(),
             overrides.len()
         );
+        if sh.tool_history.is_enabled() {
+            eprintln!(
+                "[history] tool sanitize: enabled={} total_overrides={}",
+                sh.tool_history.is_enabled(),
+                overrides.len()
+            );
+        }
     }
     let prompt = match sh.tok.render_chat_with_tools(&render_msgs, think, effective_tools) {
         Ok(text) => sh.tok.encode_with_overrides(&text, &overrides),
@@ -2996,52 +3729,85 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
         Ok(n) => n,
         Err(e) => return send_error(stream, 400, &e),
     };
-    if stream_mode && n > 1 {
-        return send_error(
-            stream,
-            400,
-            "n>1 is not supported with stream=true (use non-streaming requests)",
-        );
+    let enforce = tool_choice_enforced(&tool_choice);
+    // Prompt variants for enforced `tool_choice`: attempt 0 is the normal
+    // prompt; attempts 1.. append a directive to the last user message.
+    let mut prompts: Vec<(Vec<u32>, Vec<(usize, Vec<f32>)>)> = vec![(prompt, image_ranges)];
+    if enforce {
+        for attempt in 1..TOOL_ENFORCE_ATTEMPTS {
+            let directive = tool_choice_directive(&tool_choice, attempt);
+            let msgs2 = messages_with_directive(&render_msgs, &directive);
+            let text = match sh.tok.render_chat_with_tools(&msgs2, think, effective_tools) {
+                Ok(t) => t,
+                Err(e) => return send_error(stream, 500, &format!("chat template: {e}")),
+            };
+            let ids = sh.tok.encode_with_overrides(&text, &overrides);
+            let (p, ranges) = if images.is_empty() {
+                (ids, Vec::new())
+            } else {
+                match expand_image_placeholders(ids, &images) {
+                    Ok(v) => v,
+                    Err(e) => return send_error(stream, 400, &e),
+                }
+            };
+            prompts.push((p, ranges));
+        }
     }
-    // Record exact generated content ids for later turns only for plain chat:
-    // tools (markup/tool_calls), thinking (tags not rendered verbatim), n>1
-    // (multiple choices), images, and stop-string runs (truncated text) are
-    // excluded. `derive_content_ids` additionally refuses mismatched tokens.
-    let history_ok = !tools_on
+    // Record exact generated content ids for later turns: plain assistant
+    // content is recorded for every single-choice, non-thinking, image-free,
+    // stop-string-free run — including prose-only replies inside tool-active
+    // requests (a response that parsed into `tool_calls` goes to the separate
+    // tool-call history instead). `n>1` choices are excluded. `derive_content_ids`
+    // additionally refuses mismatched/truncated tokens.
+    let history_ok = !think
+        && n == 1
+        && images.is_empty()
+        && params.stop_strings.is_empty();
+    // Tool-call-turn history uses its own map (Qwen4 effort-off only; the map
+    // is disabled elsewhere) and only single-choice, non-thinking, tool-active
+    // runs with no images/stop strings.
+    let tool_history_ok = tools_on
         && !think
         && n == 1
         && images.is_empty()
         && params.stop_strings.is_empty();
     let mut nonstream_results: Vec<GenResult> = Vec::new();
+    let mut nonstream_parsed: Vec<Option<ParsedToolCalls>> = Vec::new();
     if !stream_mode {
         for i in 0..n {
             let mut pi = params.clone();
             if i > 0 && pi.sampling.temperature > 0.0 {
                 pi.sampling.seed = pi.sampling.seed.wrapping_add(i as u64);
             }
-            let rx = match submit(sh, prompt.clone(), pi, image_ranges.clone()) {
-                Ok(rx) => rx,
-                Err(e) => return send_error(stream, 500, &e),
+            let (r, parsed) = if enforce {
+                let (attempt, parsed) =
+                    match run_enforced_tool_choice(sh, &prompts, &pi, &tools, &tool_choice, false) {
+                        Ok(v) => v,
+                        Err(e) => return send_error(stream, 500, &e),
+                    };
+                (attempt.result, parsed)
+            } else {
+                let rx = match submit(sh, prompts[0].0.clone(), pi, prompts[0].1.clone()) {
+                    Ok(rx) => rx,
+                    Err(e) => return send_error(stream, 500, &e),
+                };
+                let r = match collect_generation(rx) {
+                    Ok(r) => r,
+                    Err(e) => return send_error(stream, 500, &e),
+                };
+                let parsed = if tools_on {
+                    parse_tool_response(&r.text)
+                } else {
+                    None
+                };
+                (r, parsed)
             };
-            let mut result: Option<GenResult> = None;
-            let mut err: Option<String> = None;
-            for ev in rx {
-                match ev {
-                    Event::Token { .. } => {}
-                    Event::Done(r) => result = Some(r),
-                    Event::Error(e) => {
-                        err = Some(e);
-                        break;
-                    }
-                }
+            if history_ok && (!tools_on || parsed.is_none()) {
+                record_plain_history(sh, &r, history_dbg);
             }
-            if let Some(e) = err {
-                return send_error(stream, 500, &e);
-            }
-            let Some(r) = result else {
-                return send_error(stream, 500, "generation ended without a result");
-            };
+            maybe_record_tool_history(sh, &r, tool_history_ok, None);
             nonstream_results.push(r);
+            nonstream_parsed.push(parsed);
         }
     }
     let id = format!("chatcmpl-{}", unix_us());
@@ -3057,28 +3823,7 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
         };
         let mut choices = Vec::with_capacity(nonstream_results.len());
         for (i, mut r) in nonstream_results.into_iter().enumerate() {
-            let parsed = if tools_on {
-                parse_tool_response(&r.text)
-            } else {
-                None
-            };
-            if history_ok {
-                if let Some(ids) =
-                    derive_content_ids(&sh.tok, &r.tokens, &r.text, &r.finish_reason)
-                {
-                    if history_dbg {
-                        let re = sh.tok.encode(&r.text);
-                        eprintln!(
-                            "[history] record: ids={} reencode={} equal={} content={:?}",
-                            ids.len(),
-                            re.len(),
-                            ids == re,
-                            r.text
-                        );
-                    }
-                    sh.history.record(&r.text, &ids);
-                }
-            }
+            let parsed = nonstream_parsed[i].take();
             let tool_note = match &parsed {
                 Some(p) => format!(" [tool_calls={}]", p.calls.len()),
                 None => String::new(),
@@ -3130,79 +3875,260 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
             }),
         );
     }
-    let rx = match submit(sh, prompt, params, image_ranges) {
-        Ok(rx) => rx,
-        Err(e) => return send_error(stream, 500, &e),
-    };
     // ---------- streaming ----------
-    write_sse_head(stream)?;
-    if tools_on {
-        return handle_chat_tool_stream(stream, rx, &id, created, &model, sh.quiet);
-    }
-    let base = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model});
-    let mut first = base.clone();
-    let mut first_choice = json!({"index": 0, "delta": {"role": "assistant"}, "finish_reason": null});
-    if want_logprobs {
-        // Role chunk carries no token logprobs; explicit null mirrors the
-        // choices shape of the content chunks below.
-        first_choice["logprobs"] = Value::Null;
-    }
-    first["choices"] = json!([first_choice]);
-    write_sse(stream, &first)?;
-    let mut st = StreamText::default();
-    let mut err: Option<String> = None;
-    let mut done: Option<GenResult> = None;
-    for ev in rx {
-        match ev {
-            Event::Token { text, logprob } => {
-                // Empty deltas (held-back U+FFFD, stop-string trim) keep their
-                // logprob entry buffered for the next emitted content chunk.
-                let Some(delta) = st.push(&text, logprob) else {
-                    continue;
-                };
+    // `n == 1` without enforced `tool_choice` keeps the exact legacy paths:
+    // submit before the SSE head (worker errors are a 500 JSON error), then
+    // either the incremental tool stream or the plain content/logprobs stream.
+    // `n > 1` and enforced `tool_choice` use the multi-choice loop below.
+    if n == 1 && !enforce {
+        let rx = match submit(sh, prompts[0].0.clone(), params, prompts[0].1.clone()) {
+            Ok(rx) => rx,
+            Err(e) => return send_error(stream, 500, &e),
+        };
+        write_sse_head(stream)?;
+        if tools_on {
+            let done = handle_chat_tool_stream(stream, rx, &id, created, &model, sh.quiet)?;
+            if let Some(d) = done {
+                maybe_record_tool_history(sh, &d.result, tool_history_ok, Some(&d.call_names));
+                // Prose-only reply in a tool-active request: a plain assistant
+                // message for the next turn's history.
+                if history_ok
+                    && d.call_names.is_empty()
+                    && parse_tool_response(&d.result.text).is_none()
+                {
+                    record_plain_history(sh, &d.result, history_dbg);
+                }
+            }
+            return Ok(());
+        }
+        let base = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model});
+        let mut first = base.clone();
+        let mut first_choice = json!({"index": 0, "delta": {"role": "assistant"}, "finish_reason": null});
+        if want_logprobs {
+            // Role chunk carries no token logprobs; explicit null mirrors the
+            // choices shape of the content chunks below.
+            first_choice["logprobs"] = Value::Null;
+        }
+        first["choices"] = json!([first_choice]);
+        write_sse(stream, &first)?;
+        let mut st = StreamText::default();
+        let mut err: Option<String> = None;
+        let mut done: Option<GenResult> = None;
+        for ev in rx {
+            match ev {
+                Event::Token { text, logprob } => {
+                    // Empty deltas (held-back U+FFFD, stop-string trim) keep their
+                    // logprob entry buffered for the next emitted content chunk.
+                    let Some(delta) = st.push(&text, logprob) else {
+                        continue;
+                    };
+                    let entries = st.take_entries();
+                    let choice = chat_stream_choice(
+                        &delta,
+                        &entries,
+                        &|id: u32| sh.tok.decode(&[id]),
+                        want_logprobs,
+                    );
+                    let mut chunk = base.clone();
+                    chunk["choices"] = json!([choice]);
+                    write_sse(stream, &chunk)?;
+                }
+                Event::Done(r) => {
+                    done = Some(r);
+                    break;
+                }
+                Event::Error(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = err {
+            let _ = write_sse(stream, &sse_error_event(&e));
+        }
+        if let Some(r) = done {
+            if history_ok {
+                record_plain_history(sh, &r, history_dbg);
+            }
+            if !sh.quiet {
+                eprintln!(
+                    "[serve] chat {} (stream): {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s)",
+                    id,
+                    r.prompt_tokens,
+                    r.cached_tokens,
+                    r.prefill_tokens,
+                    r.tokens.len(),
+                    r.prefill_ms,
+                    r.decode_ms,
+                    r.tokens.len() as f64 / (r.decode_ms / 1000.0).max(1e-9)
+                );
+            }
+            // Final tokens whose visible text was trimmed (stop string) or held
+            // back (trailing U+FFFD) still generated a logprob entry; emit them in
+            // an empty-content chunk so streamed `logprobs.content` has exactly one
+            // entry per generated token, matching non-stream `chat_logprobs`.
+            if want_logprobs && st.has_pending() {
                 let entries = st.take_entries();
                 let choice = chat_stream_choice(
-                    &delta,
+                    "",
                     &entries,
                     &|id: u32| sh.tok.decode(&[id]),
-                    want_logprobs,
+                    true,
                 );
                 let mut chunk = base.clone();
                 chunk["choices"] = json!([choice]);
                 write_sse(stream, &chunk)?;
             }
-            Event::Done(r) => {
-                done = Some(r);
-                break;
+            let mut fin = base.clone();
+            let mut fin_choice = json!({"index": 0, "delta": {}, "finish_reason": r.finish_reason});
+            if want_logprobs {
+                // Finish chunk never carries token logprobs.
+                fin_choice["logprobs"] = Value::Null;
             }
-            Event::Error(e) => {
-                err = Some(e);
-                break;
-            }
+            fin["choices"] = json!([fin_choice]);
+            fin["usage"] = usage_of(&r);
+            write_sse(stream, &fin)?;
         }
+        return stream
+            .write_all(b"data: [DONE]\n\n")
+            .and_then(|_| stream.flush())
+            .map_err(|e| format!("write: {e}"));
     }
-    if let Some(e) = err {
-        let _ = write_sse(stream, &sse_error_event(&e));
-    }
-    if let Some(r) = done {
-        if history_ok {
-            if let Some(ids) = derive_content_ids(&sh.tok, &r.tokens, &r.text, &r.finish_reason) {
-                if history_dbg {
-                    let re = sh.tok.encode(&r.text);
-                    eprintln!(
-                        "[history] record: ids={} reencode={} equal={} content={:?}",
-                        ids.len(),
-                        re.len(),
-                        ids == re,
-                        r.text
-                    );
+
+    // ---------- multi-choice / enforced streaming ----------
+    // Choices are generated sequentially from the same prompt (`n` in 1..=8;
+    // choice `i` gets seed `seed+i` when sampling), each choice's chunks carry
+    // its own `choices[i].index` (role chunk -> content/tool deltas -> finish
+    // `{"index": i, "delta": {}, "finish_reason": ...}`), and after all choices
+    // complete a final `choices: []` chunk carries the aggregate `usage`
+    // (prompt counted once, completion tokens summed, cached from choice 0) —
+    // the same accounting as non-streaming `n>1`. Streaming `logprobs`/tool
+    // deltas are supported per choice (tools+stream+logprobs stays 400 above).
+    // Enforced `tool_choice` retries before emitting anything for its choice;
+    // a failure emits the SSE error event and no usage/finish for the failed
+    // choice (choices already completed stay written), then `[DONE]`.
+    write_sse_head(stream)?;
+    let base = chat_chunk_base(&id, created, &model);
+    let stamp = unix_us();
+    let mut results: Vec<GenResult> = Vec::new();
+    let mut failed: Option<String> = None;
+    'choices: for i in 0..n {
+        let mut pi = params.clone();
+        if i > 0 && pi.sampling.temperature > 0.0 {
+            pi.sampling.seed = pi.sampling.seed.wrapping_add(i as u64);
+        }
+        if tools_on && enforce {
+            // Buffer each attempt, validate, then emit the parsed chunks.
+            let (attempt, _parsed) =
+                match run_enforced_tool_choice(sh, &prompts, &pi, &tools, &tool_choice, true) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        failed = Some(e);
+                        break 'choices;
+                    }
+                };
+            let r = &attempt.result;
+            let events = tool_stream_events_for_generation(&attempt.visibles, &r.text);
+            let names: Vec<String> = event_call_names(&events)
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            emit_chat_tool_events_buffered(
+                stream,
+                &base,
+                stamp + i as u128,
+                i,
+                r,
+                &events,
+                n == 1,
+                sh.quiet,
+            )?;
+            maybe_record_tool_history(sh, r, tool_history_ok, Some(&names));
+            results.push(attempt.result);
+            continue 'choices;
+        }
+        if tools_on {
+            // `auto` tool stream, one choice at a time (incremental).
+            let rx = match submit(sh, prompts[0].0.clone(), pi, prompts[0].1.clone()) {
+                Ok(rx) => rx,
+                Err(e) => {
+                    failed = Some(e);
+                    break 'choices;
                 }
-                sh.history.record(&r.text, &ids);
+            };
+            match emit_chat_tool_choice_stream(
+                stream,
+                &base,
+                stamp + i as u128,
+                i,
+                rx,
+                n == 1,
+                sh.quiet,
+            )? {
+                ToolChoiceOutcome::Done(d) => {
+                    maybe_record_tool_history(sh, &d.result, tool_history_ok, Some(&d.call_names));
+                    results.push(d.result);
+                }
+                ToolChoiceOutcome::GenError(e) => {
+                    failed = Some(e);
+                    break 'choices;
+                }
+            }
+            continue 'choices;
+        }
+        // Plain content stream (no active tools).
+        let rx = match submit(sh, prompts[0].0.clone(), pi, prompts[0].1.clone()) {
+            Ok(rx) => rx,
+            Err(e) => {
+                failed = Some(e);
+                break 'choices;
+            }
+        };
+        let mut role = base.clone();
+        role["choices"] = json!([chat_stream_role_choice(i, want_logprobs)]);
+        write_sse(stream, &role)?;
+        let mut st = StreamText::default();
+        let mut gen_err: Option<String> = None;
+        let mut done: Option<GenResult> = None;
+        for ev in rx {
+            match ev {
+                Event::Token { text, logprob } => {
+                    let Some(delta) = st.push(&text, logprob) else {
+                        continue;
+                    };
+                    let entries = st.take_entries();
+                    let choice = chat_stream_choice_at(
+                        i,
+                        &delta,
+                        &entries,
+                        &|id: u32| sh.tok.decode(&[id]),
+                        want_logprobs,
+                    );
+                    let mut chunk = base.clone();
+                    chunk["choices"] = json!([choice]);
+                    write_sse(stream, &chunk)?;
+                }
+                Event::Done(r) => {
+                    done = Some(r);
+                    break;
+                }
+                Event::Error(e) => {
+                    gen_err = Some(e);
+                    break;
+                }
             }
         }
+        if let Some(e) = gen_err {
+            failed = Some(e);
+            break 'choices;
+        }
+        let Some(r) = done else {
+            failed = Some("generation ended without a result".into());
+            break 'choices;
+        };
         if !sh.quiet {
             eprintln!(
-                "[serve] chat {} (stream): {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s)",
+                "[serve] chat {} (stream): {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s){}",
                 id,
                 r.prompt_tokens,
                 r.cached_tokens,
@@ -3210,16 +4136,14 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
                 r.tokens.len(),
                 r.prefill_ms,
                 r.decode_ms,
-                r.tokens.len() as f64 / (r.decode_ms / 1000.0).max(1e-9)
+                r.tokens.len() as f64 / (r.decode_ms / 1000.0).max(1e-9),
+                if n > 1 { format!(" [n={n}]") } else { String::new() }
             );
         }
-        // Final tokens whose visible text was trimmed (stop string) or held
-        // back (trailing U+FFFD) still generated a logprob entry; emit them in
-        // an empty-content chunk so streamed `logprobs.content` has exactly one
-        // entry per generated token, matching non-stream `chat_logprobs`.
         if want_logprobs && st.has_pending() {
             let entries = st.take_entries();
-            let choice = chat_stream_choice(
+            let choice = chat_stream_choice_at(
+                i,
                 "",
                 &entries,
                 &|id: u32| sh.tok.decode(&[id]),
@@ -3230,14 +4154,24 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
             write_sse(stream, &chunk)?;
         }
         let mut fin = base.clone();
-        let mut fin_choice = json!({"index": 0, "delta": {}, "finish_reason": r.finish_reason});
+        let mut fin_choice = json!({"index": i, "delta": {}, "finish_reason": r.finish_reason});
         if want_logprobs {
-            // Finish chunk never carries token logprobs.
             fin_choice["logprobs"] = Value::Null;
         }
         fin["choices"] = json!([fin_choice]);
-        fin["usage"] = usage_of(&r);
+        if n == 1 {
+            fin["usage"] = usage_of(&r);
+        }
         write_sse(stream, &fin)?;
+        results.push(r);
+    }
+    if let Some(e) = failed {
+        let _ = write_sse(stream, &sse_error_event(&e));
+    } else if n > 1 {
+        let mut usage_chunk = base.clone();
+        usage_chunk["choices"] = json!([]);
+        usage_chunk["usage"] = usage_of_many(&results);
+        write_sse(stream, &usage_chunk)?;
     }
     stream
         .write_all(b"data: [DONE]\n\n")
@@ -3893,7 +4827,8 @@ mod tests {
             tx.send(ev).unwrap();
         }
         drop(tx);
-        let res = handle_chat_tool_stream(&mut server, rx, "chatcmpl-test", 123, "m", true);
+        let res = handle_chat_tool_stream(&mut server, rx, "chatcmpl-test", 123, "m", true)
+            .map(|_| ());
         drop(server);
         let mut body = String::new();
         let mut buf = [0u8; 4096];
@@ -4624,8 +5559,10 @@ mod tests {
                 "schema is required",
             ),
             (
-                r#"{"type":"json_schema","json_schema":{"schema":{"oneOf":[]}}}"#,
-                "unsupported schema keyword 'oneOf'",
+                // `oneOf`/`anyOf`/`allOf` are supported by json_grammar since
+                // round 133; `$ref` remains an unsupported schema keyword.
+                r##"{"type":"json_schema","json_schema":{"schema":{"$ref":"#/x"}}}"##,
+                "unsupported schema keyword '$ref'",
             ),
             (
                 r#"{"type":"json_schema","json_schema":{"schema":{"type":"object","additionalProperties":{"type":"string"}}}}"#,
@@ -4913,6 +5850,518 @@ mod tests {
             json!({"text": "hi", "index": 0, "logprobs": null, "finish_reason": null})
         );
     }
+
+    // ---- round 133: n>1 streaming, tool_choice enforcement, echo, tool-turn history ----
+
+    #[test]
+    fn parse_n_accepts_one_to_eight_and_rejects_others() {
+        for n in 1..=8u64 {
+            assert_eq!(parse_n(&json!({"n": n})).unwrap(), n as usize);
+        }
+        assert_eq!(parse_n(&json!({})).unwrap(), 1);
+        assert_eq!(parse_n(&json!({"n": null})).unwrap(), 1);
+        for bad in [
+            json!({"n": 0}),
+            json!({"n": 9}),
+            json!({"n": -1}),
+            json!({"n": 1.5}),
+            json!({"n": "2"}),
+        ] {
+            assert!(parse_n(&bad).is_err(), "expected invalid n: {bad}");
+        }
+    }
+
+    #[test]
+    fn multi_choice_stream_helpers_carry_choice_index() {
+        let decode = |id: u32| format!("<{id}>");
+        let entries = vec![lp_entry(10, -0.5, &[(10, -0.5)])];
+        for i in [0usize, 1, 7] {
+            let c = chat_stream_choice_at(i, "Hi", &entries, &decode, true);
+            assert_eq!(c["index"], i);
+            assert_eq!(c["delta"]["content"], "Hi");
+            assert_eq!(c["finish_reason"], Value::Null);
+            assert_eq!(c["logprobs"]["content"][0]["token"], "<10>");
+            let role = chat_stream_role_choice(i, true);
+            assert_eq!(role["index"], i);
+            assert_eq!(role["delta"]["role"], "assistant");
+            assert_eq!(role["logprobs"], Value::Null);
+            assert!(chat_stream_role_choice(i, false).get("logprobs").is_none());
+            let plain = chat_stream_choice_at(i, "x", &[], &decode, false);
+            assert_eq!(plain["index"], i);
+            assert!(plain.get("logprobs").is_none());
+            let comp = completion_stream_choice_at(i, "x", &[], &decode, false);
+            assert_eq!(comp["index"], i);
+            assert_eq!(comp["logprobs"], Value::Null);
+            let comp_lp = completion_stream_choice_at(i, "x", &entries, &decode, true);
+            assert_eq!(comp_lp["index"], i);
+            assert_eq!(comp_lp["logprobs"]["tokens"], json!(["<10>"]));
+            assert_eq!(comp_lp["logprobs"]["token_logprobs"], json!([-0.5]));
+        }
+        // Single-choice wrappers stay at index 0.
+        assert_eq!(chat_stream_choice("x", &[], &decode, false)["index"], 0);
+        assert_eq!(completion_stream_choice("x", &[], &decode, false)["index"], 0);
+    }
+
+    #[test]
+    fn usage_of_many_aggregates_n_choices_like_nonstream() {
+        let mut a = test_gen_result("a", "stop");
+        a.prompt_tokens = 21;
+        a.cached_tokens = 0;
+        a.tokens = vec![1, 2];
+        let mut b = test_gen_result("b", "length");
+        b.prompt_tokens = 21;
+        b.cached_tokens = 20;
+        b.tokens = vec![3, 4, 5];
+        let usage = usage_of_many(&[a.clone(), b]);
+        assert_eq!(usage["prompt_tokens"], 21, "prompt counted once");
+        assert_eq!(usage["completion_tokens"], 5, "completion summed across choices");
+        assert_eq!(usage["total_tokens"], 26);
+        assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 0, "cached from first choice");
+        // n=1 aggregate equals the single-choice usage builder.
+        assert_eq!(usage_of_many(&[a.clone()]), usage_of(&a));
+    }
+
+    fn weather_and_time_tools() -> Vec<Value> {
+        vec![
+            weather_tool(),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "get_time",
+                    "description": "Get the current time in a timezone",
+                    "parameters": {"type": "object", "properties": {"tz": {"type": "string"}}}
+                }
+            }),
+        ]
+    }
+
+    #[test]
+    fn check_tool_choice_enforces_required_and_named() {
+        let tools = weather_and_time_tools();
+        let weather = parse_tool_response(
+            "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+        );
+        let time = parse_tool_response(
+            "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"tz\": \"Europe/Paris\"}}\n</tool_call>",
+        );
+        let bogus = parse_tool_response(
+            "<tool_call>\n{\"name\": \"nope\", \"arguments\": {}}\n</tool_call>",
+        );
+        let mixed = parse_tool_response(
+            "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"tz\": \"Europe/Paris\"}}\n</tool_call>",
+        );
+        let xml_weather = parse_tool_response(
+            "I'll check.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
+        );
+        assert!(weather.is_some() && time.is_some() && bogus.is_some() && mixed.is_some());
+        assert!(xml_weather.is_some());
+
+        // auto / none are never enforced.
+        for c in [ToolChoice::Auto, ToolChoice::None] {
+            assert!(check_tool_choice(&c, &tools, None).is_ok());
+            assert!(check_tool_choice(&c, &tools, weather.as_ref()).is_ok());
+        }
+        // required: >= 1 call, every emitted call must be a supplied tool.
+        let req = ToolChoice::Required;
+        assert!(check_tool_choice(&req, &tools, None)
+            .unwrap_err()
+            .contains("no tool call"));
+        assert!(check_tool_choice(&req, &tools, bogus.as_ref())
+            .unwrap_err()
+            .contains("unknown tool 'nope'"));
+        assert!(check_tool_choice(&req, &tools, weather.as_ref()).is_ok());
+        assert!(check_tool_choice(&req, &tools, xml_weather.as_ref()).is_ok());
+        assert!(check_tool_choice(&req, &tools, mixed.as_ref()).is_ok());
+        // named function: >= 1 call, every emitted call must be that function.
+        let named = ToolChoice::Function("get_time".into());
+        assert!(check_tool_choice(&named, &tools, None)
+            .unwrap_err()
+            .contains("expected 'get_time'"));
+        assert!(check_tool_choice(&named, &tools, weather.as_ref())
+            .unwrap_err()
+            .contains("instead of the required function 'get_time'"));
+        assert!(check_tool_choice(&named, &tools, time.as_ref()).is_ok());
+        assert!(check_tool_choice(&named, &tools, mixed.as_ref())
+            .unwrap_err()
+            .contains("instead of the required function 'get_time'"));
+        let named_w = ToolChoice::Function("get_weather".into());
+        assert!(check_tool_choice(&named_w, &tools, xml_weather.as_ref()).is_ok());
+    }
+
+    #[test]
+    fn enforcement_directives_are_bounded_and_name_the_required_tool() {
+        assert_eq!(tool_choice_directive(&ToolChoice::Auto, 1), "");
+        assert_eq!(tool_choice_directive(&ToolChoice::None, 1), "");
+        let req1 = tool_choice_directive(&ToolChoice::Required, 1);
+        let req2 = tool_choice_directive(&ToolChoice::Required, 2);
+        assert!(req1.contains("required") && req2.contains("mandatory"));
+        assert_ne!(req1, req2);
+        let named1 = tool_choice_directive(&ToolChoice::Function("get_time".into()), 1);
+        let named2 = tool_choice_directive(&ToolChoice::Function("get_time".into()), 2);
+        assert!(named1.contains("`get_time`") && named2.contains("`get_time`"));
+        assert_ne!(named1, named2);
+        assert!(TOOL_ENFORCE_ATTEMPTS >= 2 && TOOL_ENFORCE_ATTEMPTS <= 5);
+        let err = tool_enforce_error(
+            &ToolChoice::Function("get_time".into()),
+            TOOL_ENFORCE_ATTEMPTS,
+            "no tool call was emitted (expected 'get_time')",
+        );
+        assert!(err.contains("get_time"));
+        assert!(err.contains("after 3 attempts"));
+        assert!(err.contains("last failure"));
+        let err = tool_enforce_error(&ToolChoice::Required, TOOL_ENFORCE_ATTEMPTS, "no tool call was emitted");
+        assert!(err.contains("required") && err.contains("after 3 attempts"));
+    }
+
+    #[test]
+    fn enforcement_directive_is_appended_to_last_user_message_only() {
+        let msgs = vec![
+            ChatMessage { role: "system".into(), content: "sys".into(), ..Default::default() },
+            ChatMessage { role: "user".into(), content: "first".into(), ..Default::default() },
+            ChatMessage { role: "assistant".into(), content: "ok".into(), ..Default::default() },
+            ChatMessage { role: "user".into(), content: "last".into(), ..Default::default() },
+            ChatMessage { role: "assistant".into(), content: "tail".into(), ..Default::default() },
+        ];
+        let out = messages_with_directive(&msgs, "[directive]");
+        assert_eq!(out.len(), msgs.len());
+        assert_eq!(out[0].content, "sys");
+        assert_eq!(out[1].content, "first");
+        assert_eq!(out[2].content, "ok");
+        assert_eq!(out[3].content, "last\n\n[directive]");
+        assert_eq!(out[4].content, "tail");
+        // No user message: append a user directive message.
+        let only_sys = vec![ChatMessage {
+            role: "system".into(),
+            content: "sys".into(),
+            ..Default::default()
+        }];
+        let out = messages_with_directive(&only_sys, "[directive]");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].content, "sys");
+        assert_eq!(out[1].role, "user");
+        assert_eq!(out[1].content, "[directive]");
+    }
+
+    #[test]
+    fn buffered_tool_events_replay_matches_incremental_parser() {
+        let cases: Vec<Vec<&str>> = vec![
+            vec![
+                "  <tool_",
+                "call>\n{\"na",
+                "me\": \"get_weather\", \"arguments\": {\"city\": \"Par",
+                "is\"}}",
+                "</tool_call>\n",
+            ],
+            vec![
+                "I'll check.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nPar",
+                "is\n</parameter>\n</function>\n</tool_call>\n",
+            ],
+            vec!["plain ", "prose ", "only"],
+            vec![
+                "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}",
+                "\n</tool_call>",
+            ],
+        ];
+        for pieces in cases {
+            let (per, tail, _) = drive_parser(&pieces);
+            let expected = flatten_events(&per, &tail);
+            let vis: Vec<String> = token_events(&pieces)
+                .into_iter()
+                .map(|e| match e {
+                    Event::Token { text, .. } => text,
+                    _ => unreachable!(),
+                })
+                .collect();
+            let final_text = vis.last().cloned().unwrap_or_default();
+            let got = tool_stream_events_for_generation(&vis, &final_text);
+            assert_eq!(got, expected, "buffered replay must match incremental parse: {pieces:?}");
+            let names: Vec<String> = event_call_names(&got).iter().map(|s| s.to_string()).collect();
+            if let Some(p) = parse_tool_response(&final_text) {
+                let parsed: Vec<String> = p.calls.iter().map(|c| c.name.clone()).collect();
+                assert_eq!(names, parsed, "streamed call names must match non-stream parse: {pieces:?}");
+            } else {
+                assert!(names.is_empty(), "no streamed calls without a non-stream parse: {pieces:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tool_history_keys_match_response_and_echoed_request() {
+        // Qwen3 JSON single call.
+        let parsed = parse_tool_response(
+            "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+        )
+        .unwrap();
+        let key = parsed_tool_history_key(&parsed);
+        let req = json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}]
+        });
+        let calls = parse_message_tool_calls(&req, 0).unwrap();
+        let m = ChatMessage {
+            role: "assistant".into(),
+            content: String::new(),
+            tool_calls: calls,
+            ..Default::default()
+        };
+        assert_eq!(message_tool_history_key(&m), key);
+        // Call ids are not part of the key; arguments and order are.
+        let req_other_id = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "call_zzz", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}]
+        });
+        let m2 = ChatMessage {
+            role: "assistant".into(),
+            content: String::new(),
+            tool_calls: parse_message_tool_calls(&req_other_id, 0).unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(message_tool_history_key(&m2), key);
+        let edited = json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Rome\"}"}}]
+        });
+        let m3 = ChatMessage {
+            role: "assistant".into(),
+            content: String::new(),
+            tool_calls: parse_message_tool_calls(&edited, 0).unwrap(),
+            ..Default::default()
+        };
+        assert_ne!(message_tool_history_key(&m3), key);
+        // Qwen4 XML response with prose + two calls, echoed as tool_calls.
+        let xml = "Let me check.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=get_time>\n<parameter=tz>\nEurope/Paris\n</parameter>\n</function>\n</tool_call>";
+        let p = parse_tool_response(xml).unwrap();
+        assert_eq!(p.calls.len(), 2);
+        assert_eq!(p.content.as_deref(), Some("Let me check."));
+        let key2 = parsed_tool_history_key(&p);
+        let req2 = json!({
+            "role": "assistant",
+            "content": "Let me check.",
+            "tool_calls": [
+                {"id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}},
+                {"id": "call_b", "type": "function", "function": {"name": "get_time", "arguments": "{\"tz\":\"Europe/Paris\"}"}}
+            ]
+        });
+        let m4 = ChatMessage {
+            role: "assistant".into(),
+            content: "Let me check.".into(),
+            tool_calls: parse_message_tool_calls(&req2, 0).unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(message_tool_history_key(&m4), key2);
+        // Reordered calls never match.
+        let req2_swapped = json!({
+            "role": "assistant",
+            "content": "Let me check.",
+            "tool_calls": [
+                {"id": "call_b", "type": "function", "function": {"name": "get_time", "arguments": "{\"tz\":\"Europe/Paris\"}"}},
+                {"id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}
+            ]
+        });
+        let m5 = ChatMessage {
+            role: "assistant".into(),
+            content: "Let me check.".into(),
+            tool_calls: parse_message_tool_calls(&req2_swapped, 0).unwrap(),
+            ..Default::default()
+        };
+        assert_ne!(message_tool_history_key(&m5), key2);
+    }
+
+    #[test]
+    fn tool_history_sanitize_rewrites_matching_tool_turns_with_sentinels() {
+        let response = "Let me check.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+        let parsed = parse_tool_response(response).unwrap();
+        let key = parsed_tool_history_key(&parsed);
+        let raw_ids = vec![700u32, 701, 702, 703, 704];
+        let history = TokenHistory::new(8);
+        history.record(&key, &raw_ids);
+        let assistant_req = json!({
+            "role": "assistant",
+            "content": "Let me check.",
+            "tool_calls": [{"id": "call_abc", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}]
+        });
+        let make_msgs = |content: &str, args: &str| {
+            let mut m = assistant_req.clone();
+            m["content"] = json!(content);
+            m["tool_calls"][0]["function"]["arguments"] = json!(args);
+            vec![
+                ChatMessage { role: "user".into(), content: "What's the weather in Paris?".into(), ..Default::default() },
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: content.into(),
+                    tool_calls: parse_message_tool_calls(&m, 0).unwrap(),
+                    ..Default::default()
+                },
+                ChatMessage {
+                    role: "tool".into(),
+                    content: "{\"temperature\": 15}".into(),
+                    tool_call_id: Some("call_abc".into()),
+                    name: Some("get_weather".into()),
+                    ..Default::default()
+                },
+                ChatMessage { role: "user".into(), content: "And in Rome?".into(), ..Default::default() },
+            ]
+        };
+
+        // Matching history turn (before the last user message): rewritten.
+        let mut msgs = make_msgs("Let me check.", "{\"city\":\"Paris\"}");
+        let mut overrides: Vec<(String, Vec<u32>)> = Vec::new();
+        sanitize_tool_history(&history, &mut msgs, &mut overrides);
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[0].1, raw_ids);
+        assert_eq!(msgs[1].content, overrides[0].0);
+        assert!(msgs[1].content.starts_with('\u{E000}'));
+        assert!(msgs[1].tool_calls.is_empty(), "cleared so the template renders only the sentinel");
+        assert_eq!(msgs[0].content, "What's the weather in Paris?");
+        assert_eq!(msgs[2].content, "{\"temperature\": 15}");
+        assert_eq!(msgs[3].content, "And in Rome?");
+
+        // Caller-edited arguments or prose never match: untouched.
+        let mut edited_args = make_msgs("Let me check.", "{\"city\":\"Rome\"}");
+        let mut ov = Vec::new();
+        sanitize_tool_history(&history, &mut edited_args, &mut ov);
+        assert!(ov.is_empty());
+        assert!(!edited_args[1].tool_calls.is_empty());
+        assert_eq!(edited_args[1].content, "Let me check.");
+        let mut edited_prose = make_msgs("Let me check again.", "{\"city\":\"Paris\"}");
+        let mut ov = Vec::new();
+        sanitize_tool_history(&history, &mut edited_prose, &mut ov);
+        assert!(ov.is_empty());
+        assert!(!edited_prose[1].tool_calls.is_empty());
+
+        // Tool-result follow-up: `[user, assistant(tool_calls), tool]` — the
+        // assistant call is after the last user but not the final message, so
+        // it IS rewritten (the common tool round-trip prefix-reuse case).
+        let mut follow_up = vec![
+            ChatMessage { role: "user".into(), content: "What's the weather in Paris?".into(), ..Default::default() },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "Let me check.".into(),
+                tool_calls: parse_message_tool_calls(&assistant_req, 0).unwrap(),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: "{\"temperature\": 15}".into(),
+                tool_call_id: Some("call_abc".into()),
+                name: Some("get_weather".into()),
+                ..Default::default()
+            },
+        ];
+        let mut ov = Vec::new();
+        sanitize_tool_history(&history, &mut follow_up, &mut ov);
+        assert_eq!(ov.len(), 1);
+        assert_eq!(ov[0].1, raw_ids);
+        assert_eq!(follow_up[1].content, ov[0].0);
+        assert!(follow_up[1].tool_calls.is_empty());
+        assert_eq!(follow_up[2].content, "{\"temperature\": 15}");
+
+        // The same assistant turn as the final message (continuation) is never rewritten.
+        let mut tail_turn = vec![
+            ChatMessage { role: "user".into(), content: "u".into(), ..Default::default() },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "Let me check.".into(),
+                tool_calls: parse_message_tool_calls(&assistant_req, 0).unwrap(),
+                ..Default::default()
+            },
+        ];
+        let mut ov = Vec::new();
+        sanitize_tool_history(&history, &mut tail_turn, &mut ov);
+        assert!(ov.is_empty());
+        assert_eq!(tail_turn[1].content, "Let me check.");
+
+        // Sentinel collision with a user field increments the nonce (still safe).
+        let mut colliding = make_msgs("Let me check.", "{\"city\":\"Paris\"}");
+        colliding[0].content = format!("please echo {} now", tool_history_sentinel(0, 0));
+        let mut ov = Vec::new();
+        sanitize_tool_history(&history, &mut colliding, &mut ov);
+        assert_eq!(ov.len(), 1);
+        assert_ne!(ov[0].0, tool_history_sentinel(0, 0));
+        assert_eq!(ov[0].0, tool_history_sentinel(1, 0));
+        assert_eq!(ov[0].1, raw_ids);
+        assert!(colliding[0].content.contains(&tool_history_sentinel(0, 0)));
+
+        // Disabled history is a no-op.
+        let off = TokenHistory::new(0);
+        let mut msgs = make_msgs("Let me check.", "{\"city\":\"Paris\"}");
+        let mut ov = Vec::new();
+        sanitize_tool_history(&off, &mut msgs, &mut ov);
+        assert!(ov.is_empty());
+        assert!(!msgs[1].tool_calls.is_empty());
+    }
+
+    #[test]
+    fn tool_history_order_safe_matches_qwen4_tool_result_reordering() {
+        let assistant = |calls: &[(&str, &str)]| ChatMessage {
+            role: "assistant".into(),
+            content: String::new(),
+            tool_calls: calls
+                .iter()
+                .map(|(id, name)| ToolCall {
+                    id: (*id).into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: (*name).into(),
+                        arguments: json!({}),
+                    },
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let tool_msg = |id: Option<&str>| ChatMessage {
+            role: "tool".into(),
+            content: "ok".into(),
+            tool_call_id: id.map(|s| s.to_string()),
+            ..Default::default()
+        };
+        // One call: any single result keeps its position.
+        let msgs = vec![
+            assistant(&[("call_a", "get_weather")]),
+            tool_msg(Some("call_a")),
+        ];
+        assert!(tool_history_order_safe(&msgs, 0));
+        // Two calls with results already in call order: template sort is a no-op.
+        let msgs = vec![
+            assistant(&[("call_a", "get_weather"), ("call_b", "get_time")]),
+            tool_msg(Some("call_a")),
+            tool_msg(Some("call_b")),
+        ];
+        assert!(tool_history_order_safe(&msgs, 0));
+        // Out-of-order results: template would reorder when call ids resolve, so
+        // clearing tool_calls is unsafe -> skip.
+        let msgs = vec![
+            assistant(&[("call_a", "get_weather"), ("call_b", "get_time")]),
+            tool_msg(Some("call_b")),
+            tool_msg(Some("call_a")),
+        ];
+        assert!(!tool_history_order_safe(&msgs, 0));
+        // Unresolvable / missing ids make the template fall back to input order
+        // in both cases (with and without tool_calls) -> safe.
+        let msgs = vec![
+            assistant(&[("call_a", "get_weather"), ("call_b", "get_time")]),
+            tool_msg(Some("call_b")),
+            tool_msg(Some("call_zzz")),
+            tool_msg(Some("call_a")),
+        ];
+        assert!(tool_history_order_safe(&msgs, 0));
+        let msgs = vec![
+            assistant(&[("call_a", "get_weather"), ("call_b", "get_time")]),
+            tool_msg(Some("call_b")),
+            tool_msg(None),
+            tool_msg(Some("call_a")),
+        ];
+        assert!(tool_history_order_safe(&msgs, 0));
+        // No following tool messages at all: nothing to reorder.
+        let msgs = vec![
+            assistant(&[("call_a", "get_weather")]),
+            ChatMessage { role: "user".into(), content: "next".into(), ..Default::default() },
+        ];
+        assert!(tool_history_order_safe(&msgs, 0));
+    }
 }
 
 fn unix_us() -> u128 {
@@ -4942,10 +6391,19 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
         Err(e) => return send_error(stream, 400, &e),
     };
     // Prompt: string | token-id array | string array (first string).
+    // `prompt_echo` is the text `echo:true` prepends to every choice: the
+    // prompt string as supplied, or the decoded text for a token-id array.
+    let mut prompt_echo = String::new();
     let prompt_ids: Vec<u32> = match v.get("prompt") {
-        Some(Value::String(s)) => sh.tok.encode(s),
+        Some(Value::String(s)) => {
+            prompt_echo = s.clone();
+            sh.tok.encode(s)
+        }
         Some(Value::Array(a)) => match a.first() {
-            Some(Value::String(s)) => sh.tok.encode(s),
+            Some(Value::String(s)) => {
+                prompt_echo = s.clone();
+                sh.tok.encode(s)
+            }
             Some(Value::Number(_)) => {
                 let mut ids = Vec::with_capacity(a.len());
                 for x in a {
@@ -4954,6 +6412,7 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
                         None => return send_error(stream, 400, "'prompt' token ids must be integers"),
                     }
                 }
+                prompt_echo = sh.tok.decode(&ids);
                 ids
             }
             _ => return send_error(stream, 400, "'prompt' array must contain strings or token ids"),
@@ -4980,6 +6439,18 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
             ),
         );
     }
+    // `echo:true` prepends the prompt text to each choice's `text`. Prompt
+    // logprobs would additionally require per-position logits over the prompt,
+    // which the session/engine does not expose (logprobs are computed only for
+    // generated tokens); reject the combination rather than fabricate values.
+    let echo = get_bool(&v, "echo").unwrap_or(false);
+    if echo && params.logprobs {
+        return send_error(
+            stream,
+            400,
+            "echo is not supported together with logprobs (prompt-position logits are not available; omit echo or omit logprobs)",
+        );
+    }
     let stream_mode = get_bool(&v, "stream").unwrap_or(false);
     // Streaming `logprobs` is supported on completions: each chunk carries the
     // per-token entries for the tokens first visible in that chunk, in the same
@@ -4990,13 +6461,6 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
         Ok(n) => n,
         Err(e) => return send_error(stream, 400, &e),
     };
-    if stream_mode && n > 1 {
-        return send_error(
-            stream,
-            400,
-            "n>1 is not supported with stream=true (use non-streaming requests)",
-        );
-    }
     let mut nonstream_results: Vec<GenResult> = Vec::new();
     if !stream_mode {
         for i in 0..n {
@@ -5008,23 +6472,9 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
                 Ok(rx) => rx,
                 Err(e) => return send_error(stream, 500, &e),
             };
-            let mut result: Option<GenResult> = None;
-            let mut err: Option<String> = None;
-            for ev in rx {
-                match ev {
-                    Event::Token { .. } => {}
-                    Event::Done(r) => result = Some(r),
-                    Event::Error(e) => {
-                        err = Some(e);
-                        break;
-                    }
-                }
-            }
-            if let Some(e) = err {
-                return send_error(stream, 500, &e);
-            }
-            let Some(r) = result else {
-                return send_error(stream, 500, "generation ended without a result");
+            let r = match collect_generation(rx) {
+                Ok(r) => r,
+                Err(e) => return send_error(stream, 500, &e),
             };
             nonstream_results.push(r);
         }
@@ -5055,10 +6505,20 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
                     n_note
                 );
             }
+            let logprobs = if want_logprobs {
+                completion_logprobs(&r, &sh.tok)
+            } else {
+                Value::Null
+            };
+            let text = if echo {
+                format!("{prompt_echo}{}", r.text)
+            } else {
+                r.text
+            };
             choices.push(json!({
-                "text": r.text,
+                "text": text,
                 "index": i,
-                "logprobs": if want_logprobs { completion_logprobs(&r, &sh.tok) } else { Value::Null },
+                "logprobs": logprobs,
                 "finish_reason": r.finish_reason
             }));
         }
@@ -5072,55 +6532,111 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
             }),
         );
     }
-    let rx = match submit(sh, prompt_ids, params, Vec::new()) {
-        Ok(rx) => rx,
-        Err(e) => return send_error(stream, 500, &e),
-    };
-    write_sse_head(stream)?;
-    let base = json!({"id": id, "object": "text_completion", "created": created, "model": model});
-    let mut st = StreamText::default();
-    let mut err: Option<String> = None;
-    let mut done: Option<GenResult> = None;
-    for ev in rx {
-        match ev {
-            Event::Token { text, logprob } => {
-                // Empty deltas (held-back U+FFFD, stop-string trim) keep their
-                // logprob entry buffered for the next emitted content chunk.
-                let Some(delta) = st.push(&text, logprob) else {
-                    continue;
-                };
-                let entries = st.take_entries();
-                let choice = completion_stream_choice(
-                    &delta,
-                    &entries,
-                    &|id: u32| sh.tok.decode(&[id]),
-                    want_logprobs,
-                );
-                let mut chunk = base.clone();
-                chunk["choices"] = json!([choice]);
-                write_sse(stream, &chunk)?;
-            }
-            Event::Done(r) => {
-                done = Some(r);
-                break;
-            }
-            Event::Error(e) => {
-                err = Some(e);
-                break;
-            }
+    // Streaming choices (`n` in 1..=8), generated sequentially from the same
+    // prompt: each choice's content chunks carry `index: i` (and the prompt
+    // echo chunk first when `echo:true`), each choice gets its own finish
+    // chunk, then a final `choices: []` usage chunk (aggregate accounting like
+    // non-streaming `n>1`) and `[DONE]`. `n == 1` submits before the SSE head
+    // (worker errors are 500 JSON) and keeps `usage` on its finish chunk.
+    let mut results: Vec<GenResult> = Vec::new();
+    let mut failed: Option<String> = None;
+    let mut first_rx: Option<Receiver<Event>> = None;
+    if n == 1 {
+        match submit(sh, prompt_ids.clone(), params.clone(), Vec::new()) {
+            Ok(rx) => first_rx = Some(rx),
+            Err(e) => return send_error(stream, 500, &e),
         }
     }
-    if let Some(e) = err {
-        let _ = write_sse(stream, &sse_error_event(&e));
-    }
-    if let Some(r) = done {
+    write_sse_head(stream)?;
+    let base = json!({"id": id, "object": "text_completion", "created": created, "model": model});
+    for i in 0..n {
+        let mut pi = params.clone();
+        if i > 0 && pi.sampling.temperature > 0.0 {
+            pi.sampling.seed = pi.sampling.seed.wrapping_add(i as u64);
+        }
+        let rx = if i == 0 && first_rx.is_some() {
+            first_rx.take().expect("first receiver")
+        } else {
+            match submit(sh, prompt_ids.clone(), pi, Vec::new()) {
+                Ok(rx) => rx,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        };
+        if echo && !prompt_echo.is_empty() {
+            let mut chunk = base.clone();
+            chunk["choices"] = json!([{
+                "text": prompt_echo,
+                "index": i,
+                "logprobs": null,
+                "finish_reason": null
+            }]);
+            write_sse(stream, &chunk)?;
+        }
+        let mut st = StreamText::default();
+        let mut gen_err: Option<String> = None;
+        let mut done: Option<GenResult> = None;
+        for ev in rx {
+            match ev {
+                Event::Token { text, logprob } => {
+                    // Empty deltas (held-back U+FFFD, stop-string trim) keep their
+                    // logprob entry buffered for the next emitted content chunk.
+                    let Some(delta) = st.push(&text, logprob) else {
+                        continue;
+                    };
+                    let entries = st.take_entries();
+                    let choice = completion_stream_choice_at(
+                        i,
+                        &delta,
+                        &entries,
+                        &|id: u32| sh.tok.decode(&[id]),
+                        want_logprobs,
+                    );
+                    let mut chunk = base.clone();
+                    chunk["choices"] = json!([choice]);
+                    write_sse(stream, &chunk)?;
+                }
+                Event::Done(r) => {
+                    done = Some(r);
+                    break;
+                }
+                Event::Error(e) => {
+                    gen_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = gen_err {
+            failed = Some(e);
+            break;
+        }
+        let Some(r) = done else {
+            failed = Some("generation ended without a result".into());
+            break;
+        };
+        if !sh.quiet && n > 1 {
+            eprintln!(
+                "[serve] completion {} (stream): {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s) [n={n}]",
+                id,
+                r.prompt_tokens,
+                r.cached_tokens,
+                r.prefill_tokens,
+                r.tokens.len(),
+                r.prefill_ms,
+                r.decode_ms,
+                r.tokens.len() as f64 / (r.decode_ms / 1000.0).max(1e-9)
+            );
+        }
         // Final tokens whose visible text was trimmed (stop string) or held
         // back (trailing U+FFFD) still generated a logprob entry; emit them in
         // an empty-text chunk so streamed logprobs cover every generated token,
         // matching non-stream `completion_logprobs`.
         if want_logprobs && st.has_pending() {
             let entries = st.take_entries();
-            let choice = completion_stream_choice(
+            let choice = completion_stream_choice_at(
+                i,
                 "",
                 &entries,
                 &|id: u32| sh.tok.decode(&[id]),
@@ -5131,9 +6647,20 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
             write_sse(stream, &chunk)?;
         }
         let mut fin = base.clone();
-        fin["choices"] = json!([{"text": "", "index": 0, "logprobs": null, "finish_reason": r.finish_reason}]);
-        fin["usage"] = usage_of(&r);
+        fin["choices"] = json!([{"text": "", "index": i, "logprobs": null, "finish_reason": r.finish_reason}]);
+        if n == 1 {
+            fin["usage"] = usage_of(&r);
+        }
         write_sse(stream, &fin)?;
+        results.push(r);
+    }
+    if let Some(e) = failed {
+        let _ = write_sse(stream, &sse_error_event(&e));
+    } else if n > 1 {
+        let mut usage_chunk = base.clone();
+        usage_chunk["choices"] = json!([]);
+        usage_chunk["usage"] = usage_of_many(&results);
+        write_sse(stream, &usage_chunk)?;
     }
     stream
         .write_all(b"data: [DONE]\n\n")

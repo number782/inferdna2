@@ -2240,6 +2240,12 @@ impl Qwen35MoeEngine {
                 if let Err(e) = self.restore_verify_state(&vs.snap) {
                     eprintln!("[qwen35moe] verify rollback restore failed: {e}");
                 }
+                // Replay the accepted prefix from the snapshot position:
+                // `self.pos` still points at the end of the verified block
+                // (base + m), so feeding the draft tokens without rewinding
+                // would run them at the wrong positions (round-133 latent
+                // rollback-position bug found by qwen35-mtp).
+                self.pos = vs.base;
                 if self.mtp_active {
                     if let Some(m) = self.mtp.as_ref() {
                         let cmd = self.cmd;

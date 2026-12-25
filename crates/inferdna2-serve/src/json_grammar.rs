@@ -104,7 +104,15 @@ pub struct JsonState {
     stack: Vec<u8>,
     mode: Mode,
     esc: Esc,
+    /// Leading whitespace bytes emitted before the root object (capped).
+    lead_ws: u8,
 }
+
+/// Maximum number of whitespace bytes allowed before the root value in
+/// `json_object` / `json_schema` modes. Once the cap is reached the mask only
+/// allows tokens that start the root value, so a model cannot burn the whole
+/// token budget on leading spaces/newlines.
+const MAX_LEADING_WS_BYTES: usize = 32;
 
 fn is_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r')
@@ -124,6 +132,7 @@ impl JsonState {
             stack: Vec::new(),
             mode: Mode::Start,
             esc: Esc::None,
+            lead_ws: 0,
         }
     }
 
@@ -209,7 +218,12 @@ impl JsonState {
         match &self.mode {
             Mode::Start => {
                 if is_ws(b) {
-                    true
+                    if self.lead_ws as usize >= MAX_LEADING_WS_BYTES {
+                        false
+                    } else {
+                        self.lead_ws += 1;
+                        true
+                    }
                 } else if b == b'{' {
                     self.stack.push(b'{');
                     self.mode = Mode::KeyOrEnd;
@@ -583,7 +597,13 @@ impl JsonConstraint {
 //   optional non-negative integer `minItems` / `maxItems`. Unbounded length is
 //   allowed when `maxItems` is absent; `]` (and therefore completion/EOS) is
 //   only allowed once `minItems` items were emitted, and no element after
-//   `maxItems`.
+//   `maxItems`. `uniqueItems: true` is supported for arrays of **scalar**
+//   items (string/number/integer/boolean/null/enum/const): emitted values are
+//   tracked by canonical value (strings by decoded content, so `"a"` and
+//   `"\u0061"` collide; numbers by exact mathematical value, so `1`, `1.0`
+//   and `1e0` collide; `0` and `-0` collide) and a duplicate element is
+//   rejected when the element ends. Arrays of objects/arrays with
+//   `uniqueItems` are rejected at compile time.
 // * `string`: any JSON string whose content decodes to valid Unicode scalar
 //   values: raw bytes must be well-formed UTF-8 (no overlongs/surrogates, no
 //   stray continuation bytes) and `\uXXXX` escapes must be valid scalar
@@ -594,6 +614,31 @@ impl JsonConstraint {
 //   counts as one code point; a raw multi-byte UTF-8 sequence counts as one;
 //   a simple escape or `\uXXXX` counts as one). `minLength` > `maxLength` is
 //   rejected.
+//   - `pattern`: an ECMA-262-style regex compiled to a code-point NFA over the
+//     **decoded** string content and intersected with the string state (so
+//     `\u0061` and `a` are the same character). Unanchored search by default;
+//     `^`/`$` anchor to the start/end of the string. Supported: literals
+//     (including non-ASCII), `.` (any code point except `\n`, `\r`, U+2028,
+//     U+2029), `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}` (counts <= 64), classes
+//     `[a-z]`, negated classes `[^...]`, alternation `|`, groups `(...)` and
+//     `(?:...)`, anchors, escapes `\d \w \s \D \W \S` (ASCII definitions),
+//     `\n \r \t \f \v \0`, `\xHH`, `\uHHHH`, and escaped metacharacters.
+//     Unsupported (400): lookaround, flags, named groups, backreferences,
+//     `\b`/`\B`, `\p{...}`, lazy/stacked quantifiers, empty classes
+//     `[]`/`[^]`, patterns over 1024 characters, automata over 4096 states.
+//     Prefixes that cannot be extended to a match are pruned from the mask
+//     (including while a multi-byte UTF-8 character is still incomplete).
+//   - `format`: `date-time` (RFC3339), `date`, `time`, `email` (practical),
+//     `uuid`, `ipv4`, `ipv6` (subset), `hostname`. Each is compiled to an
+//     exact regex automaton (calendar/leap-year rules included for
+//     date/date-time; `time` accepts `HH:MM:SS[.frac](Z|±HH:MM)` with
+//     `T`/`Z` case-insensitive and rejects leap second `:60`; `ipv6` covers
+//     the standard 8-group and `::`-compressed forms but not IPv4-mapped
+//     suffixes or zone ids; `email` is a practical dot-atom local part plus
+//     hostname domain with at least one dot; `hostname` is RFC 1123 labels
+//     with no trailing dot). Unknown formats are rejected with 400. Format
+//     length ranges intersect with `minLength`/`maxLength` (unsatisfiable
+//     combinations are rejected at compile time).
 // * `number`: any JSON number (integer, fraction, exponent), optionally with
 //   `minimum`/`maximum` (inclusive) and `exclusiveMinimum`/`exclusiveMaximum`
 //   (exclusive; numeric draft-07 form). Bounds are compared **exactly** as
@@ -605,7 +650,18 @@ impl JsonConstraint {
 //   bound wins. Prefixes that cannot be extended to a value inside the bounds
 //   are pruned from the token mask (e.g. `-` is not allowed when
 //   `minimum >= 0`), and a number may only end when its exact value satisfies
-//   the bounds.
+//   the bounds. `multipleOf` (positive number; 0/negative rejected) is
+//   checked **exactly** as a decimal: a value `v` is a multiple of `m` iff
+//   `v / m` is an integer, computed with exact digit arithmetic (no `f64`).
+//   Supported `multipleOf` values have at most 12 significant digits and a
+//   decimal exponent in `[-12, 12]`; when combined with numeric bounds, the
+//   bounds must also stay within 12 significant digits and exponent
+//   `[-12, 12]` (larger values are rejected with 400). Prefix pruning is
+//   multipleOf-aware when bounds are present: a prefix is kept only if some
+//   completion can be an exact multiple inside the bounds (e.g. `2` is dead
+//   for `[10, 20]` with `multipleOf: 7`; `1e` is dead for `multipleOf: 3`).
+//   Without bounds every prefix is extendable (append digits or an exponent),
+//   so only the end-of-value check applies.
 // * `integer`: optional `-` then `0` or `1-9` digits (no fraction/exponent),
 //   with the same numeric bounds. Bounds are first converted to exact
 //   inclusive integer bounds (e.g. `minimum: 1.5` -> `>= 2`,
@@ -631,13 +687,38 @@ impl JsonConstraint {
 //   constraint keywords are unsupported. `const` cannot be combined with
 //   object/array/string-length/numeric-bound keywords.
 // * `title` / `description` are accepted on any schema node and ignored.
+// * `anyOf` / `oneOf`: supported when every branch is a scalar literal schema
+//   (`enum`/`const`/`boolean`/`null`): the union of the branch literals. For
+//   `oneOf` the branches must be pairwise disjoint by scalar value (numbers
+//   compare mathematically, so `1` and `1.0` overlap); overlapping branches
+//   are rejected because exactly-one semantics cannot be guaranteed by a
+//   positive grammar. `anyOf`/`oneOf` cannot be combined with other constraint
+//   keywords in the supported subset.
+// * `allOf`: supported for scalar schemas. Literal branches are intersected
+//   (optionally filtered by plain `type` branches); same-type scalar branches
+//   are merged: string `minLength`/`maxLength`/`pattern`/`format` (all
+//   patterns/formats must match), numeric bounds (tightest wins) and
+//   `multipleOf` (exact rational LCM, e.g. `0.5` + `0.3` -> `1.5`), and
+//   boolean/null literal intersection. Object/array merging is unsupported
+//   (400).
+// * `not`: supported to exclude scalar literals from an `enum`/`const`/
+//   `boolean`/`null` schema (or from an `anyOf`/`oneOf` literal union): the
+//   excluded values are removed; excluding all values is rejected as
+//   unsatisfiable. Excluding values from an unconstrained string/number/
+//   integer (or a non-literal `not` schema) is unsupported (400).
 // * Trailing whitespace: once the root value is complete only EOS/EOT is
 //   allowed (no whitespace or other tokens may follow), so decoding stops at
 //   the closing value byte. Leading whitespace before the root value is
-//   allowed, as are whitespace tokens between structural tokens.
-// * Unsupported keywords (400): `oneOf`, `anyOf`, `allOf`, `not`, `$ref`,
-//   `$defs`/`definitions`, `pattern`, `format`, `multipleOf`, `uniqueItems`,
-//   `nullable`, `default`, `examples`, ... (any keyword not listed above).
+//   allowed up to **32 whitespace bytes** (`MAX_LEADING_WS_BYTES`); once the
+//   cap is reached the mask only allows tokens that start the root value, so
+//   a model cannot burn the token budget on leading spaces/newlines (a live
+//   Qwen3 run once emitted 130 spaces for 128 tokens). Whitespace between
+//   structural tokens is not capped. `json_object` uses the same 32-byte cap.
+// * Unsupported keywords (400): `$ref`, `$defs`/`definitions`, `nullable`,
+//   `default`, `examples`, `$schema`, `prefixItems`, `contains`,
+//   `propertyNames`, `if`/`then`/`else`, `dependentRequired`, ... (any
+//   keyword not listed above), plus the unsupported forms of the supported
+//   keywords described above.
 //
 // Exact-byte emission rules: object keys and string enum literals must be
 // emitted in canonical JSON form (e.g. key `a` is `"a"`; key `é` is `"é"`,
@@ -672,7 +753,7 @@ const MAX_SCHEMA_DEPTH: usize = 32;
 // zeros, empty for zero). Comparisons work on the decimal digit strings, so
 // big integers and long fractions are handled without rounding.
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Dec {
     neg: bool,
     /// Significant decimal digits, no leading/trailing zeros ("" = zero).
@@ -1425,27 +1506,6 @@ fn compile_num_bounds(raw: &Raw, ty: &str) -> Result<NumBounds, String> {
             Some(_) => Err(format!("schema.{kw} must be a number")),
         }
     }
-    fn tighten_lower(lower: &mut Option<(Dec, bool)>, v: Dec, incl: bool) {
-        *lower = Some(match lower.take() {
-            None => (v, incl),
-            Some((old, old_incl)) => match dec_cmp(&v, &old) {
-                Ordering::Greater => (v, incl),
-                Ordering::Less => (old, old_incl),
-                Ordering::Equal => (old, old_incl && incl),
-            },
-        });
-    }
-    fn tighten_upper(upper: &mut Option<(Dec, bool)>, v: Dec, incl: bool) {
-        *upper = Some(match upper.take() {
-            None => (v, incl),
-            Some((old, old_incl)) => match dec_cmp(&v, &old) {
-                Ordering::Less => (v, incl),
-                Ordering::Greater => (old, old_incl),
-                Ordering::Equal => (old, old_incl && incl),
-            },
-        });
-    }
-
     let mut lower: Option<(Dec, bool)> = None;
     let mut upper: Option<(Dec, bool)> = None;
 
@@ -1540,6 +1600,1460 @@ fn compile_num_bounds(raw: &Raw, ty: &str) -> Result<NumBounds, String> {
     Ok(bounds)
 }
 
+/// Compile numeric bounds plus optional `multipleOf` for `number`/`integer`.
+fn compile_num_spec(raw: &Raw, ty: &str) -> Result<NumSpec, String> {
+    let bounds = compile_num_bounds(raw, ty)?;
+    let multiple = match raw.get("multipleOf") {
+        None => None,
+        Some(Raw::Num(n)) => Some(make_multiple(dec_parse(n))?),
+        Some(_) => return Err("schema.multipleOf must be a number".into()),
+    };
+    if multiple.is_some() {
+        // Exact `multipleOf` prefix pruning scales bounds to u128 integers;
+        // keep the magnitudes within the documented range.
+        for (name, b) in [("minimum", &bounds.min), ("maximum", &bounds.max)] {
+            if let Some((v, _)) = b {
+                if !v.is_zero() && (v.digits.len() > 12 || v.exp < -12 || v.exp > 12) {
+                    return Err(format!(
+                        "schema.{name} with multipleOf supports at most 12 significant digits and exponent in [-12, 12] (got {})",
+                        dec_text(v)
+                    ));
+                }
+            }
+        }
+    }
+    Ok(NumSpec { bounds, multiple })
+}
+
+/// Least common multiple of two `multipleOf` values (the combined constraint
+/// `allOf` needs: a value must be a multiple of both). Exact rational LCM;
+/// rejected if the result falls outside the supported `multipleOf` range.
+fn combine_multiple(a: &MultipleOf, b: &MultipleOf) -> Result<MultipleOf, String> {
+    fn frac(m: &MultipleOf) -> (u128, u128) {
+        let d = m.m_digits as u128;
+        if m.m_exp >= 0 {
+            (
+                d.saturating_mul(10u128.saturating_pow(m.m_exp as u32)),
+                1,
+            )
+        } else {
+            let p = 10u128.saturating_pow((-m.m_exp) as u32);
+            let g = gcd_u128(d, p);
+            (d / g, p / g)
+        }
+    }
+    let (a1, b1) = frac(a);
+    let (a2, b2) = frac(b);
+    let g = gcd_u128(a1, a2);
+    let l = (a1 / g)
+        .checked_mul(a2)
+        .ok_or("schema.allOf multipleOf values combine to an unsupported multiple (overflow)")?;
+    let gb = gcd_u128(b1, b2);
+    // gb = 2^a * 5^b; l/gb = l * 2^(k-a) * 5^(k-b) / 10^k with k = max(a, b).
+    let mut a = 0u32;
+    let mut b = 0u32;
+    let mut gv = gb;
+    while gv % 2 == 0 {
+        gv /= 2;
+        a += 1;
+    }
+    while gv % 5 == 0 {
+        gv /= 5;
+        b += 1;
+    }
+    if gv != 1 {
+        return Err("schema.allOf multipleOf values combine to an unsupported multiple".into());
+    }
+    let k = a.max(b);
+    let mut num = l;
+    for _ in 0..(k - a) {
+        num = num
+            .checked_mul(2)
+            .ok_or("schema.allOf multipleOf values combine to an unsupported multiple (overflow)")?;
+    }
+    for _ in 0..(k - b) {
+        num = num
+            .checked_mul(5)
+            .ok_or("schema.allOf multipleOf values combine to an unsupported multiple (overflow)")?;
+    }
+    let dec = Dec::normalize(false, &num.to_string(), -(k as i64));
+    make_multiple(dec)
+        .map_err(|e| format!("schema.allOf multipleOf values combine to an unsupported multiple: {e}"))
+}
+
+fn tighten_lower(lower: &mut Option<(Dec, bool)>, v: Dec, incl: bool) {
+    *lower = Some(match lower.take() {
+        None => (v, incl),
+        Some((old, old_incl)) => match dec_cmp(&v, &old) {
+            Ordering::Greater => (v, incl),
+            Ordering::Less => (old, old_incl),
+            Ordering::Equal => (old, old_incl && incl),
+        },
+    });
+}
+
+fn tighten_upper(upper: &mut Option<(Dec, bool)>, v: Dec, incl: bool) {
+    *upper = Some(match upper.take() {
+        None => (v, incl),
+        Some((old, old_incl)) => match dec_cmp(&v, &old) {
+            Ordering::Less => (v, incl),
+            Ordering::Greater => (old, old_incl),
+            Ordering::Equal => (old, old_incl && incl),
+        },
+    });
+}
+
+// ---- regex engine for `pattern` / `format` (round 133) --------------------
+//
+// `pattern` and `format` are compiled to a small code-point NFA over the
+// *decoded* string content (JSON escapes are decoded first, so `\u0061` and
+// `a` are the same character). The byte-level string machine feeds one code
+// point at a time and intersects the NFA state with the length/UTF-8 state.
+//
+// Supported regex subset (everything else is rejected with a 400 message):
+// literals (including non-ASCII Unicode characters), `.` (any code point
+// except `\n`, `\r`, U+2028, U+2029), `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`
+// (m,n <= 64), classes `[a-z0-9_]`, negated classes `[^...]`, alternation `|`,
+// groups `(...)` and `(?:...)`, anchors `^` (start of string) and `$` (end of
+// string), escapes `\d \w \s \D \W \S` (ASCII definitions), `\n \r \t \f \v
+// \0`, `\xHH`, `\uHHHH`, and escaped metacharacters. Unsupported: lookaround,
+// flags, named groups, backreferences, `\b`/`\B`, `\p{...}`, lazy/stacked
+// quantifiers, empty classes `[]`/`[^]`, and patterns longer than 1024
+// characters or automata over 4096 states. `pattern` is an unanchored search
+// (use `^...$` to anchor), matching JSON Schema / ECMA-262 semantics.
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+struct CharSet {
+    /// Sorted, disjoint, non-adjacent inclusive ranges.
+    ranges: Vec<(u32, u32)>,
+}
+
+impl CharSet {
+    fn empty() -> Self {
+        Self { ranges: Vec::new() }
+    }
+    fn all() -> Self {
+        Self {
+            ranges: vec![(0, 0x10FFFF)],
+        }
+    }
+    fn single(c: u32) -> Self {
+        Self {
+            ranges: vec![(c, c)],
+        }
+    }
+    fn range(lo: u32, hi: u32) -> Self {
+        if lo <= hi {
+            Self {
+                ranges: vec![(lo, hi)],
+            }
+        } else {
+            Self::empty()
+        }
+    }
+    fn normalize(mut ranges: Vec<(u32, u32)>) -> Self {
+        ranges.retain(|(a, b)| a <= b);
+        ranges.sort_unstable();
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        for (a, b) in ranges {
+            if let Some(last) = out.last_mut() {
+                if a <= last.1.saturating_add(1) {
+                    if b > last.1 {
+                        last.1 = b;
+                    }
+                    continue;
+                }
+            }
+            out.push((a, b));
+        }
+        Self { ranges: out }
+    }
+    fn union(&self, other: &CharSet) -> CharSet {
+        let mut v = self.ranges.clone();
+        v.extend_from_slice(&other.ranges);
+        CharSet::normalize(v)
+    }
+    fn intersect(&self, other: &CharSet) -> CharSet {
+        let mut out = Vec::new();
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < self.ranges.len() && j < other.ranges.len() {
+            let (a1, b1) = self.ranges[i];
+            let (a2, b2) = other.ranges[j];
+            let lo = a1.max(a2);
+            let hi = b1.min(b2);
+            if lo <= hi {
+                out.push((lo, hi));
+            }
+            if b1 < b2 {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        Self { ranges: out }
+    }
+    fn complement(&self) -> CharSet {
+        let mut out = Vec::new();
+        let mut next = 0u32;
+        for &(a, b) in &self.ranges {
+            if a > next {
+                out.push((next, a - 1));
+            }
+            if b >= 0x10FFFF {
+                next = 0x110000;
+                break;
+            }
+            next = b + 1;
+        }
+        if next <= 0x10FFFF {
+            out.push((next, 0x10FFFF));
+        }
+        Self { ranges: out }
+    }
+    fn contains(&self, c: u32) -> bool {
+        self.ranges.iter().any(|&(a, b)| c >= a && c <= b)
+    }
+    fn intersects_range(&self, lo: u32, hi: u32) -> bool {
+        self.ranges.iter().any(|&(a, b)| a <= hi && b >= lo)
+    }
+}
+
+fn dot_charset() -> CharSet {
+    // Any code point except the ECMA-262 line terminators.
+    CharSet::normalize(vec![
+        (0, 0x09),
+        (0x0B, 0x0C),
+        (0x0E, 0x2027),
+        (0x202A, 0x10FFFF),
+    ])
+}
+
+fn word_charset() -> CharSet {
+    CharSet::normalize(vec![
+        (b'0' as u32, b'9' as u32),
+        (b'A' as u32, b'Z' as u32),
+        (b'_' as u32, b'_' as u32),
+        (b'a' as u32, b'z' as u32),
+    ])
+}
+
+fn space_charset() -> CharSet {
+    CharSet::normalize(vec![(0x09, 0x0D), (0x20, 0x20)])
+}
+
+const MAX_REGEX_LEN: usize = 1024;
+const MAX_REGEX_STATES: usize = 4096;
+const MAX_REGEX_REPEAT: u32 = 64;
+
+#[derive(Clone, Debug)]
+enum RAst {
+    Empty,
+    Char(CharSet),
+    Concat(Vec<RAst>),
+    Alt(Vec<RAst>),
+    Repeat(Box<RAst>, u32, Option<u32>),
+    Start,
+    End,
+}
+
+struct RegexParser {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl RegexParser {
+    fn parse(pattern: &str) -> Result<RAst, String> {
+        if pattern.chars().count() > MAX_REGEX_LEN {
+            return Err(format!(
+                "pattern is too long (max {MAX_REGEX_LEN} characters)"
+            ));
+        }
+        let mut p = Self {
+            chars: pattern.chars().collect(),
+            pos: 0,
+        };
+        let ast = p.alt()?;
+        if p.pos != p.chars.len() {
+            return Err(format!("unexpected '{}' in pattern", p.chars[p.pos]));
+        }
+        Ok(ast)
+    }
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek();
+        if c.is_some() {
+            self.pos += 1;
+        }
+        c
+    }
+    fn alt(&mut self) -> Result<RAst, String> {
+        let mut branches = vec![self.concat()?];
+        while self.peek() == Some('|') {
+            self.pos += 1;
+            branches.push(self.concat()?);
+        }
+        if branches.len() == 1 {
+            Ok(branches.pop().unwrap())
+        } else {
+            Ok(RAst::Alt(branches))
+        }
+    }
+    fn concat(&mut self) -> Result<RAst, String> {
+        let mut items = Vec::new();
+        loop {
+            match self.peek() {
+                None | Some('|') | Some(')') => break,
+                _ => items.push(self.repeat()?),
+            }
+        }
+        if items.is_empty() {
+            Ok(RAst::Empty)
+        } else if items.len() == 1 {
+            Ok(items.pop().unwrap())
+        } else {
+            Ok(RAst::Concat(items))
+        }
+    }
+    fn repeat(&mut self) -> Result<RAst, String> {
+        let (atom, is_anchor) = self.atom()?;
+        let mut node = atom;
+        loop {
+            let q = match self.peek() {
+                Some('*') => {
+                    self.pos += 1;
+                    Some((0u32, None))
+                }
+                Some('+') => {
+                    self.pos += 1;
+                    Some((1u32, None))
+                }
+                Some('?') => {
+                    self.pos += 1;
+                    Some((0u32, Some(1u32)))
+                }
+                Some('{') => Some(self.quantifier()?),
+                _ => None,
+            };
+            let Some((min, max)) = q else { break };
+            if is_anchor {
+                return Err("a quantifier cannot follow an anchor (^ or $)".into());
+            }
+            if matches!(self.peek(), Some('*') | Some('+') | Some('?') | Some('{')) {
+                return Err("lazy/stacked quantifiers are not supported in pattern".into());
+            }
+            node = RAst::Repeat(Box::new(node), min, max);
+        }
+        Ok(node)
+    }
+    fn quantifier(&mut self) -> Result<(u32, Option<u32>), String> {
+        // at '{'
+        self.pos += 1;
+        let min = self.uint()?;
+        let max = match self.peek() {
+            Some('}') => {
+                self.pos += 1;
+                Some(min)
+            }
+            Some(',') => {
+                self.pos += 1;
+                if self.peek() == Some('}') {
+                    self.pos += 1;
+                    None
+                } else {
+                    let m = self.uint()?;
+                    if self.peek() != Some('}') {
+                        return Err("invalid '{m,n}' quantifier in pattern".into());
+                    }
+                    self.pos += 1;
+                    Some(m)
+                }
+            }
+            _ => return Err("invalid '{...}' quantifier in pattern".into()),
+        };
+        if min > MAX_REGEX_REPEAT || max.is_some_and(|m| m > MAX_REGEX_REPEAT) {
+            return Err(format!(
+                "pattern repetition count exceeds the supported maximum of {MAX_REGEX_REPEAT}"
+            ));
+        }
+        if let Some(m) = max {
+            if min > m {
+                return Err("pattern quantifier has min > max".into());
+            }
+        }
+        Ok((min, max))
+    }
+    fn uint(&mut self) -> Result<u32, String> {
+        let start = self.pos;
+        let mut v: u32 = 0;
+        while let Some(c) = self.peek() {
+            if let Some(d) = c.to_digit(10) {
+                v = v.saturating_mul(10).saturating_add(d);
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err("expected a number in pattern quantifier".into());
+        }
+        Ok(v)
+    }
+    fn atom(&mut self) -> Result<(RAst, bool), String> {
+        let c = self.bump().ok_or("unexpected end of pattern")?;
+        match c {
+            '(' => {
+                if self.peek() == Some('?') {
+                    self.pos += 1;
+                    if self.peek() == Some(':') {
+                        self.pos += 1;
+                    } else {
+                        return Err(
+                            "unsupported group construct in pattern (only (...) and (?:...) are supported; lookarounds/flags/named groups are not)"
+                                .into(),
+                        );
+                    }
+                }
+                let inner = self.alt()?;
+                if self.bump() != Some(')') {
+                    return Err("unclosed '(' in pattern".into());
+                }
+                Ok((inner, false))
+            }
+            '[' => {
+                let cs = self.class()?;
+                Ok((RAst::Char(cs), false))
+            }
+            '.' => Ok((RAst::Char(dot_charset()), false)),
+            '^' => Ok((RAst::Start, true)),
+            '$' => Ok((RAst::End, true)),
+            '\\' => {
+                let cs = self.escape()?;
+                Ok((RAst::Char(cs), false))
+            }
+            '*' | '+' | '?' => Err(format!("nothing to repeat before '{c}' in pattern")),
+            '{' => Err("invalid '{...}' quantifier in pattern".into()),
+            ')' => Err("unmatched ')' in pattern".into()),
+            ']' => Ok((RAst::Char(CharSet::single(']' as u32)), false)),
+            '}' => Ok((RAst::Char(CharSet::single('}' as u32)), false)),
+            other => Ok((RAst::Char(CharSet::single(other as u32)), false)),
+        }
+    }
+    fn escape(&mut self) -> Result<CharSet, String> {
+        let c = self.bump().ok_or("trailing backslash in pattern")?;
+        Ok(match c {
+            'd' => CharSet::range('0' as u32, '9' as u32),
+            'D' => CharSet::range('0' as u32, '9' as u32).complement(),
+            'w' => word_charset(),
+            'W' => word_charset().complement(),
+            's' => space_charset(),
+            'S' => space_charset().complement(),
+            'n' => CharSet::single(0x0A),
+            'r' => CharSet::single(0x0D),
+            't' => CharSet::single(0x09),
+            'f' => CharSet::single(0x0C),
+            'v' => CharSet::single(0x0B),
+            '0' => CharSet::single(0),
+            'x' => CharSet::single(self.hex(2)?),
+            'u' => CharSet::single(self.hex(4)?),
+            '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+            | '/' | '-' => CharSet::single(c as u32),
+            other => {
+                return Err(format!(
+                    "unsupported escape '\\{other}' in pattern (supported: \\d \\w \\s \\D \\W \\S \\n \\r \\t \\f \\v \\0 \\xHH \\uHHHH and escaped metacharacters)"
+                ))
+            }
+        })
+    }
+    fn hex(&mut self, n: usize) -> Result<u32, String> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            let c = self.bump().ok_or("truncated hex escape in pattern")?;
+            let d = c
+                .to_digit(16)
+                .ok_or_else(|| format!("invalid hex digit '{c}' in pattern escape"))?;
+            v = v * 16 + d;
+        }
+        Ok(v)
+    }
+    fn class(&mut self) -> Result<CharSet, String> {
+        // after '['
+        let neg = if self.peek() == Some('^') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        let mut first = true;
+        loop {
+            let c = self.peek().ok_or("unclosed '[' in pattern")?;
+            if c == ']' && !first {
+                self.pos += 1;
+                break;
+            }
+            first = false;
+            let (lo, is_set) = if c == '\\' {
+                self.pos += 1;
+                let e = self
+                    .bump()
+                    .ok_or("trailing backslash in pattern class")?;
+                match e {
+                    'd' => (CharSet::range('0' as u32, '9' as u32), true),
+                    'D' => (CharSet::range('0' as u32, '9' as u32).complement(), true),
+                    'w' => (word_charset(), true),
+                    'W' => (word_charset().complement(), true),
+                    's' => (space_charset(), true),
+                    'S' => (space_charset().complement(), true),
+                    'n' => (CharSet::single(0x0A), false),
+                    'r' => (CharSet::single(0x0D), false),
+                    't' => (CharSet::single(0x09), false),
+                    'f' => (CharSet::single(0x0C), false),
+                    'v' => (CharSet::single(0x0B), false),
+                    '0' => (CharSet::single(0), false),
+                    'x' => (CharSet::single(self.hex(2)?), false),
+                    'u' => (CharSet::single(self.hex(4)?), false),
+                    '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{'
+                    | '}' | '|' | '/' | '-' => (CharSet::single(e as u32), false),
+                    other => {
+                        return Err(format!(
+                            "unsupported escape '\\{other}' in pattern class"
+                        ))
+                    }
+                }
+            } else {
+                self.pos += 1;
+                (CharSet::single(c as u32), false)
+            };
+            if is_set {
+                ranges.extend_from_slice(&lo.ranges);
+                continue;
+            }
+            let lo_c = lo.ranges[0].0;
+            let next_is_range = self.peek() == Some('-')
+                && self.chars.get(self.pos + 1).copied() != Some(']')
+                && self.chars.get(self.pos + 1).is_some();
+            if next_is_range {
+                self.pos += 1; // '-'
+                let c2 = self.peek().ok_or("unclosed '[' in pattern")?;
+                let hi_c = if c2 == '\\' {
+                    self.pos += 1;
+                    let e = self
+                        .bump()
+                        .ok_or("trailing backslash in pattern class")?;
+                    match e {
+                        'n' => 0x0A,
+                        'r' => 0x0D,
+                        't' => 0x09,
+                        'f' => 0x0C,
+                        'v' => 0x0B,
+                        '0' => 0,
+                        'x' => self.hex(2)?,
+                        'u' => self.hex(4)?,
+                        '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']'
+                        | '{' | '}' | '|' | '/' | '-' => e as u32,
+                        other => {
+                            return Err(format!(
+                                "unsupported escape '\\{other}' in pattern class"
+                            ))
+                        }
+                    }
+                } else {
+                    self.pos += 1;
+                    c2 as u32
+                };
+                if lo_c > hi_c {
+                    return Err("invalid character range in pattern class".into());
+                }
+                ranges.push((lo_c, hi_c));
+            } else {
+                ranges.push((lo_c, lo_c));
+            }
+        }
+        let cs = CharSet::normalize(ranges);
+        Ok(if neg { cs.complement() } else { cs })
+    }
+}
+
+#[derive(Clone, Debug)]
+enum RTrans {
+    Eps(usize),
+    Char(CharSet, usize),
+    StartAnchor(usize),
+    EndAnchor(usize),
+}
+
+#[derive(Clone, Debug)]
+struct RState {
+    trans: Vec<RTrans>,
+}
+
+#[derive(Clone, Debug)]
+struct Regex {
+    states: Vec<RState>,
+    start: usize,
+    accept: usize,
+    live_start: Vec<bool>,
+    live_mid: Vec<bool>,
+}
+
+struct NfaBuilder {
+    states: Vec<RState>,
+}
+
+impl NfaBuilder {
+    fn new() -> Self {
+        Self { states: Vec::new() }
+    }
+    fn state(&mut self) -> Result<usize, String> {
+        if self.states.len() >= MAX_REGEX_STATES {
+            return Err(format!(
+                "pattern/format automaton exceeds the supported maximum of {MAX_REGEX_STATES} states"
+            ));
+        }
+        let id = self.states.len();
+        self.states.push(RState { trans: Vec::new() });
+        Ok(id)
+    }
+    fn eps(&mut self, from: usize, to: usize) {
+        self.states[from].trans.push(RTrans::Eps(to));
+    }
+    fn ch(&mut self, from: usize, cs: CharSet, to: usize) {
+        self.states[from].trans.push(RTrans::Char(cs, to));
+    }
+    fn compile(&mut self, ast: &RAst) -> Result<(usize, usize), String> {
+        match ast {
+            RAst::Empty => {
+                let s = self.state()?;
+                let e = self.state()?;
+                self.eps(s, e);
+                Ok((s, e))
+            }
+            RAst::Char(cs) => {
+                let s = self.state()?;
+                let e = self.state()?;
+                self.ch(s, cs.clone(), e);
+                Ok((s, e))
+            }
+            RAst::Start => {
+                let s = self.state()?;
+                let e = self.state()?;
+                self.states[s].trans.push(RTrans::StartAnchor(e));
+                Ok((s, e))
+            }
+            RAst::End => {
+                let s = self.state()?;
+                let e = self.state()?;
+                self.states[s].trans.push(RTrans::EndAnchor(e));
+                Ok((s, e))
+            }
+            RAst::Concat(items) => {
+                if items.is_empty() {
+                    return self.compile(&RAst::Empty);
+                }
+                let (mut s, mut e) = self.compile(&items[0])?;
+                for it in &items[1..] {
+                    let (s2, e2) = self.compile(it)?;
+                    self.eps(e, s2);
+                    e = e2;
+                }
+                Ok((s, e))
+            }
+            RAst::Alt(branches) => {
+                let s = self.state()?;
+                let e = self.state()?;
+                for b in branches {
+                    let (bs, be) = self.compile(b)?;
+                    self.eps(s, bs);
+                    self.eps(be, e);
+                }
+                Ok((s, e))
+            }
+            RAst::Repeat(inner, min, max) => {
+                let s = self.state()?;
+                let mut cur = s;
+                for _ in 0..*min {
+                    let (is, ie) = self.compile(inner)?;
+                    self.eps(cur, is);
+                    cur = ie;
+                }
+                match max {
+                    None => {
+                        let (is, ie) = self.compile(inner)?;
+                        let e = self.state()?;
+                        self.eps(cur, is);
+                        self.eps(cur, e);
+                        self.eps(ie, is);
+                        self.eps(ie, e);
+                        Ok((s, e))
+                    }
+                    Some(mx) => {
+                        let e = self.state()?;
+                        self.eps(cur, e);
+                        for _ in *min..*mx {
+                            let (is, ie) = self.compile(inner)?;
+                            self.eps(cur, is);
+                            self.eps(ie, e);
+                            cur = ie;
+                        }
+                        Ok((s, e))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn compute_live(states: &[RState], accept: usize) -> (Vec<bool>, Vec<bool>) {
+    let n = states.len();
+    let mut rev_mid: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut rev_start: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u, st) in states.iter().enumerate() {
+        for tr in &st.trans {
+            match tr {
+                RTrans::Eps(t) | RTrans::Char(_, t) | RTrans::EndAnchor(t) => {
+                    rev_mid[*t].push(u);
+                    rev_start[*t].push(u);
+                }
+                RTrans::StartAnchor(t) => rev_start[*t].push(u),
+            }
+        }
+    }
+    let bfs = |rev: &[Vec<usize>]| -> Vec<bool> {
+        let mut live = vec![false; n];
+        let mut stack = vec![accept];
+        live[accept] = true;
+        while let Some(u) = stack.pop() {
+            for &p in &rev[u] {
+                if !live[p] {
+                    live[p] = true;
+                    stack.push(p);
+                }
+            }
+        }
+        live
+    };
+    (bfs(&rev_start), bfs(&rev_mid))
+}
+
+/// Compile a regex into an unanchored-search NFA: `.* (pattern) .*`, with `^`
+/// only traversable at position 0 and `$` only at the end of the string.
+fn compile_regex(pattern: &str) -> Result<Regex, String> {
+    let ast = RegexParser::parse(pattern)?;
+    let mut b = NfaBuilder::new();
+    let (ps, pe) = b.compile(&ast)?;
+    let s0 = b.state()?;
+    let pre = b.state()?;
+    let suf = b.state()?;
+    b.eps(s0, pre);
+    b.eps(s0, ps);
+    b.eps(pre, ps);
+    b.ch(pre, CharSet::all(), pre);
+    b.eps(pe, suf);
+    b.ch(suf, CharSet::all(), suf);
+    let accept = suf;
+    let states = b.states;
+    let (live_start, live_mid) = compute_live(&states, accept);
+    Ok(Regex {
+        states,
+        start: s0,
+        accept,
+        live_start,
+        live_mid,
+    })
+}
+
+impl Regex {
+    fn closure(&self, seeds: &[u32], allow_start: bool, allow_end: bool) -> Vec<u32> {
+        let mut seen = vec![false; self.states.len()];
+        let mut stack: Vec<usize> = Vec::new();
+        for &s in seeds {
+            let s = s as usize;
+            if !seen[s] {
+                seen[s] = true;
+                stack.push(s);
+            }
+        }
+        while let Some(u) = stack.pop() {
+            for tr in &self.states[u].trans {
+                let t = match tr {
+                    RTrans::Eps(t) => *t,
+                    RTrans::StartAnchor(t) if allow_start => *t,
+                    RTrans::EndAnchor(t) if allow_end => *t,
+                    _ => continue,
+                };
+                if !seen[t] {
+                    seen[t] = true;
+                    stack.push(t);
+                }
+            }
+        }
+        (0..self.states.len())
+            .filter(|&i| seen[i])
+            .map(|i| i as u32)
+            .collect()
+    }
+    fn initial(&self) -> Vec<u32> {
+        self.closure(&[self.start as u32], true, false)
+    }
+    fn step(&self, set: &[u32], cp: u32) -> Vec<u32> {
+        let mut seeds = Vec::new();
+        for &s in set {
+            for tr in &self.states[s as usize].trans {
+                if let RTrans::Char(cs, t) = tr {
+                    if cs.contains(cp) {
+                        seeds.push(*t as u32);
+                    }
+                }
+            }
+        }
+        self.closure(&seeds, false, false)
+    }
+    fn accepts(&self, set: &[u32], pos0: bool) -> bool {
+        let c = self.closure(set, pos0, true);
+        c.binary_search(&(self.accept as u32)).is_ok()
+    }
+    fn alive(&self, set: &[u32], pos0: bool) -> bool {
+        let live = if pos0 {
+            &self.live_start
+        } else {
+            &self.live_mid
+        };
+        set.iter().any(|&s| live[s as usize])
+    }
+    fn allowed_ranges(&self, set: &[u32]) -> CharSet {
+        let mut out = CharSet::empty();
+        for &s in set {
+            for tr in &self.states[s as usize].trans {
+                if let RTrans::Char(cs, t) = tr {
+                    if self.live_mid[*t] {
+                        out = out.union(cs);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Parallel state of all regexes attached to a string node (`pattern` and/or
+/// `format`); a string is accepted only when every regex accepts it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct PatState {
+    sets: Vec<Vec<u32>>,
+    pos0: bool,
+}
+
+fn pat_initial(pats: &[Regex]) -> PatState {
+    PatState {
+        sets: pats.iter().map(|r| r.initial()).collect(),
+        pos0: true,
+    }
+}
+
+fn pat_step(pats: &[Regex], st: &PatState, cp: u32) -> Option<PatState> {
+    let mut sets = Vec::with_capacity(pats.len());
+    for (r, s) in pats.iter().zip(st.sets.iter()) {
+        let ns = r.step(s, cp);
+        if ns.is_empty() || !r.alive(&ns, false) {
+            return None;
+        }
+        sets.push(ns);
+    }
+    Some(PatState { sets, pos0: false })
+}
+
+fn pat_accepts(pats: &[Regex], st: &PatState) -> bool {
+    pats.iter()
+        .zip(st.sets.iter())
+        .all(|(r, s)| r.accepts(s, st.pos0))
+}
+
+/// Prefix pruning while a raw multi-byte UTF-8 sequence is still pending: at
+/// least one code point in `[lo, hi]` must keep every regex alive.
+fn pat_pending_alive(pats: &[Regex], st: &PatState, lo: u32, hi: u32) -> bool {
+    let mut allowed = CharSet::all();
+    for (r, s) in pats.iter().zip(st.sets.iter()) {
+        allowed = allowed.intersect(&r.allowed_ranges(s));
+        if allowed.ranges.is_empty() {
+            return false;
+        }
+    }
+    allowed.intersects_range(lo, hi)
+}
+
+// ---- `format` definitions (compiled through the regex engine) --------------
+
+const DATE_BODY: &str = r"(?:[0-9]{4}-(?:0[13578]|1[02])-(?:0[1-9]|[12][0-9]|3[01])|[0-9]{4}-(?:0[469]|11)-(?:0[1-9]|[12][0-9]|30)|[0-9]{4}-02-(?:0[1-9]|1[0-9]|2[0-8])|(?:[0-9]{2}(?:0[48]|[2468][048]|[13579][26])|(?:0[48]|[2468][048]|[13579][26])00)-02-29)";
+const TIME_BODY: &str = r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])";
+const UUID_RE: &str =
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
+const IPV4_RE: &str = r"^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$";
+const IPV6_RE: &str = r"^(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:(?:(?::[0-9A-Fa-f]{1,4}){1,6})|:(?:(?::[0-9A-Fa-f]{1,4}){1,7}|:))$";
+const HOSTNAME_RE: &str = r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$";
+const EMAIL_RE: &str = r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))+$";
+
+/// Compile a supported `format` name to its regex plus the code-point length
+/// range the format can produce (used to intersect with minLength/maxLength
+/// and reject unsatisfiable combinations at compile time).
+fn compile_format(format: &str) -> Result<(Regex, usize, usize), String> {
+    let (pat, min_len, max_len) = match format {
+        "date-time" => (format!("^{DATE_BODY}[Tt]{TIME_BODY}$"), 20, 35),
+        "date" => (format!("^{DATE_BODY}$"), 10, 10),
+        "time" => (format!("^{TIME_BODY}$"), 9, 35),
+        "email" => (EMAIL_RE.to_string(), 3, 254),
+        "uuid" => (UUID_RE.to_string(), 36, 36),
+        "ipv4" => (IPV4_RE.to_string(), 7, 15),
+        "ipv6" => (IPV6_RE.to_string(), 2, 39),
+        "hostname" => (HOSTNAME_RE.to_string(), 1, 253),
+        other => {
+            return Err(format!(
+                "unsupported schema.format '{other}' (supported: date-time, date, time, email, uuid, ipv4, ipv6, hostname)"
+            ))
+        }
+    };
+    let re = compile_regex(&pat).map_err(|e| format!("format '{format}': {e}"))?;
+    Ok((re, min_len, max_len))
+}
+
+// ---- `multipleOf` exact decimal arithmetic ---------------------------------
+
+#[derive(Clone, Debug)]
+struct MultipleOf {
+    /// Normalized positive decimal value of `multipleOf`.
+    m: Dec,
+    /// Significant digits of `m` (fits u64; at most 12 digits).
+    m_digits: u64,
+    /// Decimal exponent of `m`.
+    m_exp: i64,
+    /// For `type: integer`: integer values that are multiples of `m` are
+    /// exactly the multiples of this positive integer step.
+    int_step: u128,
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+fn compute_int_step(m_digits: u64, m_exp: i64) -> u128 {
+    let d = m_digits as u128;
+    if m_exp >= 0 {
+        d.saturating_mul(10u128.saturating_pow(m_exp as u32))
+    } else {
+        let p = 10u128.saturating_pow((-m_exp) as u32);
+        let g = gcd_u128(d, p);
+        d / g
+    }
+}
+
+fn make_multiple(dec: Dec) -> Result<MultipleOf, String> {
+    if dec.is_zero() {
+        return Err("schema.multipleOf must be greater than 0".into());
+    }
+    if dec.neg {
+        return Err("schema.multipleOf must be greater than 0 (negative values are not supported)".into());
+    }
+    if dec.digits.len() > 12 {
+        return Err(format!(
+            "schema.multipleOf supports at most 12 significant digits (got {})",
+            dec.digits.len()
+        ));
+    }
+    if dec.exp < -12 || dec.exp > 12 {
+        return Err(format!(
+            "schema.multipleOf exponent {} is outside the supported range [-12, 12]",
+            dec.exp
+        ));
+    }
+    let m_digits: u64 = dec
+        .digits
+        .parse()
+        .map_err(|_| "schema.multipleOf is not representable".to_string())?;
+    let int_step = compute_int_step(m_digits, dec.exp);
+    Ok(MultipleOf {
+        m: dec.clone(),
+        m_digits,
+        m_exp: dec.exp,
+        int_step,
+    })
+}
+
+fn digits_mod(digits: &str, m: u64) -> u64 {
+    let mut r: u64 = 0;
+    for ch in digits.bytes() {
+        r = ((r as u128 * 10 + (ch - b'0') as u128) % m as u128) as u64;
+    }
+    r
+}
+
+fn pow10_mod(mut e: i64, m: u64) -> u64 {
+    if m == 1 {
+        return 0;
+    }
+    let mut base: u64 = 10 % m;
+    let mut r: u64 = 1 % m;
+    let mut e = e as u64;
+    while e > 0 {
+        if e & 1 == 1 {
+            r = ((r as u128 * base as u128) % m as u128) as u64;
+        }
+        base = ((base as u128 * base as u128) % m as u128) as u64;
+        e >>= 1;
+    }
+    r
+}
+
+/// Exact `value / multipleOf` integrality check for a completed number text.
+fn multiple_ok(mo: &MultipleOf, text: &str) -> bool {
+    let v = dec_parse(text);
+    if v.is_zero() {
+        return true;
+    }
+    let e = v.exp - mo.m_exp;
+    if e < 0 {
+        return false;
+    }
+    let r = digits_mod(&v.digits, mo.m_digits);
+    if r == 0 {
+        return true;
+    }
+    let p = pow10_mod(e, mo.m_digits);
+    ((r as u128 * p as u128) % mo.m_digits as u128) == 0
+}
+
+fn dec_scaled_u128(d: &Dec, s: i64) -> Option<u128> {
+    let e = d.exp + s;
+    if e < 0 {
+        return None;
+    }
+    let mut v: u128 = 0;
+    for ch in d.digits.bytes() {
+        v = v.checked_mul(10)?.checked_add((ch - b'0') as u128)?;
+    }
+    for _ in 0..e {
+        v = v.checked_mul(10)?;
+    }
+    Some(v)
+}
+
+/// True iff the interval between `lo` and `hi` (with the given inclusivity)
+/// contains an integer multiple of `m` (`m > 0`). Exact, via scaled u128
+/// integers; the caller bounds magnitudes so the scaling cannot overflow.
+fn interval_has_multiple(
+    lo: &Dec,
+    lo_incl: bool,
+    hi: &Dec,
+    hi_incl: bool,
+    m: &Dec,
+) -> bool {
+    let zero = dec_zero();
+    let lo_cmp = dec_cmp(lo, &zero);
+    let hi_cmp = dec_cmp(hi, &zero);
+    let zero_in = (lo_cmp == Ordering::Less || (lo_cmp == Ordering::Equal && lo_incl))
+        && (hi_cmp == Ordering::Greater || (hi_cmp == Ordering::Equal && hi_incl));
+    if zero_in {
+        return true;
+    }
+    let (a, a_incl, b, b_incl) = if lo_cmp == Ordering::Greater
+        || (lo_cmp == Ordering::Equal && !lo_incl)
+    {
+        (lo.clone(), lo_incl, hi.clone(), hi_incl)
+    } else if hi_cmp == Ordering::Less || (hi_cmp == Ordering::Equal && !hi_incl) {
+        (hi.neg(), hi_incl, lo.neg(), lo_incl)
+    } else {
+        return true;
+    };
+    match dec_cmp(&a, &b) {
+        Ordering::Greater => return false,
+        Ordering::Equal if !(a_incl && b_incl) => return false,
+        _ => {}
+    }
+    let s = 0i64.max(-a.exp).max(-b.exp).max(-m.exp);
+    let (Some(av), Some(bv), Some(mv)) = (
+        dec_scaled_u128(&a, s),
+        dec_scaled_u128(&b, s),
+        dec_scaled_u128(m, s),
+    ) else {
+        // Conservative fallback (unreachable under the compile-time bounds).
+        return true;
+    };
+    if mv == 0 {
+        return true;
+    }
+    let k_min = if a_incl {
+        match av.checked_add(mv - 1) {
+            Some(x) => x / mv,
+            None => return true,
+        }
+    } else {
+        av / mv + 1
+    };
+    let k_max = if b_incl {
+        bv / mv
+    } else {
+        if bv == 0 {
+            return false;
+        }
+        (bv - 1) / mv
+    };
+    k_min <= k_max
+}
+
+/// Prefix reachability for `multipleOf` combined with numeric bounds: true iff
+/// some completion of the number prefix can be an exact multiple of
+/// `multipleOf` inside the bounds. Without bounds every prefix is extendable
+/// (append digits / an exponent), so this is only needed when bounds exist.
+fn multiple_prefix_alive(
+    bounds: &NumBounds,
+    mo: &MultipleOf,
+    num: NumState,
+    text: &str,
+    int_only: bool,
+) -> bool {
+    let zero = dec_zero();
+    let bounds_zero = bounds_contains(bounds, &zero);
+    let lower = bounds.min.clone();
+    let upper = bounds.max.clone();
+    match num {
+        NumState::Minus => {
+            if bounds_zero {
+                return true;
+            }
+            // Reachable: (-inf, 0]. Intersect with bounds.
+            let hi = match &upper {
+                Some((u, ui)) => match dec_cmp(u, &zero) {
+                    Ordering::Less => (u.clone(), *ui),
+                    Ordering::Equal => {
+                        if *ui {
+                            return true;
+                        }
+                        (zero.clone(), false)
+                    }
+                    Ordering::Greater => (zero.clone(), true),
+                },
+                None => (zero.clone(), true),
+            };
+            match &lower {
+                None => true,
+                Some((l, li)) => {
+                    if dec_cmp(l, &hi.0) == Ordering::Greater {
+                        return false;
+                    }
+                    interval_has_multiple(l, *li, &hi.0, hi.1, &mo.m)
+                }
+            }
+        }
+        NumState::IntZero => bounds_zero,
+        NumState::Int | NumState::Dot | NumState::Frac => {
+            // A negative prefix reaches the negated positive set; intersect
+            // with the negated bounds instead.
+            let neg = text.starts_with('-');
+            let nb;
+            let bounds = if neg {
+                nb = bounds_negated(bounds);
+                &nb
+            } else {
+                bounds
+            };
+            let lower = bounds.min.clone();
+            let upper = bounds.max.clone();
+            let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+            let d = Dec::normalize(false, &digits, 0);
+            if d.is_zero() {
+                // Reachable: [0, inf).
+                if bounds_zero {
+                    return true;
+                }
+                let lo = match &lower {
+                    Some((l, li)) => match dec_cmp(l, &zero) {
+                        Ordering::Greater => (l.clone(), *li),
+                        Ordering::Equal => (zero.clone(), *li),
+                        Ordering::Less => (zero.clone(), true),
+                    },
+                    None => (zero.clone(), true),
+                };
+                return match &upper {
+                    None => true,
+                    Some((u, ui)) => {
+                        if dec_cmp(&lo.0, u) == Ordering::Greater {
+                            return false;
+                        }
+                        interval_has_multiple(&lo.0, lo.1, u, *ui, &mo.m)
+                    }
+                };
+            }
+            let d1 = dec_int_add_one(&d);
+            if int_only {
+                // Reachable: union over k >= 0 of [D*10^k, (D+1)*10^k - 1].
+                let step = Dec::normalize(false, &mo.int_step.to_string(), 0);
+                let k_max = match &upper {
+                    None => return true,
+                    Some((u, _)) => u.msd_exp() - d.msd_exp() + 2,
+                };
+                let k_min = match &lower {
+                    Some((l, _)) => (l.msd_exp() - d.msd_exp() - 2).max(0),
+                    None => 0,
+                };
+                let k_max = k_max.min(80);
+                for k in k_min..=k_max {
+                    let k = k as i64;
+                    let lo_k = d.scale10(k);
+                    let hi_k = dec_int_sub_one(&d1.scale10(k));
+                    let (a, a_incl) = match &lower {
+                        Some((l, li))
+                            if dec_cmp(l, &lo_k) == Ordering::Greater
+                                || (dec_cmp(l, &lo_k) == Ordering::Equal && !*li) =>
+                        {
+                            (l.clone(), *li)
+                        }
+                        _ => (lo_k, true),
+                    };
+                    let (b, b_incl) = match &upper {
+                        Some((u, ui))
+                            if dec_cmp(u, &hi_k) == Ordering::Less
+                                || (dec_cmp(u, &hi_k) == Ordering::Equal && *ui) =>
+                        {
+                            (u.clone(), *ui)
+                        }
+                        _ => (hi_k, true),
+                    };
+                    match dec_cmp(&a, &b) {
+                        Ordering::Greater => continue,
+                        Ordering::Equal if !(a_incl && b_incl) => continue,
+                        _ => {}
+                    }
+                    if interval_has_multiple(&a, a_incl, &b, b_incl, &step) {
+                        return true;
+                    }
+                }
+                false
+            } else {
+                // Reachable: union over e in Z of [D*10^e, (D+1)*10^e).
+                let hi = match &upper {
+                    None => return true,
+                    Some((u, ui)) => {
+                        if dec_cmp(u, &zero) == Ordering::Less
+                            || (dec_cmp(u, &zero) == Ordering::Equal && !*ui)
+                        {
+                            return false;
+                        }
+                        (u.clone(), *ui)
+                    }
+                };
+                let lo = match &lower {
+                    Some((l, li)) => {
+                        if dec_cmp(l, &zero) == Ordering::Greater {
+                            Some((l.clone(), *li))
+                        } else {
+                            Some((zero.clone(), false))
+                        }
+                    }
+                    None => Some((zero.clone(), false)),
+                };
+                let e_max = (hi.0.msd_exp() - d.msd_exp() + 2).min(80);
+                let e_min_lo = match &lo {
+                    Some((l, _)) => l.msd_exp() - d.msd_exp() - 2,
+                    None => -80,
+                };
+                let e_min_m = mo.m.msd_exp() - d.msd_exp() - 2;
+                let e_min = e_min_lo.max(e_min_m).max(-80);
+                for e in e_min..=e_max {
+                    let e = e as i64;
+                    let lo_e = d.scale10(e);
+                    let hi_e = d1.scale10(e);
+                    let (a, a_incl) = match &lo {
+                        Some((l, li))
+                            if dec_cmp(l, &lo_e) == Ordering::Greater
+                                || (dec_cmp(l, &lo_e) == Ordering::Equal && !*li) =>
+                        {
+                            (l.clone(), *li)
+                        }
+                        _ => (lo_e, true),
+                    };
+                    let (b, b_incl) = match &upper {
+                        Some((u, ui))
+                            if dec_cmp(u, &hi_e) == Ordering::Less =>
+                        {
+                            (u.clone(), *ui)
+                        }
+                        _ => (hi_e, false),
+                    };
+                    match dec_cmp(&a, &b) {
+                        Ordering::Greater => continue,
+                        Ordering::Equal if !(a_incl && b_incl) => continue,
+                        _ => {}
+                    }
+                    if interval_has_multiple(&a, a_incl, &b, b_incl, &mo.m) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+        NumState::Exp | NumState::ExpSign | NumState::ExpDigits => {
+            // Reachable: { D * 10^(E - frac_len) : E in the exponent set }.
+            let neg = text.starts_with('-');
+            let nb;
+            let bounds = if neg {
+                nb = bounds_negated(bounds);
+                &nb
+            } else {
+                bounds
+            };
+            let (_, mantissa, exp_part) = split_num_prefix(text);
+            let frac_len = mantissa
+                .find('.')
+                .map(|p| mantissa.len() - p - 1)
+                .unwrap_or(0) as i64;
+            let digits: String = mantissa.chars().filter(|c| c.is_ascii_digit()).collect();
+            let d = Dec::normalize(false, &digits, 0);
+            if d.is_zero() {
+                return bounds_zero;
+            }
+            // A multiple of m requires the part of m coprime to 10 to divide D.
+            let mut q = mo.m_digits;
+            while q % 2 == 0 {
+                q /= 2;
+            }
+            while q % 5 == 0 {
+                q /= 5;
+            }
+            if q > 1 && digits_mod(&d.digits, q) != 0 {
+                return false;
+            }
+            let exp_set = |e: i64| -> bool {
+                match num {
+                    NumState::Exp | NumState::ExpSign => true,
+                    NumState::ExpDigits => {
+                        let (eneg, edigits) = match exp_part.strip_prefix('-') {
+                            Some(x) => (true, x),
+                            None => (false, exp_part.strip_prefix('+').unwrap_or(exp_part)),
+                        };
+                        let stripped = edigits.trim_start_matches('0');
+                        if stripped.is_empty() {
+                            if eneg {
+                                e <= 0
+                            } else {
+                                e >= 0
+                            }
+                        } else {
+                            if eneg {
+                                if e > 0 {
+                                    return false;
+                                }
+                            } else if e < 0 {
+                                return false;
+                            }
+                            e.unsigned_abs().to_string().starts_with(stripped)
+                        }
+                    }
+                    _ => true,
+                }
+            };
+            let lower = &bounds.min;
+            let upper = &bounds.max;
+            if lower.is_none() && upper.is_none() {
+                return true;
+            }
+            let k_hi: i64 = match upper {
+                None => 80,
+                Some((u, ui)) => {
+                    if dec_cmp(u, &zero) == Ordering::Less
+                        || (dec_cmp(u, &zero) == Ordering::Equal && !*ui)
+                    {
+                        return false;
+                    }
+                    (u.msd_exp() - d.msd_exp() + 2).clamp(-80, 80) as i64
+                }
+            };
+            let k_lo: i64 = match lower {
+                Some((l, _)) => {
+                    if dec_cmp(l, &zero) == Ordering::Greater {
+                        (l.msd_exp() - d.msd_exp() - 2).clamp(-80, 80) as i64
+                    } else {
+                        (mo.m_exp - 2).max(-80)
+                    }
+                }
+                None => (mo.m_exp - 2).max(-80),
+            };
+            for k in k_lo..=k_hi {
+                let e = k + frac_len;
+                if !exp_set(e) {
+                    continue;
+                }
+                let v = d.scale10(k);
+                if !bounds_contains(bounds, &v) {
+                    continue;
+                }
+                let ee = v.exp - mo.m_exp;
+                if ee < 0 {
+                    continue;
+                }
+                let r = digits_mod(&v.digits, mo.m_digits);
+                if r == 0 {
+                    return true;
+                }
+                let p = pow10_mod(ee, mo.m_digits);
+                if ((r as u128 * p as u128) % mo.m_digits as u128) == 0 {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct NumSpec {
+    bounds: NumBounds,
+    multiple: Option<MultipleOf>,
+}
+
+/// Canonical scalar value used by `uniqueItems` (numbers compare by exact
+/// mathematical value, strings by decoded content).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum ScalarVal {
+    Null,
+    Bool(bool),
+    Num(Dec),
+    Str(String),
+}
+
+fn literal_type(bytes: &[u8]) -> &'static str {
+    if bytes.first() == Some(&b'"') {
+        "string"
+    } else if bytes == b"true" || bytes == b"false" {
+        "boolean"
+    } else if bytes == b"null" {
+        "null"
+    } else if is_integer_literal(bytes) {
+        "integer"
+    } else {
+        "number"
+    }
+}
+
+fn scalar_val_from_literal(bytes: &[u8]) -> ScalarVal {
+    if bytes.first() == Some(&b'"') {
+        let s: String = serde_json::from_slice(bytes).unwrap_or_default();
+        ScalarVal::Str(s)
+    } else if bytes == b"true" {
+        ScalarVal::Bool(true)
+    } else if bytes == b"false" {
+        ScalarVal::Bool(false)
+    } else if bytes == b"null" {
+        ScalarVal::Null
+    } else {
+        ScalarVal::Num(dec_parse(std::str::from_utf8(bytes).unwrap_or("0")))
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Node {
     Object {
@@ -1551,13 +3065,16 @@ enum Node {
         items: NodeId,
         min_items: usize,
         max_items: Option<usize>,
+        unique: bool,
     },
     String {
         min_len: usize,
         max_len: Option<usize>,
+        /// Regexes from `pattern` and/or `format`; all must accept.
+        pats: Vec<Regex>,
     },
-    Number(NumBounds),
-    Integer(NumBounds),
+    Number(NumSpec),
+    Integer(NumSpec),
     Literals(Vec<LitId>),
 }
 
@@ -1849,6 +3366,10 @@ const SCHEMA_KEYWORDS: &[&str] = &[
     "type",
     "enum",
     "const",
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "not",
     "properties",
     "required",
     "additionalProperties",
@@ -1857,12 +3378,16 @@ const SCHEMA_KEYWORDS: &[&str] = &[
     "items",
     "minItems",
     "maxItems",
+    "uniqueItems",
     "minLength",
     "maxLength",
+    "pattern",
+    "format",
     "minimum",
     "maximum",
     "exclusiveMinimum",
     "exclusiveMaximum",
+    "multipleOf",
     "title",
     "description",
 ];
@@ -1888,6 +3413,305 @@ impl Compiler {
         out
     }
 
+    /// Apply `not` to a literal node: remove every value excluded by the `not`
+    /// schema. Only supported when both the node and the `not` schema are
+    /// scalar literal sets (enum/const/boolean/null).
+    fn apply_not(&mut self, raw: &Raw, node: NodeId, depth: usize) -> Result<NodeId, String> {
+        let Some(not_raw) = raw.get("not") else {
+            return Ok(node);
+        };
+        let nid = self
+            .compile(not_raw, depth + 1)
+            .map_err(|e| format!("not: {e}"))?;
+        let Node::Literals(excl_lits) = &self.nodes[nid] else {
+            return Err(
+                "schema.not is only supported when its schema is a scalar enum/const/boolean/null literal schema"
+                    .into(),
+            );
+        };
+        let excl: Vec<(Vec<u8>, &'static str)> = excl_lits
+            .iter()
+            .map(|&l| {
+                let b = self.lits[l].clone();
+                let t = literal_type(&b);
+                (b, t)
+            })
+            .collect();
+        let Node::Literals(cur_lits) = &self.nodes[node] else {
+            return Err(
+                "schema.not is only supported to exclude scalar literals from an enum/const/boolean/null schema (excluding values from an unconstrained string/number/integer is not supported)"
+                    .into(),
+            );
+        };
+        let kept: Vec<Vec<u8>> = cur_lits
+            .iter()
+            .filter_map(|&l| {
+                let b = self.lits[l].clone();
+                let t = literal_type(&b);
+                if excl
+                    .iter()
+                    .any(|(eb, et)| scalar_values_equal(et, eb, t, &b))
+                {
+                    None
+                } else {
+                    Some(b)
+                }
+            })
+            .collect();
+        if kept.is_empty() {
+            return Err("schema is unsatisfiable: 'not' excludes every allowed value".into());
+        }
+        let ids = self.intern_lits(kept);
+        Ok(self.push(Node::Literals(ids)))
+    }
+
+    /// `allOf` over scalar schemas: literal intersection, or merging of
+    /// same-type scalar constraints (string lengths/patterns/formats, numeric
+    /// bounds and `multipleOf`).
+    fn compile_all_of(&mut self, raw: &Raw, depth: usize) -> Result<NodeId, String> {
+        let Some(Raw::Arr(branches)) = raw.get("allOf") else {
+            return Err("schema.allOf must be an array of schemas".into());
+        };
+        if branches.is_empty() {
+            return Err("schema.allOf must not be empty".into());
+        }
+        let mut ids = Vec::new();
+        for (i, b) in branches.iter().enumerate() {
+            ids.push(
+                self.compile(b, depth + 1)
+                    .map_err(|e| format!("allOf[{i}]: {e}"))?,
+            );
+        }
+        let mut lit_branches: Vec<Vec<(Vec<u8>, &'static str)>> = Vec::new();
+        let mut type_branches: Vec<NodeId> = Vec::new();
+        for &id in &ids {
+            match &self.nodes[id] {
+                Node::Literals(lits) => {
+                    let set: Vec<(Vec<u8>, &'static str)> = lits
+                        .iter()
+                        .map(|&l| {
+                            let b = self.lits[l].clone();
+                            let t = literal_type(&b);
+                            (b, t)
+                        })
+                        .collect();
+                    lit_branches.push(set);
+                }
+                Node::Object { .. } | Node::Array { .. } => {
+                    return Err(
+                        "schema.allOf is only supported for scalar schemas (string/number/integer/boolean/null/enum/const); object/array merging is not supported"
+                            .into(),
+                    )
+                }
+                _ => type_branches.push(id),
+            }
+        }
+        if !lit_branches.is_empty() {
+            let mut cur: Vec<(Vec<u8>, &'static str)> = lit_branches[0].clone();
+            for set in &lit_branches[1..] {
+                cur.retain(|(b, t)| {
+                    set.iter()
+                        .any(|(sb, st)| scalar_values_equal(st, sb, t, b))
+                });
+            }
+            for &tid in &type_branches {
+                match &self.nodes[tid] {
+                    Node::String {
+                        min_len,
+                        max_len,
+                        pats,
+                    } => {
+                        if *min_len != 0 || max_len.is_some() || !pats.is_empty() {
+                            return Err(
+                                "schema.allOf mixing enum/const with constrained string branches is not supported"
+                                    .into(),
+                            );
+                        }
+                        cur.retain(|(_, t)| *t == "string");
+                    }
+                    Node::Number(s) => {
+                        if s.bounds.min.is_some()
+                            || s.bounds.max.is_some()
+                            || s.multiple.is_some()
+                        {
+                            return Err(
+                                "schema.allOf mixing enum/const with constrained number branches is not supported"
+                                    .into(),
+                            );
+                        }
+                        cur.retain(|(_, t)| matches!(*t, "integer" | "number"));
+                    }
+                    Node::Integer(s) => {
+                        if s.bounds.min.is_some()
+                            || s.bounds.max.is_some()
+                            || s.multiple.is_some()
+                        {
+                            return Err(
+                                "schema.allOf mixing enum/const with constrained integer branches is not supported"
+                                    .into(),
+                            );
+                        }
+                        cur.retain(|(b, t)| *t == "integer" && is_integer_literal(b));
+                    }
+                    _ => {
+                        return Err(
+                            "schema.allOf mixing enum/const with non-scalar branches is not supported"
+                                .into(),
+                        )
+                    }
+                }
+            }
+            if cur.is_empty() {
+                return Err("schema.allOf is unsatisfiable: no value satisfies all branches".into());
+            }
+            let mut lits: Vec<Vec<u8>> = Vec::new();
+            for (b, _) in cur {
+                if !lits.contains(&b) {
+                    lits.push(b);
+                }
+            }
+            let ids = self.intern_lits(lits);
+            return Ok(self.push(Node::Literals(ids)));
+        }
+        // All branches are scalar type schemas: they must agree on the type.
+        let mut ty_name: Option<&'static str> = None;
+        for &tid in &type_branches {
+            let t = match &self.nodes[tid] {
+                Node::String { .. } => "string",
+                Node::Number(_) => "number",
+                Node::Integer(_) => "integer",
+                Node::Literals(_) => "boolean",
+                _ => return Err("schema.allOf is only supported for scalar schemas".into()),
+            };
+            match ty_name {
+                None => ty_name = Some(t),
+                Some(old) if old != t => {
+                    return Err(format!(
+                        "schema.allOf branches have incompatible types '{old}' and '{t}'"
+                    ))
+                }
+                _ => {}
+            }
+        }
+        match ty_name.unwrap_or("null") {
+            "string" => {
+                let mut min_len = 0usize;
+                let mut max_len: Option<usize> = None;
+                let mut pats: Vec<Regex> = Vec::new();
+                for &tid in &type_branches {
+                    let Node::String {
+                        min_len: mn,
+                        max_len: mx,
+                        pats: ps,
+                    } = &self.nodes[tid]
+                    else {
+                        unreachable!()
+                    };
+                    min_len = min_len.max(*mn);
+                    max_len = match (max_len, *mx) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    pats.extend(ps.iter().cloned());
+                }
+                if let Some(mx) = max_len {
+                    if min_len > mx {
+                        return Err(format!(
+                            "schema.allOf string constraints are unsatisfiable: minLength ({min_len}) exceeds maxLength ({mx})"
+                        ));
+                    }
+                }
+                Ok(self.push(Node::String {
+                    min_len,
+                    max_len,
+                    pats,
+                }))
+            }
+            "number" | "integer" => {
+                let int_only = ty_name == Some("integer");
+                let mut min: Option<(Dec, bool)> = None;
+                let mut max: Option<(Dec, bool)> = None;
+                let mut mult: Option<MultipleOf> = None;
+                for &tid in &type_branches {
+                    let s = match &self.nodes[tid] {
+                        Node::Number(s) | Node::Integer(s) => s,
+                        _ => unreachable!(),
+                    };
+                    if let Some((v, incl)) = &s.bounds.min {
+                        tighten_lower(&mut min, v.clone(), *incl);
+                    }
+                    if let Some((v, incl)) = &s.bounds.max {
+                        tighten_upper(&mut max, v.clone(), *incl);
+                    }
+                    if let Some(m) = &s.multiple {
+                        mult = Some(match mult {
+                            None => m.clone(),
+                            Some(old) => combine_multiple(&old, m)?,
+                        });
+                    }
+                }
+                let bounds = NumBounds { min, max };
+                if let (Some((lo, li)), Some((hi, hi_incl))) = (&bounds.min, &bounds.max) {
+                    match dec_cmp(lo, hi) {
+                        Ordering::Greater => {
+                            return Err("schema.allOf numeric bounds are unsatisfiable".into())
+                        }
+                        Ordering::Equal if !(*li && *hi_incl) => {
+                            return Err("schema.allOf numeric bounds are unsatisfiable".into())
+                        }
+                        _ => {}
+                    }
+                }
+                let spec = NumSpec {
+                    bounds,
+                    multiple: mult,
+                };
+                Ok(self.push(if int_only {
+                    Node::Integer(spec)
+                } else {
+                    Node::Number(spec)
+                }))
+            }
+            _ => {
+                let mut cur: Vec<(Vec<u8>, &'static str)> = Vec::new();
+                let mut first = true;
+                for &tid in &type_branches {
+                    let Node::Literals(lits) = &self.nodes[tid] else {
+                        unreachable!()
+                    };
+                    let set: Vec<(Vec<u8>, &'static str)> = lits
+                        .iter()
+                        .map(|&l| {
+                            let b = self.lits[l].clone();
+                            let t = literal_type(&b);
+                            (b, t)
+                        })
+                        .collect();
+                    if first {
+                        cur = set;
+                        first = false;
+                    } else {
+                        cur.retain(|(b, t)| {
+                            set.iter()
+                                .any(|(sb, st)| scalar_values_equal(st, sb, t, b))
+                        });
+                    }
+                }
+                if cur.is_empty() {
+                    return Err("schema.allOf is unsatisfiable".into());
+                }
+                let mut lits: Vec<Vec<u8>> = Vec::new();
+                for (b, _) in cur {
+                    if !lits.contains(&b) {
+                        lits.push(b);
+                    }
+                }
+                let ids = self.intern_lits(lits);
+                Ok(self.push(Node::Literals(ids)))
+            }
+        }
+    }
+
     fn compile(&mut self, raw: &Raw, depth: usize) -> Result<NodeId, String> {
         if depth > MAX_SCHEMA_DEPTH {
             return Err(format!(
@@ -1900,7 +3724,7 @@ impl Compiler {
         for (k, _) in kv {
             if !SCHEMA_KEYWORDS.contains(&k.as_str()) {
                 return Err(format!(
-                    "unsupported schema keyword '{k}' (supported: type, enum, const, properties, required, additionalProperties, minProperties, maxProperties, items, minItems, maxItems, minLength, maxLength, minimum, maximum, exclusiveMinimum, exclusiveMaximum, title, description)"
+                    "unsupported schema keyword '{k}' (supported: type, enum, const, anyOf, oneOf, allOf, not, properties, required, additionalProperties, minProperties, maxProperties, items, minItems, maxItems, uniqueItems, minLength, maxLength, pattern, format, minimum, maximum, exclusiveMinimum, exclusiveMaximum, multipleOf, title, description)"
                 ));
             }
         }
@@ -1910,6 +3734,105 @@ impl Compiler {
                 "schema.type must be a single string (type arrays are not supported)",
             )?),
         };
+
+        // Combinators: `anyOf`/`oneOf` over scalar literal branches, `allOf`
+        // over scalar constraints. They cannot be combined with other
+        // constraint keywords in the supported subset.
+        let has_any = raw.get("anyOf").is_some();
+        let has_one = raw.get("oneOf").is_some();
+        let has_all = raw.get("allOf").is_some();
+        if has_any || has_one || has_all {
+            for k in [
+                "type",
+                "enum",
+                "const",
+                "properties",
+                "required",
+                "additionalProperties",
+                "minProperties",
+                "maxProperties",
+                "items",
+                "minItems",
+                "maxItems",
+                "uniqueItems",
+                "minLength",
+                "maxLength",
+                "pattern",
+                "format",
+                "minimum",
+                "maximum",
+                "exclusiveMinimum",
+                "exclusiveMaximum",
+                "multipleOf",
+            ] {
+                if raw.get(k).is_some() {
+                    return Err(format!(
+                        "schema keyword '{k}' cannot be combined with 'anyOf'/'oneOf'/'allOf' in the supported subset"
+                    ));
+                }
+            }
+            if has_all {
+                let node = self.compile_all_of(raw, depth)?;
+                return self.apply_not(raw, node, depth);
+            }
+            if has_any && has_one {
+                return Err("schema cannot combine 'anyOf' and 'oneOf'".into());
+            }
+            let kw = if has_any { "anyOf" } else { "oneOf" };
+            let Some(Raw::Arr(branches)) = raw.get(kw) else {
+                return Err(format!("schema.{kw} must be an array of schemas"));
+            };
+            if branches.is_empty() {
+                return Err(format!("schema.{kw} must not be empty"));
+            }
+            let mut branch_sets: Vec<Vec<(Vec<u8>, &'static str)>> = Vec::new();
+            for (i, b) in branches.iter().enumerate() {
+                let id = self
+                    .compile(b, depth + 1)
+                    .map_err(|e| format!("{kw}[{i}]: {e}"))?;
+                let Node::Literals(lits) = &self.nodes[id] else {
+                    return Err(format!(
+                        "schema.{kw} is only supported when every branch is a scalar enum/const/boolean/null literal schema (branch {i} is not)"
+                    ));
+                };
+                let set: Vec<(Vec<u8>, &'static str)> = lits
+                    .iter()
+                    .map(|&l| {
+                        let bytes = self.lits[l].clone();
+                        let vty = literal_type(&bytes);
+                        (bytes, vty)
+                    })
+                    .collect();
+                branch_sets.push(set);
+            }
+            if has_one {
+                for i in 0..branch_sets.len() {
+                    for j in (i + 1)..branch_sets.len() {
+                        for (a, ta) in &branch_sets[i] {
+                            for (b, tb) in &branch_sets[j] {
+                                if scalar_values_equal(ta, a, tb, b) {
+                                    return Err(format!(
+                                        "schema.oneOf branches {i} and {j} overlap (value {}); exactly-one semantics cannot be guaranteed",
+                                        String::from_utf8_lossy(a)
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut lits: Vec<Vec<u8>> = Vec::new();
+            for set in branch_sets {
+                for (bytes, _) in set {
+                    if !lits.contains(&bytes) {
+                        lits.push(bytes);
+                    }
+                }
+            }
+            let ids = self.intern_lits(lits);
+            let node = self.push(Node::Literals(ids));
+            return self.apply_not(raw, node, depth);
+        }
 
         // `const` is an exact scalar literal. `enum` may also be present: the
         // two are intersected (at least one enum value must equal the const
@@ -1926,10 +3849,14 @@ impl Compiler {
                 "maxItems",
                 "minLength",
                 "maxLength",
+                "pattern",
+                "format",
                 "minimum",
                 "maximum",
                 "exclusiveMinimum",
                 "exclusiveMaximum",
+                "multipleOf",
+                "uniqueItems",
             ] {
                 if raw.get(k).is_some() {
                     return Err(format!(
@@ -1976,7 +3903,8 @@ impl Compiler {
                 }
             }
             let ids = self.intern_lits(vec![cbytes]);
-            return Ok(self.push(Node::Literals(ids)));
+            let node = self.push(Node::Literals(ids));
+            return self.apply_not(raw, node, depth);
         }
 
         // `enum` values are exact literals; object/array/length/numeric-bound
@@ -1993,10 +3921,14 @@ impl Compiler {
                 "maxItems",
                 "minLength",
                 "maxLength",
+                "pattern",
+                "format",
                 "minimum",
                 "maximum",
                 "exclusiveMinimum",
                 "exclusiveMaximum",
+                "multipleOf",
+                "uniqueItems",
             ] {
                 if raw.get(k).is_some() {
                     return Err(format!(
@@ -2024,7 +3956,8 @@ impl Compiler {
                 lits.push(bytes);
             }
             let ids = self.intern_lits(lits);
-            return Ok(self.push(Node::Literals(ids)));
+            let node = self.push(Node::Literals(ids));
+            return self.apply_not(raw, node, depth);
         }
 
         let ty = ty.ok_or("schema.type is required (or provide 'enum'/'const')")?;
@@ -2040,10 +3973,14 @@ impl Compiler {
                 for k in [
                     "minLength",
                     "maxLength",
+                    "pattern",
+                    "format",
                     "minimum",
                     "maximum",
                     "exclusiveMinimum",
                     "exclusiveMaximum",
+                    "multipleOf",
+                    "uniqueItems",
                 ] {
                     if raw.get(k).is_some() {
                         return Err(format!(
@@ -2163,10 +4100,13 @@ impl Compiler {
                 for k in [
                     "minLength",
                     "maxLength",
+                    "pattern",
+                    "format",
                     "minimum",
                     "maximum",
                     "exclusiveMinimum",
                     "exclusiveMaximum",
+                    "multipleOf",
                 ] {
                     if raw.get(k).is_some() {
                         return Err(format!(
@@ -2186,6 +4126,22 @@ impl Compiler {
                 let items = self
                     .compile(items_raw, depth + 1)
                     .map_err(|e| format!("items: {e}"))?;
+                let unique = match raw.get("uniqueItems") {
+                    None => false,
+                    Some(Raw::Bool(b)) => *b,
+                    Some(_) => return Err("schema.uniqueItems must be a boolean".into()),
+                };
+                if unique {
+                    match &self.nodes[items] {
+                        Node::Object { .. } | Node::Array { .. } => {
+                            return Err(
+                                "schema.uniqueItems is only supported for arrays of scalar items (string/number/integer/boolean/null/enum/const); arrays of objects/arrays are not supported"
+                                    .into(),
+                            )
+                        }
+                        _ => {}
+                    }
+                }
                 let min_items = match raw.get("minItems") {
                     None => 0,
                     Some(v) => raw_nonneg_int(v, "minItems")?,
@@ -2205,6 +4161,7 @@ impl Compiler {
                     items,
                     min_items,
                     max_items,
+                    unique,
                 }))
             }
             "string" | "number" | "integer" | "boolean" | "null" => {
@@ -2219,14 +4176,19 @@ impl Compiler {
                     "maxItems",
                     "minLength",
                     "maxLength",
+                    "pattern",
+                    "format",
                     "minimum",
                     "maximum",
                     "exclusiveMinimum",
                     "exclusiveMaximum",
+                    "multipleOf",
+                    "uniqueItems",
                 ] {
                     if raw.get(k).is_some() {
                         // The keyword's own type accepts it below.
-                        let allowed = (ty == "string" && matches!(k, "minLength" | "maxLength"))
+                        let allowed = (ty == "string"
+                            && matches!(k, "minLength" | "maxLength" | "pattern" | "format"))
                             || (matches!(ty, "number" | "integer")
                                 && matches!(
                                     k,
@@ -2234,6 +4196,7 @@ impl Compiler {
                                         | "maximum"
                                         | "exclusiveMinimum"
                                         | "exclusiveMaximum"
+                                        | "multipleOf"
                                 ));
                         if allowed {
                             continue;
@@ -2243,16 +4206,35 @@ impl Compiler {
                         ));
                     }
                 }
-                Ok(match ty {
+                let node = match ty {
                     "string" => {
-                        let min_len = match raw.get("minLength") {
+                        let mut min_len = match raw.get("minLength") {
                             None => 0,
                             Some(v) => raw_nonneg_int(v, "minLength")?,
                         };
-                        let max_len = match raw.get("maxLength") {
+                        let mut max_len = match raw.get("maxLength") {
                             None => None,
                             Some(v) => Some(raw_nonneg_int(v, "maxLength")?),
                         };
+                        let mut pats: Vec<Regex> = Vec::new();
+                        if let Some(p) = raw.get("pattern") {
+                            let s = p
+                                .as_str()
+                                .ok_or("schema.pattern must be a string")?;
+                            pats.push(
+                                compile_regex(s)
+                                    .map_err(|e| format!("schema.pattern: {e}"))?,
+                            );
+                        }
+                        if let Some(f) = raw.get("format") {
+                            let s = f
+                                .as_str()
+                                .ok_or("schema.format must be a string")?;
+                            let (re, fmt_min, fmt_max) = compile_format(s)?;
+                            pats.push(re);
+                            min_len = min_len.max(fmt_min);
+                            max_len = Some(max_len.map_or(fmt_max, |m| m.min(fmt_max)));
+                        }
                         if let Some(mx) = max_len {
                             if min_len > mx {
                                 return Err(format!(
@@ -2260,10 +4242,14 @@ impl Compiler {
                                 ));
                             }
                         }
-                        self.push(Node::String { min_len, max_len })
+                        self.push(Node::String {
+                            min_len,
+                            max_len,
+                            pats,
+                        })
                     }
-                    "number" => self.push(Node::Number(compile_num_bounds(raw, "number")?)),
-                    "integer" => self.push(Node::Integer(compile_num_bounds(raw, "integer")?)),
+                    "number" => self.push(Node::Number(compile_num_spec(raw, "number")?)),
+                    "integer" => self.push(Node::Integer(compile_num_spec(raw, "integer")?)),
                     "boolean" => {
                         let ids = self.intern_lits(vec![b"true".to_vec(), b"false".to_vec()]);
                         self.push(Node::Literals(ids))
@@ -2272,7 +4258,8 @@ impl Compiler {
                         let ids = self.intern_lits(vec![b"null".to_vec()]);
                         self.push(Node::Literals(ids))
                     }
-                })
+                };
+                self.apply_not(raw, node, depth)
             }
             other => Err(format!(
                 "unsupported schema type '{other}' (supported: object, array, string, number, integer, boolean, null)"
@@ -2307,17 +4294,26 @@ impl JsonSchema {
     fn initial(&self) -> Vec<Cfg> {
         vec![Cfg {
             stack: Vec::new(),
-            mode: SMode::Value { node: self.root },
+            mode: SMode::LeadWs {
+                node: self.root,
+                count: 0,
+            },
         }]
     }
 
     /// Exact value check for a completed number/integer prefix text.
     fn num_value_ok(&self, node: NodeId, text: &str) -> bool {
-        let bounds = match &self.nodes[node] {
-            Node::Number(b) | Node::Integer(b) => b,
+        let spec = match &self.nodes[node] {
+            Node::Number(s) | Node::Integer(s) => s,
             _ => return true,
         };
-        bounds_contains(bounds, &dec_parse(text))
+        if !bounds_contains(&spec.bounds, &dec_parse(text)) {
+            return false;
+        }
+        match &spec.multiple {
+            Some(mo) => multiple_ok(mo, text),
+            None => true,
+        }
     }
 
     /// Prefix reachability for numeric bounds: true iff the number prefix can
@@ -2325,11 +4321,12 @@ impl JsonSchema {
     /// bounds. This prunes token choices that could never finish inside the
     /// bounds (e.g. `-` when `minimum >= 0`, or `2` for `[1000, 1999]`).
     fn num_prefix_alive(&self, node: NodeId, num: NumState, text: &str) -> bool {
-        let (bounds, int_only) = match &self.nodes[node] {
-            Node::Number(b) => (b, false),
-            Node::Integer(b) => (b, true),
+        let (spec, int_only) = match &self.nodes[node] {
+            Node::Number(s) => (s, false),
+            Node::Integer(s) => (s, true),
             _ => return true,
         };
+        let bounds = &spec.bounds;
         let (neg, mantissa, exp_part) = split_num_prefix(text);
         let (int_digits, frac_digits) = match mantissa.find('.') {
             Some(p) => (&mantissa[..p], &mantissa[p + 1..]),
@@ -2341,7 +4338,7 @@ impl JsonSchema {
             s.push_str(frac_digits);
             s
         };
-        match num {
+        let alive = match num {
             NumState::Minus => {
                 if int_only {
                     int_minus_alive(bounds)
@@ -2414,6 +4411,13 @@ impl JsonSchema {
                     exp_reach_alive(&base, &k, bounds)
                 }
             }
+        };
+        if !alive {
+            return false;
+        }
+        match &spec.multiple {
+            Some(mo) => multiple_prefix_alive(bounds, mo, num, text, int_only),
+            None => true,
         }
     }
 
@@ -2450,13 +4454,46 @@ impl JsonSchema {
                     count,
                 },
             ),
-            Some(SFrame::ArrItem { node, count }) => (
+            Some(SFrame::ArrItem { node, count, seen }) => (
                 stack,
                 SMode::ArrAfter {
                     node,
                     count: count + 1,
+                    seen,
                 },
             ),
+        }
+    }
+
+    /// Finish a scalar value. For an item of a `uniqueItems` array the value
+    /// is checked against (and added to) the emitted-value set; a duplicate
+    /// rejects the transition. Otherwise this is the normal `finish`.
+    fn finish_scalar(&self, cfg: &Cfg, val: Option<ScalarVal>, out: &mut Vec<Cfg>) {
+        if let Some(SFrame::ArrItem {
+            node,
+            count,
+            seen: Some(seen),
+        }) = cfg.stack.last()
+        {
+            let Some(val) = val else { return };
+            if seen.iter().any(|v| *v == val) {
+                return;
+            }
+            let mut new_seen = (**seen).clone();
+            new_seen.push(val);
+            let mut st = cfg.stack.clone();
+            st.pop();
+            out.push(Cfg {
+                stack: st,
+                mode: SMode::ArrAfter {
+                    node: *node,
+                    count: *count + 1,
+                    seen: Some(Rc::new(new_seen)),
+                },
+            });
+        } else {
+            let (st, mode) = Self::finish(cfg.stack.clone());
+            out.push(Cfg { stack: st, mode });
         }
     }
 
@@ -2575,6 +4612,25 @@ impl JsonSchema {
                 // no trailing whitespace/other bytes are accepted here.
                 let _ = b;
             }
+            SMode::LeadWs { node, count } => {
+                if is_ws(b) {
+                    if *count < MAX_LEADING_WS_BYTES as u8 {
+                        out.push(Cfg {
+                            stack: stack.clone(),
+                            mode: SMode::LeadWs {
+                                node: *node,
+                                count: *count + 1,
+                            },
+                        });
+                    }
+                } else {
+                    let v = Cfg {
+                        stack: stack.clone(),
+                        mode: SMode::Value { node: *node },
+                    };
+                    self.step(&v, b, out);
+                }
+            }
             SMode::Value { node } => {
                 if is_ws(b) {
                     out.push(cfg.clone());
@@ -2593,19 +4649,38 @@ impl JsonSchema {
                             });
                         }
                     }
-                    Node::Array { .. } => {
+                    Node::Array { unique, .. } => {
                         if b == b'[' {
+                            let seen = if *unique {
+                                Some(Rc::new(Vec::new()))
+                            } else {
+                                None
+                            };
                             out.push(Cfg {
                                 stack: stack.clone(),
                                 mode: SMode::ArrFirst {
                                     node: *node,
                                     count: 0,
+                                    seen,
                                 },
                             });
                         }
                     }
-                    Node::String { .. } => {
+                    Node::String { pats, .. } => {
                         if b == b'"' {
+                            let pat = if pats.is_empty() {
+                                None
+                            } else {
+                                Some(Rc::new(pat_initial(pats)))
+                            };
+                            let val = if matches!(
+                                stack.last(),
+                                Some(SFrame::ArrItem { seen: Some(_), .. })
+                            ) {
+                                Some(Vec::new())
+                            } else {
+                                None
+                            };
                             out.push(Cfg {
                                 stack: stack.clone(),
                                 mode: SMode::Str {
@@ -2613,6 +4688,8 @@ impl JsonSchema {
                                     esc: SEsc::None,
                                     chars: 0,
                                     utf8: Utf8::Ground,
+                                    pat,
+                                    val,
                                 },
                             });
                         }
@@ -2638,8 +4715,8 @@ impl JsonSchema {
                             let bytes = &self.lits[lit];
                             if bytes.first() == Some(&b) {
                                 if bytes.len() == 1 {
-                                    let (st, mode) = Self::finish(stack.clone());
-                                    out.push(Cfg { stack: st, mode });
+                                    let sv = scalar_val_from_literal(bytes);
+                                    self.finish_scalar(cfg, Some(sv), out);
                                 } else {
                                     out.push(Cfg {
                                         stack: stack.clone(),
@@ -2807,7 +4884,7 @@ impl JsonSchema {
                     out.push(Cfg { stack: st, mode });
                 }
             }
-            SMode::ArrFirst { node, count } => {
+            SMode::ArrFirst { node, count, seen } => {
                 if is_ws(b) {
                     out.push(cfg.clone());
                     return;
@@ -2825,9 +4902,9 @@ impl JsonSchema {
                     }
                     return;
                 }
-                self.arr_start_item(cfg, *node, *count, *items, b, out);
+                self.arr_start_item(cfg, *node, *count, *items, seen.clone(), b, out);
             }
-            SMode::ArrNext { node, count } => {
+            SMode::ArrNext { node, count, seen } => {
                 if is_ws(b) {
                     out.push(cfg.clone());
                     return;
@@ -2839,9 +4916,9 @@ impl JsonSchema {
                     // After a comma an element is mandatory (no trailing comma).
                     return;
                 }
-                self.arr_start_item(cfg, *node, *count, *items, b, out);
+                self.arr_start_item(cfg, *node, *count, *items, seen.clone(), b, out);
             }
-            SMode::ArrAfter { node, count } => {
+            SMode::ArrAfter { node, count, seen } => {
                 if is_ws(b) {
                     out.push(cfg.clone());
                     return;
@@ -2862,6 +4939,7 @@ impl JsonSchema {
                             mode: SMode::ArrNext {
                                 node: *node,
                                 count: *count,
+                                seen: seen.clone(),
                             },
                         });
                     }
@@ -2879,221 +4957,16 @@ impl JsonSchema {
                 esc,
                 chars,
                 utf8,
-            } => {
-                let Node::String { min_len, max_len } = &self.nodes[*node] else {
-                    return;
-                };
-                // Once `maxLength` code points were emitted, no further
-                // character may start (closing the string is still allowed).
-                let at_max = max_len.is_some_and(|mx| *chars >= mx);
-                // Cap the counter when there is no upper bound: only
-                // `chars >= minLength` matters, which keeps the state space
-                // (and the mask cache) bounded for long strings.
-                let count_char = |c: usize| -> usize {
-                    let next = c + 1;
-                    match max_len {
-                        Some(mx) => next.min(*mx),
-                        None => next.min(*min_len),
-                    }
-                };
-                match esc {
-                    SEsc::None => {
-                        if *utf8 != Utf8::Ground {
-                            if let Some((nu, complete)) = utf8_cont(*utf8, b) {
-                                let nc = if complete {
-                                    count_char(*chars)
-                                } else {
-                                    *chars
-                                };
-                                out.push(Cfg {
-                                    stack: stack.clone(),
-                                    mode: SMode::Str {
-                                        node: *node,
-                                        esc: SEsc::None,
-                                        chars: nc,
-                                        utf8: nu,
-                                    },
-                                });
-                            }
-                            return;
-                        }
-                        if b == b'"' {
-                            if *chars >= *min_len {
-                                let (st, mode) = Self::finish(stack.clone());
-                                out.push(Cfg { stack: st, mode });
-                            }
-                        } else if b == b'\\' {
-                            if !at_max {
-                                out.push(Cfg {
-                                    stack: stack.clone(),
-                                    mode: SMode::Str {
-                                        node: *node,
-                                        esc: SEsc::Backslash,
-                                        chars: *chars,
-                                        utf8: Utf8::Ground,
-                                    },
-                                });
-                            }
-                        } else if b >= 0x20 {
-                            if at_max {
-                                return;
-                            }
-                            if let Some((nu, complete)) = utf8_lead(b) {
-                                let nc = if complete {
-                                    count_char(*chars)
-                                } else {
-                                    *chars
-                                };
-                                out.push(Cfg {
-                                    stack: stack.clone(),
-                                    mode: SMode::Str {
-                                        node: *node,
-                                        esc: SEsc::None,
-                                        chars: nc,
-                                        utf8: nu,
-                                    },
-                                });
-                            }
-                        }
-                    }
-                    SEsc::Backslash => match b {
-                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
-                            // A simple escape is exactly one code point.
-                            out.push(Cfg {
-                                stack: stack.clone(),
-                                mode: SMode::Str {
-                                    node: *node,
-                                    esc: SEsc::None,
-                                    chars: count_char(*chars),
-                                    utf8: Utf8::Ground,
-                                },
-                            });
-                        }
-                        b'u' => out.push(Cfg {
-                            stack: stack.clone(),
-                            mode: SMode::Str {
-                                node: *node,
-                                esc: SEsc::Unicode { rem: 4, val: 0 },
-                                chars: *chars,
-                                utf8: Utf8::Ground,
-                            },
-                        }),
-                        _ => {}
-                    },
-                    SEsc::Unicode { rem, val } => {
-                        if let Some(d) = hex_val(b) {
-                            let nv = (*val as u32) * 16 + d as u32;
-                            if *rem == 1 {
-                                if (0xD800..=0xDBFF).contains(&nv) {
-                                    // High surrogate: a `\uDC00`-`\uDFFF` low
-                                    // surrogate must follow; the pair is one
-                                    // code point.
-                                    out.push(Cfg {
-                                        stack: stack.clone(),
-                                        mode: SMode::Str {
-                                            node: *node,
-                                            esc: SEsc::SurrogateSlash,
-                                            chars: *chars,
-                                            utf8: Utf8::Ground,
-                                        },
-                                    });
-                                } else if (0xDC00..=0xDFFF).contains(&nv) {
-                                    // Lone low surrogate: invalid Unicode.
-                                } else {
-                                    out.push(Cfg {
-                                        stack: stack.clone(),
-                                        mode: SMode::Str {
-                                            node: *node,
-                                            esc: SEsc::None,
-                                            chars: count_char(*chars),
-                                            utf8: Utf8::Ground,
-                                        },
-                                    });
-                                }
-                            } else {
-                                out.push(Cfg {
-                                    stack: stack.clone(),
-                                    mode: SMode::Str {
-                                        node: *node,
-                                        esc: SEsc::Unicode {
-                                            rem: rem - 1,
-                                            val: nv as u16,
-                                        },
-                                        chars: *chars,
-                                        utf8: Utf8::Ground,
-                                    },
-                                });
-                            }
-                        }
-                    }
-                    SEsc::SurrogateSlash => {
-                        if b == b'\\' {
-                            out.push(Cfg {
-                                stack: stack.clone(),
-                                mode: SMode::Str {
-                                    node: *node,
-                                    esc: SEsc::SurrogateU,
-                                    chars: *chars,
-                                    utf8: Utf8::Ground,
-                                },
-                            });
-                        }
-                    }
-                    SEsc::SurrogateU => {
-                        if b == b'u' {
-                            out.push(Cfg {
-                                stack: stack.clone(),
-                                mode: SMode::Str {
-                                    node: *node,
-                                    esc: SEsc::UniLow { rem: 4, val: 0 },
-                                    chars: *chars,
-                                    utf8: Utf8::Ground,
-                                },
-                            });
-                        }
-                    }
-                    SEsc::UniLow { rem, val } => {
-                        if let Some(d) = hex_val(b) {
-                            let nv = (*val as u32) * 16 + d as u32;
-                            if *rem == 1 {
-                                if (0xDC00..=0xDFFF).contains(&nv) {
-                                    out.push(Cfg {
-                                        stack: stack.clone(),
-                                        mode: SMode::Str {
-                                            node: *node,
-                                            esc: SEsc::None,
-                                            chars: count_char(*chars),
-                                            utf8: Utf8::Ground,
-                                        },
-                                    });
-                                }
-                                // Anything else after a high surrogate is
-                                // invalid: lone/unpaired surrogate.
-                            } else {
-                                out.push(Cfg {
-                                    stack: stack.clone(),
-                                    mode: SMode::Str {
-                                        node: *node,
-                                        esc: SEsc::UniLow {
-                                            rem: rem - 1,
-                                            val: nv as u16,
-                                        },
-                                        chars: *chars,
-                                        utf8: Utf8::Ground,
-                                    },
-                                });
-                            }
-                        }
-                    }
-                }
-            }
+                pat,
+                val,
+            } => self.str_advance(cfg, *node, *esc, *chars, *utf8, pat, val, b, out),
             SMode::Lit { lit, off } => {
                 let bytes = &self.lits[*lit];
                 if bytes.get(*off) == Some(&b) {
                     let next = *off + 1;
                     if next == bytes.len() {
-                        let (st, mode) = Self::finish(stack.clone());
-                        out.push(Cfg { stack: st, mode });
+                        let sv = scalar_val_from_literal(bytes);
+                        self.finish_scalar(cfg, Some(sv), out);
                     } else {
                         out.push(Cfg {
                             stack: stack.clone(),
@@ -3108,6 +4981,248 @@ impl JsonSchema {
                 int_only,
                 text,
             } => self.step_num(cfg, *node, *num, *int_only, text, b, out),
+        }
+    }
+
+    /// One byte step inside a schema `string` value: tracks code-point count,
+    /// UTF-8/escape decoding, `pattern`/`format` automata and (for
+    /// `uniqueItems` arrays) the decoded value bytes.
+    #[allow(clippy::too_many_arguments)]
+    fn str_advance(
+        &self,
+        cfg: &Cfg,
+        node: NodeId,
+        esc: SEsc,
+        chars: usize,
+        utf8: Utf8,
+        pat: &Option<Rc<PatState>>,
+        val: &Option<Vec<u8>>,
+        b: u8,
+        out: &mut Vec<Cfg>,
+    ) {
+        let Node::String {
+            min_len,
+            max_len,
+            pats,
+        } = &self.nodes[node]
+        else {
+            return;
+        };
+        let at_max = max_len.is_some_and(|mx| chars >= mx);
+        let count_char = |c: usize| -> usize {
+            let next = c + 1;
+            match max_len {
+                Some(mx) => next.min(*mx),
+                None => next.min(*min_len),
+            }
+        };
+        let stack = &cfg.stack;
+        macro_rules! push_str {
+            ($esc:expr, $chars:expr, $utf8:expr, $pat:expr, $val:expr) => {
+                out.push(Cfg {
+                    stack: stack.clone(),
+                    mode: SMode::Str {
+                        node,
+                        esc: $esc,
+                        chars: $chars,
+                        utf8: $utf8,
+                        pat: $pat,
+                        val: $val,
+                    },
+                })
+            };
+        }
+        // Feed one completed code point to every attached regex.
+        let feed = |cp: u32, pat: &Option<Rc<PatState>>| -> Option<Option<Rc<PatState>>> {
+            match pat {
+                None => Some(None),
+                Some(st) => pat_step(pats, st, cp).map(|ns| Some(Rc::new(ns))),
+            }
+        };
+        let append_cp = |val: &Option<Vec<u8>>, cp: u32| -> Option<Vec<u8>> {
+            val.as_ref().map(|v| {
+                let mut nv = v.clone();
+                let mut buf = [0u8; 4];
+                nv.extend_from_slice(char::from_u32(cp).unwrap_or('\u{FFFD}').encode_utf8(&mut buf).as_bytes());
+                nv
+            })
+        };
+        match esc {
+            SEsc::None => {
+                if utf8 != Utf8::Ground {
+                    if let Some((nu, complete)) = utf8_cont(utf8, b) {
+                        if let Some(cp) = complete {
+                            let Some(npat) = feed(cp, pat) else { return };
+                            let nc = count_char(chars);
+                            let nval = append_cp(val, cp);
+                            push_str!(SEsc::None, nc, Utf8::Ground, npat, nval);
+                        } else {
+                            let (lo, hi) = utf8_pending_range(nu);
+                            if !pats.is_empty() {
+                                if !pat_pending_alive(pats, pat.as_ref().unwrap(), lo, hi) {
+                                    return;
+                                }
+                            }
+                            push_str!(SEsc::None, chars, nu, pat.clone(), val.clone());
+                        }
+                    }
+                    return;
+                }
+                if b == b'"' {
+                    if chars >= *min_len {
+                        let ok = match pat {
+                            None => true,
+                            Some(st) => pat_accepts(pats, st),
+                        };
+                        if ok {
+                            let sv = val
+                                .as_ref()
+                                .map(|v| ScalarVal::Str(String::from_utf8_lossy(v).into_owned()));
+                            self.finish_scalar(cfg, sv, out);
+                        }
+                    }
+                } else if b == b'\\' {
+                    if !at_max {
+                        push_str!(SEsc::Backslash, chars, Utf8::Ground, pat.clone(), val.clone());
+                    }
+                } else if b >= 0x20 {
+                    if at_max {
+                        return;
+                    }
+                    if let Some((nu, complete)) = utf8_lead(b) {
+                        if let Some(cp) = complete {
+                            let Some(npat) = feed(cp, pat) else { return };
+                            let nc = count_char(chars);
+                            let nval = append_cp(val, cp);
+                            push_str!(SEsc::None, nc, Utf8::Ground, npat, nval);
+                        } else {
+                            let (lo, hi) = utf8_pending_range(nu);
+                            if !pats.is_empty() {
+                                if !pat_pending_alive(pats, pat.as_ref().unwrap(), lo, hi) {
+                                    return;
+                                }
+                            }
+                            push_str!(SEsc::None, chars, nu, pat.clone(), val.clone());
+                        }
+                    }
+                }
+            }
+            SEsc::Backslash => match b {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                    let cp: u32 = match b {
+                        b'"' => 0x22,
+                        b'\\' => 0x5C,
+                        b'/' => 0x2F,
+                        b'b' => 0x08,
+                        b'f' => 0x0C,
+                        b'n' => 0x0A,
+                        b'r' => 0x0D,
+                        b't' => 0x09,
+                        _ => unreachable!(),
+                    };
+                    let Some(npat) = feed(cp, pat) else { return };
+                    let nc = count_char(chars);
+                    let nval = append_cp(val, cp);
+                    push_str!(SEsc::None, nc, Utf8::Ground, npat, nval);
+                }
+                b'u' => push_str!(
+                    SEsc::Unicode { rem: 4, val: 0 },
+                    chars,
+                    Utf8::Ground,
+                    pat.clone(),
+                    val.clone()
+                ),
+                _ => {}
+            },
+            SEsc::Unicode { rem, val: uval } => {
+                if let Some(d) = hex_val(b) {
+                    let nv = (uval as u32) * 16 + d as u32;
+                    if rem == 1 {
+                        if (0xD800..=0xDBFF).contains(&nv) {
+                            push_str!(
+                                SEsc::SurrogateSlash { hi: nv as u16 },
+                                chars,
+                                Utf8::Ground,
+                                pat.clone(),
+                                val.clone()
+                            );
+                        } else if (0xDC00..=0xDFFF).contains(&nv) {
+                            // Lone low surrogate: invalid Unicode.
+                        } else {
+                            let Some(npat) = feed(nv, pat) else { return };
+                            let nc = count_char(chars);
+                            let nval = append_cp(val, nv);
+                            push_str!(SEsc::None, nc, Utf8::Ground, npat, nval);
+                        }
+                    } else {
+                        push_str!(
+                            SEsc::Unicode {
+                                rem: rem - 1,
+                                val: nv as u16
+                            },
+                            chars,
+                            Utf8::Ground,
+                            pat.clone(),
+                            val.clone()
+                        );
+                    }
+                }
+            }
+            SEsc::SurrogateSlash { hi } => {
+                if b == b'\\' {
+                    push_str!(
+                        SEsc::SurrogateU { hi },
+                        chars,
+                        Utf8::Ground,
+                        pat.clone(),
+                        val.clone()
+                    );
+                }
+            }
+            SEsc::SurrogateU { hi } => {
+                if b == b'u' {
+                    push_str!(
+                        SEsc::UniLow {
+                            rem: 4,
+                            val: 0,
+                            hi
+                        },
+                        chars,
+                        Utf8::Ground,
+                        pat.clone(),
+                        val.clone()
+                    );
+                }
+            }
+            SEsc::UniLow { rem, val: uval, hi } => {
+                if let Some(d) = hex_val(b) {
+                    let nv = (uval as u32) * 16 + d as u32;
+                    if rem == 1 {
+                        if (0xDC00..=0xDFFF).contains(&nv) {
+                            let cp = 0x10000
+                                + (((hi as u32) - 0xD800) << 10)
+                                + (nv - 0xDC00);
+                            let Some(npat) = feed(cp, pat) else { return };
+                            let nc = count_char(chars);
+                            let nval = append_cp(val, cp);
+                            push_str!(SEsc::None, nc, Utf8::Ground, npat, nval);
+                        }
+                        // Anything else after a high surrogate is invalid.
+                    } else {
+                        push_str!(
+                            SEsc::UniLow {
+                                rem: rem - 1,
+                                val: nv as u16,
+                                hi
+                            },
+                            chars,
+                            Utf8::Ground,
+                            pat.clone(),
+                            val.clone()
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -3201,9 +5316,11 @@ impl JsonSchema {
         if !self.num_value_ok(node, text) {
             return;
         }
-        let (st, mode) = Self::finish(cfg.stack.clone());
-        let after = Cfg { stack: st, mode };
-        self.step(&after, b, out);
+        let mut after = Vec::new();
+        self.finish_scalar(cfg, Some(ScalarVal::Num(dec_parse(text))), &mut after);
+        for ac in after {
+            self.step(&ac, b, out);
+        }
     }
 
     /// Start an array element (first element or after a comma) and feed `b`
@@ -3214,11 +5331,12 @@ impl JsonSchema {
         node: NodeId,
         count: usize,
         items: NodeId,
+        seen: Option<Rc<Vec<ScalarVal>>>,
         b: u8,
         out: &mut Vec<Cfg>,
     ) {
         let mut st = cfg.stack.clone();
-        st.push(SFrame::ArrItem { node, count });
+        st.push(SFrame::ArrItem { node, count, seen });
         let next = Cfg {
             stack: st,
             mode: SMode::Value { node: items },
@@ -3279,12 +5397,12 @@ enum SEsc {
     Backslash,
     /// Reading `\uXXXX`: remaining hex digits and the value accumulated so far.
     Unicode { rem: u8, val: u16 },
-    /// After a high surrogate: `\` must follow.
-    SurrogateSlash,
+    /// After a high surrogate `hi`: `\` must follow.
+    SurrogateSlash { hi: u16 },
     /// After the high surrogate's `\`: `u` must follow.
-    SurrogateU,
+    SurrogateU { hi: u16 },
     /// Reading the low surrogate's four hex digits.
-    UniLow { rem: u8, val: u16 },
+    UniLow { rem: u8, val: u16, hi: u16 },
 }
 
 /// UTF-8 decoding state for raw bytes inside a schema string value. Only
@@ -3296,10 +5414,11 @@ enum Utf8 {
     /// No pending continuation bytes.
     Ground,
     /// The next byte must be in `[min, max]`, then `rem - 1` generic
-    /// continuation bytes (`0x80..=0xBF`) follow.
-    Next { rem: u8, min: u8, max: u8 },
+    /// continuation bytes (`0x80..=0xBF`) follow; `val` accumulates the code
+    /// point payload bits decoded so far.
+    Next { rem: u8, min: u8, max: u8, val: u32 },
     /// `rem` generic continuation bytes (`0x80..=0xBF`) follow.
-    Cont(u8),
+    Cont { rem: u8, val: u32 },
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -3312,112 +5431,112 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 /// Start a raw UTF-8 code point with lead byte `b` (`b >= 0x20` and not `"` or
-/// `\`). Returns `(next_state, completed_one_code_point)`; `None` rejects
-/// invalid lead bytes (stray continuation bytes, overlong leads, > U+10FFFF).
-fn utf8_lead(b: u8) -> Option<(Utf8, bool)> {
+/// `\`). Returns `(next_state, Some(code_point))` for a completed code point
+/// (ASCII) or `(next_state, None)` while continuation bytes are pending;
+/// `None` rejects invalid lead bytes (stray continuation bytes, overlong
+/// leads, > U+10FFFF).
+fn utf8_lead(b: u8) -> Option<(Utf8, Option<u32>)> {
+    let next = |rem: u8, min: u8, max: u8, val: u32| {
+        Some((
+            Utf8::Next {
+                rem,
+                min,
+                max,
+                val,
+            },
+            None,
+        ))
+    };
     match b {
-        0x20..=0x7F => Some((Utf8::Ground, true)),
-        0xC2..=0xDF => Some((
-            Utf8::Next {
-                rem: 1,
-                min: 0x80,
-                max: 0xBF,
-            },
-            false,
-        )),
+        0x20..=0x7F => Some((Utf8::Ground, Some(b as u32))),
+        0xC2..=0xDF => next(1, 0x80, 0xBF, (b & 0x1F) as u32),
         // E0: second byte A0..BF (no overlong 3-byte forms).
-        0xE0 => Some((
-            Utf8::Next {
-                rem: 2,
-                min: 0xA0,
-                max: 0xBF,
-            },
-            false,
-        )),
-        0xE1..=0xEC => Some((
-            Utf8::Next {
-                rem: 2,
-                min: 0x80,
-                max: 0xBF,
-            },
-            false,
-        )),
+        0xE0 => next(2, 0xA0, 0xBF, (b & 0x0F) as u32),
+        0xE1..=0xEC => next(2, 0x80, 0xBF, (b & 0x0F) as u32),
         // ED: second byte 80..9F (no UTF-16 surrogates encoded as UTF-8).
-        0xED => Some((
-            Utf8::Next {
-                rem: 2,
-                min: 0x80,
-                max: 0x9F,
-            },
-            false,
-        )),
-        0xEE..=0xEF => Some((
-            Utf8::Next {
-                rem: 2,
-                min: 0x80,
-                max: 0xBF,
-            },
-            false,
-        )),
+        0xED => next(2, 0x80, 0x9F, (b & 0x0F) as u32),
+        0xEE..=0xEF => next(2, 0x80, 0xBF, (b & 0x0F) as u32),
         // F0: second byte 90..BF (no overlong 4-byte forms).
-        0xF0 => Some((
-            Utf8::Next {
-                rem: 3,
-                min: 0x90,
-                max: 0xBF,
-            },
-            false,
-        )),
-        0xF1..=0xF3 => Some((
-            Utf8::Next {
-                rem: 3,
-                min: 0x80,
-                max: 0xBF,
-            },
-            false,
-        )),
+        0xF0 => next(3, 0x90, 0xBF, (b & 0x07) as u32),
+        0xF1..=0xF3 => next(3, 0x80, 0xBF, (b & 0x07) as u32),
         // F4: second byte 80..8F (no code points above U+10FFFF).
-        0xF4 => Some((
-            Utf8::Next {
-                rem: 3,
-                min: 0x80,
-                max: 0x8F,
-            },
-            false,
-        )),
+        0xF4 => next(3, 0x80, 0x8F, (b & 0x07) as u32),
         _ => None,
     }
 }
 
 /// Feed one continuation byte to a pending UTF-8 sequence. Returns
-/// `(next_state, completed_one_code_point)`; `None` rejects the byte.
-fn utf8_cont(state: Utf8, b: u8) -> Option<(Utf8, bool)> {
+/// `(next_state, Some(code_point))` when the sequence completes or
+/// `(next_state, None)` while more bytes are pending; `None` rejects the byte.
+fn utf8_cont(state: Utf8, b: u8) -> Option<(Utf8, Option<u32>)> {
     match state {
         Utf8::Ground => None,
-        Utf8::Next { rem, min, max } => {
+        Utf8::Next { rem, min, max, val } => {
             if b < min || b > max {
                 return None;
             }
+            let nv = (val << 6) | ((b & 0x3F) as u32);
             if rem <= 1 {
-                Some((Utf8::Ground, true))
+                Some((Utf8::Ground, Some(nv)))
             } else {
-                Some((Utf8::Cont(rem - 1), false))
+                Some((
+                    Utf8::Next {
+                        rem: rem - 1,
+                        min: 0x80,
+                        max: 0xBF,
+                        val: nv,
+                    },
+                    None,
+                ))
             }
         }
-        Utf8::Cont(rem) => {
+        Utf8::Cont { rem, val } => {
             if !(0x80..=0xBF).contains(&b) {
                 return None;
             }
+            let nv = (val << 6) | ((b & 0x3F) as u32);
             if rem <= 1 {
-                Some((Utf8::Ground, true))
+                Some((Utf8::Ground, Some(nv)))
             } else {
-                Some((Utf8::Cont(rem - 1), false))
+                Some((Utf8::Cont { rem: rem - 1, val: nv }, None))
             }
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// Range `[lo, hi]` of code points that a pending raw UTF-8 sequence can still
+/// complete to (used to prune regexes while a multi-byte character is
+/// incomplete).
+fn utf8_pending_range(state: Utf8) -> (u32, u32) {
+    match state {
+        Utf8::Ground => (0, 0),
+        Utf8::Next { rem, min, max, val } => {
+            let mut lo = val;
+            let mut hi = val;
+            for i in 0..rem {
+                let (l, h) = if i == 0 {
+                    (min as u32, max as u32)
+                } else {
+                    (0x80, 0xBF)
+                };
+                lo = (lo << 6) | l;
+                hi = (hi << 6) | h;
+            }
+            (lo, hi)
+        }
+        Utf8::Cont { rem, val } => {
+            let mut lo = val;
+            let mut hi = val;
+            for _ in 0..rem {
+                lo = (lo << 6) | 0x80;
+                hi = (hi << 6) | 0xBF;
+            }
+            (lo, hi)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum SFrame {
     /// Value of property `prop` of object `node` is in progress; `count` is the
     /// number of properties emitted so far, including this one.
@@ -3427,11 +5546,20 @@ enum SFrame {
         count: usize,
     },
     /// Element `count` (0-based) of array `node` is in progress.
-    ArrItem { node: NodeId, count: usize },
+    ArrItem {
+        node: NodeId,
+        count: usize,
+        /// For `uniqueItems` arrays: canonical values emitted so far.
+        seen: Option<Rc<Vec<ScalarVal>>>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum SMode {
+    /// Before the root value: leading whitespace is allowed up to
+    /// `MAX_LEADING_WS_BYTES` bytes; after that the next byte must start the
+    /// root value (guards against whitespace-only runaway generations).
+    LeadWs { node: NodeId, count: u8 },
     /// Expecting a value of schema node `node` (leading whitespace allowed).
     Value { node: NodeId },
     /// Expecting the key of property `prop` (or skipping optional ones);
@@ -3471,12 +5599,24 @@ enum SMode {
     /// All properties emitted/skipped: whitespace then `}`.
     ObjEnd { node: NodeId, count: usize },
     /// After `[` or `,`: whitespace then a value (or `]` when allowed).
-    ArrFirst { node: NodeId, count: usize },
+    ArrFirst {
+        node: NodeId,
+        count: usize,
+        seen: Option<Rc<Vec<ScalarVal>>>,
+    },
     /// After a `,` in an array: an element is mandatory (no `]` / trailing
     /// comma). `count` is the number of elements emitted so far.
-    ArrNext { node: NodeId, count: usize },
+    ArrNext {
+        node: NodeId,
+        count: usize,
+        seen: Option<Rc<Vec<ScalarVal>>>,
+    },
     /// After an array element: whitespace then `,` or `]`.
-    ArrAfter { node: NodeId, count: usize },
+    ArrAfter {
+        node: NodeId,
+        count: usize,
+        seen: Option<Rc<Vec<ScalarVal>>>,
+    },
     /// Inside a schema `string` value: `node` carries `minLength`/`maxLength`,
     /// `chars` is the number of code points completed so far (capped once only
     /// the minimum matters), `utf8` tracks in-progress raw multi-byte
@@ -3486,6 +5626,11 @@ enum SMode {
         esc: SEsc,
         chars: usize,
         utf8: Utf8,
+        /// Regex automata state for `pattern`/`format` (None when unconstrained).
+        pat: Option<Rc<PatState>>,
+        /// Decoded content bytes while this string is an item of a
+        /// `uniqueItems` array (None otherwise).
+        val: Option<Vec<u8>>,
     },
     /// Inside a fixed literal (enum/const/boolean/null).
     Lit { lit: LitId, off: usize },
@@ -5698,17 +7843,9 @@ mod tests {
     fn schema_unsupported_and_malformed_are_rejected() {
         // Unknown / unsupported keywords are rejected with a clear message.
         for kw in [
-            "oneOf",
-            "anyOf",
-            "allOf",
-            "not",
             "$ref",
             "$defs",
             "definitions",
-            "pattern",
-            "format",
-            "multipleOf",
-            "uniqueItems",
             "nullable",
             "default",
             "examples",
@@ -5727,6 +7864,25 @@ mod tests {
             assert!(
                 e.contains("unsupported schema keyword") && e.contains(kw),
                 "keyword {kw}: unexpected error {e:?}"
+            );
+        }
+        // Round 133 keywords are recognized; unsupported *forms* of them are
+        // rejected with specific messages (see the new tests below).
+        for kw in [
+            "oneOf",
+            "anyOf",
+            "allOf",
+            "not",
+            "pattern",
+            "format",
+            "multipleOf",
+            "uniqueItems",
+        ] {
+            let text = format!(r#"{{"type":"string","{kw}":true}}"#);
+            let e = schema_err(&text);
+            assert!(
+                !e.contains("unsupported schema keyword"),
+                "keyword {kw} should be recognized, got {e:?}"
             );
         }
 
@@ -5930,8 +8086,8 @@ mod tests {
                 "properties.a: unsupported schema type",
             ),
             (
-                r#"{"type":"json_schema","json_schema":{"name":"rec","schema":{"type":"array","items":{"type":"boolean","format":"x"}}}}"#,
-                "items: unsupported schema keyword 'format'",
+            r#"{"type":"json_schema","json_schema":{"name":"rec","schema":{"type":"array","items":{"type":"boolean","format":"x"}}}}"#,
+            "items: schema keyword 'format' is not valid with type 'boolean'",
             ),
         ];
         for (rf, needle) in cases {
@@ -7763,4 +9919,1013 @@ mod tests {
         assert!(m.is_complete(&state_after(&m, r#"{"b":2}"#)));
         assert_allowed(&m, &st, &vocab, &eos, &["}", " "], &[",", "\""]);
     }
+
+    // ---- round 133: pattern / format / multipleOf / uniqueItems / combinators
+
+    /// JSON string literal for a decoded string value.
+    fn jstr(s: &str) -> String {
+        serde_json::to_string(s).unwrap()
+    }
+
+    /// JSON prefix inside a string value: opening quote plus raw content.
+    fn jpre(s: &str) -> String {
+        format!("\"{s}")
+    }
+
+    #[test]
+    fn schema_pattern_regex_subset() {
+        // Unanchored search (JSON Schema semantics).
+        let s = schema_of(r#"{"type":"string","pattern":"abc"}"#);
+        for ok in ["abc", "xabc", "abcx", "xabcx", "aabc", "abcabc"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["", "ab", "ac", "abx", "xab", "ABC"] {
+            check_reject(&s, &jstr(bad));
+        }
+        // Anchors.
+        let s = schema_of(r#"{"type":"string","pattern":"^abc$"}"#);
+        check_accept(&s, &jstr("abc"));
+        for bad in ["", "xabc", "abcx", "ab", "abcd"] {
+            check_reject(&s, &jstr(bad));
+        }
+        // `.` matches one code point (not a newline); multi-byte chars are one.
+        let s = schema_of(r#"{"type":"string","pattern":"^a.c$"}"#);
+        for ok in ["abc", "aéc", "a😀c", "a c"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["ac", "abbc", "a\nc", "a\r\nc"] {
+            check_reject(&s, &jstr(bad));
+        }
+        // Quantifiers.
+        let s = schema_of(r#"{"type":"string","pattern":"^a+$"}"#);
+        for ok in ["a", "aa", "aaaa"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["", "b", "ab", "ba"] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = schema_of(r#"{"type":"string","pattern":"^a?b$"}"#);
+        for ok in ["b", "ab"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["", "aab", "abb", "a"] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = schema_of(r#"{"type":"string","pattern":"^a{2,3}$"}"#);
+        for ok in ["aa", "aaa"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a", "aaaa", ""] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = schema_of(r#"{"type":"string","pattern":"^a{2,}$"}"#);
+        for ok in ["aa", "aaa", "aaaaa"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a", ""] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = schema_of(r#"{"type":"string","pattern":"^a{3}$"}"#);
+        check_accept(&s, &jstr("aaa"));
+        for bad in ["aa", "aaaa"] {
+            check_reject(&s, &jstr(bad));
+        }
+        // `a*` matches the empty string anywhere, so every string is accepted.
+        let s = schema_of(r#"{"type":"string","pattern":"a*"}"#);
+        for ok in ["", "a", "aaa", "bbb", "baaab"] {
+            check_accept(&s, &jstr(ok));
+        }
+        // Classes, negated classes, alternation, groups.
+        let s = schema_of(r#"{"type":"string","pattern":"^[a-z]+$"}"#);
+        for ok in ["a", "abc", "zzz"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["", "ABC", "a1", "a-b"] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = schema_of(r#"{"type":"string","pattern":"^[^0-9]+$"}"#);
+        for ok in ["abc", "a-b", "é"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a1", "1", ""] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = schema_of(r#"{"type":"string","pattern":"^(cat|dog)$"}"#);
+        for ok in ["cat", "dog"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["cow", "catdog", "ca", ""] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = schema_of(r#"{"type":"string","pattern":"^(?:ab)+$"}"#);
+        for ok in ["ab", "abab", "ababab"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["", "a", "aba", "ababx"] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = schema_of(r#"{"type":"string","pattern":"^a|b$"}"#);
+        for ok in ["a", "ax", "b", "xb"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["x", "xy", ""] {
+            check_reject(&s, &jstr(bad));
+        }
+        // Escapes: \d \w \s \D \W \S and escaped metacharacters.
+        let s = schema_of(r#"{"type":"string","pattern":"^\\d{3}-\\d{2}$"}"#);
+        check_accept(&s, &jstr("123-45"));
+        for bad in ["12-45", "1234-45", "abc-de", "123-4a"] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = schema_of(r#"{"type":"string","pattern":"^\\w+$"}"#);
+        for ok in ["a", "a_1", "ABC"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a-b", "a b", ""] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = schema_of(r#"{"type":"string","pattern":"^\\s+$"}"#);
+        for ok in [" ", " \t\n", "\r\n"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a", " a", ""] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = schema_of(r#"{"type":"string","pattern":"^\\D+$"}"#);
+        for ok in ["abc", "a-b"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a1", "1"] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = schema_of(r#"{"type":"string","pattern":"^\\W+$"}"#);
+        for ok in ["!@#", " - "] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a!", "a"] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = schema_of(r#"{"type":"string","pattern":"^\\S+$"}"#);
+        for ok in ["abc", "a-b"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a b", " "] {
+            check_reject(&s, &jstr(bad));
+        }
+        let s = schema_of(r#"{"type":"string","pattern":"^a\\.b$"}"#);
+        check_accept(&s, &jstr("a.b"));
+        for bad in ["axb", "a.b."] {
+            check_reject(&s, &jstr(bad));
+        }
+        // Unicode literals and escapes; JSON escapes decode before matching.
+        let s = schema_of(r#"{"type":"string","pattern":"^é+$"}"#);
+        for ok in [r#""é""#, r#""éé""#, r#""\u00e9""#, r#""\u00e9é""#] {
+            check_accept(&s, ok);
+        }
+        for bad in [r#""e""#, r#""ée""#, r#""""#] {
+            check_reject(&s, bad);
+        }
+        let s = schema_of(r#"{"type":"string","pattern":"^.$"}"#);
+        for ok in [
+            r#""a""#,
+            r#""é""#,
+            r#""😀""#,
+            r#""\u00e9""#,
+            r#""\ud83d\ude00""#,
+        ] {
+            check_accept(&s, ok);
+        }
+        for bad in [r#""""#, r#""ab""#, r#""éé""#] {
+            check_reject(&s, bad);
+        }
+        // `^`/`$` alone and `^$`.
+        let s = schema_of(r#"{"type":"string","pattern":"^$"}"#);
+        check_accept(&s, r#""""#);
+        for bad in [r#""a""#, r#"" ""#] {
+            check_reject(&s, bad);
+        }
+        let s = schema_of(r#"{"type":"string","pattern":"^"}"#);
+        for ok in [r#""""#, r#""abc""#] {
+            check_accept(&s, ok);
+        }
+        let s = schema_of(r#"{"type":"string","pattern":"$"}"#);
+        for ok in [r#""""#, r#""abc""#] {
+            check_accept(&s, ok);
+        }
+        // Pattern intersects minLength/maxLength.
+        let s = schema_of(
+            r#"{"type":"string","pattern":"^[a-z]+$","minLength":2,"maxLength":4}"#,
+        );
+        for ok in ["ab", "abc", "abcd"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a", "abcde", "AB", ""] {
+            check_reject(&s, &jstr(bad));
+        }
+    }
+
+    #[test]
+    fn schema_pattern_prefix_pruning_and_unicode() {
+        let s = schema_of(r#"{"type":"string","pattern":"^abc$"}"#);
+        assert!(pre(&s, &jpre("a")));
+        assert!(pre(&s, &jpre("ab")));
+        assert!(pre(&s, &jpre("abc")));
+        assert!(!pre(&s, &jpre("x")));
+        assert!(!pre(&s, &jpre("abx")));
+        assert!(!pre(&s, &jpre("abcd")));
+        let s = schema_of(r#"{"type":"string","pattern":"^[a-z]+$"}"#);
+        assert!(pre(&s, &jpre("a")));
+        assert!(!pre(&s, &jpre("A")));
+        assert!(!pre(&s, &jpre("a1")));
+        let s = schema_of(r#"{"type":"string","pattern":"^a{2,3}$"}"#);
+        assert!(pre(&s, &jpre("a")));
+        assert!(pre(&s, &jpre("aa")));
+        assert!(pre(&s, &jpre("aaa")));
+        assert!(!pre(&s, &jpre("aaaa")));
+        let s = schema_of(r#"{"type":"string","pattern":"^a?b$"}"#);
+        assert!(pre(&s, &jpre("a")));
+        assert!(pre(&s, &jpre("ab")));
+        assert!(!pre(&s, &jpre("ac")));
+        assert!(pre(&s, &jpre("b"))); // "b" itself is accepted
+        // Multi-byte pending prefix: a lead byte that cannot start any allowed
+        // code point is pruned immediately.
+        let s = schema_of(r#"{"type":"string","pattern":"^a$"}"#);
+        assert!(!pre(&s, &jpre("é")));
+        let s = schema_of(r#"{"type":"string","pattern":"^é$"}"#);
+        assert!(pre(&s, &jpre("é")));
+        assert!(!pre(&s, &jpre("e")));
+        // A raw lead byte of a 2-byte char is a valid prefix of `^.$`.
+        let s = schema_of(r#"{"type":"string","pattern":"^.$"}"#);
+        let mut st = s.initial();
+        assert!(s.advance_bytes(&mut st, b"\""));
+        assert!(s.advance_bytes(&mut st, &[0xC3]));
+        assert!(s.advance_bytes(&mut st, &[0xA9]));
+        assert!(s.advance_bytes(&mut st, b"\""));
+        assert!(s.is_complete(&st));
+    }
+
+    #[test]
+    fn schema_pattern_unsupported_constructs() {
+        for (pat, needle) in [
+            ("(?=a)", "unsupported group construct"),
+            ("(?!a)", "unsupported group construct"),
+            ("(?<=a)", "unsupported group construct"),
+            ("(?<!a)", "unsupported group construct"),
+            ("(?i)a", "unsupported group construct"),
+            ("(?P<x>a)", "unsupported group construct"),
+            ("\\b", "unsupported escape"),
+            ("\\B", "unsupported escape"),
+            ("\\p{L}", "unsupported escape"),
+            ("\\1", "unsupported escape"),
+            ("a*?", "lazy/stacked"),
+            ("a**", "lazy/stacked"),
+            ("a{2,1}", "min > max"),
+            ("a{100}", "repetition count"),
+            ("a{2,100}", "repetition count"),
+            ("[", "unclosed '['"),
+            ("(a", "unclosed '('"),
+            ("a)", "unexpected ')'"),
+            ("*a", "nothing to repeat"),
+            ("a{", "expected a number"),
+            ("a{2", "invalid '{...}'"),
+            ("[z-a]", "invalid character range"),
+            ("[^]", "unclosed '['"),
+            ("[]", "unclosed '['"),
+            ("a\\", "trailing backslash"),
+        ] {
+            let text = format!(
+                r#"{{"type":"string","pattern":{}}}"#,
+                serde_json::to_string(pat).unwrap()
+            );
+            let e = schema_err(&text);
+            assert!(
+                e.contains(needle),
+                "pattern {pat:?}: expected error containing {needle:?}, got {e:?}"
+            );
+        }
+        // Non-string pattern / wrong type.
+        assert!(schema_err(r#"{"type":"string","pattern":1}"#).contains("pattern must be a string"));
+        assert!(schema_err(r#"{"type":"integer","pattern":"a"}"#)
+            .contains("not valid with type 'integer'"));
+        assert!(schema_err(r#"{"type":"object","pattern":"a"}"#)
+            .contains("not valid with type 'object'"));
+        // Over-long pattern.
+        let long = "a".repeat(1025);
+        let text = format!(
+            r#"{{"type":"string","pattern":{}}}"#,
+            serde_json::to_string(&long).unwrap()
+        );
+        assert!(schema_err(&text).contains("too long"));
+    }
+
+    #[test]
+    fn schema_format_valid_and_invalid() {
+        fn fmt_schema(f: &str) -> JsonSchema {
+            schema_of(&format!(r#"{{"type":"string","format":"{f}"}}"#))
+        }
+        // date
+        let s = fmt_schema("date");
+        for ok in ["2024-02-29", "2000-02-29", "2023-01-31", "1999-12-31", "2024-02-28"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in [
+            "2023-02-29", "1900-02-29", "2100-02-29", "2023-13-01", "2023-00-10",
+            "2023-04-31", "2023-1-1", "2023-01-32", "2023-01-00", "2023-01-01T00:00:00Z",
+            "2023-01-01 ", "20230101", "",
+        ] {
+            check_reject(&s, &jstr(bad));
+        }
+        // time
+        let s = fmt_schema("time");
+        for ok in [
+            "00:00:00Z", "23:59:59Z", "12:34:56.789Z", "12:34:56+05:30",
+            "12:34:56-08:00", "12:34:56z", "12:34:56.0+00:00", "12:34:56.123456789-00:00",
+        ] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in [
+            "24:00:00Z", "12:60:00Z", "12:34:60Z", "12:34:56", "12:34:56+24:00",
+            "12:34:56+05:60", "1:2:3Z", "12:34:56.Z", "12:34:56Z ", "12:34:56+0530",
+        ] {
+            check_reject(&s, &jstr(bad));
+        }
+        // date-time
+        let s = fmt_schema("date-time");
+        for ok in [
+            "2024-02-29T12:34:56Z", "2024-02-29t12:34:56z",
+            "2024-02-29T12:34:56.123+05:30", "2000-01-01T00:00:00-00:00",
+        ] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in [
+            "2023-02-29T12:34:56Z", "2024-02-29 12:34:56Z", "2024-02-29T12:34:56",
+            "2024-02-29T24:00:00Z", "2024-02-29T12:34:56Zx", "2024-02-29",
+        ] {
+            check_reject(&s, &jstr(bad));
+        }
+        // uuid
+        let s = fmt_schema("uuid");
+        for ok in [
+            "123e4567-e89b-12d3-a456-426614174000",
+            "123E4567-E89B-12D3-A456-426614174000",
+            "00000000-0000-0000-0000-000000000000",
+        ] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in [
+            "123e4567-e89b-12d3-a456-42661417400", "123e4567e89b12d3a456426614174000",
+            "123e4567-e89b-12d3-a456-42661417400g", "123e4567-e89b-12d3-a456-4266141740000",
+            "",
+        ] {
+            check_reject(&s, &jstr(bad));
+        }
+        // ipv4
+        let s = fmt_schema("ipv4");
+        for ok in ["0.0.0.0", "255.255.255.255", "192.168.1.1", "10.0.0.1", "1.2.3.4"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in [
+            "256.0.0.1", "1.2.3", "1.2.3.4.5", "01.2.3.4", "1.2.3.4 ", "1.2.3.-1",
+            "1.2.3.4/24", "1.2.3.256", "1.2.3.4\n", "",
+        ] {
+            check_reject(&s, &jstr(bad));
+        }
+        // ipv6 (subset: no IPv4-mapped suffix, no zone id)
+        let s = fmt_schema("ipv6");
+        for ok in [
+            "::", "::1", "1::", "2001:db8::1", "2001:0db8:0000:0000:0000:0000:0000:0001",
+            "fe80::1", "1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7::", "::ffff:0:0", "1:2:3:4:5:6::7",
+            "ABCD:EF01:2345:6789:ABCD:EF01:2345:6789",
+        ] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in [
+            "1:2:3:4:5:6:7:8:9", "1::2::3", ":::", "12345::", "gggg::1", "1.2.3.4",
+            "2001:db8::1%eth0", "::ffff:192.0.2.1", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:",
+            "",
+        ] {
+            check_reject(&s, &jstr(bad));
+        }
+        // hostname
+        let s = fmt_schema("hostname");
+        let long_label = format!("{}.com", "a".repeat(63));
+        for ok in [
+            "example.com", "localhost", "a-b.c-d.com", "xn--bcher-kva.example",
+            "a", "a.b", "1.2.3.4", long_label.as_str(),
+        ] {
+            check_accept(&s, &jstr(ok));
+        }
+        let too_long_label = format!("{}.com", "a".repeat(64));
+        for bad in [
+            "-bad.com", "bad-.com", "a..b", "a_b.com", too_long_label.as_str(),
+            "example.com.", "example.com:80", "", "a b.com", "é.com",
+        ] {
+            check_reject(&s, &jstr(bad));
+        }
+        // email (practical)
+        let s = fmt_schema("email");
+        for ok in [
+            "user@example.com", "first.last+tag@sub.example.co.uk", "a@b.co",
+            "USER@EXAMPLE.COM", "user_name@example.com",
+        ] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in [
+            "user@", "@example.com", "user@example", "user..name@example.com",
+            ".user@example.com", "user.@example.com", "user@-bad.com", "user@bad-.com",
+            "user name@example.com", "user@example..com", "user@example.com.",
+            "user@example.com ", "",
+        ] {
+            check_reject(&s, &jstr(bad));
+        }
+        // format + minLength/maxLength intersection.
+        let s = schema_of(r#"{"type":"string","format":"hostname","maxLength":5}"#);
+        for ok in ["a.b", "local"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["example.com", "a.b.cd"] {
+            check_reject(&s, &jstr(bad));
+        }
+        // Format length caps intersect with minLength/maxLength.
+        assert!(schema_err(r#"{"type":"string","format":"uuid","minLength":37}"#)
+            .contains("exceeds"));
+        assert!(schema_err(r#"{"type":"string","format":"hostname","minLength":254}"#)
+            .contains("exceeds"));
+    }
+
+    #[test]
+    fn schema_format_errors_and_prefix_pruning() {
+        assert!(schema_err(r#"{"type":"string","format":"bogus"}"#)
+            .contains("unsupported schema.format 'bogus'"));
+        assert!(schema_err(r#"{"type":"string","format":1}"#).contains("format must be a string"));
+        assert!(schema_err(r#"{"type":"integer","format":"date"}"#)
+            .contains("not valid with type 'integer'"));
+        assert!(schema_err(r#"{"type":"object","format":"date"}"#)
+            .contains("not valid with type 'object'"));
+        // Prefix pruning: impossible calendar prefixes are dead immediately.
+        let s = schema_of(r#"{"type":"string","format":"date"}"#);
+        assert!(pre(&s, &jpre("2024-02-2")));
+        assert!(pre(&s, &jpre("2024-02-29")));
+        assert!(!pre(&s, &jpre("2024-02-3"))); // Feb has no 30/31
+        assert!(!pre(&s, &jpre("2023-02-29"))); // 2023 is not a leap year
+        assert!(!pre(&s, &jpre("2023-02-3")));
+        assert!(!pre(&s, &jpre("2024-02-29T"))); // date ends after the day
+        let s = schema_of(r#"{"type":"string","format":"date-time"}"#);
+        assert!(pre(&s, &jpre("2024-02-29T")));
+        assert!(pre(&s, &jpre("2024-02-29T12:34:56")));
+        assert!(!pre(&s, &jpre("2024-02-29T24")));
+        assert!(!pre(&s, &jpre("2024-02-29T12:60")));
+        let s = schema_of(r#"{"type":"string","format":"ipv4"}"#);
+        assert!(pre(&s, &jpre("192.168.")));
+        assert!(!pre(&s, &jpre("256.")));
+        assert!(!pre(&s, &jpre("192.168.1.256")));
+        let s = schema_of(r#"{"type":"string","format":"uuid"}"#);
+        assert!(pre(&s, &jpre("123e4567-")));
+        assert!(!pre(&s, &jpre("123e4567-e89b-12d3-a456-42661417400g")));
+    }
+
+    #[test]
+    fn schema_multiple_of_exact() {
+        // integer multipleOf
+        let s = schema_of(r#"{"type":"integer","multipleOf":5}"#);
+        for ok in ["0", "5", "10", "-5", "-10", "15", "100", "-0"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["1", "7", "-3", "5.0", "1e1", "11", "-1", ""] {
+            check_reject(&s, bad);
+        }
+        // integer multipleOf 0.5: every integer is a multiple of 0.5.
+        let s = schema_of(r#"{"type":"integer","multipleOf":0.5}"#);
+        for ok in ["0", "1", "3", "-7", "100"] {
+            check_accept(&s, ok);
+        }
+        // integer multipleOf 1.5: multiples are 0, ±3, ±6, ...
+        let s = schema_of(r#"{"type":"integer","multipleOf":1.5}"#);
+        for ok in ["0", "3", "6", "-3", "-6", "9"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["1", "2", "4", "5", "-1", "-2"] {
+            check_reject(&s, bad);
+        }
+        // number multipleOf 0.01 (exact decimal, no f64 rounding).
+        let s = schema_of(r#"{"type":"number","multipleOf":0.01}"#);
+        for ok in [
+            "0", "0.01", "0.10", "0.1", "1.23", "-0.05", "1e-2", "123e-2", "0.010",
+            "1.2300", "-0.0", "100", "1e2",
+        ] {
+            check_accept(&s, ok);
+        }
+        for bad in ["0.001", "1.234", "1e-3", "-0.005", "1.005", "0.011"] {
+            check_reject(&s, bad);
+        }
+        // number multipleOf 0.1
+        let s = schema_of(r#"{"type":"number","multipleOf":0.1}"#);
+        for ok in ["0.1", "0.2", "0.3", "1", "1.0", "1e0", "10e-1", "-0.7", "0.30"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["0.05", "0.15", "1.23", "0.11", "-0.05"] {
+            check_reject(&s, bad);
+        }
+        // number multipleOf 3
+        let s = schema_of(r#"{"type":"number","multipleOf":3}"#);
+        for ok in ["0", "3", "6", "-9", "3.0", "0.3e1", "30e-1", "300e-2"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["1", "2", "4", "0.3", "1e0", "3.1", "-1"] {
+            check_reject(&s, bad);
+        }
+        // number multipleOf 2.5
+        let s = schema_of(r#"{"type":"number","multipleOf":2.5}"#);
+        for ok in ["0", "2.5", "5", "7.5", "-2.5", "25e-1", "2.50"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["1", "2", "2.4", "5.1", "-1.25"] {
+            check_reject(&s, bad);
+        }
+        // number multipleOf 0.0001
+        let s = schema_of(r#"{"type":"number","multipleOf":0.0001}"#);
+        for ok in ["0.0001", "0.0010", "1e-4", "0.00010"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["0.00001", "0.00011", "1e-5"] {
+            check_reject(&s, bad);
+        }
+        // multipleOf 1 accepts every number.
+        let s = schema_of(r#"{"type":"number","multipleOf":1}"#);
+        for ok in ["0", "1", "-2", "1e3", "100"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["1.5", "-2.25", "1e-3", "0.5"] {
+            check_reject(&s, bad);
+        }
+    }
+
+    #[test]
+    fn schema_multiple_of_prefix_pruning() {
+        // Integer: [10, 20] with multipleOf 5.
+        let s = schema_of(r#"{"type":"integer","minimum":10,"maximum":20,"multipleOf":5}"#);
+        for ok in ["10", "15", "20"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["11", "12", "14", "16", "19", "9", "21", "25"] {
+            check_reject(&s, bad);
+        }
+        assert!(pre(&s, "1"));
+        assert!(pre(&s, "2")); // only via 20
+        assert!(!pre(&s, "0"));
+        assert!(!pre(&s, "3"));
+        assert!(!pre(&s, "-"));
+        assert!(!pre(&s, "11"));
+        assert!(!pre(&s, "21"));
+        // Integer: [10, 20] with multipleOf 7 -> only 14.
+        let s = schema_of(r#"{"type":"integer","minimum":10,"maximum":20,"multipleOf":7}"#);
+        check_accept(&s, "14");
+        for bad in ["10", "15", "20", "21", "13"] {
+            check_reject(&s, bad);
+        }
+        assert!(pre(&s, "1"));
+        assert!(!pre(&s, "2")); // 20 is not a multiple of 7
+        assert!(!pre(&s, "13"));
+        assert!(pre(&s, "14"));
+        // Number: [0, 10] with multipleOf 5.
+        let s = schema_of(r#"{"type":"number","minimum":0,"maximum":10,"multipleOf":5}"#);
+        for ok in ["0", "5", "10", "5.0", "10.0", "0.0", "5e0", "50e-1", "-0"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["1", "2.5", "4.9", "10.1", "6", "9", "15", "-5"] {
+            check_reject(&s, bad);
+        }
+        assert!(pre(&s, "1")); // 10
+        assert!(pre(&s, "5"));
+        assert!(pre(&s, "10"));
+        assert!(!pre(&s, "2"));
+        assert!(!pre(&s, "4"));
+        assert!(!pre(&s, "6"));
+        assert!(!pre(&s, "9"));
+        assert!(!pre(&s, "11"));
+        assert!(!pre(&s, "-1")); // negative prefix cannot reach 0
+        assert!(pre(&s, "-")); // -0 is reachable
+        assert!(pre(&s, "0."));
+        assert!(pre(&s, "1.")); // 1.0e1 = 10
+        assert!(!pre(&s, "2."));
+        // Number: [0, 10] with multipleOf 3 -> 0, 3, 6, 9.
+        let s = schema_of(r#"{"type":"number","minimum":0,"maximum":10,"multipleOf":3}"#);
+        for ok in ["0", "3", "6", "9", "3.0", "9.0", "0.3e1", "30e-1"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["1", "2", "4", "5", "7", "8", "10", "12", "3.1"] {
+            check_reject(&s, bad);
+        }
+        assert!(pre(&s, "3"));
+        assert!(pre(&s, "9"));
+        assert!(!pre(&s, "4"));
+        assert!(!pre(&s, "7"));
+        assert!(!pre(&s, "10"));
+        // Exponent prefix: 1e... can only reach 1*10^E, never a multiple of 3.
+        assert!(!pre(&s, "1e"));
+        assert!(!pre(&s, "1e2"));
+        // 3e... can reach 30 (multiple of 3) and 3 (multiple of 3).
+        assert!(pre(&s, "3e"));
+        assert!(pre(&s, "3e0"));
+        assert!(!pre(&s, "3e1")); // 30 / 3e10 / ... are all > 10
+        // Negative bounds: [-10, -5] with multipleOf 5 -> -10, -5.
+        let s = schema_of(r#"{"type":"integer","minimum":-10,"maximum":-5,"multipleOf":5}"#);
+        for ok in ["-10", "-5"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["-9", "-6", "-11", "-4", "0", "5"] {
+            check_reject(&s, bad);
+        }
+        assert!(pre(&s, "-"));
+        assert!(pre(&s, "-1"));
+        assert!(!pre(&s, "-2"));
+        assert!(!pre(&s, "0"));
+        assert!(!pre(&s, "1"));
+        // Number with negative bounds: [-10, -5], multipleOf 2.5 -> -10, -7.5, -5.
+        let s = schema_of(r#"{"type":"number","minimum":-10,"maximum":-5,"multipleOf":2.5}"#);
+        for ok in ["-10", "-7.5", "-5", "-10.0", "-5.0"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["-9", "-8", "-6", "-11", "-4", "0", "5"] {
+            check_reject(&s, bad);
+        }
+        assert!(pre(&s, "-"));
+        assert!(pre(&s, "-7"));
+        assert!(!pre(&s, "-6"));
+        assert!(!pre(&s, "-8"));
+        assert!(!pre(&s, "0"));
+        assert!(!pre(&s, "1"));
+    }
+
+    #[test]
+    fn schema_multiple_of_errors() {
+        for (text, needle) in [
+            (r#"{"type":"number","multipleOf":0}"#, "greater than 0"),
+            (r#"{"type":"number","multipleOf":-1}"#, "greater than 0"),
+            (r#"{"type":"integer","multipleOf":0}"#, "greater than 0"),
+            (r#"{"type":"integer","multipleOf":-2}"#, "greater than 0"),
+            (r#"{"type":"number","multipleOf":"2"}"#, "must be a number"),
+            (r#"{"type":"number","multipleOf":true}"#, "must be a number"),
+            (r#"{"type":"string","multipleOf":2}"#, "not valid with type 'string'"),
+            (r#"{"type":"boolean","multipleOf":2}"#, "not valid with type 'boolean'"),
+            (r#"{"type":"object","multipleOf":2}"#, "not valid with type 'object'"),
+            (r#"{"type":"array","items":{"type":"integer"},"multipleOf":2}"#, "not valid with type 'array'"),
+            (r#"{"type":"number","multipleOf":1234567890123}"#, "at most 12 significant digits"),
+            (r#"{"type":"number","multipleOf":1e13}"#, "exponent"),
+            (r#"{"type":"number","multipleOf":1e-13}"#, "exponent"),
+            (r#"{"type":"number","multipleOf":2,"minimum":1e13}"#, "with multipleOf supports at most 12"),
+            (r#"{"type":"number","multipleOf":2,"maximum":1234567890123}"#, "with multipleOf supports at most 12"),
+            (r#"{"type":"number","multipleOf":2,"minimum":1e-13}"#, "with multipleOf supports at most 12"),
+        ] {
+            let e = schema_err(text);
+            assert!(
+                e.contains(needle),
+                "case {text}: expected error containing {needle:?}, got {e:?}"
+            );
+        }
+        // Bounds without multipleOf keep their full big-decimal support.
+        let s = schema_of(r#"{"type":"number","minimum":12345678901234567890}"#);
+        check_accept(&s, "12345678901234567890");
+        check_reject(&s, "12345678901234567889");
+    }
+
+    #[test]
+    fn schema_unique_items_scalars() {
+        // Strings: duplicates rejected; JSON escape spellings compare by value.
+        let s = schema_of(r#"{"type":"array","items":{"type":"string"},"uniqueItems":true}"#);
+        for ok in [r#"[]"#, r#"["a"]"#, r#"["a","b"]"#, r#"["a","b","c"]"#] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            r#"["a","a"]"#, r#"["a","b","a"]"#, r#"["a","\u0061"]"#,
+            r#"["\u0061","a"]"#, r#"["é","\u00e9"]"#,
+        ] {
+            check_reject(&s, bad);
+        }
+        // Numbers: 1 == 1.0 == 1e0; 0 == -0.
+        let s = schema_of(r#"{"type":"array","items":{"type":"number"},"uniqueItems":true}"#);
+        for ok in [r#"[1,2,3]"#, r#"[1,1.5,2]"#, r#"[1,2,3,4,5]"#] {
+            check_accept(&s, ok);
+        }
+        for bad in [
+            r#"[1,1]"#, r#"[1,1.0]"#, r#"[1,1e0]"#, r#"[0,-0]"#, r#"[1,2,1.00]"#,
+            r#"[1.5,15e-1]"#,
+        ] {
+            check_reject(&s, bad);
+        }
+        // Booleans and null.
+        let s = schema_of(r#"{"type":"array","items":{"type":"boolean"},"uniqueItems":true}"#);
+        for ok in [r#"[true]"#, r#"[true,false]"#, r#"[]"#] {
+            check_accept(&s, ok);
+        }
+        for bad in [r#"[true,true]"#, r#"[false,true,false]"#] {
+            check_reject(&s, bad);
+        }
+        let s = schema_of(r#"{"type":"array","items":{"type":"null"},"uniqueItems":true}"#);
+        check_accept(&s, "[null]");
+        check_reject(&s, "[null,null]");
+        // Enum items: canonical literals, duplicates rejected.
+        let s = schema_of(
+            r#"{"type":"array","items":{"enum":["red","green","blue"]},"uniqueItems":true}"#,
+        );
+        for ok in [r#"["red","green"]"#, r#"["blue"]"#, r#"[]"#] {
+            check_accept(&s, ok);
+        }
+        for bad in [r#"["red","red"]"#, r#"["red","green","red"]"#] {
+            check_reject(&s, bad);
+        }
+        // uniqueItems:false is a no-op.
+        let s = schema_of(r#"{"type":"array","items":{"type":"integer"},"uniqueItems":false}"#);
+        check_accept(&s, "[1,1,1]");
+        // Combined with minItems/maxItems.
+        let s = schema_of(
+            r#"{"type":"array","items":{"type":"integer"},"uniqueItems":true,"minItems":2,"maxItems":3}"#,
+        );
+        for ok in ["[1,2]", "[1,2,3]"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["[1]", "[1,2,3,4]", "[1,1]", "[1,2,1]"] {
+            check_reject(&s, bad);
+        }
+        // Scalar arrays inside an object work.
+        let s = schema_of(
+            r#"{"type":"object","properties":{"tags":{"type":"array","items":{"type":"string"},"uniqueItems":true}},"required":["tags"]}"#,
+        );
+        check_accept(&s, r#"{"tags":["a","b"]}"#);
+        check_reject(&s, r#"{"tags":["a","a"]}"#);
+    }
+
+    #[test]
+    fn schema_unique_items_errors_and_mask() {
+        for (text, needle) in [
+            (r#"{"type":"array","items":{"type":"object","properties":{}},"uniqueItems":true}"#, "only supported for arrays of scalar items"),
+            (r#"{"type":"array","items":{"type":"array","items":{"type":"integer"}},"uniqueItems":true}"#, "only supported for arrays of scalar items"),
+            (r#"{"type":"array","items":{"type":"integer"},"uniqueItems":"yes"}"#, "must be a boolean"),
+            (r#"{"type":"object","uniqueItems":true}"#, "not valid with type 'object'"),
+            (r#"{"type":"string","uniqueItems":true}"#, "not valid with type 'string'"),
+            (r#"{"type":"integer","uniqueItems":true}"#, "not valid with type 'integer'"),
+            (r#"{"type":"array","items":{"type":"integer"},"uniqueItems":true,"minItems":3,"maxItems":2}"#, "exceeds"),
+        ] {
+            let e = schema_err(text);
+            assert!(
+                e.contains(needle),
+                "case {text}: expected error containing {needle:?}, got {e:?}"
+            );
+        }
+        // Token mask: after ["a", the duplicate "a" is masked out, "b" allowed.
+        let vocab = fake_vocab();
+        let eos = [200u32, 201u32];
+        let s = schema_of(r#"{"type":"array","items":{"type":"string"},"uniqueItems":true}"#);
+        let st = state_after(&s, r#"["a","#);
+        assert_allowed(&s, &st, &vocab, &eos, &["\"", r#""b""#], &[r#""a""#]);
+        let st = state_after(&s, r#"["a","b","#);
+        assert_allowed(&s, &st, &vocab, &eos, &["\"", r#""c""#], &[r#""a""#, r#""b""#]);
+        // Number duplicates: the duplicate is rejected when the number ends;
+        // a token that is only a prefix of a longer number stays allowed.
+        let s = schema_of(r#"{"type":"array","items":{"type":"integer"},"uniqueItems":true}"#);
+        let nvocab: Vec<Vec<u8>> = vec![
+            b"1,".to_vec(),
+            b"2,".to_vec(),
+            b"1".to_vec(),
+            b"2".to_vec(),
+            b"]".to_vec(),
+        ];
+        let st = state_after(&s, "[1,");
+        assert_allowed(&s, &st, &nvocab, &eos, &["2,", "1", "2"], &["1,", "]"]);
+    }
+
+    #[test]
+    fn schema_combinators_anyof_oneof() {
+        // anyOf over enum/const/boolean/null literals = union.
+        let s = schema_of(r#"{"anyOf":[{"const":"a"},{"const":"b"},{"const":1}]}"#);
+        for ok in [r#""a""#, r#""b""#, "1"] {
+            check_accept(&s, ok);
+        }
+        for bad in [r#""c""#, "2", "true", "null", ""] {
+            check_reject(&s, bad);
+        }
+        let s = schema_of(r#"{"anyOf":[{"type":"boolean"},{"const":null}]}"#);
+        for ok in ["true", "false", "null"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["1", r#""true""#, ""] {
+            check_reject(&s, bad);
+        }
+        // oneOf: disjoint branches behave like the union.
+        let s = schema_of(r#"{"oneOf":[{"enum":["red","green"]},{"enum":["blue"]}]}"#);
+        for ok in [r#""red""#, r#""green""#, r#""blue""#] {
+            check_accept(&s, ok);
+        }
+        for bad in [r#""yellow""#, "1", ""] {
+            check_reject(&s, bad);
+        }
+        // oneOf with overlapping branches is rejected (exactly-one cannot be
+        // guaranteed by a positive grammar).
+        for (text, needle) in [
+            (r#"{"oneOf":[{"const":"a"},{"const":"a"}]}"#, "overlap"),
+            (r#"{"oneOf":[{"enum":["a","b"]},{"enum":["b","c"]}]}"#, "overlap"),
+            (r#"{"oneOf":[{"const":1},{"const":1.0}]}"#, "overlap"),
+        ] {
+            let e = schema_err(text);
+            assert!(
+                e.contains(needle),
+                "case {text}: expected error containing {needle:?}, got {e:?}"
+            );
+        }
+        // anyOf with a non-literal branch is rejected.
+        for (text, needle) in [
+            (r#"{"anyOf":[{"type":"string"},{"const":"a"}]}"#, "only supported when every branch"),
+            (r#"{"anyOf":[{"type":"object","properties":{}}]}"#, "only supported when every branch"),
+            (r#"{"anyOf":[]}"#, "must not be empty"),
+            (r#"{"anyOf":"x"}"#, "must be an array"),
+            (r#"{"oneOf":[]}"#, "must not be empty"),
+            (r#"{"anyOf":[{"const":"a"}],"oneOf":[{"const":"b"}]}"#, "cannot combine 'anyOf' and 'oneOf'"),
+            (r#"{"anyOf":[{"const":"a"}],"type":"string"}"#, "cannot be combined"),
+            (r#"{"oneOf":[{"const":"a"}],"enum":["a"]}"#, "cannot be combined"),
+        ] {
+            let e = schema_err(text);
+            assert!(
+                e.contains(needle),
+                "case {text}: expected error containing {needle:?}, got {e:?}"
+            );
+        }
+        // anyOf/oneOf inside a property.
+        let s = schema_of(
+            r#"{"type":"object","properties":{"color":{"anyOf":[{"const":"red"},{"const":"blue"}]}},"required":["color"]}"#,
+        );
+        check_accept(&s, r#"{"color":"red"}"#);
+        check_accept(&s, r#"{"color":"blue"}"#);
+        check_reject(&s, r#"{"color":"green"}"#);
+    }
+
+    #[test]
+    fn schema_combinators_allof_not() {
+        // allOf merging string constraints.
+        let s = schema_of(
+            r#"{"allOf":[{"type":"string","minLength":2},{"type":"string","maxLength":4},{"type":"string","pattern":"^[a-z]+$"}]}"#,
+        );
+        for ok in ["ab", "abc", "abcd"] {
+            check_accept(&s, &jstr(ok));
+        }
+        for bad in ["a", "abcde", "AB", "a1", ""] {
+            check_reject(&s, &jstr(bad));
+        }
+        // allOf merging numeric bounds and multipleOf.
+        let s = schema_of(
+            r#"{"allOf":[{"type":"integer","minimum":0},{"type":"integer","maximum":20},{"type":"integer","multipleOf":5}]}"#,
+        );
+        for ok in ["0", "5", "10", "15", "20"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["1", "7", "25", "-5"] {
+            check_reject(&s, bad);
+        }
+        // allOf multipleOf LCM: 0.5 and 0.3 -> 1.5.
+        let s = schema_of(
+            r#"{"allOf":[{"type":"number","multipleOf":0.5},{"type":"number","multipleOf":0.3}]}"#,
+        );
+        for ok in ["0", "1.5", "3", "4.5", "-1.5", "3.0e0"] {
+            check_accept(&s, ok);
+        }
+        for bad in ["0.5", "0.3", "1", "1.6"] {
+            check_reject(&s, bad);
+        }
+        // allOf literal intersection.
+        let s = schema_of(
+            r#"{"allOf":[{"enum":["a","b","c"]},{"enum":["b","c","d"]}]}"#,
+        );
+        for ok in [r#""b""#, r#""c""#] {
+            check_accept(&s, ok);
+        }
+        for bad in [r#""a""#, r#""d""#, "1"] {
+            check_reject(&s, bad);
+        }
+        // allOf literal + plain type branch.
+        let s = schema_of(r#"{"allOf":[{"enum":["a",1,true]},{"type":"string"}]}"#);
+        check_accept(&s, r#""a""#);
+        check_reject(&s, "1");
+        check_reject(&s, "true");
+        // allOf boolean/null.
+        let s = schema_of(r#"{"allOf":[{"type":"boolean"},{"enum":[true]}]}"#);
+        check_accept(&s, "true");
+        check_reject(&s, "false");
+        // not: exclude literals from enum/const/boolean/null.
+        let s = schema_of(r#"{"enum":["a","b","c"],"not":{"const":"b"}}"#);
+        for ok in [r#""a""#, r#""c""#] {
+            check_accept(&s, ok);
+        }
+        for bad in [r#""b""#, r#""d""#] {
+            check_reject(&s, bad);
+        }
+        let s = schema_of(r#"{"type":"boolean","not":{"const":true}}"#);
+        check_accept(&s, "false");
+        check_reject(&s, "true");
+        let s = schema_of(r#"{"anyOf":[{"const":"a"},{"const":"b"}],"not":{"const":"a"}}"#);
+        check_accept(&s, r#""b""#);
+        check_reject(&s, r#""a""#);
+        // not with a non-literal schema or against an unconstrained type.
+        for (text, needle) in [
+            (r#"{"type":"string","not":{"const":"a"}}"#, "only supported to exclude scalar literals"),
+            (r#"{"type":"number","not":{"const":1}}"#, "only supported to exclude scalar literals"),
+            (r#"{"type":"string","not":{"type":"string"}}"#, "only supported when its schema is a scalar"),
+            (r#"{"enum":["a"],"not":{"const":"a"}}"#, "unsatisfiable"),
+            (r#"{"type":"boolean","not":{"type":"boolean"}}"#, "unsatisfiable"),
+            (r#"{"const":"a","not":{"enum":["a","b"]}}"#, "unsatisfiable"),
+            (r#"{"enum":["a"],"not":{"type":"string"}}"#, "only supported when its schema is a scalar"),
+        ] {
+            let e = schema_err(text);
+            assert!(
+                e.contains(needle),
+                "case {text}: expected error containing {needle:?}, got {e:?}"
+            );
+        }
+        // allOf errors.
+        for (text, needle) in [
+            (r#"{"allOf":[]}"#, "must not be empty"),
+            (r#"{"allOf":"x"}"#, "must be an array"),
+            (r#"{"allOf":[{"type":"string"},{"type":"integer"}]}"#, "incompatible types"),
+            (r#"{"allOf":[{"type":"string","minLength":5},{"type":"string","maxLength":2}]}"#, "unsatisfiable"),
+            (r#"{"allOf":[{"type":"integer","minimum":5},{"type":"integer","maximum":2}]}"#, "unsatisfiable"),
+            (r#"{"allOf":[{"type":"object","properties":{}}]}"#, "object/array merging is not supported"),
+            (r#"{"allOf":[{"type":"array","items":{"type":"integer"}}]}"#, "object/array merging is not supported"),
+            (r#"{"allOf":[{"enum":["a"]},{"type":"string","minLength":2}]}"#, "mixing enum/const with constrained string"),
+            (r#"{"allOf":[{"enum":["a"]},{"type":"integer"}]}"#, "unsatisfiable"),
+            (r#"{"allOf":[{"type":"string"}],"type":"string"}"#, "cannot be combined"),
+            (r#"{"allOf":[{"type":"string"}],"not":{"const":"a"}}"#, "only supported to exclude scalar literals"),
+        ] {
+            let e = schema_err(text);
+            assert!(
+                e.contains(needle),
+                "case {text}: expected error containing {needle:?}, got {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn schema_leading_whitespace_guard() {
+        // json_object: up to 32 leading whitespace bytes, then the root must
+        // start; 33 leading whitespace bytes are rejected.
+        let mut st = JsonState::new();
+        let ws32 = " ".repeat(32);
+        assert!(st.advance(ws32.as_bytes()));
+        assert!(!st.advance(b" "));
+        let mut st = JsonState::new();
+        assert!(st.advance(ws32.as_bytes()));
+        assert!(st.advance(b"{}"));
+        assert!(st.is_complete());
+        let mut st = JsonState::new();
+        assert!(!st.advance(" ".repeat(33).as_bytes()));
+        // Normal leading whitespace (spaces/newlines/tabs) still works.
+        for s in [" {}", "\n\t { }", "  \r\n  {\"a\":1}", "{\"a\":1}  \r\n"] {
+            let mut st = JsonState::new();
+            assert!(st.advance(s.as_bytes()) && st.is_complete(), "should accept {s:?}");
+        }
+        // json_schema: same cap before the root value.
+        let s = schema_of(r#"{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}"#);
+        assert!(pre(&s, &" ".repeat(32)));
+        assert!(!pre(&s, &" ".repeat(33)));
+        assert!(acc(&s, &format!("{}{{\"a\":1}}", " ".repeat(32))));
+        assert!(!acc(&s, &format!("{}{{\"a\":1}}", " ".repeat(33))));
+        // Whitespace between structural tokens is not capped.
+        let s = schema_of(r#"{"type":"array","items":{"type":"integer"}}"#);
+        let inner = format!("[1,{}2]", " ".repeat(100));
+        check_accept(&s, &inner);
+        // A root scalar is also capped.
+        let s = schema_of(r#"{"type":"integer"}"#);
+        assert!(pre(&s, &" ".repeat(32)));
+        assert!(!pre(&s, &" ".repeat(33)));
+        assert!(acc(&s, &format!("{}5", " ".repeat(32))));
+        assert!(!acc(&s, &format!("{}5", " ".repeat(33))));
+    }
+
+    #[test]
+    fn schema_leading_whitespace_token_mask() {
+        // Custom vocab: whitespace-only tokens and structural tokens.
+        let vocab: Vec<Vec<u8>> = vec![
+            b" ".to_vec(),
+            b"   ".to_vec(),
+            b"\n".to_vec(),
+            b"  {".to_vec(),
+            b"{".to_vec(),
+            b"\"a\"".to_vec(),
+            b":".to_vec(),
+            b"1".to_vec(),
+            b"}".to_vec(),
+        ];
+        let eos = [100u32, 101u32];
+        let s = schema_of(r#"{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}"#);
+        // At 30 spaces: a 3-space token would exceed the cap; 1/2-space tokens
+        // and "  {" fit.
+        let st = state_after(&s, &" ".repeat(30));
+        assert_allowed(&s, &st, &vocab, &eos, &[" ", "  {", "\n"], &["   "]);
+        // At 32 spaces only tokens that start the root value remain.
+        let st = state_after(&s, &" ".repeat(32));
+        assert_allowed(&s, &st, &vocab, &eos, &["{"], &[" ", "   ", "\n", "  {"]);
+        // After 32 spaces the root can still be emitted normally.
+        let st = state_after(&s, &format!("{}{{", " ".repeat(32)));
+        assert_allowed(&s, &st, &vocab, &eos, &["\"a\"", " "], &["}"]);
+        // json_object uses the same `JsonState::advance` guard (tested in
+        // `schema_leading_whitespace_guard`), so its token mask inherits it.
+    }
+
 }

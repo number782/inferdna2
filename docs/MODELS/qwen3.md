@@ -73,6 +73,25 @@ RX 6600M 8 GiB / Ryzen 7 5700X, desktop-loaded; ±5–10 % run-to-run noise; num
 
 - **30B expert cache:** default `--expert-cache-mib 6144` since round 132 (was 5632), auto-fitted to the VRAM budget; **IQ3_XXS 68–69 slots/layer**; **Q4_K_M auto-caps to 41 slots** (2.92 MiB slots; r132; 40 at 5632). Hot experts are preloaded once at open (profile) and protected (`max(2, slots/8)` hot-protect cap; rest is dynamic LRU). Earlier 3500–4096 ranges / round-22 auto-fit (46 slots = 2208 × 1.79 MiB) are historical; see the round-130 and round-132 bullets below for measured decode/ids.
 - **Round-130 cache tuning (IQ3_XXS, 29-token prompt, greedy):** cache capacity is the lever; protect/preload/prefill-scoring policy changes are not. `--expert-cache-mib 6144` fits **69–70 slots/layer** (65 at 5632; 70 is the ceiling, 71 fails) and gives 24-gen **36.20→34.75 ms/step** (40.87→36.00 misses/tok, hit 89.4→90.6 %) and 128-gen **31.30→30.4 ms/step** (18.90→14.64 misses/tok, hit 95.1→96.2 %), identical ids on all recommended-config runs; total upload 5245→4112 MB. `INF_MOE_CACHE_FIT=1` auto-fits to the device budget (opt-in, default off; leaves only 0.02–0.07 GiB free and overshoots in load attempts; untested on Q4_K_M/ERNIE). Load wall is ~0.4–0.9 s higher, so short one-shot runs can be wall-slower; sustained decode/serve wins. `INF_MOE_PROTECT` default `slots/8` optimal; `INF_MOE_PRELOAD=0`/partial preload cut decode misses slightly but cost prefill/upload; CPU-share unsupported for IQ3 experts. Near-tie greedy drift can occur with different slot layouts (5/43 128-gen runs in non-recommended configs; recommended configs matched). Report `tools/ref/scan_work/tune13/REPORT.md`.
+- **Round-133 long-run closeout (33 runs, clean quiet window; 6144 default confirmed):**
+  IQ3_XXS 128-gen: 5632/65 slots 32.2 ms/step, 18.90 misses/tok, 5245.5 MB →
+  6144/69 **31.3 ms/step, 15.46 misses/tok (−18.2 %), 4332.1 MB (−17.4 %)**,
+  128/128 ids identical to r130 baseline; at 68 slots 32.0 ms/16.31 misses.
+  64-gen 26.52→21.98 misses, 3962.7→3315.8 MB, 33.7→32.6 ms; 24-gen
+  40.87→37.43/36.00, 2671.5→2333.2 MB. Q4_K_M 128-gen: 5632/40 slots 43.3 ms,
+  43.24 misses/tok, 18779.7 MB → 6144/42 **41.1 ms (−5.1 %), 37.72 (−12.8 %),
+  16660.5 MB (−11.3 %), 128/128 ids identical**; 64-gen 48.08→41.89 misses,
+  11949→10790 MB, 45.3→42.3 ms (ids flip at 61–63 at 41 slots); 24-gen
+  50.04→46.70, 6753.6→6452.2 MB, 46.0→44.3 ms, ids identical. Clean Q4 decode
+  is 42–46 ms/step (r132's 142–813 ms was IO/co-tenant confounded); Q4 wall is
+  arena preload (8.7–10.3 s warm, 56.6 s cold). **Near-tie verdict:** 24-gen
+  11/11 identical; 64-gen Q4 41-slot flips at 61–63 for 5/5 runs (`due to
+  Rayleigh scattering` → `due to the scattering of`); 128-gen IQ3 p2 at
+  67/68 slots flips at 124/36 — layout-deterministic and coherent, not
+  corruption. If long greedy output must match old 5632: `--expert-cache-mib
+  5632` (65/40 slots matched every prompt/length). `INF_MOE_CACHE_FIT`: stays
+  opt-in (6144 reaches same slots with fewer failed allocs; fit only adds
+  1–3 attempts). Report [qwen3_cache_r133.md](../../tools/ref/qwen3_cache_r133.md).
 - **Round-132 default validation (6144 default; Q4_K_M added):** CLI `--expert-cache-mib`
   default and serve default are now **6144 MiB**; `INF_MOE_CACHE_FIT` stays
   opt-in. IQ3_XXS: 68–69 slots (2–3 failed allocs at 71/70/69), 36.0–37.4
