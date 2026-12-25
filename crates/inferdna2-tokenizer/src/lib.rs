@@ -427,18 +427,12 @@ impl Tokenizer {
         }
     }
 
-    /// SPM encode: BOS (if add_bos) + fragments split on control/user-defined
-    /// tokens; raw fragments are space-escaped, get a leading U+2581 when the
-    /// model has add_space_prefix (always for SPM `default`), then merged.
-    fn encode_spm(&self, text: &str) -> Vec<u32> {
-        let mut out = Vec::new();
-        if self.spm_add_bos {
-            if let Some(b) = self.bos_id {
-                out.push(b);
-            }
-        }
+    /// One SPM fragment (specials + plain runs), carrying the `prepend_space`
+    /// state across sentinel-split segments: true while the next plain run
+    /// starts a fresh fragment (text start or right after a special), false
+    /// once text or override ids have already been emitted in this fragment.
+    fn encode_spm_fragment(&self, text: &str, out: &mut Vec<u32>, prepend_next: &mut bool) {
         let mut pos = 0usize;
-        let mut prepend_space = self.spm_add_space_prefix;
         while pos < text.len() {
             let rest = &text[pos..];
             let mut best: Option<(usize, usize, u32)> = None;
@@ -452,17 +446,33 @@ impl Tokenizer {
             }
             if let Some((i, slen, id)) = best {
                 if i > 0 {
-                    self.encode_spm_plain(&rest[..i], prepend_space, &mut out);
+                    self.encode_spm_plain(&rest[..i], *prepend_next, out);
+                    *prepend_next = false;
                 }
                 out.push(id);
                 pos += i + slen;
                 // llama.cpp: prepend_space = add_space_prefix && !prepend_first
-                prepend_space = self.spm_add_space_prefix;
+                *prepend_next = self.spm_add_space_prefix;
             } else {
-                self.encode_spm_plain(rest, prepend_space, &mut out);
+                self.encode_spm_plain(rest, *prepend_next, out);
+                *prepend_next = false;
                 break;
             }
         }
+    }
+
+    /// SPM encode: BOS (if add_bos) + fragments split on control/user-defined
+    /// tokens; raw fragments are space-escaped, get a leading U+2581 when the
+    /// model has add_space_prefix (always for SPM `default`), then merged.
+    fn encode_spm(&self, text: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        if self.spm_add_bos {
+            if let Some(b) = self.bos_id {
+                out.push(b);
+            }
+        }
+        let mut prepend = self.spm_add_space_prefix;
+        self.encode_spm_fragment(text, &mut out, &mut prepend);
         out
     }
 
@@ -503,17 +513,10 @@ impl Tokenizer {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
-    /// Encode text; special tokens embedded in `text` are emitted as their ids.
-    pub fn encode(&self, text: &str) -> Vec<u32> {
-        if self.spm {
-            return self.encode_spm(text);
-        }
-        let mut out = Vec::new();
-        if self.add_bos {
-            if let Some(b) = self.bos_id {
-                out.push(b);
-            }
-        }
+    /// GPT-2/BPE core: specials matched case-sensitively at the earliest byte
+    /// offset, plain runs between them mapped through the byte encoder + BPE.
+    /// No BOS handling (callers wrap it).
+    fn encode_gpt2_core(&self, text: &str, out: &mut Vec<u32>) {
         let mut pos = 0usize;
         while pos < text.len() {
             let rest = &text[pos..];
@@ -528,21 +531,137 @@ impl Tokenizer {
             }
             if let Some((i, slen, id)) = best {
                 if i > 0 {
-                    self.encode_plain(&rest[..i], &mut out);
+                    self.encode_plain(&rest[..i], out);
                 }
                 out.push(id);
                 pos += i + slen;
             } else {
-                self.encode_plain(rest, &mut out);
+                self.encode_plain(rest, out);
                 break;
             }
         }
+    }
+
+    /// Encode text; special tokens embedded in `text` are emitted as their ids.
+    pub fn encode(&self, text: &str) -> Vec<u32> {
+        if self.spm {
+            return self.encode_spm(text);
+        }
+        let mut out = Vec::new();
+        if self.add_bos {
+            if let Some(b) = self.bos_id {
+                out.push(b);
+            }
+        }
+        self.encode_gpt2_core(text, &mut out);
         // If the text itself started with the BOS special token, do not emit it
         // twice (e.g. a caller passing an already-prefixed Muse chat prompt).
         if self.add_bos {
             if let Some(b) = self.bos_id {
                 if out.len() >= 2 && out[0] == b && out[1] == b {
                     out.remove(0);
+                }
+            }
+        }
+        out
+    }
+
+    /// Encode `text` like [`Tokenizer::encode`], but replace every occurrence of
+    /// a `(sentinel, ids)` override's sentinel substring with `ids` verbatim.
+    /// Used by the serve crate's assistant token-id history: the chat prompt is
+    /// rendered with unique sentinels in place of prior assistant contents and
+    /// the exact generated content token ids are spliced back in.
+    ///
+    /// Determinism / edge cases:
+    /// - Empty `overrides` (or none with a non-empty sentinel occurring in
+    ///   `text`) returns `encode(text)` exactly.
+    /// - Scans left to right for non-empty sentinels; at the same start offset
+    ///   the longer sentinel wins, then the earlier override in the slice. Empty
+    ///   sentinel strings are ignored. Empty `ids` delete the sentinel (emit no
+    ///   tokens); unmatched override entries are ignored.
+    /// - Plain segments between sentinels are encoded with the same special
+    ///   token / BOS / SPM-space-prefix rules as `encode`: GPT-2 BOS is emitted
+    ///   once at the very start and the leading double-BOS dedupe is preserved
+    ///   only when the first token after BOS comes from text (not an override);
+    ///   SPM carries `prepend_space` across split segments (true at text start
+    ///   and after specials, false after text/override ids).
+    /// - A sentinel-like string in ordinary text is not special unless it equals
+    ///   one of the override sentinels (callers choose sentinels absent from all
+    ///   message fields).
+    pub fn encode_with_overrides(
+        &self,
+        text: &str,
+        overrides: &[(String, Vec<u32>)],
+    ) -> Vec<u32> {
+        if overrides.iter().all(|(s, _)| s.is_empty()) {
+            return self.encode(text);
+        }
+        if self.spm {
+            let mut out = Vec::new();
+            if self.spm_add_bos {
+                if let Some(b) = self.bos_id {
+                    out.push(b);
+                }
+            }
+            let mut prepend = self.spm_add_space_prefix;
+            let mut pos = 0usize;
+            while let Some((i, slen, oi)) = next_override(text, pos, overrides) {
+                if i > pos {
+                    self.encode_spm_fragment(&text[pos..i], &mut out, &mut prepend);
+                }
+                let ids = &overrides[oi].1;
+                if !ids.is_empty() {
+                    out.extend_from_slice(ids);
+                    prepend = false;
+                }
+                pos = i + slen;
+            }
+            if pos < text.len() {
+                self.encode_spm_fragment(&text[pos..], &mut out, &mut prepend);
+            }
+            return out;
+        }
+        let bos = if self.add_bos { self.bos_id } else { None };
+        let mut out = Vec::new();
+        if let Some(b) = bos {
+            out.push(b);
+        }
+        // Whether the leading double-BOS dedupe has been decided: it applies
+        // only if the first emitted token (besides BOS) comes from text.
+        let mut text_started = false;
+        let mut pos = 0usize;
+        while let Some((i, slen, oi)) = next_override(text, pos, overrides) {
+            if i > pos {
+                let start = out.len();
+                let at_stream_start = start == usize::from(bos.is_some());
+                self.encode_gpt2_core(&text[pos..i], &mut out);
+                if at_stream_start {
+                    text_started = true;
+                    if let Some(b) = bos {
+                        if out.len() > 1 && out[0] == b && out[1] == b {
+                            out.remove(0);
+                        }
+                    }
+                }
+            }
+            let ids = &overrides[oi].1;
+            if !ids.is_empty() {
+                out.extend_from_slice(ids);
+                if !text_started {
+                    text_started = true; // an override, not text, started the stream
+                }
+            }
+            pos = i + slen;
+        }
+        if pos < text.len() {
+            let start = out.len();
+            let at_stream_start = start == usize::from(bos.is_some());
+            self.encode_gpt2_core(&text[pos..], &mut out);
+            if at_stream_start {
+                if let Some(b) = bos {
+                    if out.len() > 1 && out[0] == b && out[1] == b {
+                        out.remove(0);
+                    }
                 }
             }
         }
@@ -576,6 +695,41 @@ impl Tokenizer {
         }
         String::from_utf8_lossy(&bytes).into_owned()
     }
+}
+
+/// Next override sentinel occurrence in `text` at/after byte offset `from`:
+/// `(start_byte, sentinel_len, override_index)`. Earliest start wins; ties
+/// prefer the longer sentinel, then the earlier override entry. Empty sentinels
+/// are ignored; `from` and all returned offsets are UTF-8 char boundaries.
+fn next_override(
+    text: &str,
+    from: usize,
+    overrides: &[(String, Vec<u32>)],
+) -> Option<(usize, usize, usize)> {
+    let mut best: Option<(usize, usize, usize)> = None;
+    for (oi, (s, _)) in overrides.iter().enumerate() {
+        if s.is_empty() {
+            continue;
+        }
+        let Some(rel) = text[from..].find(s.as_str()) else {
+            continue;
+        };
+        let cand = (from + rel, s.len(), oi);
+        best = match best {
+            None => Some(cand),
+            Some(cur) => {
+                let better = cand.0 < cur.0
+                    || (cand.0 == cur.0
+                        && (cand.1 > cur.1 || (cand.1 == cur.1 && cand.2 < cur.2)));
+                if better {
+                    Some(cand)
+                } else {
+                    Some(cur)
+                }
+            }
+        };
+    }
+    best
 }
 
 /// OpenAI-style function call carried by a [`ToolCall`].
@@ -1270,6 +1424,199 @@ pub fn format_chat_qwen3(messages: &[ChatMessage], enable_thinking: bool) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Minimal byte-level BPE tokenizer for override tests: specials `<s>`/`</s>`
+    /// (ids 0/1), one token per byte-encoder char (ids 2..), no merges. The
+    /// simple regex only needs to split well enough for single-byte tokens.
+    fn fake_byte_tokenizer(add_bos: bool) -> Tokenizer {
+        let byte_encoder = build_byte_encoder();
+        let mut byte_decoder = std::collections::HashMap::new();
+        let mut tokens: Vec<String> = Vec::new();
+        let mut token_types: Vec<i32> = Vec::new();
+        let mut tok_to_id: HashMap<String, u32> = HashMap::new();
+        for s in ["<s>", "</s>"] {
+            tok_to_id.insert(s.to_string(), tokens.len() as u32);
+            tokens.push(s.to_string());
+            token_types.push(TOKEN_TYPE_CONTROL);
+        }
+        for (b, &c) in byte_encoder.iter().enumerate() {
+            let s = c.to_string();
+            let id = tokens.len() as u32;
+            tok_to_id.insert(s.clone(), id);
+            tokens.push(s);
+            token_types.push(TOKEN_TYPE_NORMAL);
+            byte_decoder.insert(c, b as u8);
+        }
+        let n_vocab = tokens.len();
+        Tokenizer {
+            tokens,
+            token_types,
+            n_vocab,
+            tok_to_id,
+            merges: HashMap::new(),
+            specials: vec![("<s>".to_string(), 0), ("</s>".to_string(), 1)],
+            eos_id: 1,
+            eot_id: 1,
+            bos_id: if add_bos { Some(0) } else { None },
+            add_bos,
+            pad_id: None,
+            pre: "qwen3".to_string(),
+            chat_template: None,
+            byte_encoder,
+            byte_decoder,
+            re: Regex::new(r"\p{L}+|\p{N}+|\s+|[^\s\p{L}\p{N}]+").unwrap(),
+            spm: false,
+            ignore_merges: false,
+            spm_scores: Vec::new(),
+            byte_tokens: [0; 256],
+            spm_add_bos: false,
+            spm_add_space_prefix: false,
+        }
+    }
+
+    fn qwen3_tokenizer() -> Option<Tokenizer> {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/Qwen3-0.6B-Q4_K_M.gguf");
+        if !p.exists() {
+            return None;
+        }
+        let g = inferdna2_gguf::Gguf::open(&p).ok()?;
+        Tokenizer::from_gguf(&g).ok()
+    }
+
+    #[test]
+    fn encode_with_overrides_matches_encode_when_unused() {
+        for add_bos in [false, true] {
+            let t = fake_byte_tokenizer(add_bos);
+            let text = "ab <s> cd";
+            assert_eq!(t.encode_with_overrides(text, &[]), t.encode(text));
+            assert_eq!(
+                t.encode_with_overrides(text, &[("NOPE".to_string(), vec![7, 8])]),
+                t.encode(text)
+            );
+            assert_eq!(
+                t.encode_with_overrides(text, &[(String::new(), vec![7])]),
+                t.encode(text)
+            );
+        }
+    }
+
+    #[test]
+    fn encode_with_overrides_splices_sentinels_and_handles_bos() {
+        let t = fake_byte_tokenizer(true);
+        let sent = "[[S]]".to_string();
+        // BOS emitted once; text starting with the BOS special still dedupes.
+        let got =
+            t.encode_with_overrides("<s>ab [[S]] cd", &[(sent.clone(), vec![900, 901])]);
+        let mut want = vec![0u32];
+        t.encode_gpt2_core("ab ", &mut want);
+        want.extend([900, 901]);
+        t.encode_gpt2_core(" cd", &mut want);
+        assert_eq!(got, want);
+        // An override at the very start does not trigger the text-derived BOS
+        // dedupe, even when its ids start with BOS.
+        let got = t.encode_with_overrides("[[S]]x", &[(sent.clone(), vec![0, 0])]);
+        let mut want = vec![0u32, 0, 0];
+        t.encode_gpt2_core("x", &mut want);
+        assert_eq!(got, want);
+        // Empty ids delete the sentinel (no tokens emitted).
+        let got = t.encode_with_overrides("a [[S]] b", &[(sent.clone(), vec![])]);
+        assert_eq!(got, t.encode("a  b"));
+        // No BOS on the plain fake tokenizer; override still verbatim.
+        let t2 = fake_byte_tokenizer(false);
+        let got = t2.encode_with_overrides("a[[S]]b", &[(sent, vec![42])]);
+        let mut want = t2.encode("a");
+        want.push(42);
+        want.extend(t2.encode("b"));
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn encode_with_overrides_priority_and_edges() {
+        let t = fake_byte_tokenizer(false);
+        let ab = "AB".to_string();
+        let abc = "ABC".to_string();
+        let bc = "BC".to_string();
+        // Same start offset: the longer sentinel wins.
+        let got = t.encode_with_overrides(
+            "xABCy",
+            &[(ab.clone(), vec![10]), (abc.clone(), vec![11])],
+        );
+        let mut want = t.encode("x");
+        want.push(11);
+        want.extend(t.encode("y"));
+        assert_eq!(got, want);
+        // Earlier start wins over a longer sentinel starting later.
+        let got =
+            t.encode_with_overrides("ABC", &[(bc.clone(), vec![12]), (ab.clone(), vec![10])]);
+        let mut want = vec![10u32];
+        want.extend(t.encode("C"));
+        assert_eq!(got, want);
+        // Duplicate sentinel: the earlier override entry wins.
+        let got =
+            t.encode_with_overrides("zABz", &[(ab.clone(), vec![10]), (ab.clone(), vec![12])]);
+        let mut want = t.encode("z");
+        want.push(10);
+        want.extend(t.encode("z"));
+        assert_eq!(got, want);
+        // Adjacent sentinels; empty sentinels ignored; BA is never reached.
+        let got = t.encode_with_overrides(
+            "ABAB",
+            &[
+                (String::new(), vec![9]),
+                (ab.clone(), vec![7]),
+                ("BA".to_string(), vec![8]),
+            ],
+        );
+        assert_eq!(got, vec![7, 7]);
+        // Unmatched sentinel-like text is ordinary text.
+        assert_eq!(
+            t.encode_with_overrides("hello [[NOPE]]", &[(ab.clone(), vec![7])]),
+            t.encode("hello [[NOPE]]")
+        );
+        // Overlapping sentinel matching at the same offset: longer first.
+        let got = t.encode_with_overrides("zABC", &[(ab, vec![10]), (abc, vec![11])]);
+        let mut want = t.encode("z");
+        want.push(11);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn encode_with_overrides_splices_real_qwen3_template() {
+        let Some(tok) = qwen3_tokenizer() else {
+            return;
+        };
+        let content = "The capital of France is Paris.";
+        let mut msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: "What is the capital of France?".into(),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: content.into(),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "And of Italy?".into(),
+                ..Default::default()
+            },
+        ];
+        let original = tok.render_chat_with_tools(&msgs, false, &[]).unwrap();
+        let sentinel = "\u{E000}DSHTOK0_0\u{E001}";
+        msgs[1].content = sentinel.to_string();
+        let rendered = tok.render_chat_with_tools(&msgs, false, &[]).unwrap();
+        assert!(rendered.contains(sentinel));
+        assert_eq!(rendered.replacen(sentinel, content, 1), original);
+        // Splicing the content's native ids reproduces the original prompt ids.
+        let ids = tok.encode_with_overrides(
+            &rendered,
+            &[(sentinel.to_string(), tok.encode(content))],
+        );
+        assert_eq!(ids, tok.encode(&original));
+    }
 
     #[test]
     fn strftime_now_formats_local_date() {

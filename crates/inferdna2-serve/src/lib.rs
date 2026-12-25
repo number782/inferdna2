@@ -4,6 +4,7 @@
 pub mod server;
 pub mod session;
 pub mod json_grammar;
+pub mod history;
 
 pub use server::{ServerOpts, run_server};
 pub use session::{

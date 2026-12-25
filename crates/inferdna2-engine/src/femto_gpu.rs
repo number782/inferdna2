@@ -1140,8 +1140,6 @@ struct FemtoArena {
     fold_moe: Buffer,
     rlogits: Buffer,
     meta: Buffer,
-    expert_gu: Buffer,
-    expert_down: Buffer,
     gu_out: Buffer,
     h: Buffer,
     h_fold: Buffer,
@@ -1251,6 +1249,149 @@ struct FemtoSets {
     ptq_down: vk::DescriptorSet,
 }
 
+// ------------------------------------------------------------------ round 131: expert-slice cache
+
+/// One cached expert slice key: physical layer + expert id (the loop core
+/// revisits layers 6..17 three times, so the same `(phys, expert)` slice is
+/// requested again in later passes and in later tokens).
+type ExpertKey = (u32, u32);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CacheStats {
+    /// Expert slices served from VRAM (8 per layer visit).
+    hits: u64,
+    /// Expert slices that had to be uploaded from the mmap (8 per cold visit).
+    misses: u64,
+    evictions: u64,
+    upload_slices: u64,
+    upload_bytes: u64,
+    visits: u64,
+}
+
+/// Plan for one layer visit (8 routed experts): the cache slot for each
+/// requested key plus the misses that must be uploaded into their slots.
+struct CachePlan {
+    slots: Vec<usize>,
+    misses: Vec<(usize, ExpertKey)>,
+    hits: usize,
+}
+
+/// Pure-CPU LRU policy for the VRAM expert-slice pool (unit-testable without a
+/// GPU). One slot holds one expert's `gate_up` + `down` PTQ1_0 slices.
+struct ExpertCache {
+    slots: usize,
+    keys: Vec<Option<ExpertKey>>,
+    last: Vec<u64>,
+    map: HashMap<ExpertKey, usize>,
+    stamp: u64,
+    stats: CacheStats,
+}
+
+impl ExpertCache {
+    fn new(slots: usize) -> Self {
+        Self {
+            slots: slots.max(1),
+            keys: vec![None; slots.max(1)],
+            last: vec![0; slots.max(1)],
+            map: HashMap::new(),
+            stamp: 0,
+            stats: CacheStats::default(),
+        }
+    }
+
+    /// Plan one visit for `keys` (usually 8 routed experts). Hits are touched
+    /// (most-recently-used); misses reuse an empty slot, else evict the LRU
+    /// slot that is not already claimed by this visit. `keys.len()` must not
+    /// exceed `slots` (the pool is always at least one visit's size).
+    fn plan(&mut self, keys: &[ExpertKey]) -> CachePlan {
+        self.stats.visits += 1;
+        let n = keys.len();
+        let mut chosen = vec![usize::MAX; n];
+        let mut used = vec![false; self.slots];
+        let mut miss_idx: Vec<usize> = Vec::new();
+        let mut dup_of = vec![usize::MAX; n];
+        for (i, &k) in keys.iter().enumerate() {
+            if let Some(&s) = self.map.get(&k) {
+                self.stats.hits += 1;
+                self.stamp += 1;
+                self.last[s] = self.stamp;
+                chosen[i] = s;
+                used[s] = true;
+            } else if let Some(j) = keys[..i].iter().position(|&kk| kk == k) {
+                // Duplicate key in the same visit: reuse its slot once the
+                // first occurrence has a slot (it may itself be a miss).
+                dup_of[i] = j;
+            } else {
+                miss_idx.push(i);
+            }
+        }
+        let hits = n - miss_idx.len();
+        let mut misses = Vec::with_capacity(miss_idx.len());
+        for i in miss_idx {
+            let k = keys[i];
+            let mut victim = (0..self.slots).find(|&s| self.keys[s].is_none() && !used[s]);
+            if victim.is_none() {
+                let mut best = usize::MAX;
+                let mut best_t = u64::MAX;
+                for s in 0..self.slots {
+                    if !used[s] && self.last[s] < best_t {
+                        best_t = self.last[s];
+                        best = s;
+                    }
+                }
+                victim = if best == usize::MAX { None } else { Some(best) };
+            }
+            let s = victim.expect("expert cache plan: capacity smaller than one visit");
+            if let Some(old) = self.keys[s].take() {
+                self.map.remove(&old);
+                self.stats.evictions += 1;
+            }
+            self.keys[s] = Some(k);
+            self.map.insert(k, s);
+            self.stamp += 1;
+            self.last[s] = self.stamp;
+            chosen[i] = s;
+            used[s] = true;
+            self.stats.misses += 1;
+            misses.push((s, k));
+        }
+        for i in 0..n {
+            if dup_of[i] != usize::MAX {
+                let s = chosen[dup_of[i]];
+                self.stamp += 1;
+                self.last[s] = self.stamp;
+                chosen[i] = s;
+                self.stats.hits += 1;
+            }
+        }
+        CachePlan {
+            slots: chosen,
+            misses,
+            hits,
+        }
+    }
+
+    fn note_upload(&mut self, slices: usize, bytes: u64) {
+        self.stats.upload_slices += slices as u64;
+        self.stats.upload_bytes += bytes;
+    }
+
+    fn stats(&self) -> CacheStats {
+        self.stats
+    }
+}
+
+/// Parse an env var as a boolean-ish flag (`1/on/true/yes`; empty/`0`/off = false).
+fn femto_env_flag(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "off" | "false" | "no"
+        ),
+        Err(_) => false,
+    }
+}
+
 /// GPU forward prototype for `femto-mini-1.0_26B` (`inkling2_loop`).
 pub struct FemtoGpuForward {
     gpu: FemtoGpu,
@@ -1268,6 +1409,13 @@ pub struct FemtoGpuForward {
     emb_row_bytes: u32,
     gu_per: usize,
     dn_per: usize,
+    /// Round-131 expert-slice pool: `slots` × `expert_stride` bytes; each slot
+    /// holds one expert's `gate_up` slice at +0 and `down` slice at `dn_off`.
+    expert_pool: Buffer,
+    expert_stride: usize,
+    expert_dn_off: usize,
+    expert_cache: std::cell::RefCell<ExpertCache>,
+    cache_trace: bool,
 }
 
 fn femto_expect(g: &Gguf, name: &str, ty: GgmlType, dims: &[u64]) -> Result<(), String> {
@@ -1323,7 +1471,7 @@ impl FemtoGpuForward {
         let n_phys = ik.n_phys_layers as usize;
         let n_slots = ik.n_slots as usize;
         let nch = ik.n_sconv_channels as usize;
-        let ctx = ctx.max(1);
+        let mut ctx = ctx.max(1);
 
         // ---- structural validation of every tensor the prototype reads ----
         femto_expect(&g, "token_embd.weight", GgmlType::Q3_K, &[hidden, vocab_padded])?;
@@ -1550,6 +1698,46 @@ impl FemtoGpuForward {
             }
         }
 
+        // ---- round 131: budget-aware K/V capacity ----
+        // The default femto ctx is 4096 (K/V = ~1.6 GB at 48 slots); clamp it
+        // so the dense weights + one expert-cache-sized pool + arena fit the
+        // live device budget. With the cache disabled (`...EXPERT_MB=0`) the
+        // requested ctx is kept if it fits.
+        let kv_dim0 = (ik.n_head_kv[0] * ik.head_dim) as usize;
+        let free_before_arena = gpu
+            .vk
+            .device_memory_budget()
+            .map(|(b, u)| b.saturating_sub(u))
+            .unwrap_or(0);
+        let want_ctx = ctx;
+        let mut ctx_eff = want_ctx;
+        if free_before_arena > 0 {
+            let cache_floor: u64 = 768 << 20;
+            let arena_margin: u64 = 128 << 20;
+            let head_margin: u64 = 256 << 20;
+            loop {
+                let kvb = (n_slots * ctx_eff * kv_dim0 * 2 * 4) as u64;
+                if kvb + cache_floor + arena_margin + head_margin <= free_before_arena {
+                    break;
+                }
+                if ctx_eff <= 64 {
+                    break;
+                }
+                ctx_eff = (ctx_eff / 2).max(64);
+            }
+        } else if ctx_eff > 512 {
+            ctx_eff = 512;
+        }
+        if ctx_eff != want_ctx {
+            let kvb = (n_slots * ctx_eff * kv_dim0 * 2 * 4) as u64;
+            eprintln!(
+                "[femto_gpu] ctx {want_ctx} -> {ctx_eff} by VRAM budget (free {:.0} MiB before K/V; K/V {:.0} MiB at ctx {ctx_eff})",
+                free_before_arena as f64 / 1048576.0,
+                kvb as f64 / 1048576.0
+            );
+        }
+        ctx = ctx_eff;
+
         // ---- activation/state arena ----
         let h = hidden as usize;
         let qdim = (ik.n_heads[0] * ik.head_dim) as usize;
@@ -1594,8 +1782,6 @@ impl FemtoGpuForward {
             fold_moe: femto_mk_f32(&gpu, h)?,
             rlogits: femto_mk_f32(&gpu, n_exp_s)?,
             meta: femto_mk_f32(&gpu, 16)?,
-            expert_gu: femto_mk_bytes(&gpu, 8 * gu_per)?,
-            expert_down: femto_mk_bytes(&gpu, 8 * dn_per)?,
             gu_out: femto_mk_f32(&gpu, 2 * nffs)?,
             h: femto_mk_f32(&gpu, nffs)?,
             h_fold: femto_mk_f32(&gpu, nffs)?,
@@ -1628,6 +1814,69 @@ impl FemtoGpuForward {
                 gpu.upload_f32(s)?
             },
         };
+        // ---- round-131 expert-slice pool: LRU cache of (phys layer, expert) ----
+        let dn_off = (gu_per + 255) & !255;
+        let expert_stride = (dn_off + dn_per + 255) & !255;
+        let cache_trace = femto_env_flag("INF_FEMTO_GPU_CACHE_TRACE");
+        let cache_env_mb = std::env::var("INF_FEMTO_GPU_EXPERT_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let free_after_arena = gpu
+            .vk
+            .device_memory_budget()
+            .map(|(b, u)| b.saturating_sub(u))
+            .unwrap_or(0);
+        let min_slots = (ik.n_experts_used as usize).max(8);
+        let target_bytes = match cache_env_mb {
+            Some(0) => 0u64,
+            Some(mb) => (mb.min(4096)) << 20,
+            None => {
+                let auto = if free_after_arena > 0 {
+                    free_after_arena.saturating_sub(384 << 20)
+                } else {
+                    1024 << 20
+                };
+                auto.min(2048 << 20)
+            }
+        };
+        let mut cache_slots = if target_bytes == 0 {
+            min_slots
+        } else {
+            ((target_bytes as usize) / expert_stride).max(min_slots)
+        };
+        let expert_pool = loop {
+            match femto_mk_bytes(&gpu, cache_slots * expert_stride) {
+                Ok(b) => break b,
+                Err(e) => {
+                    if cache_slots <= min_slots {
+                        return Err(format!(
+                            "femto_gpu: expert pool alloc failed at {cache_slots} slots: {e}"
+                        ));
+                    }
+                    let next = (cache_slots / 2).max(min_slots);
+                    eprintln!(
+                        "[femto_gpu] expert pool alloc {} slots failed ({e}); retry {next} slots",
+                        cache_slots
+                    );
+                    cache_slots = next;
+                }
+            }
+        };
+        eprintln!(
+            "[femto_gpu] expert pool: {} slots x {} B = {} MiB (gu {} B, down {} B; free before pool {:.0} MiB; target {} MiB{})",
+            cache_slots,
+            expert_stride,
+            (cache_slots * expert_stride) >> 20,
+            gu_per,
+            dn_per,
+            free_after_arena as f64 / 1048576.0,
+            target_bytes >> 20,
+            if cache_env_mb.is_some() {
+                " [INF_FEMTO_GPU_EXPERT_MB]"
+            } else {
+                ""
+            }
+        );
         // ones vector for unweighted RMSNorm, and zeroed shortconv state.
         let ones_host = vec![1.0f32; h];
         gpu.upload_regions(&[(&a.ones, 0, unsafe {
@@ -1773,11 +2022,11 @@ impl FemtoGpuForward {
             softcap: gpu.set(&gpu.softcap, &[(&a.logits, 0)]),
             ptq_gu: gpu.set(
                 &gpu.gemv,
-                &[(&a.expert_gu, 0), (&a.fold_moe, 0), (&a.gu_out, 0)],
+                &[(&expert_pool, 0), (&a.fold_moe, 0), (&a.gu_out, 0)],
             ),
             ptq_down: gpu.set(
                 &gpu.gemv,
-                &[(&a.expert_down, 0), (&a.h_fold, 0), (&a.y_out, 0)],
+                &[(&expert_pool, 0), (&a.h_fold, 0), (&a.y_out, 0)],
             ),
         };
 
@@ -1799,7 +2048,27 @@ impl FemtoGpuForward {
             emb_row_bytes,
             gu_per,
             dn_per,
+            expert_pool,
+            expert_stride,
+            expert_dn_off: dn_off,
+            expert_cache: std::cell::RefCell::new(ExpertCache::new(cache_slots)),
+            cache_trace,
         })
+    }
+
+    /// Effective K/V capacity after the VRAM-budget clamp (<= requested ctx).
+    pub fn ctx_cap(&self) -> u32 {
+        self.ctx as u32
+    }
+
+    /// Number of expert slices the VRAM cache can hold.
+    pub fn expert_cache_slots(&self) -> usize {
+        self.expert_cache.borrow().slots
+    }
+
+    /// Cumulative expert-cache counters (round 131).
+    pub fn cache_stats(&self) -> CacheStats {
+        self.expert_cache.borrow().stats()
     }
 
     /// Run one token; returns the unpadded post-softcap logits.
@@ -1810,9 +2079,28 @@ impl FemtoGpuForward {
                 self.ctx, self.pos
             ));
         }
+        let before = self.cache_stats();
         let logits = self.forward(token)?;
         self.pos += 1;
         self.last_logits = logits.clone();
+        if self.cache_trace {
+            let after = self.cache_stats();
+            let slices = (after.hits - before.hits) + (after.misses - before.misses);
+            eprintln!(
+                "[femto_gpu] token {}: expert cache hits {}/{} ({:.1}%), upload {:.2} MB ({} slices), evictions {}",
+                self.pos - 1,
+                after.hits - before.hits,
+                slices,
+                if slices > 0 {
+                    100.0 * (after.hits - before.hits) as f64 / slices as f64
+                } else {
+                    0.0
+                },
+                (after.upload_bytes - before.upload_bytes) as f64 / 1048576.0,
+                after.upload_slices - before.upload_slices,
+                after.evictions - before.evictions
+            );
+        }
         Ok(logits)
     }
 
@@ -2186,47 +2474,66 @@ impl FemtoGpuForward {
             ids.push(meta[i].to_bits() as usize);
             ws.push(meta[8 + i]);
         }
-        // stream the 8 routed experts' gate_up + down slices from the mmap
+        // round 131: resolve the 8 routed experts through the VRAM slice cache;
+        // only misses are streamed from the mmap into their cache slots.
         let gu_name = format!("blk.{phys}.ffn_gate_up_exps.weight");
         let dn_name = format!("blk.{phys}.ffn_down_exps.weight");
-        let gu_data = self
-            .g
-            .tensor_bytes(&gu_name)
-            .ok_or_else(|| format!("femto_gpu: cannot read {gu_name}"))?;
-        let dn_data = self
-            .g
-            .tensor_bytes(&dn_name)
-            .ok_or_else(|| format!("femto_gpu: cannot read {dn_name}"))?;
         let gu_per = self.gu_per;
         let dn_per = self.dn_per;
-        let mut regions: Vec<(&Buffer, u64, &[u8])> = Vec::with_capacity(2 * k);
-        for (t, &e) in ids.iter().enumerate() {
-            let off = e * gu_per;
-            if off + gu_per > gu_data.len() {
-                return Err(format!("femto_gpu: expert {e} out of range for {gu_name}"));
+        let keys: Vec<ExpertKey> = ids.iter().map(|&e| (phys, e as u32)).collect();
+        let (plan_slots, misses, hit_count) = {
+            let mut cache = self.expert_cache.borrow_mut();
+            let p = cache.plan(&keys);
+            (p.slots, p.misses, p.hits)
+        };
+        if !misses.is_empty() {
+            let gu_data = self
+                .g
+                .tensor_bytes(&gu_name)
+                .ok_or_else(|| format!("femto_gpu: cannot read {gu_name}"))?;
+            let dn_data = self
+                .g
+                .tensor_bytes(&dn_name)
+                .ok_or_else(|| format!("femto_gpu: cannot read {dn_name}"))?;
+            let mut regions: Vec<(&Buffer, u64, &[u8])> = Vec::with_capacity(2 * misses.len());
+            let mut bytes = 0u64;
+            for &(cache_slot, (_, e)) in &misses {
+                let e = e as usize;
+                let base = (cache_slot * self.expert_stride) as u64;
+                let off = e * gu_per;
+                if off + gu_per > gu_data.len() {
+                    return Err(format!("femto_gpu: expert {e} out of range for {gu_name}"));
+                }
+                regions.push((&self.expert_pool, base, &gu_data[off..off + gu_per]));
+                let off = e * dn_per;
+                if off + dn_per > dn_data.len() {
+                    return Err(format!("femto_gpu: expert {e} out of range for {dn_name}"));
+                }
+                regions.push((
+                    &self.expert_pool,
+                    base + self.expert_dn_off as u64,
+                    &dn_data[off..off + dn_per],
+                ));
+                bytes += (gu_per + dn_per) as u64;
             }
-            regions.push((&a.expert_gu, (t * gu_per) as u64, &gu_data[off..off + gu_per]));
-            let off = e * dn_per;
-            if off + dn_per > dn_data.len() {
-                return Err(format!("femto_gpu: expert {e} out of range for {dn_name}"));
-            }
-            regions.push((&a.expert_down, (t * dn_per) as u64, &dn_data[off..off + dn_per]));
+            gpu.upload_regions(&regions)?;
+            self.expert_cache.borrow_mut().note_upload(misses.len(), bytes);
         }
-        gpu.upload_regions(&regions)?;
         let t_upload = t_start.elapsed();
-        let gu_words = (gu_per / 4) as u32;
-        let dn_words = (dn_per / 4) as u32;
+        let _ = a;
 
         // ================= phase 2: MoE experts + FFN post-conv + residual =================
         gpu.begin();
         for (t, &wt) in ws.iter().enumerate() {
-            gpu.record_gemv(cmd, s.ptq_gu, t as u32 * gu_words, hidden, 2 * nff);
+            let base = ((plan_slots[t] * self.expert_stride) / 4) as u32;
+            let dn_off_words = (self.expert_dn_off as u32) / 4;
+            gpu.record_gemv(cmd, s.ptq_gu, base, hidden, 2 * nff);
             gpu.barrier();
             gpu.rec_situ(cmd, s.situ, nff, self.ik.situ_beta, self.ik.situ_linear_beta);
             gpu.barrier();
             gpu.record_fwht32(cmd, s.fwht32_h, nff / 32, false);
             gpu.barrier();
-            gpu.record_gemv(cmd, s.ptq_down, t as u32 * dn_words, nff, hidden);
+            gpu.record_gemv(cmd, s.ptq_down, base + dn_off_words, nff, hidden);
             gpu.barrier();
             gpu.rec_axpy(cmd, s.axpy_y_acc, hidden, wt, t == 0, 0, 0);
             gpu.barrier();
@@ -2251,7 +2558,7 @@ impl FemtoGpuForward {
         if trace {
             let t_end = t_start.elapsed();
             eprintln!(
-                "[femto_gpu] trace slot {slot:2} ip {ip:2}: rec1={:.1} sub1={:.1} meta={:.1} upload={:.1} phase2={:.1} total={:.1} ms",
+                "[femto_gpu] trace slot {slot:2} ip {ip:2}: rec1={:.1} sub1={:.1} meta={:.1} upload={:.1} phase2={:.1} total={:.1} ms (slice hit {hit_count}/{k})",
                 t_rec1.as_secs_f64() * 1000.0,
                 (t_sub1 - t_rec1).as_secs_f64() * 1000.0,
                 (t_meta - t_sub1).as_secs_f64() * 1000.0,
@@ -2419,6 +2726,73 @@ mod tests {
     use inferdna2_model::{ModelConfig, PrismConfig};
     use std::collections::HashMap;
     use std::time::Instant;
+
+    /// Non-ignored, CPU-only unit test for the round-131 expert-slice LRU
+    /// policy (the GPU tests below are `#[ignore]`).
+    #[test]
+    fn expert_cache_lru_policy() {
+        let mut c = ExpertCache::new(8);
+        let a: Vec<ExpertKey> = (0..8).map(|e| (6u32, e)).collect();
+        // Cold visit: 8 misses, 8 distinct slots, 8 slices uploaded.
+        let p = c.plan(&a);
+        assert_eq!(p.hits, 0);
+        assert_eq!(p.misses.len(), 8);
+        let mut s = p.slots.clone();
+        s.sort_unstable();
+        s.dedup();
+        assert_eq!(s.len(), 8);
+        c.note_upload(p.misses.len(), 8 * 1024);
+        // Same visit again: all hits, no upload.
+        let p = c.plan(&a);
+        assert_eq!(p.hits, 8);
+        assert!(p.misses.is_empty());
+        assert_eq!(p.slots, (0..8).collect::<Vec<_>>());
+        // Touch A0..A3 (MRU), then 4 new keys evict the 4 LRU A4..A7.
+        let p = c.plan(&a[..4]);
+        assert_eq!(p.hits, 4);
+        let b: Vec<ExpertKey> = (0..4).map(|e| (7u32, e)).collect();
+        let p = c.plan(&b);
+        assert_eq!(p.hits, 0);
+        assert_eq!(p.misses.len(), 4);
+        c.note_upload(p.misses.len(), 0);
+        // A: 4 hits (A0..A3 survived), 4 misses (A4..A7), evicting B.
+        let p = c.plan(&a);
+        assert_eq!(p.hits, 4);
+        assert_eq!(p.misses.len(), 4);
+        c.note_upload(p.misses.len(), 0);
+        // Duplicate key inside one visit reuses its slot and counts as a hit.
+        let d = vec![a[0], a[0], (9u32, 1)];
+        let p = c.plan(&d);
+        assert_eq!(p.slots[0], p.slots[1]);
+        assert_eq!(p.hits, 2);
+        assert_eq!(p.misses.len(), 1);
+        c.note_upload(p.misses.len(), 0);
+        let st = c.stats();
+        assert_eq!(st.visits, 6);
+        assert_eq!(st.upload_slices, 8 + 4 + 4 + 1);
+        assert_eq!(st.upload_bytes, 8 * 1024);
+        assert_eq!(st.hits + st.misses, 8 + 8 + 4 + 4 + 8 + 3);
+        assert!(st.evictions >= 8, "evictions={}", st.evictions);
+        // A full visit of 8 new keys always gets 8 distinct slots.
+        let e: Vec<ExpertKey> = (0..8).map(|e| (10u32, e)).collect();
+        let p = c.plan(&e);
+        assert_eq!(p.hits, 0);
+        let mut s = p.slots.clone();
+        s.sort_unstable();
+        s.dedup();
+        assert_eq!(s.len(), 8);
+        // Same keys on a 16-slot cache: no evictions after the cold fill.
+        let mut big = ExpertCache::new(16);
+        let x: Vec<ExpertKey> = (0..8).map(|e| (0u32, e)).collect();
+        let y: Vec<ExpertKey> = (0..8).map(|e| (1u32, e)).collect();
+        assert_eq!(big.plan(&x).misses.len(), 8);
+        assert_eq!(big.plan(&y).misses.len(), 8);
+        assert_eq!(big.plan(&x).hits, 8);
+        assert_eq!(big.plan(&y).hits, 8);
+        assert_eq!(big.stats().evictions, 0);
+        assert_eq!(big.stats().hits, 16);
+        assert_eq!(big.stats().misses, 16);
+    }
 
     fn lcg(seed: &mut u64) -> f32 {
         *seed = seed

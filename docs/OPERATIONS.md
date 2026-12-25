@@ -208,6 +208,26 @@ Endpoints:
   `json_object`/text unchanged. Limits: fixed declaration order, canonical
   keys/enums, no `format`/`pattern`/numeric/length etc.; same value-layer gaps
   as `json_object` (raw UTF-8/surrogates/f64 overflow not validated).
+- **Assistant token-id history (round 131):** chat requests remember exact
+  generated content token ids keyed by assistant text (`INF_TOKEN_HISTORY`
+  cap, default 64; `0` disables; `INF_TOKEN_HISTORY_DEBUG=1` logs
+  `[history] sanitize/record` lines + whether `ids == re-encode`). On the next
+  request, matching plain assistant history before the last user message is
+  replaced by unique PUA sentinels (`U+E000 DSHTOK{nonce}_{k} U+E001`), the
+  template is rendered with sentinels, and the recorded ids are spliced back
+  via `Tokenizer::encode_with_overrides`. Enabled only for `qwen3*`, `qwen35*`,
+  `qwen4exp`, `ernie4_5-moe` (Muse escapes content, Inkling format differs →
+  disabled). Only plain chat (`!tools`, `!think`, `n==1`, no images, no stop
+  strings) is recorded; think-tag/tool_calls/images/whitespace-edge/after-last-
+  user messages are never rewritten; sentinels are verified absent from all
+  message fields. **Live 2-turn tests (Qwen4/Qwen3-0.6B):** debug confirms
+  `record ids == re-encode` and `sanitize overrides=1`, but `cached_tokens`
+  delta was **0** (Qwen4 43→43, Qwen3 21→21): the tested generations were
+  canonical (6/6 sampled outputs too), so re-tokenized content already matched
+  the previous KV. The mechanism only helps when generated ids differ from
+  re-tokenizing the text; the unit test with differing ids shows the exact
+  recorded ids spliced contiguously. Qwen3 non-think's think scaffold is not
+  part of history rendering (no extension there).
 - **`n` choices (round 130):** non-streaming chat and completions accept
   `n` in `1..=8` (default 1) and return `choices` with `index` `0..n-1`, each
   with its own `message`/`text`, `logprobs` and `finish_reason`. Choices are
@@ -253,25 +273,41 @@ Endpoints:
   its XML call; live Qwen4 now returns `tool_calls` `get_weather`/`{"city":"Paris"}` + that prose; tool-result follow-up -> `"The weather in Paris is
   currently 15°C with cloudy conditions."` (192/53 prompt cached); buffered
   stream = role + prose content delta + `delta.tool_calls` + finish; no-tools
-  chat `"The capital of France is **Paris**."`. **Streaming with tools (round 127):** `stream:true` + active
-  tools is supported; generation is buffered (markup is only parseable at end)
-  and then emitted as SSE: role chunk (`delta:{"role":"assistant",
-  "content":null}`), optional one content delta with prose (round 129), one
-  `delta.tool_calls` chunk per call (`index`, `id`,
-  `type`, `function:{name,arguments}`), finish chunk (`finish_reason:
-  "tool_calls"` + `usage`), then `[DONE]`; no raw markup is emitted. Plain
-  content is emitted as one content delta + original finish reason; errors while
-  buffering become SSE error events + `[DONE]`; `tool_choice:"none"` takes the
-  normal real-token stream path. **400:** `json_object`+tools (unless
-  `tool_choice:"none"`), invalid tools/tool_choice, `required`/named choice
-  without tools. Live Qwen3-0.6B: weather question → `get_weather`/Paris
-  `tool_calls`; tool-result follow-up → `"The weather in Paris is cloudy with a
-  temperature of 15°C."`; `tool_choice:"none"` plain; no-tools unchanged.
-  **Limits:** streaming tool calls are **buffered** (no incremental tool-call
-  deltas; first chunk arrives only after full generation; plain tools+stream is
-  one content delta); `required`/named tool_choice not enforced; emitted names
-  not validated; `json_schema`+tools 400; a template failure with tools errors
-  (500) instead of falling back.
+  chat `"The capital of France is **Paris**."`. **Streaming with tools (round 131, true incremental):** `stream:true` +
+  active tools is no longer buffered. Prose outside `<tool_call>` streams as
+  `delta.content` chunks as generated (only a suffix that could be a partial
+  `<tool_call>`/`</think>` + trailing whitespace is held; markup never leaks);
+  leading ` thinking`/`</think>` is held and dropped when a call follows (kept
+  raw when none follows). Qwen3 JSON: a `delta.tool_calls` start chunk
+  (`index`, `id`, `type`, `function.name`, `arguments:""`) is emitted once
+  `"name"` parses; canonical argument fragments (sorted keys, compact;
+  concatenation == non-stream `arguments_string()`) are emitted at argument /
+  top-level close, typically before generation ends. Qwen4 XML: each call is
+  emitted when its `</tool_call>` block closes (multiple blocks in order).
+  Role chunk `{"role":"assistant","content":null}` is written lazily; finish
+  chunk is `tool_calls` if any call was emitted and includes `usage`, then
+  `[DONE]`; no raw markup. Malformed before any call chunk → raw text as
+  content with no tool chunks and original finish; malformed after a valid name
+  was streamed keeps the start (`arguments:""`) and delivers the raw malformed
+  span as content (`finish_reason:"tool_calls"`; non-stream would raw-fallback);
+  `n>1` stream 400; `tool_choice:"none"` takes the normal token stream, as do
+  requests with no active tools. Live round-131: Qwen3 start/name +179 ms, args
+  +244 ms, finish +258 ms (name 79 ms / args 14 ms before finish; old buffered
+  first delta == finish); Qwen4 first content **1.25 s before finish**, call
+  70 ms before (run2); streamed content+args equal non-stream for both models;
+  two-call prompts emit both calls in order (indices 0/1, distinct ids).
+  **400:** `json_object`+tools (unless `tool_choice:"none"`), invalid
+  tools/tool_choice, `required`/named choice without tools. **Limits:** JSON
+  arguments arrive at argument/top-level close (not per character; canonical
+  sorted-key equality is only knowable at `}`); XML args at block close; a
+  block that turns malformed only after a valid name was streamed keeps the
+  start and delivers the raw malformed span as content; mid-stream `</think>`
+  without a leading think block cannot retract already-streamed prose; leading
+  whitespace of the first prose piece is kept raw (needed for byte-exact plain
+  fallback), so a later tool call keeps it where non-stream trims;
+  `required`/named tool_choice not enforced; emitted names not validated;
+  `json_schema`+tools 400; template failure with tools errors (500) instead of
+  falling back.
 - SSE (`stream: true`): `data: {chunk}` events, ends with `data: [DONE]`.
 - `usage` includes `prompt_tokens`, `completion_tokens`, `total_tokens`,
   `prompt_tokens_details.cached_tokens`; `finish_reason` is `stop` or `length`.
@@ -438,6 +474,9 @@ The full set is large; the ones worth knowing (defaults in parentheses):
   (experts/hit/resident; round 126; default off, behavior unchanged).
   `INF_MOE_CACHE_FIT=1` auto-fits the expert cache to the device budget
   (round 130; opt-in, default off; `0/off/false/no` disables).
+  `INF_TOKEN_HISTORY=<cap>` (serve; default 64; `0` disables) and
+  `INF_TOKEN_HISTORY_DEBUG=1` control assistant token-id history (round 131;
+  see Serving above).
 - `INF_CPU_SHARE_MIN` / `INF_CPU_SHARE_MAX` / `INF_CPU_SHARE_DEBUG=1` —
   CPU-share limits/timings.
 
@@ -451,7 +490,11 @@ The full set is large; the ones worth knowing (defaults in parentheses):
   (16), `INF_MUSE_PROF=1`, `INF_MUSE_TILED=0`, `INF_MUSE_TILE_R`,
   `INF_MUSE_ECOQOS=1`, `INF_MUSE_Q8K=0`, `INF_MUSE_GPU_ATTN=0`,
   `INF_MUSE_GPU_ATTN_MIN` (64), `INF_MUSE_GPU_HEAD=0`, `INF_MUSE_ATTN_PAR=0`,
-  `INF_MUSE_SILU_PAR=0`.
+  `INF_MUSE_SILU_PAR=0`. **Round-131 GPU chunk paths (opt-in, default off):**
+  `INF_MUSE_GPU_VERIFY=1` (DFlash/prompt-lookup verify chunks m≤16: offloaded
+  layers' 8 matmuls + head on GPU), `INF_MUSE_GPU_PREFILL=1` (prompt chunks
+  m≤64), `INF_MUSE_GPU_CHUNK_PROF=1` stage timers. Default/off allocates no
+  new buffers.
 - DFlash2: `INF_DFLASH_THREADS`, `INF_DFLASH_PROGRESS=1`,
   `INF_DFLASH_DEBUG=1`.
 
@@ -462,6 +505,15 @@ The full set is large; the ones worth knowing (defaults in parentheses):
 **femto-mini**
 - `INF_FEMTO_THREADS` (default available logical CPUs, cap 16),
   `INF_FEMTO_TRACE=1` (per-layer timings), `INF_LOGITS_OUT` as above.
+- **GPU (round 131):** `--femto-gpu` on `run`/`chat` or `INF_FEMTO_GPU=1`
+  (serve via env; default off; GPU init/alloc failure logs and falls back to
+  CPU). LRU expert-slice cache: `INF_FEMTO_GPU_EXPERT_MB` (default
+  `min(free−384 MiB, 2048 MiB)` → 1232 slots/2046 MiB here; 0 ⇒ min 8 slots;
+  3072 MiB tested = 1849 slots; alloc failure halves+retries);
+  `INF_FEMTO_GPU_TRACE=1` per-layer timings, `INF_FEMTO_GPU_CACHE_TRACE=1`
+  per-token hits/upload/evictions. GPU snapshots unsupported (session replays;
+  `supports_state_snapshot()==false`); `--femto-gpu` is not a `serve` CLI flag
+  (use `INF_FEMTO_GPU=1`).
 
 ## Troubleshooting
 

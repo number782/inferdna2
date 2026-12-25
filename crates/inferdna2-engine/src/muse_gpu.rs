@@ -20,7 +20,7 @@ use ash::vk;
 
 use inferdna2_gguf::{GgmlType, Gguf};
 use inferdna2_kernels::FwdKernels;
-use inferdna2_vulkan::{Buffer, Vulkan, push_u32s};
+use inferdna2_vulkan::{Buffer, Kernel, Vulkan, push_u32s};
 
 use crate::muse_cpu::{MatLoc, MuseLayer, MuseParams};
 
@@ -28,6 +28,11 @@ use super::{
     MatRef, alloc_bytes, alloc_f32, barrier, dispatch_gemv, gemv_r4_on, iq_ty_code, mk_set,
     upload_bytes,
 };
+
+/// Max rows in one opt-in GPU chunk (prefill chunk / verify batch) and the
+/// token tile of the batched GEMM kernels (16 tokens x 64 outputs per WG).
+pub(crate) const BATCH_M: usize = 64;
+const BATCH_TILE: usize = 16;
 
 #[derive(Clone, Copy)]
 struct GMat {
@@ -71,7 +76,45 @@ struct GpuLayer {
     set_vh: vk::DescriptorSet,
     set_gh: vk::DescriptorSet,
     set_woh: vk::DescriptorSet,
+    /// Round-131 opt-in batched chunk descriptor sets, in the same order as
+    /// the weight matrices: 0 wq, 1 wk, 2 wv, 3 wgate, 4 wo, 5 ffn_gate,
+    /// 6 ffn_up, 7 ffn_down. Null when the batch path is off.
+    bsets: [vk::DescriptorSet; 8],
     _bufs: Vec<Buffer>,
+}
+
+/// Host-visible staging for the opt-in batched chunk path: X inputs (Q8_K-
+/// dequantized IQ3_XXS activations / raw f32 Q4_K activations) and per-matrix
+/// outputs, all `BATCH_M` rows. Only allocated when the batch path is enabled.
+struct BatchBufs {
+    x_iq: Buffer,
+    x_raw: Buffer,
+    q: Buffer,
+    k: Buffer,
+    v: Buffer,
+    gate: Buffer,
+    proj: Buffer,
+    fg: Buffer,
+    fu: Buffer,
+    down: Buffer,
+    head: Buffer,
+    x_iq_p: *mut f32,
+    x_raw_p: *mut f32,
+    q_p: *mut f32,
+    k_p: *mut f32,
+    v_p: *mut f32,
+    gate_p: *mut f32,
+    proj_p: *mut f32,
+    fg_p: *mut f32,
+    fu_p: *mut f32,
+    down_p: *mut f32,
+    head_p: *mut f32,
+    h: usize,
+    qd: usize,
+    kvd: usize,
+    ff: usize,
+    vocab: usize,
+    head_rows: usize,
 }
 
 pub(crate) struct MuseGpu {
@@ -99,6 +142,10 @@ pub(crate) struct MuseGpu {
     kh: Buffer,
     vh: Buffer,
     gh: Buffer,
+    // Round-131 opt-in batched chunk path (prefill / DFlash verify).
+    gemm_iq3: Option<Kernel>,
+    batch: Option<BatchBufs>,
+    set_bhead: Option<vk::DescriptorSet>,
     // Device-local projection outputs + FFN intermediates.
     q: Buffer,
     k: Buffer,
@@ -347,6 +394,84 @@ impl MuseGpu {
         }
 
         let max_dim = p.hidden.max(p.q_dim).max(p.ffn);
+        // Opt-in batched chunk path: GPU prompt prefill (INF_MUSE_GPU_PREFILL)
+        // and/or GPU DFlash / prompt-lookup verify (INF_MUSE_GPU_VERIFY).
+        // Off by default so the decode-only VRAM fit and default behavior are
+        // unchanged when neither flag is set.
+        let batch_on = std::env::var("INF_MUSE_GPU_PREFILL")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+            || std::env::var("INF_MUSE_GPU_VERIFY")
+                .map(|v| v != "0")
+                .unwrap_or(false);
+        let gemm_iq3 = if batch_on {
+            Some(vk.create_kernel(
+                inferdna2_vulkan::shaders::MUSE_GEMM_IQ3_SOA,
+                None,
+                3,
+                20,
+            )?)
+        } else {
+            None
+        };
+        let batch: Option<BatchBufs> = if batch_on {
+            let x_iq = alloc_f32(&vk, (BATCH_M * p.ffn) as u64, true)?;
+            let x_raw = alloc_f32(&vk, (BATCH_M * p.hidden) as u64, true)?;
+            let q = alloc_f32(&vk, (BATCH_M * p.q_dim) as u64, true)?;
+            let k = alloc_f32(&vk, (BATCH_M * p.kv_dim) as u64, true)?;
+            let v = alloc_f32(&vk, (BATCH_M * p.kv_dim) as u64, true)?;
+            let gate = alloc_f32(&vk, (BATCH_M * p.q_dim) as u64, true)?;
+            let proj = alloc_f32(&vk, (BATCH_M * p.hidden) as u64, true)?;
+            let fg = alloc_f32(&vk, (BATCH_M * p.ffn) as u64, true)?;
+            let fu = alloc_f32(&vk, (BATCH_M * p.ffn) as u64, true)?;
+            let down = alloc_f32(&vk, (BATCH_M * p.hidden) as u64, true)?;
+            let head_rows = 16usize;
+            let head = alloc_f32(&vk, (head_rows * p.vocab) as u64, true)?;
+            let mapped = |b: &Buffer| unsafe { vk.map_raw(b) as *mut f32 };
+            let x_iq_p = mapped(&x_iq);
+            let x_raw_p = mapped(&x_raw);
+            let q_p = mapped(&q);
+            let k_p = mapped(&k);
+            let v_p = mapped(&v);
+            let gate_p = mapped(&gate);
+            let proj_p = mapped(&proj);
+            let fg_p = mapped(&fg);
+            let fu_p = mapped(&fu);
+            let down_p = mapped(&down);
+            let head_p = mapped(&head);
+            Some(BatchBufs {
+                x_iq,
+                x_raw,
+                q,
+                k,
+                v,
+                gate,
+                proj,
+                fg,
+                fu,
+                down,
+                head,
+                x_iq_p,
+                x_raw_p,
+                q_p,
+                k_p,
+                v_p,
+                gate_p,
+                proj_p,
+                fg_p,
+                fu_p,
+                down_p,
+                head_p,
+                h: p.hidden,
+                qd: p.q_dim,
+                kvd: p.kv_dim,
+                ff: p.ffn,
+                vocab: p.vocab,
+                head_rows,
+            })
+        } else {
+            None
+        };
         let xin = alloc_f32(&vk, max_dim as u64, true)?;
         let proj = alloc_f32(&vk, p.hidden as u64, true)?;
         let ffn_out = alloc_f32(&vk, p.hidden as u64, true)?;
@@ -476,6 +601,28 @@ impl MuseGpu {
             let set_vh = mk(2, &xin, &vh);
             let set_gh = mk(3, &xin, &gh);
             let set_woh = mk(4, &xin, &proj);
+            let mut bsets = [vk::DescriptorSet::null(); 8];
+            if let (Some(b), Some(gk)) = (batch.as_ref(), gemm_iq3.as_ref()) {
+                let outs: [&Buffer; 8] = [
+                    &b.q, &b.k, &b.v, &b.gate, &b.proj, &b.fg, &b.fu, &b.down,
+                ];
+                let ins: [&Buffer; 8] = [
+                    &b.x_iq, &b.x_raw, &b.x_raw, &b.x_iq, &b.x_iq, &b.x_iq, &b.x_iq, &b.x_iq,
+                ];
+                for i in 0..8 {
+                    let kern = if mats[i].m.ty == GgmlType::IQ3_XXS {
+                        gk
+                    } else if mats[i].m.ty == GgmlType::Q4_K {
+                        &kernels.gemm_q4k_n64
+                    } else {
+                        return Err(format!(
+                            "muse: batch path unsupported weight type {} on layer {l}",
+                            mats[i].m.ty.name()
+                        ));
+                    };
+                    bsets[i] = mk_set(&vk, kern, &[(&wbuf, 0), (ins[i], 0), (outs[i], 0)]);
+                }
+            }
             out_layers.push(GpuLayer {
                 swa,
                 cache_len,
@@ -502,6 +649,7 @@ impl MuseGpu {
                 set_vh,
                 set_gh,
                 set_woh,
+                bsets,
                 _bufs: vec![wbuf, kcache, vcache, qw, kw],
             });
         }
@@ -509,6 +657,14 @@ impl MuseGpu {
         if want_head && head.is_none() && !head_first && layer_err.is_none() {
             head = try_head();
         }
+        let set_bhead = match (&head, &batch, gemm_iq3.as_ref()) {
+            (Some(h), Some(b), Some(_)) => Some(mk_set(
+                &vk,
+                &kernels.gemm_q5k_n64,
+                &[(&h._buf, 0), (&b.x_iq, 0), (&b.head, 0)],
+            )),
+            _ => None,
+        };
         if out_layers.is_empty() && head.is_none() {
             return Err(layer_err.unwrap_or_else(|| "no GPU layers or head fit".into()));
         }
@@ -568,6 +724,9 @@ impl MuseGpu {
             kh_p,
             vh_p,
             gh_p,
+            gemm_iq3,
+            batch,
+            set_bhead,
         };
         if std::env::var_os("INF_MUSE_GPU_PROF").is_some() {
             eprintln!(
@@ -952,6 +1111,229 @@ impl MuseGpu {
         self.read_buf(self.logits_p, logits);
         Ok(())
     }
+
+    // ---- Round-131 opt-in batched chunk path (prefill / DFlash verify) ----
+
+    /// True when the batched GEMM staging (`INF_MUSE_GPU_PREFILL` /
+    /// `INF_MUSE_GPU_VERIFY`) was allocated at open.
+    pub(crate) fn has_batch(&self) -> bool {
+        self.batch.is_some()
+    }
+
+    /// True when a batched GPU Q5_K head can score up to `head_rows` rows.
+    pub(crate) fn has_batch_head(&self) -> bool {
+        self.set_bhead.is_some()
+    }
+
+    /// Record one batched GEMM for layer `l`, matrix `slot` (0 wq, 1 wk, 2 wv,
+    /// 3 wgate, 4 wo, 5 ffn_gate, 6 ffn_up, 7 ffn_down) over `m` rows: the
+    /// kernel reads its X from the fixed staging buffer (written by the
+    /// caller) and writes its output buffer.
+    fn batch_dispatch(&self, l: usize, slot: usize, m: usize) -> Result<(), String> {
+        let ly = &self.layers[l];
+        let (mat, set) = match slot {
+            0 => (&ly.wq, ly.bsets[0]),
+            1 => (&ly.wk, ly.bsets[1]),
+            2 => (&ly.wv, ly.bsets[2]),
+            3 => (&ly.wgate, ly.bsets[3]),
+            4 => (&ly.wo, ly.bsets[4]),
+            5 => (&ly.ffn_gate, ly.bsets[5]),
+            6 => (&ly.ffn_up, ly.bsets[6]),
+            7 => (&ly.ffn_down, ly.bsets[7]),
+            _ => return Err(format!("muse: bad batch slot {slot}")),
+        };
+        let grid = [
+            mat.m.out_dim.div_ceil(64).max(1),
+            (m as u32).div_ceil(BATCH_TILE as u32).max(1),
+            1,
+        ];
+        if mat.m.ty == GgmlType::IQ3_XXS {
+            let k = self
+                .gemm_iq3
+                .as_ref()
+                .ok_or("muse: batch IQ3_XXS GEMM kernel not loaded")?;
+            k.dispatch(
+                &self.vk,
+                self.cmd,
+                set,
+                &push_u32s(&[
+                    mat.m.off,
+                    mat.m.in_dim,
+                    mat.m.out_dim,
+                    m as u32,
+                    mat.tab,
+                ]),
+                grid,
+            );
+        } else {
+            let k = match mat.m.ty {
+                GgmlType::Q4_K => &self.kernels.gemm_q4k_n64,
+                GgmlType::Q5_K => &self.kernels.gemm_q5k_n64,
+                t => return Err(format!("muse: batch GEMM unsupported type {}", t.name())),
+            };
+            k.dispatch(
+                &self.vk,
+                self.cmd,
+                set,
+                &push_u32s(&[mat.m.off, mat.m.in_dim, mat.m.out_dim, m as u32]),
+                grid,
+            );
+        }
+        Ok(())
+    }
+
+    /// Copy `n` f32 into a mapped staging buffer.
+    fn batch_write(&self, dst: *mut f32, src: &[f32]) {
+        debug_assert!(!src.is_empty());
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+        }
+    }
+
+    /// Batched Q/K/V/gate projections for layer `l` (one submit): `x_iq` is the
+    /// row-major `[m, hidden]` Q8_K-dequantized activation for the IQ3_XXS
+    /// matrices (wq, wgate), `x_raw` the raw f32 `[m, hidden]` for Q4_K wk/wv.
+    /// Outputs are row-major `[m, dim]`.
+    pub(crate) fn batch_qkv(
+        &self,
+        l: usize,
+        x_iq: &[f32],
+        x_raw: &[f32],
+        m: usize,
+        q: &mut [f32],
+        k: &mut [f32],
+        v: &mut [f32],
+        gate: &mut [f32],
+    ) -> Result<(), String> {
+        let b = self.batch.as_ref().ok_or("muse: batch path not loaded")?;
+        if m == 0 || m > BATCH_M {
+            return Err(format!("muse: batch m={m} outside 1..={BATCH_M}"));
+        }
+        if x_iq.len() < m * b.h || x_raw.len() < m * b.h {
+            return Err("muse: batch_qkv input too short".into());
+        }
+        if q.len() != m * b.qd || gate.len() != m * b.qd || k.len() != m * b.kvd || v.len() != m * b.kvd {
+            return Err("muse: batch_qkv output size mismatch".into());
+        }
+        self.batch_write(b.x_iq_p, &x_iq[..m * b.h]);
+        self.batch_write(b.x_raw_p, &x_raw[..m * b.h]);
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        self.batch_dispatch(l, 0, m)?;
+        self.batch_dispatch(l, 3, m)?;
+        self.batch_dispatch(l, 1, m)?;
+        self.batch_dispatch(l, 2, m)?;
+        self.submit();
+        self.read_buf(b.q_p, q);
+        self.read_buf(b.k_p, k);
+        self.read_buf(b.v_p, v);
+        self.read_buf(b.gate_p, gate);
+        Ok(())
+    }
+
+    /// Batched `wo` projection (one submit) from the row-major `[m, q_dim]`
+    /// Q8_K-dequantized gated-attention rows to row-major `[m, hidden]`.
+    pub(crate) fn batch_wo(&self, l: usize, x_iq: &[f32], m: usize, proj: &mut [f32]) -> Result<(), String> {
+        let b = self.batch.as_ref().ok_or("muse: batch path not loaded")?;
+        if m == 0 || m > BATCH_M {
+            return Err(format!("muse: batch m={m} outside 1..={BATCH_M}"));
+        }
+        if x_iq.len() < m * b.qd || proj.len() != m * b.h {
+            return Err("muse: batch_wo size mismatch".into());
+        }
+        self.batch_write(b.x_iq_p, &x_iq[..m * b.qd]);
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        self.batch_dispatch(l, 4, m)?;
+        self.submit();
+        self.read_buf(b.proj_p, proj);
+        Ok(())
+    }
+
+    /// Batched FFN gate/up projections (one submit): row-major `[m, hidden]`
+    /// Q8_K-dequantized rows to `[m, ffn]` each.
+    pub(crate) fn batch_ffn_gu(
+        &self,
+        l: usize,
+        x_iq: &[f32],
+        m: usize,
+        fg: &mut [f32],
+        fu: &mut [f32],
+    ) -> Result<(), String> {
+        let b = self.batch.as_ref().ok_or("muse: batch path not loaded")?;
+        if m == 0 || m > BATCH_M {
+            return Err(format!("muse: batch m={m} outside 1..={BATCH_M}"));
+        }
+        if x_iq.len() < m * b.h || fg.len() != m * b.ff || fu.len() != m * b.ff {
+            return Err("muse: batch_ffn_gu size mismatch".into());
+        }
+        self.batch_write(b.x_iq_p, &x_iq[..m * b.h]);
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        self.batch_dispatch(l, 5, m)?;
+        self.batch_dispatch(l, 6, m)?;
+        self.submit();
+        self.read_buf(b.fg_p, fg);
+        self.read_buf(b.fu_p, fu);
+        Ok(())
+    }
+
+    /// Batched FFN down projection (one submit): row-major `[m, ffn]` Q8_K-
+    /// dequantized activated rows to row-major `[m, hidden]`.
+    pub(crate) fn batch_ffn_down(
+        &self,
+        l: usize,
+        x_iq: &[f32],
+        m: usize,
+        down: &mut [f32],
+    ) -> Result<(), String> {
+        let b = self.batch.as_ref().ok_or("muse: batch path not loaded")?;
+        if m == 0 || m > BATCH_M {
+            return Err(format!("muse: batch m={m} outside 1..={BATCH_M}"));
+        }
+        if x_iq.len() < m * b.ff || down.len() != m * b.h {
+            return Err("muse: batch_ffn_down size mismatch".into());
+        }
+        self.batch_write(b.x_iq_p, &x_iq[..m * b.ff]);
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        self.batch_dispatch(l, 7, m)?;
+        self.submit();
+        self.read_buf(b.down_p, down);
+        Ok(())
+    }
+
+    /// Batched Q5_K LM head (one submit, GPU head resident): row-major
+    /// `[m, hidden]` Q8_K-dequantized rows to raw `[m, vocab]` logits
+    /// (scale/tanh-softcap applied by the caller), `m <= 16`.
+    pub(crate) fn batch_head(&self, x_iq: &[f32], m: usize, logits: &mut [f32]) -> Result<(), String> {
+        let b = self.batch.as_ref().ok_or("muse: batch path not loaded")?;
+        let set = self.set_bhead.ok_or("muse: GPU head not loaded")?;
+        if m == 0 || m > b.head_rows {
+            return Err(format!("muse: batch_head m={m} outside 1..={}", b.head_rows));
+        }
+        if x_iq.len() < m * b.h || logits.len() != m * b.vocab {
+            return Err("muse: batch_head size mismatch".into());
+        }
+        self.batch_write(b.x_iq_p, &x_iq[..m * b.h]);
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        let grid = [
+            (b.vocab as u32).div_ceil(64).max(1),
+            (m as u32).div_ceil(BATCH_TILE as u32).max(1),
+            1,
+        ];
+        self.kernels.gemm_q5k_n64.dispatch(
+            &self.vk,
+            self.cmd,
+            set,
+            &push_u32s(&[0, b.h as u32, b.vocab as u32, m as u32]),
+            grid,
+        );
+        self.submit();
+        self.read_buf(b.head_p, logits);
+        Ok(())
+    }
 }
 
 impl Drop for MuseGpu {
@@ -971,6 +1353,14 @@ impl Drop for MuseGpu {
                 &self.gh,
             ] {
                 self.vk.unmap(b);
+            }
+            if let Some(b) = &self.batch {
+                for buf in [
+                    &b.x_iq, &b.x_raw, &b.q, &b.k, &b.v, &b.gate, &b.proj, &b.fg, &b.fu,
+                    &b.down, &b.head,
+                ] {
+                    self.vk.unmap(buf);
+                }
             }
         }
     }
@@ -1238,6 +1628,123 @@ mod bench {
                 first
             );
             assert!(exact, "SoA kernel differs from generic at rows={rows} in={in_dim}: max_diff={md:e}");
+        }
+    }
+
+    /// Round-131 `muse_gemm_iq3_soa` vs the generic standard-layout
+    /// `gemm_iq3x_n64`: same matrix, same X rows — the SoA batched GEMM must
+    /// reproduce the standard-layout dots (bit-identical; only addressing
+    /// differs).
+    #[test]
+    #[ignore]
+    fn muse_gemm_iq3_soa_matches_generic() {
+        let vk = Vulkan::new().expect("vk");
+        let kernels = FwdKernels::new(&vk).expect("kernels");
+        let soa_k = vk
+            .create_kernel(inferdna2_vulkan::shaders::MUSE_GEMM_IQ3_SOA, None, 3, 20)
+            .expect("soa gemm kernel");
+        let pool = vk.create_command_pool(vk.compute.family);
+        let cmd = vk.allocate_command_buffers(pool, 1)[0];
+        let fence = vk.create_fence();
+        let tw = inferdna2_gguf::iq_tables::table_words();
+        let mut tbytes = vec![0u8; tw.len() * 4];
+        for (i, w) in tw.iter().enumerate() {
+            tbytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let m = 7usize;
+        for &(rows, in_dim) in &[(128usize, 6656usize), (64, 19968), (96, 4096), (64, 1024)] {
+            let nb = in_dim / 256;
+            let rb = nb * 98;
+            let wbytes = rows * rb;
+            let mut raw = vec![0u8; wbytes];
+            for (i, b) in raw.iter_mut().enumerate() {
+                *b = (i.wrapping_mul(37).wrapping_add(11) & 0xFF) as u8;
+            }
+            for r in 0..rows {
+                for blk in 0..nb {
+                    let p = r * rb + blk * 98;
+                    raw[p] = 0;
+                    raw[p + 1] = 0x3c; // f16 1.0 -> finite dots
+                }
+            }
+            let mut soa = vec![0u8; wbytes];
+            repack_iq3xxs_soa(&raw, &mut soa, rows, in_dim).expect("repack");
+            let x = alloc_f32(&vk, (m * in_dim) as u64, true).expect("x");
+            unsafe {
+                let p = vk.map_raw(&x) as *mut f32;
+                for i in 0..m * in_dim {
+                    *p.add(i) = ((i * 7 + 3) % 23) as f32 * 0.07 - 0.8;
+                }
+                vk.unmap(&x);
+            }
+            let make = |data: &[u8]| -> Buffer {
+                let mut wd = vec![0u8; wbytes + tbytes.len()];
+                wd[..wbytes].copy_from_slice(data);
+                wd[wbytes..].copy_from_slice(&tbytes);
+                let w = alloc_bytes(&vk, wd.len() as u64).expect("w");
+                upload_bytes(&vk, &w, &wd).expect("upload");
+                w
+            };
+            let wg = make(&raw);
+            let ws = make(&soa);
+            let og = alloc_f32(&vk, (m * rows) as u64, true).expect("og");
+            let os = alloc_f32(&vk, (m * rows) as u64, true).expect("os");
+            let tab = (wbytes / 4) as u32;
+            let grid = [((rows as u32).div_ceil(64)).max(1), ((m as u32).div_ceil(16)).max(1), 1];
+            // Generic standard-layout GEMM.
+            {
+                let set = mk_set(&vk, &kernels.gemm_iq3x_n64, &[(&wg, 0), (&x, 0), (&og, 0)]);
+                vk.reset_cmd(cmd);
+                vk.begin_cmd(cmd);
+                kernels.gemm_iq3x_n64.dispatch(
+                    &vk,
+                    cmd,
+                    set,
+                    &push_u32s(&[0, in_dim as u32, rows as u32, m as u32, 2, tab]),
+                    grid,
+                );
+                vk.end_cmd(cmd);
+                vk.submit_wait(vk.compute.handle, cmd, fence);
+            }
+            // SoA batched GEMM (new kernel).
+            {
+                let set = mk_set(&vk, &soa_k, &[(&ws, 0), (&x, 0), (&os, 0)]);
+                vk.reset_cmd(cmd);
+                vk.begin_cmd(cmd);
+                soa_k.dispatch(
+                    &vk,
+                    cmd,
+                    set,
+                    &push_u32s(&[0, in_dim as u32, rows as u32, m as u32, tab]),
+                    grid,
+                );
+                vk.end_cmd(cmd);
+                vk.submit_wait(vk.compute.handle, cmd, fence);
+            }
+            let read = |b: &Buffer| -> Vec<f32> {
+                let mut v = vec![0f32; m * rows];
+                unsafe {
+                    let p = vk.map_raw(b) as *const f32;
+                    std::ptr::copy_nonoverlapping(p, v.as_mut_ptr(), m * rows);
+                    vk.unmap(b);
+                }
+                v
+            };
+            let a = read(&og);
+            let b = read(&os);
+            let mut md = 0f32;
+            let mut neq = 0usize;
+            for i in 0..m * rows {
+                let d = (a[i] - b[i]).abs();
+                if d != 0.0 {
+                    neq += 1;
+                }
+                md = md.max(d);
+            }
+            println!(
+                "soa-gemm m={m} rows={rows} in={in_dim}: neq={neq} max_diff={md:e}"
+            );
+            assert_eq!(neq, 0, "SoA GEMM differs from generic (max {md:e})");
         }
     }
 

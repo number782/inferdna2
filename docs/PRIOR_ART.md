@@ -471,9 +471,13 @@ and the resulting follow-ups (ranked; no experiments run yet):
    Qwen4 batch e2e GDN path (`INF_QWEN4_BATCH=1`, 2058 −7.8 %, 4096 −7.1 %,
    batched mHC slower/reverted); Qwen3 cache tuning (`--expert-cache-mib
    6144`/auto-fit, 69–70 slots, −3–4 %, identical ids; policy tweaks no gain);
-   `n` choices; femto full GPU forward prototype (5× CPU, not wired). *Next:*
-   QSA/mHC/router/shared batching + grouped MoE; femto expert cache + Runner
-   wiring; incremental tool deltas + general schema features; MTP verify.
+   `n` choices; femto full GPU forward prototype (5× CPU, not wired). *Round
+   131:* Qwen4 QSA/mHC batch attempts negative (+2.2–2.7 s vs r130 batch) →
+   reverted; incremental tool-call streaming + token-id history; femto GPU
+   engine + cache (143–145 ms/tok, Hello 16/16, `--femto-gpu`); Muse opt-in GPU
+   verify/prefill (p2 verify −27 %, 16-gen −17 %). *Next:* Qwen4 device-local
+   staging/dedicated mHC-down + grouped MoE; femto batched visits; tool_choice
+   / n>1 streaming / general schema; MTP verify; Muse faster IQ3 GEMM.
 4. **Qwen4 speculation alternatives are moving outside `blk.40` MTP.** DFlash2
    for Qwen4 is real: RadixArk `Qwen4-35B-A3B-Dflash2` 0.8 GB (Apache-2.0, pin
    `162f0a55…`, config/LICENSE verified), gufo-org GGUF conversion

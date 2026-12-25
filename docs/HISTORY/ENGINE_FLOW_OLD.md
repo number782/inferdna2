@@ -20,14 +20,14 @@ and the reuse plan.
 Model files differ; the performance levers repeat. Organise code on the
 repeating axes, not on architecture names:
 
-1. **Quant format** â€” BF16/F32/Q4_K/Q5_K/Q6_K/Q8_0/IQ1_M/IQ2_XXS/IQ2_XS/
-   IQ2_S/IQ3_S/IQ3_XXS/IQ4_XS/IQ4_NL/â€¦
-2. **Block op** â€” embedding/head, full attention, sparse/indexer attention,
-   recurrent mixer (GDN/â€¦), MoE (router, routed experts, shared expert),
+1. **Quant format** — BF16/F32/Q4_K/Q5_K/Q6_K/Q8_0/IQ1_M/IQ2_XXS/IQ2_XS/
+   IQ2_S/IQ3_S/IQ3_XXS/IQ4_XS/IQ4_NL/…
+2. **Block op** — embedding/head, full attention, sparse/indexer attention,
+   recurrent mixer (GDN/…), MoE (router, routed experts, shared expert),
    hyper-connection residual, PLE, dense FFN.
-3. **Memory/state** â€” resident weights, expert slot cache/arena, staging,
+3. **Memory/state** — resident weights, expert slot cache/arena, staging,
    KV cache, recurrent state, indexer pool, snapshots.
-4. **Schedule** â€” token-chunk GEMMs, layer-major macro-chunks, router
+4. **Schedule** — token-chunk GEMMs, layer-major macro-chunks, router
    readback, grouped experts, overlap/prefetch, speculation.
 
 An architecture is then a **recipe** (which blocks, in what order, with which
@@ -43,7 +43,7 @@ a matching model inherits them:
 | batched prompt prefill | dense `Batch` (`qwen35.rs`); qwen35moe `MoeBatch` chunked layer-major; `moe.rs` grouped prefill | any decoder stack; layer-major macro-chunk is the next scheduler upgrade |
 | full attention (GQA, f32 KV) | `q35_qprep/kprep/vstore/attn` + `gemm_*`; Q4_K/Q5_K/Q6_K/Q8_0/IQ2_S/IQ3_XXS/IQ3_S/IQ4_XS | qwen3/qwen35/qwen35moe/ERNIE; qwen4 needs BF16 batched GEMM + sparse selection |
 | GDN recurrent | `q35_conv`/`q35_delta`/`q35_gnorm` + `q4_gnorm` sigmoid variant; CPU `gdn_step` | qwen35moe (wired), qwen4 (real-weight wiring) |
-| indexer scoring | `qsa_score` GPU (4Ã—128) + CPU `qsa_indexer_scores` | qwen4; scoring only |
+| indexer scoring | `qsa_score` GPU (4×128) + CPU `qsa_indexer_scores` | qwen4; scoring only |
 | sparse indexer attention | CPU `QsaKeyPool`/`qsa_select_cells`/`qsa_attention_step` | qwen4 (GPU selection + sparse GQA missing) |
 | hyper-connections (mHC) | CPU `mhc_mix`/`mhc_combine` + GPU `mhc_norm/lo/mixed/combine` | qwen4 (wiring) |
 | PLE | CPU layer + real Q8_0 table gather; GPU gate/norm/conv | qwen4 (history + layer-1 wiring) |
@@ -106,7 +106,7 @@ Gaps and next plan name the actual missing piece: reuse `moe.rs`
 IQ3_XXS/IQ3_S/IQ4_XS + Q4_K/Q6_K), add IQ2_S (`gemm_iq2s_n64` with `ty=1`),
 and port the grouped prefill (plus its macro-chunk schedule) into qwen35moe.
 That is the concrete "batch experts" path and the largest remaining read lever:
-routed MoE ~1.4 s â†’ ~0.35â€“0.55 s across a 54-token layer-major chunk.
+routed MoE ~1.4 s → ~0.35–0.55 s across a 54-token layer-major chunk.
 
 ## 4. Example: qwen4exp (first new recipe)
 

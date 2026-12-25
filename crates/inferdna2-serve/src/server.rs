@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 
 use crate::session::{GenParams, GenResult, ModelConfigOpts, SendSession, Session, SnapshotSlot};
 use crate::json_grammar::{JsonSchema, ResponseFormat};
+use crate::history::{TokenHistory, derive_content_ids};
 
 #[derive(Clone, Debug)]
 pub struct ServerOpts {
@@ -122,6 +123,11 @@ struct Shared {
     vision: Option<Arc<MuseVision>>,
     image_max_tokens: usize,
     image_cache: Arc<Mutex<HashMap<(usize, u64), Arc<VisionEmbeddings>>>>,
+    /// Assistant token-id history for multi-turn prompt reuse (round 131):
+    /// exact generated content ids keyed by assistant text; disabled for
+    /// architectures whose templates do not insert assistant content verbatim
+    /// (`INF_TOKEN_HISTORY=0` also disables).
+    history: Arc<TokenHistory>,
     state: Arc<Mutex<ServerState>>,
 }
 
@@ -246,6 +252,10 @@ pub fn run_server(opts: ServerOpts) -> Result<(), String> {
         snapshot_max: snap_max,
         ..Default::default()
     }));
+    // Token-id history is enabled only for template families that render plain
+    // assistant history content verbatim (qwen3*/qwen35*/qwen4exp/ernie4_5-moe);
+    // Muse/Inkling/unknown stay disabled.
+    let history = Arc::new(TokenHistory::from_env_for_arch(&sess.cfg.arch));
     let send = SendSession(sess);
     let worker_state = Arc::clone(&state);
     std::thread::Builder::new()
@@ -292,6 +302,7 @@ pub fn run_server(opts: ServerOpts) -> Result<(), String> {
         vision,
         image_max_tokens: opts.image_max_tokens.max(4),
         image_cache: Arc::new(Mutex::new(HashMap::new())),
+        history,
         state,
     });
     let addr = format!("{}:{}", opts.host, opts.port);
@@ -1337,6 +1348,13 @@ fn parse_xml_tool_calls(body: &str) -> Option<Vec<ParsedToolCall>> {
     }
 }
 
+/// OpenAI wire id for a tool call: `call_<stamp:016x><index:04x>`. The `stamp`
+/// distinguishes calls across responses; the index distinguishes multiple
+/// calls in one response (global across blocks).
+fn tool_call_id(stamp_us: u128, index: usize) -> String {
+    format!("call_{:016x}{:04x}", stamp_us, index)
+}
+
 /// OpenAI wire encoding of parsed tool calls. `stamp_us` distinguishes calls
 /// across responses; the index distinguishes multiple calls in one response.
 fn tool_calls_json(calls: &[ParsedToolCall], stamp_us: u128) -> Vec<Value> {
@@ -1345,7 +1363,7 @@ fn tool_calls_json(calls: &[ParsedToolCall], stamp_us: u128) -> Vec<Value> {
         .enumerate()
         .map(|(i, c)| {
             json!({
-                "id": format!("call_{:016x}{:04x}", stamp_us, i),
+                "id": tool_call_id(stamp_us, i),
                 "type": "function",
                 "function": {
                     "name": &c.name,
@@ -1371,107 +1389,1184 @@ fn sse_error_event(message: &str) -> Value {
     json!({"error": {"message": message, "type": "server_error"}})
 }
 
-/// Build the `chat.completion.chunk` sequence for a buffered `stream:true`
-/// request with active tools. Tool-call markup is only parseable once
-/// generation ends, so the caller buffers the response and then writes these
-/// chunks in order followed by the `data: [DONE]` sentinel.
-///
-/// * `parsed = Some(p)`: role chunk with `content: null`, then (only when
-///   `p.content` is non-empty prose) one `delta.content` chunk with that
-///   prose, then one `delta.tool_calls` chunk per call, then a finish chunk
-///   with `finish_reason: "tool_calls"` and `usage`. The raw `<tool_call>`
-///   markup is never emitted as content.
-/// * `parsed = None`: role chunk, one content chunk carrying the whole
-///   `r.text` (identical to the non-stream `message.content`), then a finish
-///   chunk with `r.finish_reason` and `usage`.
-fn chat_buffered_stream_chunks(
-    id: &str,
-    created: u64,
-    model: &str,
-    r: &GenResult,
-    parsed: Option<&ParsedToolCalls>,
-    stamp_us: u128,
-) -> Vec<Value> {
-    let base = chat_chunk_base(id, created, model);
-    let mut chunks = Vec::new();
-    match parsed {
-        Some(p) => {
-            let mut first = base.clone();
-            first["choices"] = json!([{
-                "index": 0,
-                "delta": {"role": "assistant", "content": Value::Null},
-                "finish_reason": null
-            }]);
-            chunks.push(first);
-            // Prose outside the tool-call blocks goes out as a content delta
-            // before the tool-call deltas (never the raw markup).
-            if let Some(prose) = &p.content {
-                let mut c = base.clone();
-                c["choices"] = json!([{
-                    "index": 0,
-                    "delta": {"content": prose},
-                    "finish_reason": null
-                }]);
-                chunks.push(c);
-            }
-            for (i, tc) in tool_calls_json(&p.calls, stamp_us).iter().enumerate() {
-                let mut chunk = base.clone();
-                chunk["choices"] = json!([{
-                    "index": 0,
-                    "delta": {"tool_calls": [{
-                        "index": i,
-                        "id": tc["id"].clone(),
-                        "type": "function",
-                        "function": {
-                            "name": tc["function"]["name"].clone(),
-                            "arguments": tc["function"]["arguments"].clone()
-                        }
-                    }]},
-                    "finish_reason": null
-                }]);
-                chunks.push(chunk);
-            }
-            let mut fin = base.clone();
-            fin["choices"] = json!([{
-                "index": 0,
-                "delta": {},
-                "finish_reason": "tool_calls"
-            }]);
-            fin["usage"] = usage_of(r);
-            chunks.push(fin);
-        }
-        None => {
-            let mut first = base.clone();
-            first["choices"] = json!([{
-                "index": 0,
-                "delta": {"role": "assistant"},
-                "finish_reason": null
-            }]);
-            chunks.push(first);
-            let mut content = base.clone();
-            content["choices"] = json!([{
-                "index": 0,
-                "delta": {"content": r.text.clone()},
-                "finish_reason": null
-            }]);
-            chunks.push(content);
-            let mut fin = base.clone();
-            fin["choices"] = json!([{
-                "index": 0,
-                "delta": {},
-                "finish_reason": r.finish_reason
-            }]);
-            fin["usage"] = usage_of(r);
-            chunks.push(fin);
-        }
-    }
-    chunks
+// ------------------------------------------------------------------ incremental tool-call streaming
+//
+// Round 131: `stream:true` with active tools no longer buffers the whole
+// generation. Token events carry cumulative visible text; only the appended
+// delta is fed to `ToolStreamParser`, which emits content deltas for prose
+// outside `<tool_call>` blocks as it arrives and streams tool calls as they
+// become known:
+//
+//  * Qwen3 JSON (`<tool_call>{"name": ..., "arguments": {...}}</tool_call>`):
+//    the `delta.tool_calls` start chunk (index/id/type/name) goes out as soon
+//    as `"name"` is parsed; `function.arguments` fragments go out as soon as
+//    the argument value closes (`}` of `arguments`, normally before the
+//    `</tool_call>` token and before generation ends). Fragments are the
+//    canonical compact JSON emitted by `arguments_string()` (keys sorted,
+//    whitespace stripped), so their concatenation is exactly the non-stream
+//    `function.arguments`; an incremental byte-for-byte stream during argument
+//    generation would not match that canonical form for multi-key objects
+//    (key sorting is only known at the closing brace).
+//  * Qwen4 XML (`<tool_call><function=...><parameter=...>`): prose streams;
+//    each call is emitted when its `<tool_call>` block closes (one or more
+//    `<function=...>` per block), with the full canonical argument JSON.
+//  * Malformed markup before any call chunk was emitted falls back to the raw
+//    text as content (markup included, nothing lost or duplicated).
+//  * Fallback is not retroactive: if a block turns out malformed only after a
+//    valid `"name"` was already streamed, the call start is kept (empty
+//    arguments) and the raw malformed block span is still delivered as
+//    content, then the rest of the response is raw content.
+
+/// One incremental output from the streaming tool parser.
+#[derive(Debug, Clone, PartialEq)]
+enum ToolStreamEvent {
+    /// Prose outside `<tool_call>` blocks (never raw tool-call markup).
+    Content(String),
+    /// First delta for a tool call: carries index and function name. The wire
+    /// encoder attaches id/type and an empty initial `arguments` string.
+    ToolStart { index: usize, name: String },
+    /// Continuation delta carrying a fragment of `function.arguments`.
+    ToolArgs { index: usize, fragment: String },
 }
 
-/// Buffer a `stream:true` chat completion with active tools and emit the
-/// buffered SSE response: token deltas are discarded until `Done(r)`, then
-/// [`parse_tool_calls`] decides between tool-call chunks and a single content
-/// delta. Errors use the existing SSE error event followed by `[DONE]`.
+const TC_OPEN: &str = "<tool_call>";
+const TC_CLOSE: &str = "</tool_call>";
+const THINK_OPEN: &str = "<think>";
+const THINK_CLOSE: &str = "</think>";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamMode {
+    /// Before deciding whether the generation starts with a think block.
+    Start,
+    /// Leading ` thinking` seen: hold until `</think>`.
+    Think,
+    /// After `</think>`: hold until a `<tool_call>` (drop the reasoning prefix)
+    /// or the end of the generation (keep the raw text as content).
+    ThinkAfter,
+    /// Streaming prose: scanning for `<tool_call>` / `</think>`.
+    Prose,
+    /// Inside `<tool_call>...</tool_call>` (raw text after the open tag, still
+    /// including the closing tag when present).
+    Block,
+    /// Raw fallback: every remaining byte is content, unchanged.
+    RawFallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockKind {
+    Unknown,
+    /// Single JSON object call (`{...}`, optionally with a `function` wrapper).
+    JsonSingle,
+    /// JSON array of calls: parsed at block close.
+    JsonArray,
+    /// Qwen3.5 / Qwen4 `<function=...>` XML: parsed at block close.
+    Xml,
+}
+
+/// Streaming tool-call parser. Feed the appended visible text (the delta of
+/// `Event::Token.text` after `stream_visible`/`stream_delta`), then call
+/// [`ToolStreamParser::finish`] at `Done`.
+struct ToolStreamParser {
+    mode: StreamMode,
+    /// Unprocessed raw text for the current state. In `Block` mode this starts
+    /// right after `<tool_call>`.
+    buf: String,
+    /// Next global tool-call index (across blocks).
+    next_index: usize,
+    /// Content emitted so far (only for `\n` piece-separator bookkeeping).
+    content_emitted: String,
+    /// Non-empty prose pieces emitted so far.
+    pieces_emitted: usize,
+    /// The current prose piece has not emitted anything yet.
+    at_piece_start: bool,
+    /// Drop leading whitespace of the next piece (after a block or think close;
+    /// the non-stream parser trims prose pieces).
+    drop_leading_ws: bool,
+    /// Byte offset just past the `</think>` tag for `ThinkAfter`.
+    think_prefix_end: usize,
+    // Per-block state.
+    block_kind: BlockKind,
+    block_error: bool,
+    block_name_emitted: bool,
+    block_args_emitted: bool,
+    block_index: Option<usize>,
+    block_name: String,
+    block_args: String,
+    /// Whitespace trimmed from the prose piece before the block; restored if
+    /// the block falls back to raw content.
+    block_dropped_ws: String,
+}
+
+impl ToolStreamParser {
+    fn new() -> Self {
+        Self {
+            mode: StreamMode::Start,
+            buf: String::new(),
+            next_index: 0,
+            content_emitted: String::new(),
+            pieces_emitted: 0,
+            at_piece_start: true,
+            drop_leading_ws: false,
+            think_prefix_end: 0,
+            block_kind: BlockKind::Unknown,
+            block_error: false,
+            block_name_emitted: false,
+            block_args_emitted: false,
+            block_index: None,
+            block_name: String::new(),
+            block_args: String::new(),
+            block_dropped_ws: String::new(),
+        }
+    }
+
+    /// Number of tool calls whose start chunk has been emitted.
+    fn call_count(&self) -> usize {
+        self.next_index
+    }
+
+    /// Feed the next appended visible-text delta and return the events to emit
+    /// now.
+    fn push_append(&mut self, appended: &str) -> Vec<ToolStreamEvent> {
+        let mut ev = Vec::new();
+        if self.mode == StreamMode::RawFallback {
+            self.raw_emit(appended, &mut ev);
+            return ev;
+        }
+        self.buf.push_str(appended);
+        self.pump(&mut ev);
+        ev
+    }
+
+    /// Flush at end of generation: unclosed blocks / held whitespace / pending
+    /// think prefixes are resolved here.
+    fn finish(&mut self, ev: &mut Vec<ToolStreamEvent>) {
+        self.pump(ev);
+        match self.mode {
+            StreamMode::RawFallback => self.raw_flush(ev),
+            StreamMode::Start | StreamMode::Think | StreamMode::ThinkAfter => {
+                // No confirmed tool call (leading ` thinking` without a
+                // following call, or an unresolved `...`): the raw generation
+                // is content, exactly like the non-stream fallback.
+                let t = std::mem::take(&mut self.buf);
+                self.raw_emit(&t, ev);
+                self.mode = StreamMode::RawFallback;
+            }
+            StreamMode::Prose => {
+                let t = std::mem::take(&mut self.buf);
+                if self.next_index == 0 {
+                    // Plain generation: raw text, whitespace included.
+                    self.raw_emit(&t, ev);
+                } else {
+                    // Trailing prose piece after a call: non-stream trims it.
+                    let t = t.trim_end();
+                    if !t.is_empty() {
+                        self.emit_piece(t, ev);
+                    }
+                }
+                self.mode = StreamMode::RawFallback;
+            }
+            StreamMode::Block => {
+                // Unclosed `<tool_call>`: malformed. Deliver the raw span
+                // (restoring whitespace trimmed before it) as content.
+                let body = std::mem::take(&mut self.buf);
+                let span = format!("{TC_OPEN}{body}");
+                let mut text = std::mem::take(&mut self.block_dropped_ws);
+                text.push_str(&span);
+                self.raw_emit(&text, ev);
+                self.mode = StreamMode::RawFallback;
+            }
+        }
+    }
+
+    fn raw_emit(&mut self, text: &str, ev: &mut Vec<ToolStreamEvent>) {
+        if text.is_empty() {
+            return;
+        }
+        self.content_emitted.push_str(text);
+        ev.push(ToolStreamEvent::Content(text.to_string()));
+    }
+
+    fn raw_flush(&mut self, ev: &mut Vec<ToolStreamEvent>) {
+        let t = std::mem::take(&mut self.buf);
+        self.raw_emit(&t, ev);
+    }
+
+    fn pump(&mut self, ev: &mut Vec<ToolStreamEvent>) {
+        loop {
+            let progressed = match self.mode {
+                StreamMode::RawFallback => {
+                    self.raw_flush(ev);
+                    false
+                }
+                StreamMode::Start => self.step_start(),
+                StreamMode::Think => self.step_think(),
+                StreamMode::ThinkAfter => self.step_think_after(),
+                StreamMode::Prose => self.step_prose(ev),
+                StreamMode::Block => self.step_block(ev),
+            };
+            if !progressed {
+                return;
+            }
+        }
+    }
+
+    // ----- leading think handling -----
+
+    /// Decide whether the generation starts with a think block. A leading
+    /// ` thinking` (what Qwen3 emits with `enable_thinking`) or a leading
+    /// `</think>` enters the hold path; otherwise prose streams normally.
+    fn step_start(&mut self) -> bool {
+        let trimmed_start = self.buf.len() - self.buf.trim_start().len();
+        let rest = &self.buf[trimmed_start..];
+        if rest.is_empty() {
+            return false;
+        }
+        let is_think_open = rest.starts_with(THINK_OPEN);
+        let is_think_close = rest.starts_with(THINK_CLOSE);
+        let partial_open = !is_think_open && THINK_OPEN.starts_with(rest);
+        let partial_close = !is_think_close && THINK_CLOSE.starts_with(rest);
+        if is_think_open {
+            self.mode = StreamMode::Think;
+            true
+        } else if is_think_close {
+            self.think_prefix_end = trimmed_start + THINK_CLOSE.len();
+            self.mode = StreamMode::ThinkAfter;
+            true
+        } else if partial_open || partial_close {
+            false
+        } else {
+            self.mode = StreamMode::Prose;
+            true
+        }
+    }
+
+    fn step_think(&mut self) -> bool {
+        if let Some(pos) = self.buf.find(THINK_CLOSE) {
+            self.think_prefix_end = pos + THINK_CLOSE.len();
+            self.mode = StreamMode::ThinkAfter;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// After a think close: hold everything until a `<tool_call>` appears, then
+    /// drop the reasoning prefix (matching the non-stream `rfind("</think>")`
+    /// rule) and stream the prose/calls after it. No call by end of generation
+    /// => the raw text (reasoning included) was content.
+    fn step_think_after(&mut self) -> bool {
+        let call_pos = match self.buf[self.think_prefix_end..].find(TC_OPEN) {
+            Some(rel) => self.think_prefix_end + rel,
+            None => return false,
+        };
+        // `rfind`: if another think close precedes the call, drop through it.
+        let mut prefix_end = self.think_prefix_end;
+        if let Some(rel) = self.buf[prefix_end..call_pos].rfind(THINK_CLOSE) {
+            prefix_end += rel + THINK_CLOSE.len();
+        }
+        self.buf = self.buf[prefix_end..].to_string();
+        self.mode = StreamMode::Prose;
+        self.drop_leading_ws = true;
+        self.at_piece_start = true;
+        true
+    }
+
+    // ----- prose -----
+
+    /// Emit the next prose chunk / handle the next marker. Returns `true` when
+    /// state advanced (pump loops) and `false` when waiting for more input.
+    fn step_prose(&mut self, ev: &mut Vec<ToolStreamEvent>) -> bool {
+        if self.buf.is_empty() {
+            return false;
+        }
+        let open = self.buf.find(TC_OPEN);
+        let close = self.buf.find(THINK_CLOSE);
+        let marker = match (open, close) {
+            (Some(o), Some(c)) => Some(if o <= c { (o, true) } else { (c, false) }),
+            (Some(o), None) => Some((o, true)),
+            (None, Some(c)) => Some((c, false)),
+            (None, None) => None,
+        };
+        match marker {
+            Some((pos, is_open)) => {
+                let pre = self.buf[..pos].to_string();
+                let (trimmed, ws) = split_trailing_ws(&pre);
+                let trimmed = trimmed.to_string();
+                let ws = ws.to_string();
+                if !is_open
+                    && self.content_emitted.is_empty()
+                    && self.pieces_emitted == 0
+                    && self.next_index == 0
+                {
+                    // A `</think>` before anything was emitted: the non-stream
+                    // parser drops everything before the last think close when
+                    // a tool call follows, so hold the prefix until we know.
+                    self.think_prefix_end = pos + THINK_CLOSE.len();
+                    self.mode = StreamMode::ThinkAfter;
+                    return true;
+                }
+                self.emit_piece(&trimmed, ev);
+                if is_open {
+                    self.buf = self.buf[pos + TC_OPEN.len()..].to_string();
+                    self.block_reset();
+                    self.block_dropped_ws = ws;
+                    self.mode = StreamMode::Block;
+                } else {
+                    // Mid-stream think close after content was already emitted:
+                    // the prefix cannot be retracted; drop the tag only.
+                    self.buf = self.buf[pos + THINK_CLOSE.len()..].to_string();
+                }
+                true
+            }
+            None => {
+                let hold = hold_start(&self.buf);
+                let piece = self.buf[..hold].to_string();
+                self.buf = self.buf[hold..].to_string();
+                self.emit_piece(&piece, ev);
+                false
+            }
+        }
+    }
+
+    /// Emit text belonging to the current prose piece. The first non-empty
+    /// chunk of a piece after another piece is prefixed with `\n` (non-stream
+    /// joins trimmed pieces with `\n`); leading whitespace is dropped for
+    /// pieces after a block/think close.
+    fn emit_piece(&mut self, text: &str, ev: &mut Vec<ToolStreamEvent>) {
+        if text.is_empty() {
+            return;
+        }
+        let mut t = text;
+        if self.at_piece_start && self.drop_leading_ws {
+            t = t.trim_start();
+        }
+        if t.is_empty() {
+            return;
+        }
+        let mut out = String::new();
+        if self.at_piece_start {
+            if self.pieces_emitted > 0 && !self.content_emitted.is_empty() {
+                out.push('\n');
+            }
+            self.at_piece_start = false;
+            self.pieces_emitted += 1;
+        }
+        out.push_str(t);
+        self.content_emitted.push_str(&out);
+        ev.push(ToolStreamEvent::Content(out));
+    }
+
+    // ----- tool-call block -----
+
+    fn block_reset(&mut self) {
+        self.block_kind = BlockKind::Unknown;
+        self.block_error = false;
+        self.block_name_emitted = false;
+        self.block_args_emitted = false;
+        self.block_index = None;
+        self.block_name.clear();
+        self.block_args.clear();
+        self.block_dropped_ws.clear();
+    }
+
+    /// Advance the block state machine. Returns `true` when the block closed or
+    /// changed state (pump loops) and `false` when waiting for more input.
+    fn step_block(&mut self, ev: &mut Vec<ToolStreamEvent>) -> bool {
+        if self.block_error {
+            // Definitely malformed: wait for the closing tag (or end) so the
+            // whole raw span can be delivered as content.
+            if let Some(pos) = self.buf.find(TC_CLOSE) {
+                let span = format!("{TC_OPEN}{}{TC_CLOSE}", &self.buf[..pos]);
+                let rest = self.buf[pos + TC_CLOSE.len()..].to_string();
+                self.fail_block(&span, ev);
+                self.buf = rest;
+                return true;
+            }
+            return false;
+        }
+        if let Some(pos) = self.buf.find(TC_CLOSE) {
+            let body = self.buf[..pos].to_string();
+            let rest = self.buf[pos + TC_CLOSE.len()..].to_string();
+            let span = format!("{TC_OPEN}{body}{TC_CLOSE}");
+            self.finalize_block(&body, &span, ev);
+            self.buf = rest;
+            return true;
+        }
+        // No closing tag yet. Hold a suffix that could be a partial `</tool_call>`
+        // so it is not mistaken for body text.
+        let hold = partial_suffix_len(&self.buf, TC_CLOSE);
+        let body_len = self.buf.len() - hold;
+        if self.block_kind == BlockKind::Unknown {
+            let avail = &self.buf[..body_len];
+            let t = avail.trim_start();
+            if t.is_empty() {
+                return false;
+            }
+            if t.starts_with('{') {
+                self.block_kind = BlockKind::JsonSingle;
+            } else if t.starts_with('[') {
+                self.block_kind = BlockKind::JsonArray;
+                return false;
+            } else if t.starts_with("<function=") {
+                self.block_kind = BlockKind::Xml;
+                return false;
+            } else if "<function=".starts_with(t) {
+                return false; // partial `<function=`
+            } else {
+                self.block_error = true;
+                return true;
+            }
+        }
+        if self.block_kind != BlockKind::JsonSingle {
+            return false;
+        }
+        // Incremental JSON single-object scan: emit the call start as soon as
+        // `"name"` is parsed; emit arguments once the argument value closes.
+        let avail = self.buf[..body_len].to_string();
+        let scan = scan_json_prefix(&avail);
+        if scan.error {
+            self.block_error = true;
+            return true;
+        }
+        if !self.block_name_emitted {
+            if let Some(name) = scan.name.as_deref() {
+                if !name.is_empty() {
+                    let idx = self.next_index;
+                    self.next_index += 1;
+                    self.block_index = Some(idx);
+                    self.block_name = name.to_string();
+                    self.block_name_emitted = true;
+                    ev.push(ToolStreamEvent::ToolStart {
+                        index: idx,
+                        name: name.to_string(),
+                    });
+                }
+            }
+        }
+        if scan.top_closed {
+            let body_json = avail[..scan.top_end].trim().to_string();
+            let parsed = serde_json::from_str::<Value>(&body_json)
+                .ok()
+                .and_then(|v| parse_json_tool_call(&v));
+            match parsed {
+                Some(call) => {
+                    if !self.block_name_emitted {
+                        let idx = self.next_index;
+                        self.next_index += 1;
+                        self.block_index = Some(idx);
+                        self.block_name = call.name.clone();
+                        self.block_name_emitted = true;
+                        ev.push(ToolStreamEvent::ToolStart {
+                            index: idx,
+                            name: call.name.clone(),
+                        });
+                    }
+                    if self.block_name != call.name {
+                        // Extremely rare wrapper/duplicate-key disagreement:
+                        // let the block-close validation fail to raw fallback.
+                        self.block_error = true;
+                        return true;
+                    }
+                    if !self.block_args_emitted {
+                        let args = call.arguments_string();
+                        self.emit_args(&args, ev);
+                        self.block_args = args;
+                        self.block_args_emitted = true;
+                    }
+                }
+                None => {
+                    self.block_error = true;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// The block closed at `</tool_call>`: validate against the authoritative
+    /// parser and emit anything not yet streamed, or fall back to raw content.
+    fn finalize_block(&mut self, body: &str, span: &str, ev: &mut Vec<ToolStreamEvent>) {
+        if self.block_error {
+            self.fail_block(span, ev);
+            return;
+        }
+        let calls = match parse_tool_call_body(body.trim()) {
+            Some(c) if !c.is_empty() => c,
+            _ => {
+                self.fail_block(span, ev);
+                return;
+            }
+        };
+        if self.block_name_emitted {
+            // Only the single-object path emits before the block closes; the
+            // authoritative parse must agree with what was already streamed.
+            let ok = calls.len() == 1
+                && calls[0].name == self.block_name
+                && (!self.block_args_emitted || calls[0].arguments_string() == self.block_args);
+            if !ok {
+                self.fail_block(span, ev);
+                return;
+            }
+            if !self.block_args_emitted {
+                let args = calls[0].arguments_string();
+                self.emit_args(&args, ev);
+                self.block_args = args;
+                self.block_args_emitted = true;
+            }
+        } else {
+            for call in &calls {
+                let idx = self.next_index;
+                self.next_index += 1;
+                ev.push(ToolStreamEvent::ToolStart {
+                    index: idx,
+                    name: call.name.clone(),
+                });
+                let args = call.arguments_string();
+                emit_args_at(idx, &args, ev);
+            }
+        }
+        // Success: the block's markup is not content; resume prose.
+        self.mode = StreamMode::Prose;
+        self.at_piece_start = true;
+        self.drop_leading_ws = true;
+        self.block_dropped_ws.clear();
+    }
+
+    /// Malformed block: append the raw span (restoring the whitespace trimmed
+    /// before it) to content and switch the rest of the response to raw
+    /// fallback. Any call chunk already streamed for this block is kept.
+    fn fail_block(&mut self, span: &str, ev: &mut Vec<ToolStreamEvent>) {
+        let mut text = std::mem::take(&mut self.block_dropped_ws);
+        text.push_str(span);
+        self.raw_emit(&text, ev);
+        self.mode = StreamMode::RawFallback;
+    }
+
+    fn emit_args(&mut self, args: &str, ev: &mut Vec<ToolStreamEvent>) {
+        if let Some(idx) = self.block_index {
+            emit_args_at(idx, args, ev);
+        }
+    }
+}
+
+/// Emit `args` as one or more `ToolArgs` fragments. Fragments split at
+/// top-level commas (never inside strings/nested values), so their
+/// concatenation is exactly `args`.
+fn emit_args_at(index: usize, args: &str, ev: &mut Vec<ToolStreamEvent>) {
+    for f in split_args_fragments(args) {
+        if !f.is_empty() {
+            ev.push(ToolStreamEvent::ToolArgs {
+                index,
+                fragment: f,
+            });
+        }
+    }
+}
+
+/// Split a canonical JSON argument string into fragments at top-level commas.
+/// Concatenating the fragments reproduces `args` exactly.
+fn split_args_fragments(args: &str) -> Vec<String> {
+    let b = args.as_bytes();
+    if b.len() < 2 || !matches!(b[0], b'{' | b'[') {
+        return vec![args.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut start = 0usize;
+    for (i, &c) in b.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b',' if depth == 1 => {
+                out.push(args[start..=i].to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(args[start..].to_string());
+    out
+}
+
+fn is_json_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+fn skip_ws_b(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && is_json_ws(b[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// Byte index where the trailing whitespace run of `s` starts.
+fn trailing_ws_start(s: &str) -> usize {
+    let mut end = s.len();
+    for (idx, ch) in s.char_indices().rev() {
+        if ch.is_whitespace() {
+            end = idx;
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn split_trailing_ws(s: &str) -> (&str, &str) {
+    let end = trailing_ws_start(s);
+    (&s[..end], &s[end..])
+}
+
+/// Length of the longest suffix of `buf` that is a proper prefix of `marker`.
+fn partial_suffix_len(buf: &str, marker: &str) -> usize {
+    let b = buf.as_bytes();
+    let mb = marker.as_bytes();
+    let maxk = mb.len().min(b.len() + 1);
+    for k in (1..maxk).rev() {
+        if &b[b.len() - k..] == &mb[..k] {
+            return k;
+        }
+    }
+    0
+}
+
+/// Start of the safe prefix of prose `buf` to emit now: holds back trailing
+/// whitespace (it may be trimmed before a block) and any suffix that could be
+/// the beginning of `<tool_call>` / `</think>` (plus whitespace just before
+/// such a partial marker).
+fn hold_start(buf: &str) -> usize {
+    let mut partial = buf.len();
+    for m in [TC_OPEN, THINK_CLOSE] {
+        let k = partial_suffix_len(buf, m);
+        if k > 0 && buf.len() - k < partial {
+            partial = buf.len() - k;
+        }
+    }
+    let base = if partial < buf.len() {
+        &buf[..partial]
+    } else {
+        buf
+    };
+    trailing_ws_start(base)
+}
+
+enum ScanStep<T> {
+    Done(T),
+    Incomplete,
+    Error,
+}
+
+/// Scan a JSON string starting at `i` (which must be `"`): returns the index
+/// one past its closing quote. Only string framing is checked here; escapes
+/// are validated by `serde_json` when the value is decoded.
+fn scan_string_end(b: &[u8], i: usize) -> ScanStep<usize> {
+    if i >= b.len() || b[i] != b'"' {
+        return ScanStep::Error;
+    }
+    let mut j = i + 1;
+    while j < b.len() {
+        match b[j] {
+            b'\\' => {
+                if j + 1 >= b.len() {
+                    return ScanStep::Incomplete;
+                }
+                j += 2;
+            }
+            b'"' => return ScanStep::Done(j + 1),
+            _ => j += 1,
+        }
+    }
+    ScanStep::Incomplete
+}
+
+fn scan_literal(b: &[u8], i: usize, lit: &[u8]) -> ScanStep<usize> {
+    let avail = b.len() - i;
+    if avail >= lit.len() {
+        if &b[i..i + lit.len()] == lit {
+            ScanStep::Done(i + lit.len())
+        } else {
+            ScanStep::Error
+        }
+    } else if lit.starts_with(&b[i..]) {
+        ScanStep::Incomplete
+    } else {
+        ScanStep::Error
+    }
+}
+
+fn scan_number_end(b: &[u8], i: usize) -> ScanStep<usize> {
+    let n = b.len();
+    let mut j = i;
+    if j < n && b[j] == b'-' {
+        j += 1;
+        if j >= n {
+            return ScanStep::Incomplete;
+        }
+    }
+    if j >= n {
+        return ScanStep::Incomplete;
+    }
+    if b[j] == b'0' {
+        j += 1;
+    } else if b[j].is_ascii_digit() {
+        while j < n && b[j].is_ascii_digit() {
+            j += 1;
+        }
+    } else {
+        return ScanStep::Error;
+    }
+    if j >= n {
+        return ScanStep::Incomplete;
+    }
+    if b[j] == b'.' {
+        j += 1;
+        if j >= n {
+            return ScanStep::Incomplete;
+        }
+        if !b[j].is_ascii_digit() {
+            return ScanStep::Error;
+        }
+        while j < n && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j >= n {
+            return ScanStep::Incomplete;
+        }
+    }
+    if b[j] == b'e' || b[j] == b'E' {
+        j += 1;
+        if j >= n {
+            return ScanStep::Incomplete;
+        }
+        if b[j] == b'+' || b[j] == b'-' {
+            j += 1;
+            if j >= n {
+                return ScanStep::Incomplete;
+            }
+        }
+        if !b[j].is_ascii_digit() {
+            return ScanStep::Error;
+        }
+        while j < n && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j >= n {
+            return ScanStep::Incomplete;
+        }
+    }
+    ScanStep::Done(j)
+}
+
+/// Scan one JSON value starting at `i` and return the index one past its end
+/// (for scalars, the end of the token, before any delimiter).
+fn scan_value_end(b: &[u8], i: usize) -> ScanStep<usize> {
+    if i >= b.len() {
+        return ScanStep::Incomplete;
+    }
+    match b[i] {
+        b'"' => scan_string_end(b, i),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut j = i;
+            while j < b.len() {
+                match b[j] {
+                    b'"' => match scan_string_end(b, j) {
+                        ScanStep::Done(e) => {
+                            j = e;
+                            continue;
+                        }
+                        ScanStep::Incomplete => return ScanStep::Incomplete,
+                        ScanStep::Error => return ScanStep::Error,
+                    },
+                    b'{' | b'[' => {
+                        depth += 1;
+                        j += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.saturating_sub(1);
+                        j += 1;
+                        if depth == 0 {
+                            return ScanStep::Done(j);
+                        }
+                    }
+                    _ => j += 1,
+                }
+            }
+            ScanStep::Incomplete
+        }
+        b't' => scan_literal(b, i, b"true"),
+        b'f' => scan_literal(b, i, b"false"),
+        b'n' => scan_literal(b, i, b"null"),
+        b'-' | b'0'..=b'9' => scan_number_end(b, i),
+        _ => ScanStep::Error,
+    }
+}
+
+/// Incremental scan of one JSON call object (or the nested `function` object
+/// of an OpenAI-style wrapper): only the `name` string and object framing are
+/// extracted; arguments are validated authoritatively at block close.
+#[derive(Default)]
+struct CallObjScan {
+    name: Option<String>,
+    closed: Option<usize>,
+    error: bool,
+}
+
+fn scan_call_object(s: &str, b: &[u8], start: usize) -> CallObjScan {
+    let mut r = CallObjScan::default();
+    let mut i = skip_ws_b(b, start);
+    if i >= b.len() {
+        return r;
+    }
+    if b[i] != b'{' {
+        r.error = true;
+        return r;
+    }
+    i += 1;
+    loop {
+        i = skip_ws_b(b, i);
+        if i >= b.len() {
+            return r;
+        }
+        if b[i] == b'}' {
+            r.closed = Some(i + 1);
+            return r;
+        }
+        if b[i] != b'"' {
+            r.error = true;
+            return r;
+        }
+        let key_end = match scan_string_end(b, i) {
+            ScanStep::Done(e) => e,
+            ScanStep::Incomplete => return r,
+            ScanStep::Error => {
+                r.error = true;
+                return r;
+            }
+        };
+        let key = match serde_json::from_str::<String>(&s[i..key_end]) {
+            Ok(k) => k,
+            Err(_) => {
+                r.error = true;
+                return r;
+            }
+        };
+        i = skip_ws_b(b, key_end);
+        if i >= b.len() {
+            return r;
+        }
+        if b[i] != b':' {
+            r.error = true;
+            return r;
+        }
+        i = skip_ws_b(b, i + 1);
+        if i >= b.len() {
+            return r;
+        }
+        if key == "name" && r.name.is_none() {
+            if b[i] == b'"' {
+                let e = match scan_string_end(b, i) {
+                    ScanStep::Done(e) => e,
+                    ScanStep::Incomplete => return r,
+                    ScanStep::Error => {
+                        r.error = true;
+                        return r;
+                    }
+                };
+                let v = match serde_json::from_str::<String>(&s[i..e]) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        r.error = true;
+                        return r;
+                    }
+                };
+                let vt = v.trim();
+                if !vt.is_empty() {
+                    r.name = Some(vt.to_string());
+                }
+                i = e;
+            } else {
+                let e = match scan_value_end(b, i) {
+                    ScanStep::Done(e) => e,
+                    ScanStep::Incomplete => return r,
+                    ScanStep::Error => {
+                        r.error = true;
+                        return r;
+                    }
+                };
+                i = e;
+            }
+        } else {
+            let e = match scan_value_end(b, i) {
+                ScanStep::Done(e) => e,
+                ScanStep::Incomplete => return r,
+                ScanStep::Error => {
+                    r.error = true;
+                    return r;
+                }
+            };
+            i = e;
+        }
+        i = skip_ws_b(b, i);
+        if i >= b.len() {
+            return r;
+        }
+        if b[i] == b',' {
+            i += 1;
+            continue;
+        }
+        if b[i] == b'}' {
+            r.closed = Some(i + 1);
+            return r;
+        }
+        r.error = true;
+        return r;
+    }
+}
+
+#[derive(Default)]
+struct JsonPrefixScan {
+    error: bool,
+    name: Option<String>,
+    top_closed: bool,
+    top_end: usize,
+}
+
+/// Incremental scan of a single-object tool call body. Locates the effective
+/// `name` (top-level, or inside a nested `function` object like the
+/// non-stream parser) and reports when the top-level `}` closes. Tolerates
+/// truncation at the end (returns what is known so far); `error` is only set
+/// for definitely-invalid syntax.
+fn scan_json_prefix(s: &str) -> JsonPrefixScan {
+    let mut out = JsonPrefixScan::default();
+    let b = s.as_bytes();
+    let mut i = skip_ws_b(b, 0);
+    if i >= b.len() || b[i] != b'{' {
+        return out;
+    }
+    i += 1;
+    let mut top_name: Option<String> = None;
+    let mut fn_name: Option<String> = None;
+    let mut fn_obj = false;
+    loop {
+        i = skip_ws_b(b, i);
+        if i >= b.len() {
+            break;
+        }
+        if b[i] == b'}' {
+            i += 1;
+            out.top_closed = true;
+            out.top_end = i;
+            break;
+        }
+        if b[i] != b'"' {
+            out.error = true;
+            break;
+        }
+        let key_end = match scan_string_end(b, i) {
+            ScanStep::Done(e) => e,
+            ScanStep::Incomplete => break,
+            ScanStep::Error => {
+                out.error = true;
+                break;
+            }
+        };
+        let key = match serde_json::from_str::<String>(&s[i..key_end]) {
+            Ok(k) => k,
+            Err(_) => {
+                out.error = true;
+                break;
+            }
+        };
+        i = skip_ws_b(b, key_end);
+        if i >= b.len() {
+            break;
+        }
+        if b[i] != b':' {
+            out.error = true;
+            break;
+        }
+        i = skip_ws_b(b, i + 1);
+        if i >= b.len() {
+            break;
+        }
+        if key == "function" && b[i] == b'{' {
+            // OpenAI-style wrapper: the non-stream parser uses the nested
+            // object's name/arguments when `function` is an object.
+            let nested = scan_call_object(s, b, i);
+            if nested.error {
+                out.error = true;
+                break;
+            }
+            fn_obj = true;
+            if let Some(n) = nested.name {
+                if fn_name.is_none() {
+                    fn_name = Some(n);
+                }
+            }
+            match nested.closed {
+                Some(e) => i = e,
+                None => break,
+            }
+        } else if key == "name" && !fn_obj {
+            if b[i] == b'"' {
+                let e = match scan_string_end(b, i) {
+                    ScanStep::Done(e) => e,
+                    ScanStep::Incomplete => break,
+                    ScanStep::Error => {
+                        out.error = true;
+                        break;
+                    }
+                };
+                let v = match serde_json::from_str::<String>(&s[i..e]) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        out.error = true;
+                        break;
+                    }
+                };
+                let vt = v.trim();
+                if !vt.is_empty() && top_name.is_none() {
+                    top_name = Some(vt.to_string());
+                }
+                i = e;
+            } else {
+                let e = match scan_value_end(b, i) {
+                    ScanStep::Done(e) => e,
+                    ScanStep::Incomplete => break,
+                    ScanStep::Error => {
+                        out.error = true;
+                        break;
+                    }
+                };
+                i = e;
+            }
+        } else {
+            let e = match scan_value_end(b, i) {
+                ScanStep::Done(e) => e,
+                ScanStep::Incomplete => break,
+                ScanStep::Error => {
+                    out.error = true;
+                    break;
+                }
+            };
+            i = e;
+        }
+        i = skip_ws_b(b, i);
+        if i >= b.len() {
+            break;
+        }
+        if b[i] == b',' {
+            i += 1;
+            continue;
+        }
+        if b[i] == b'}' {
+            i += 1;
+            out.top_closed = true;
+            out.top_end = i;
+            break;
+        }
+        out.error = true;
+        break;
+    }
+    out.name = if fn_obj { fn_name } else { top_name };
+    out
+}
+
+/// Encode one parser event as an OpenAI `chat.completion.chunk` (the envelope
+/// is `base`: id/object/created/model). Returns `None` for no-op events.
+fn tool_stream_chunk(base: &Value, event: &ToolStreamEvent, stamp_us: u128) -> Option<Value> {
+    let mut chunk = base.clone();
+    match event {
+        ToolStreamEvent::Content(text) => {
+            if text.is_empty() {
+                return None;
+            }
+            chunk["choices"] = json!([{
+                "index": 0,
+                "delta": {"content": text},
+                "finish_reason": null
+            }]);
+        }
+        ToolStreamEvent::ToolStart { index, name } => {
+            chunk["choices"] = json!([{
+                "index": 0,
+                "delta": {"tool_calls": [{
+                    "index": index,
+                    "id": tool_call_id(stamp_us, *index),
+                    "type": "function",
+                    "function": {"name": name, "arguments": ""}
+                }]},
+                "finish_reason": null
+            }]);
+        }
+        ToolStreamEvent::ToolArgs { index, fragment } => {
+            if fragment.is_empty() {
+                return None;
+            }
+            chunk["choices"] = json!([{
+                "index": 0,
+                "delta": {"tool_calls": [{
+                    "index": index,
+                    "function": {"arguments": fragment}
+                }]},
+                "finish_reason": null
+            }]);
+        }
+    }
+    Some(chunk)
+}
+
+/// Write parser events as SSE chunks. The role chunk (`role: assistant`,
+/// `content: null`) is written lazily before the first content/tool chunk so
+/// an early worker error (before any output) produces only the SSE error event
+/// plus `[DONE]`, matching the existing error convention.
+fn write_tool_stream_events(
+    stream: &mut TcpStream,
+    base: &Value,
+    events: &[ToolStreamEvent],
+    stamp_us: u128,
+    role_sent: &mut bool,
+) -> Result<(), String> {
+    for event in events {
+        let Some(chunk) = tool_stream_chunk(base, event, stamp_us) else {
+            continue;
+        };
+        if !*role_sent {
+            let mut first = base.clone();
+            first["choices"] = json!([{
+                "index": 0,
+                "delta": {"role": "assistant", "content": null},
+                "finish_reason": null
+            }]);
+            write_sse(stream, &first)?;
+            *role_sent = true;
+        }
+        write_sse(stream, &chunk)?;
+    }
+    Ok(())
+}
+
+/// Stream a `stream:true` chat completion with active tools incrementally.
+/// Token deltas are parsed as they arrive: prose outside `<tool_call>` blocks
+/// becomes content chunks immediately, tool-call start/argument chunks are
+/// emitted as soon as they are known (see [`ToolStreamParser`]), then a finish
+/// chunk (`finish_reason: "tool_calls"` if any call was emitted, else the
+/// engine's `finish_reason`) with `usage`, and `[DONE]`. Errors use the
+/// existing SSE error event followed by `[DONE]`.
 fn handle_chat_tool_stream(
     stream: &mut TcpStream,
     rx: Receiver<Event>,
@@ -1480,11 +2575,26 @@ fn handle_chat_tool_stream(
     model: &str,
     quiet: bool,
 ) -> Result<(), String> {
+    let base = chat_chunk_base(id, created, model);
+    let stamp = unix_us();
+    let mut parser = ToolStreamParser::new();
+    let mut role_sent = false;
+    let mut prev_clean = String::new();
     let mut err: Option<String> = None;
     let mut done: Option<GenResult> = None;
+
     for ev in rx {
         match ev {
-            Event::Token { .. } => {}
+            Event::Token { text } => {
+                let clean = crate::session::stream_visible(&text);
+                let delta = crate::session::stream_delta(&prev_clean, clean);
+                prev_clean = clean.to_string();
+                if delta.is_empty() {
+                    continue;
+                }
+                let out = parser.push_append(&delta);
+                write_tool_stream_events(stream, &base, &out, stamp, &mut role_sent)?;
+            }
             Event::Done(r) => {
                 done = Some(r);
                 break;
@@ -1495,17 +2605,40 @@ fn handle_chat_tool_stream(
             }
         }
     }
+
     if let Some(e) = err {
         let _ = write_sse(stream, &sse_error_event(&e));
     } else if let Some(r) = done {
-        let parsed = parse_tool_response(&r.text);
+        // Reconcile the final visible text (stop-string trim / held-back FFFD)
+        // the same way the no-tools streaming path does.
+        let final_clean = crate::session::stream_visible(&r.text);
+        let delta = crate::session::stream_delta(&prev_clean, final_clean);
+        if !delta.is_empty() {
+            let out = parser.push_append(&delta);
+            write_tool_stream_events(stream, &base, &out, stamp, &mut role_sent)?;
+        }
+        let mut tail = Vec::new();
+        parser.finish(&mut tail);
+        write_tool_stream_events(stream, &base, &tail, stamp, &mut role_sent)?;
+        // Ensure the role chunk exists even for an empty generation.
+        if !role_sent {
+            let mut first = base.clone();
+            first["choices"] = json!([{
+                "index": 0,
+                "delta": {"role": "assistant", "content": null},
+                "finish_reason": null
+            }]);
+            write_sse(stream, &first)?;
+        }
+        let any_call = parser.call_count() > 0;
         if !quiet {
-            let tool_note = match &parsed {
-                Some(p) => format!(" [tool_calls={}]", p.calls.len()),
-                None => String::new(),
+            let tool_note = if any_call {
+                format!(" [tool_calls={}]", parser.call_count())
+            } else {
+                String::new()
             };
             eprintln!(
-                "[serve] chat {} (stream, buffered): {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s){}{}",
+                "[serve] chat {} (stream, tools): {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s){}{}",
                 id,
                 r.prompt_tokens,
                 r.cached_tokens,
@@ -1518,17 +2651,19 @@ fn handle_chat_tool_stream(
                 tool_note
             );
         }
-        let chunks = chat_buffered_stream_chunks(
-            id,
-            created,
-            model,
-            &r,
-            parsed.as_ref(),
-            unix_us(),
-        );
-        for chunk in &chunks {
-            write_sse(stream, chunk)?;
-        }
+        let mut fin = base.clone();
+        let finish_reason: &str = if any_call {
+            "tool_calls"
+        } else {
+            r.finish_reason.as_str()
+        };
+        fin["choices"] = json!([{
+            "index": 0,
+            "delta": {},
+            "finish_reason": finish_reason
+        }]);
+        fin["usage"] = usage_of(&r);
+        write_sse(stream, &fin)?;
     }
     stream
         .write_all(b"data: [DONE]\n\n")
@@ -1565,7 +2700,7 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
     let stream_mode = get_bool(&v, "stream").unwrap_or(false);
     // Tool-call markup is incompatible with constrained JSON-object decoding:
     // reject before rendering/submitting. `stream:true` + active tools is
-    // supported by buffering the generation (see `handle_chat_tool_stream`).
+    // supported by incremental streaming (see `handle_chat_tool_stream`).
     if constrained && tools_on {
         return send_error(
             stream,
@@ -1689,8 +2824,25 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
     // `tool_choice:"none"` renders as if no tools were supplied; otherwise the
     // validated tools go into the GGUF template context.
     let effective_tools: &[Value] = if tools_on { &tools } else { &[] };
-    let prompt = match sh.tok.render_chat_with_tools(&msgs, think, effective_tools) {
-        Ok(text) => sh.tok.encode(&text),
+    // Assistant token-id history (round 131): replace matching plain assistant
+    // history contents with sentinels before rendering, then splice the exact
+    // recorded generated content ids back after template rendering. Skipped for
+    // image requests (placeholder expansion rewrites the token stream).
+    let history_dbg = std::env::var_os("INF_TOKEN_HISTORY_DEBUG").is_some();
+    let (render_msgs, overrides) = if images.is_empty() {
+        sh.history.sanitize_messages(&msgs)
+    } else {
+        (msgs.clone(), Vec::new())
+    };
+    if history_dbg {
+        eprintln!(
+            "[history] sanitize: enabled={} overrides={}",
+            sh.history.is_enabled(),
+            overrides.len()
+        );
+    }
+    let prompt = match sh.tok.render_chat_with_tools(&render_msgs, think, effective_tools) {
+        Ok(text) => sh.tok.encode_with_overrides(&text, &overrides),
         Err(e) => return send_error(stream, 500, &format!("chat template: {e}")),
     };
     let (prompt, image_ranges) = if images.is_empty() {
@@ -1737,6 +2889,15 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
             "n>1 is not supported with stream=true (use non-streaming requests)",
         );
     }
+    // Record exact generated content ids for later turns only for plain chat:
+    // tools (markup/tool_calls), thinking (tags not rendered verbatim), n>1
+    // (multiple choices), images, and stop-string runs (truncated text) are
+    // excluded. `derive_content_ids` additionally refuses mismatched tokens.
+    let history_ok = !tools_on
+        && !think
+        && n == 1
+        && images.is_empty()
+        && params.stop_strings.is_empty();
     let mut nonstream_results: Vec<GenResult> = Vec::new();
     if !stream_mode {
         for i in 0..n {
@@ -1787,6 +2948,23 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
             } else {
                 None
             };
+            if history_ok {
+                if let Some(ids) =
+                    derive_content_ids(&sh.tok, &r.tokens, &r.text, &r.finish_reason)
+                {
+                    if history_dbg {
+                        let re = sh.tok.encode(&r.text);
+                        eprintln!(
+                            "[history] record: ids={} reencode={} equal={} content={:?}",
+                            ids.len(),
+                            re.len(),
+                            ids == re,
+                            r.text
+                        );
+                    }
+                    sh.history.record(&r.text, &ids);
+                }
+            }
             let tool_note = match &parsed {
                 Some(p) => format!(" [tool_calls={}]", p.calls.len()),
                 None => String::new(),
@@ -1885,6 +3063,21 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
         let _ = write_sse(stream, &sse_error_event(&e));
     }
     if let Some(r) = done {
+        if history_ok {
+            if let Some(ids) = derive_content_ids(&sh.tok, &r.tokens, &r.text, &r.finish_reason) {
+                if history_dbg {
+                    let re = sh.tok.encode(&r.text);
+                    eprintln!(
+                        "[history] record: ids={} reencode={} equal={} content={:?}",
+                        ids.len(),
+                        re.len(),
+                        ids == re,
+                        r.text
+                    );
+                }
+                sh.history.record(&r.text, &ids);
+            }
+        }
         if !sh.quiet {
             eprintln!(
                 "[serve] chat {} (stream): {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s)",
@@ -2379,9 +3572,9 @@ mod tests {
         assert!(err.contains("function.name"), "{err}");
     }
 
-    // ----- streaming with active tools (buffered SSE emission) -----
+    // ----- streaming with active tools (incremental SSE emission) -----
 
-    fn buffered_gen_result(text: &str, finish_reason: &str) -> GenResult {
+    fn test_gen_result(text: &str, finish_reason: &str) -> GenResult {
         GenResult {
             tokens: vec![11, 22, 33],
             text: text.to_string(),
@@ -2397,197 +3590,154 @@ mod tests {
         }
     }
 
-    #[test]
-    fn buffered_stream_tool_calls_chunks_shape() {
-        // Qwen3 JSON tool-call markup (what the model emits as raw text).
-        let r = buffered_gen_result(
-            "  <tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\n",
-            "stop",
-        );
-        let parsed = parse_tool_response(&r.text).unwrap();
-        assert_eq!(parsed.calls.len(), 1);
-        assert_eq!(parsed.content, None);
-        let chunks = chat_buffered_stream_chunks(
-            "chatcmpl-test",
-            1_700_000_000,
-            "Qwen3-0.6B",
-            &r,
-            Some(&parsed),
-            0x1234,
-        );
-        assert_eq!(chunks.len(), 3); // role + one tool call + finish
-        // Chunk 1: role chunk with explicit null content; no markup as content.
-        let first = &chunks[0];
-        assert_eq!(first["id"], "chatcmpl-test");
-        assert_eq!(first["object"], "chat.completion.chunk");
-        assert_eq!(first["created"], 1_700_000_000u64);
-        assert_eq!(first["model"], "Qwen3-0.6B");
-        assert_eq!(
-            first["choices"][0],
-            json!({"index": 0, "delta": {"role": "assistant", "content": null}, "finish_reason": null})
-        );
-        // Chunk 2: one indexed tool_call delta.
-        let tc_chunk = &chunks[1];
-        assert_eq!(tc_chunk["choices"][0]["finish_reason"], Value::Null);
-        let d = &tc_chunk["choices"][0]["delta"];
-        assert!(d.get("content").is_none(), "{d}");
-        assert!(d.get("role").is_none(), "{d}");
-        let tc = &d["tool_calls"][0];
-        assert_eq!(tc["index"], 0);
-        assert_eq!(tc["type"], "function");
-        let id = tc["id"].as_str().unwrap();
-        assert!(id.starts_with("call_"), "{id}");
-        assert_eq!(tc["function"]["name"], "get_weather");
-        assert_eq!(tc["function"]["arguments"], "{\"city\":\"Paris\"}");
-        // Finish chunk: tool_calls + usage matching the non-stream shape.
-        let fin = &chunks[2];
-        assert_eq!(
-            fin["choices"][0],
-            json!({"index": 0, "delta": {}, "finish_reason": "tool_calls"})
-        );
-        assert_eq!(
-            fin["usage"],
-            json!({
-                "prompt_tokens": 10,
-                "completion_tokens": 3,
-                "total_tokens": 13,
-                "prompt_tokens_details": {"cached_tokens": 4}
-            })
-        );
-        // No content delta anywhere carries raw `<tool_call>` markup.
-        for c in &chunks {
-            if let Some(s) = c["choices"][0]["delta"].get("content").and_then(|x| x.as_str()) {
-                assert!(!s.contains("<tool_call>"), "leaked markup: {s}");
-            }
+    /// Drive the parser with appended token pieces (real `Event::Token.text` is
+    /// cumulative, so the handler derives appended deltas with
+    /// `stream_visible` / `stream_delta`). Returns the per-piece events and the
+    /// events emitted by `finish`.
+    fn drive_parser(
+        pieces: &[&str],
+    ) -> (Vec<Vec<ToolStreamEvent>>, Vec<ToolStreamEvent>, ToolStreamParser) {
+        let mut parser = ToolStreamParser::new();
+        let mut per = Vec::new();
+        let mut cum = String::new();
+        let mut prev = String::new();
+        for p in pieces {
+            cum.push_str(p);
+            let clean = crate::session::stream_visible(&cum);
+            let delta = crate::session::stream_delta(&prev, clean);
+            prev = clean.to_string();
+            per.push(if delta.is_empty() {
+                Vec::new()
+            } else {
+                parser.push_append(&delta)
+            });
         }
+        let mut tail = Vec::new();
+        parser.finish(&mut tail);
+        (per, tail, parser)
     }
 
-    #[test]
-    fn buffered_stream_tool_calls_multiple_and_xml() {
-        // Qwen3.5 / Qwen4 XML markup with two calls -> two indexed tool_call
-        // chunks with distinct ids; finish_reason is always tool_calls.
-        let r = buffered_gen_result(
-            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>\n</tool_call>",
-            "length",
-        );
-        let parsed = parse_tool_response(&r.text).unwrap();
-        assert_eq!(parsed.calls.len(), 2);
-        assert_eq!(parsed.content, None);
-        let chunks = chat_buffered_stream_chunks("id", 1, "m", &r, Some(&parsed), 7);
-        assert_eq!(chunks.len(), 4); // role + 2 calls + finish
-        let tc0 = &chunks[1]["choices"][0]["delta"]["tool_calls"][0];
-        let tc1 = &chunks[2]["choices"][0]["delta"]["tool_calls"][0];
-        assert_eq!(tc0["index"], 0);
-        assert_eq!(tc0["function"]["name"], "get_weather");
-        assert_eq!(tc0["function"]["arguments"], "{\"city\":\"Paris\"}");
-        assert_eq!(tc1["index"], 1);
-        assert_eq!(tc1["function"]["name"], "get_time");
-        assert_eq!(tc1["function"]["arguments"], "{\"tz\":\"UTC\"}");
-        assert_ne!(tc0["id"], tc1["id"]);
-        assert_eq!(chunks[3]["choices"][0]["finish_reason"], "tool_calls");
-        assert_eq!(chunks[3]["usage"]["completion_tokens"], 3);
+    fn flatten_events(per: &[Vec<ToolStreamEvent>], tail: &[ToolStreamEvent]) -> Vec<ToolStreamEvent> {
+        let mut out = Vec::new();
+        for v in per {
+            out.extend(v.iter().cloned());
+        }
+        out.extend(tail.iter().cloned());
+        out
     }
 
-    #[test]
-    fn buffered_stream_prose_then_tool_call_keeps_prose_drops_markup() {
-        let prose = "I'll check the weather in Paris for you right away.";
-        let markup = format!(
-            "{prose}<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
-        );
-        let r = buffered_gen_result(&markup, "stop");
-        let parsed = parse_tool_response(&r.text).unwrap();
-        assert_eq!(parsed.content.as_deref(), Some(prose));
-        assert_eq!(parsed.calls.len(), 1);
-        let chunks = chat_buffered_stream_chunks("chatcmpl-prose", 5, "m", &r, Some(&parsed), 11);
-        // role + prose content delta + tool_call delta + finish
-        assert_eq!(chunks.len(), 4);
-        assert_eq!(
-            chunks[0]["choices"][0]["delta"],
-            json!({"role": "assistant", "content": null})
-        );
-        assert_eq!(chunks[1]["choices"][0]["delta"], json!({"content": prose}));
-        let tc = &chunks[2]["choices"][0]["delta"]["tool_calls"][0];
-        assert_eq!(tc["function"]["name"], "get_weather");
-        assert_eq!(tc["function"]["arguments"], "{\"city\":\"Paris\"}");
-        assert_eq!(
-            chunks[3]["choices"][0],
-            json!({"index": 0, "delta": {}, "finish_reason": "tool_calls"})
-        );
-        assert_eq!(chunks[3]["usage"]["prompt_tokens"], 10);
-        // Concatenated content deltas equal the non-stream message.content
-        // and never carry raw markup.
-        let joined: String = chunks
-            .iter()
-            .filter_map(|c| {
-                c["choices"][0]["delta"]
-                    .get("content")
-                    .and_then(|x| x.as_str())
-            })
-            .collect();
-        assert_eq!(joined, prose);
-        for c in &chunks {
-            if let Some(s) = c["choices"][0]["delta"].get("content").and_then(|x| x.as_str()) {
-                for needle in ["<tool_call>", "</tool_call>", "<function=", "<parameter="] {
-                    assert!(!s.contains(needle), "markup leaked in delta: {s}");
+    /// Assemble `(content, [(index, name, arguments)])` from parser events.
+    fn assemble_parser(events: &[ToolStreamEvent]) -> (String, Vec<(usize, String, String)>) {
+        let mut content = String::new();
+        let mut calls: Vec<(usize, String, String)> = Vec::new();
+        for e in events {
+            match e {
+                ToolStreamEvent::Content(s) => content.push_str(s),
+                ToolStreamEvent::ToolStart { index, name } => {
+                    while calls.len() <= *index {
+                        calls.push((calls.len(), String::new(), String::new()));
+                    }
+                    calls[*index].1 = name.clone();
+                }
+                ToolStreamEvent::ToolArgs { index, fragment } => {
+                    while calls.len() <= *index {
+                        calls.push((calls.len(), String::new(), String::new()));
+                    }
+                    calls[*index].2.push_str(fragment);
                 }
             }
         }
+        (content, calls)
     }
 
-    #[test]
-    fn buffered_stream_plain_content_matches_nonstream() {
-        let text = "hello";
-        let r = buffered_gen_result(text, "stop");
-        assert!(parse_tool_calls(&r.text).is_none());
-        let chunks = chat_buffered_stream_chunks("chatcmpl-p", 42, "m", &r, None, 99);
-        assert_eq!(chunks.len(), 3); // role + content + finish
-        assert_eq!(chunks[0]["choices"][0]["delta"], json!({"role": "assistant"}));
-        assert_eq!(chunks[1]["choices"][0]["delta"], json!({"content": "hello"}));
-        assert_eq!(chunks[1]["choices"][0]["finish_reason"], Value::Null);
-        assert_eq!(
-            chunks[2]["choices"][0],
-            json!({"index": 0, "delta": {}, "finish_reason": "stop"})
-        );
-        assert_eq!(chunks[2]["usage"]["prompt_tokens"], 10);
-        assert_eq!(chunks[2]["usage"]["completion_tokens"], 3);
-        assert_eq!(chunks[2]["usage"]["total_tokens"], 13);
-        assert_eq!(chunks[2]["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
-        // Concatenated content deltas equal the non-streaming message.content.
-        let joined: String = chunks
-            .iter()
-            .filter_map(|c| {
-                c["choices"][0]["delta"]
-                    .get("content")
-                    .and_then(|x| x.as_str())
-            })
-            .collect();
-        assert_eq!(joined, text);
-        for c in &chunks {
-            assert!(c["choices"][0]["delta"].get("tool_calls").is_none(), "{c}");
+    /// Cumulative `Event::Token` events for `pieces` (the shape the worker
+    /// sends: each token carries all visible text so far).
+    fn token_events(pieces: &[&str]) -> Vec<Event> {
+        let mut out = Vec::new();
+        let mut cum = String::new();
+        for p in pieces {
+            cum.push_str(p);
+            out.push(Event::Token { text: cum.clone() });
         }
-        // Empty plain generation (e.g. length stop before any text): one empty
-        // content delta still keeps concatenation == non-stream content.
-        let r = buffered_gen_result("", "length");
-        let chunks = chat_buffered_stream_chunks("x", 0, "m", &r, None, 0);
-        assert_eq!(chunks.len(), 3);
-        assert_eq!(chunks[1]["choices"][0]["delta"], json!({"content": ""}));
-        assert_eq!(
-            chunks[2]["choices"][0],
-            json!({"index": 0, "delta": {}, "finish_reason": "length"})
-        );
+        out
     }
 
-    #[test]
-    fn buffered_stream_error_event_matches_sse_convention() {
-        assert_eq!(
-            sse_error_event("worker exploded"),
-            json!({"error": {"message": "worker exploded", "type": "server_error"}})
-        );
+    /// Parse an SSE body: every non-empty line must be a `data: ` line and the
+    /// body must end with `data: [DONE]\n\n`.
+    fn parse_sse(body: &str) -> Vec<Value> {
+        assert!(body.ends_with("data: [DONE]\n\n"), "missing [DONE]: {body}");
+        let mut out = Vec::new();
+        for line in body.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let p = line
+                .strip_prefix("data: ")
+                .unwrap_or_else(|| panic!("unexpected SSE line: {line:?}"));
+            if p == "[DONE]" {
+                continue;
+            }
+            out.push(serde_json::from_str::<Value>(p).unwrap());
+        }
+        out
+    }
+
+    #[derive(Debug, Default)]
+    struct SseCall {
+        id: String,
+        kind: String,
+        name: String,
+        args: String,
+    }
+
+    /// Assemble streamed chunks: content, tool calls (fragments concatenated),
+    /// finish_reason, usage.
+    fn assemble_sse(chunks: &[Value]) -> (String, Vec<SseCall>, Option<String>, Option<Value>) {
+        let mut content = String::new();
+        let mut calls: Vec<SseCall> = Vec::new();
+        let mut finish: Option<String> = None;
+        let mut usage: Option<Value> = None;
+        for c in chunks {
+            let ch = &c["choices"][0];
+            let d = &ch["delta"];
+            if let Some(s) = d.get("content").and_then(|x| x.as_str()) {
+                content.push_str(s);
+            }
+            if let Some(arr) = d.get("tool_calls").and_then(|x| x.as_array()) {
+                for tc in arr {
+                    let idx = tc["index"].as_u64().expect("tool_call index") as usize;
+                    while calls.len() <= idx {
+                        calls.push(SseCall::default());
+                    }
+                    if let Some(s) = tc.get("id").and_then(|x| x.as_str()) {
+                        calls[idx].id = s.to_string();
+                    }
+                    if let Some(s) = tc.get("type").and_then(|x| x.as_str()) {
+                        calls[idx].kind = s.to_string();
+                    }
+                    if let Some(f) = tc.get("function") {
+                        if let Some(s) = f.get("name").and_then(|x| x.as_str()) {
+                            calls[idx].name = s.to_string();
+                        }
+                        if let Some(s) = f.get("arguments").and_then(|x| x.as_str()) {
+                            calls[idx].args.push_str(s);
+                        }
+                    }
+                }
+            }
+            if let Some(fr) = ch.get("finish_reason").and_then(|x| x.as_str()) {
+                finish = Some(fr.to_string());
+            }
+            if let Some(u) = c.get("usage") {
+                usage = Some(u.clone());
+            }
+        }
+        (content, calls, finish, usage)
     }
 
     /// Feed `events` through `handle_chat_tool_stream` over a loopback socket
     /// and return `(handler result, raw SSE body)`.
-    fn run_buffered_tool_stream(events: Vec<Event>) -> (Result<(), String>, String) {
+    fn run_tool_stream(events: Vec<Event>) -> (Result<(), String>, String) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let mut client = TcpStream::connect(addr).unwrap();
@@ -2611,177 +3761,659 @@ mod tests {
         (res, body)
     }
 
+    /// `call_<stamp:016x><index:04x>` id shape check.
+    fn assert_call_id(id: &str) {
+        assert!(id.starts_with("call_"), "bad call id: {id}");
+        assert_eq!(id.len(), 5 + 16 + 4, "bad call id length: {id}");
+        assert!(
+            id[5..].chars().all(|c| c.is_ascii_hexdigit()),
+            "bad call id hex: {id}"
+        );
+    }
+
     #[test]
-    fn buffered_stream_handler_emits_tool_calls_plain_and_error() {
-        fn parsed_sse(body: &str) -> Vec<Value> {
-            assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
-            let mut out = Vec::new();
-            for line in body.lines() {
-                if line.is_empty() {
-                    continue;
+    fn tool_stream_json_emits_name_then_args_before_close() {
+        // Qwen3 JSON markup split mid-tag, mid-name, mid-argument and before
+        // the closing tag, to prove emission is incremental.
+        let pieces = [
+            "  <tool_",
+            "call>\n{\"na",
+            "me\": \"get_weather\", \"arguments\": {\"city\": \"Par",
+            "is\"}}",
+            "</tool_call>\n",
+        ];
+        let (per, tail, parser) = drive_parser(&pieces);
+        // Partial `<tool_` is held: no markup / content leaks.
+        assert!(per[0].is_empty(), "{:?}", per[0]);
+        // Open tag + partial JSON name: still nothing to emit.
+        assert!(per[1].is_empty(), "{:?}", per[1]);
+        // `"name"` parsed: the tool start (index/name) arrives immediately,
+        // before any arguments exist.
+        assert_eq!(
+            per[2],
+            vec![ToolStreamEvent::ToolStart {
+                index: 0,
+                name: "get_weather".into()
+            }]
+        );
+        // Argument value closes: canonical argument fragment(s) arrive before
+        // `</tool_call>` is generated.
+        assert!(!per[3].is_empty(), "no argument fragments at value close");
+        assert!(
+            per[3]
+                .iter()
+                .all(|e| matches!(e, ToolStreamEvent::ToolArgs { index: 0, .. })),
+            "{:?}",
+            per[3]
+        );
+        // Closing tag: validation only; nothing new is emitted.
+        assert!(per[4].is_empty(), "{:?}", per[4]);
+        assert!(tail.is_empty(), "{:?}", tail);
+
+        let events = flatten_events(&per, &tail);
+        let (content, calls) = assemble_parser(&events);
+        assert_eq!(content, "");
+        let full = "  <tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\n";
+        let nonstream = parse_tool_response(full.trim()).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "get_weather");
+        assert_eq!(calls[0].2, nonstream.calls[0].arguments_string());
+        assert_eq!(calls[0].2, "{\"city\":\"Paris\"}");
+        assert_eq!(parser.call_count(), 1);
+        // No content/tool event ever carries raw markup.
+        for e in &events {
+            if let ToolStreamEvent::Content(s) = e {
+                for needle in ["<tool_call>", "</tool_call>", "<function=", "<parameter="] {
+                    assert!(!s.contains(needle), "markup leaked: {s}");
                 }
-                let p = line
-                    .strip_prefix("data: ")
-                    .unwrap_or_else(|| panic!("unexpected SSE line: {line:?}"));
-                if p == "[DONE]" {
-                    continue;
-                }
-                out.push(serde_json::from_str::<Value>(p).unwrap());
             }
-            out
+        }
+    }
+
+    #[test]
+    fn tool_stream_prose_streams_before_and_after_call() {
+        let prose = "Let me check the weather for you.";
+        let full = format!(
+            "{prose} <tool_call>\n{{\"name\": \"get_weather\", \"arguments\": {{\"city\": \"Paris\"}}}}\n</tool_call>\nThen I'll answer."
+        );
+        let pieces = [
+            "Let me ",
+            "check the weather for you. ",
+            "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\n",
+            "Then I'll answer.",
+        ];
+        let (per, tail, _) = drive_parser(&pieces);
+        // The prose streams before the block is even seen.
+        assert_eq!(per[0], vec![ToolStreamEvent::Content("Let me".into())]);
+        assert_eq!(
+            per[1],
+            vec![ToolStreamEvent::Content(" check the weather for you.".into())]
+        );
+        // The call's start + args are emitted as the block closes in piece 2.
+        assert!(
+            per[2]
+                .iter()
+                .any(|e| matches!(e, ToolStreamEvent::ToolStart { index: 0, name } if name == "get_weather")),
+            "{:?}",
+            per[2]
+        );
+        assert!(
+            per[2]
+                .iter()
+                .any(|e| matches!(e, ToolStreamEvent::ToolArgs { index: 0, .. })),
+            "{:?}",
+            per[2]
+        );
+        // Prose after the call streams with the non-stream `\n` piece join.
+        assert_eq!(
+            per[3],
+            vec![ToolStreamEvent::Content("\nThen I'll answer.".into())]
+        );
+        assert!(tail.is_empty(), "{:?}", tail);
+
+        let events = flatten_events(&per, &tail);
+        let (content, calls) = assemble_parser(&events);
+        let nonstream = parse_tool_response(&full).unwrap();
+        assert_eq!(Some(content.clone()), nonstream.content);
+        assert_eq!(content, "Let me check the weather for you.\nThen I'll answer.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, nonstream.calls[0].name);
+        assert_eq!(calls[0].2, nonstream.calls[0].arguments_string());
+        for needle in ["<tool_call>", "</tool_call>"] {
+            assert!(!content.contains(needle), "markup leaked: {content}");
+        }
+    }
+
+    #[test]
+    fn tool_stream_multiple_json_calls_canonical_args_and_global_indices() {
+        // Two JSON blocks with prose around/between them; arguments keys are
+        // emitted out of order by the model and must still match the
+        // non-stream canonical (sorted-key, compact) `arguments_string()`.
+        let full = "First I'll look it up.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"unit\": \"celsius\", \"city\": \"Paris\"}}\n</tool_call>\nThen the time.\n<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"tz\": \"UTC\", \"format\": \"24h\"}}\n</tool_call>\nDone.";
+        let pieces = [
+            "First I'll look it up.\n<tool_",
+            "call>\n{\"name\": \"get_weather\", \"arguments\": {\"unit\": \"celsius\", \"city\": \"Par",
+            "is\"}}\n</tool_call>\nThen the time.\n<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"tz\": \"UTC\", \"format\": \"24h\"}}\n</tool_call>\nDone.",
+        ];
+        let (per, tail, _) = drive_parser(&pieces);
+        // Piece 0: prose before the (partial) open tag streams immediately.
+        assert_eq!(
+            per[0],
+            vec![ToolStreamEvent::Content("First I'll look it up.".into())]
+        );
+        // Piece 1: name parsed -> start chunk for call 0, args not yet closed.
+        assert_eq!(
+            per[1],
+            vec![ToolStreamEvent::ToolStart {
+                index: 0,
+                name: "get_weather".into()
+            }]
+        );
+        // Piece 2: args fragments for call 0, interleaved prose, then call 1
+        // (start + args), trailing prose.
+        let p2 = &per[2];
+        let pos = |pred: &dyn Fn(&ToolStreamEvent) -> bool| -> Vec<usize> {
+            p2.iter().enumerate().filter(|(_, e)| pred(e)).map(|(i, _)| i).collect()
+        };
+        let start0 = pos(&|e| matches!(e, ToolStreamEvent::ToolStart { index: 0, .. }));
+        let args0 = pos(&|e| matches!(e, ToolStreamEvent::ToolArgs { index: 0, .. }));
+        let start1 = pos(&|e| matches!(e, ToolStreamEvent::ToolStart { index: 1, .. }));
+        let args1 = pos(&|e| matches!(e, ToolStreamEvent::ToolArgs { index: 1, .. }));
+        assert_eq!(start0.len(), 0, "call 0 start was in piece 1");
+        assert!(!args0.is_empty(), "no arg fragments for call 0: {p2:?}");
+        assert_eq!(start1.len(), 1, "call 1 start missing: {p2:?}");
+        assert!(!args1.is_empty(), "no arg fragments for call 1: {p2:?}");
+        let mid_content = pos(&|e| matches!(e, ToolStreamEvent::Content(s) if s == "\nThen the time."));
+        assert_eq!(mid_content.len(), 1, "prose between calls missing: {p2:?}");
+        assert!(mid_content[0] > *args0.last().unwrap() && mid_content[0] < start1[0]);
+        let end_content = pos(&|e| matches!(e, ToolStreamEvent::Content(s) if s == "\nDone."));
+        assert_eq!(end_content.len(), 1, "trailing prose missing: {p2:?}");
+        assert!(end_content[0] > *args1.last().unwrap());
+        assert!(tail.is_empty(), "{:?}", tail);
+
+        let events = flatten_events(&per, &tail);
+        let (content, calls) = assemble_parser(&events);
+        let nonstream = parse_tool_response(&full).unwrap();
+        assert_eq!(Some(content.clone()), nonstream.content);
+        assert_eq!(content, "First I'll look it up.\nThen the time.\nDone.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), nonstream.calls.len());
+        for (i, c) in calls.iter().enumerate() {
+            assert_eq!(c.0, i, "global index");
+            assert_eq!(c.1, nonstream.calls[i].name);
+            // Exact canonical argument string, including sorted keys.
+            assert_eq!(c.2, nonstream.calls[i].arguments_string());
+            let v: Value = serde_json::from_str(&c.2).expect("valid args JSON");
+            assert_eq!(v, nonstream.calls[i].arguments);
+        }
+        assert_eq!(calls[0].2, "{\"city\":\"Paris\",\"unit\":\"celsius\"}");
+        assert_eq!(calls[1].2, "{\"format\":\"24h\",\"tz\":\"UTC\"}");
+    }
+
+    #[test]
+    fn tool_stream_xml_blocks_emit_when_each_block_closes() {
+        // Two XML blocks, the second with two `<function=...>` entries; block 1
+        // closes in piece 0, block 2 in piece 1.
+        let full = "I'll check. <tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>\nThen.\n<tool_call>\n<function=a></function><function=b>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>\nDone.";
+        let pieces = [
+            "I'll check. <tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_",
+            "call>\nThen.\n<tool_call>\n<function=a></function><function=b>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>\nDone.",
+        ];
+        let (per, tail, parser) = drive_parser(&pieces);
+        // Piece 0: prose streams, block 1 is still open (partial close tag
+        // held) so no tool-call delta yet.
+        assert_eq!(
+            per[0],
+            vec![ToolStreamEvent::Content("I'll check.".into())],
+            "unexpected events before block close: {:?}",
+            per[0]
+        );
+        // Piece 1: block 1 closes -> call 0; prose; block 2 closes -> calls 1,2;
+        // trailing prose.
+        let p1 = &per[1];
+        let starts: Vec<(usize, &str)> = p1
+            .iter()
+            .filter_map(|e| match e {
+                ToolStreamEvent::ToolStart { index, name } => Some((*index, name.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            starts,
+            vec![(0, "get_weather"), (1, "a"), (2, "b")],
+            "tool start order: {p1:?}"
+        );
+        assert!(p1.iter().any(|e| matches!(e, ToolStreamEvent::Content(s) if s == "\nThen.")), "{p1:?}");
+        assert!(p1.iter().any(|e| matches!(e, ToolStreamEvent::Content(s) if s == "\nDone.")), "{p1:?}");
+        assert!(tail.is_empty(), "{:?}", tail);
+
+        let events = flatten_events(&per, &tail);
+        let (content, calls) = assemble_parser(&events);
+        let nonstream = parse_tool_response(&full).unwrap();
+        assert_eq!(Some(content.clone()), nonstream.content);
+        assert_eq!(content, "I'll check.\nThen.\nDone.");
+        assert_eq!(calls.len(), 3);
+        for (i, c) in calls.iter().enumerate() {
+            assert_eq!(c.0, i, "global index");
+            assert_eq!(c.1, nonstream.calls[i].name);
+            assert_eq!(c.2, nonstream.calls[i].arguments_string());
+        }
+        assert_eq!(calls[0].2, "{\"city\":\"Paris\"}");
+        assert_eq!(calls[1].2, "{}");
+        assert_eq!(calls[2].2, "{\"x\":\"1\"}");
+        assert_eq!(parser.call_count(), 3);
+        for needle in ["<tool_call>", "</tool_call>", "<function=", "<parameter="] {
+            assert!(!content.contains(needle), "markup leaked: {content}");
+        }
+    }
+
+    #[test]
+    fn tool_stream_json_array_and_function_wrapper_blocks() {
+        // OpenAI-style `function` wrapper: the nested name is emitted early.
+        let wrapper = "<tool_call>{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"arguments\":{\"x\":1}}}</tool_call>";
+        let pieces = ["<tool_call>{\"type\":\"function\",\"function\":", "{\"name\":\"ping\",", "\"arguments\":{\"x\":1}}}", "</tool_call>"];
+        let (per, tail, _) = drive_parser(&pieces);
+        assert!(per[0].is_empty(), "{:?}", per[0]);
+        assert_eq!(
+            per[1],
+            vec![ToolStreamEvent::ToolStart {
+                index: 0,
+                name: "ping".into()
+            }],
+            "nested function name emitted early: {:?}",
+            per[1]
+        );
+        assert!(per[2].iter().all(|e| matches!(e, ToolStreamEvent::ToolArgs { index: 0, .. })), "{:?}", per[2]);
+        assert!(per[3].is_empty(), "{:?}", per[3]);
+        let events = flatten_events(&per, &tail);
+        let (content, calls) = assemble_parser(&events);
+        assert_eq!(content, "");
+        let nonstream = parse_tool_response(wrapper).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "ping");
+        assert_eq!(calls[0].2, nonstream.calls[0].arguments_string());
+        assert_eq!(calls[0].2, "{\"x\":1}");
+
+        // JSON array of calls: parsed at block close, all calls emitted in order.
+        let arr = "<tool_call>[{\"name\":\"a\",\"arguments\":{\"x\":1}},{\"name\":\"b\"}]</tool_call>";
+        let (per, tail, _) = drive_parser(&["<tool_call>[{\"name\":\"a\",", "\"arguments\":{\"x\":1}},{\"name\":\"b\"}]", "</tool_call>"]);
+        assert!(per[0].is_empty(), "{:?}", per[0]);
+        assert!(per[1].is_empty(), "array block emits at close: {:?}", per[1]);
+        let (content, calls) = assemble_parser(&flatten_events(&per, &tail));
+        assert_eq!(content, "");
+        let nonstream = parse_tool_response(arr).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], (0, "a".into(), nonstream.calls[0].arguments_string()));
+        assert_eq!(calls[1], (1, "b".into(), nonstream.calls[1].arguments_string()));
+        assert_eq!(calls[0].2, "{\"x\":1}");
+        assert_eq!(calls[1].2, "{}");
+    }
+
+    #[test]
+    fn tool_stream_malformed_falls_back_to_exact_raw_content() {
+        // Malformed block before any name was emitted: every byte of the raw
+        // generation reaches content (markup included), no tool call chunks.
+        let raw = "prefix <tool_call>not a call</tool_call> suffix";
+        let (per, tail, parser) = drive_parser(&["prefix ", "<tool_call>not ", "a call</tool_call> suffix"]);
+        let events = flatten_events(&per, &tail);
+        let (content, calls) = assemble_parser(&events);
+        assert_eq!(content, raw);
+        assert!(calls.is_empty(), "{calls:?}");
+        assert_eq!(parser.call_count(), 0);
+        // Prose before the malformed block still streamed early.
+        assert_eq!(per[0], vec![ToolStreamEvent::Content("prefix".into())]);
+        assert!(tail.is_empty(), "{:?}", tail);
+
+        // Missing `name`: fails before any tool delta -> raw fallback.
+        let raw = "<tool_call>{\"arguments\": {}}</tool_call>";
+        let (per, tail, _) = drive_parser(&[raw]);
+        let (content, calls) = assemble_parser(&flatten_events(&per, &tail));
+        assert_eq!(content, raw);
+        assert!(calls.is_empty(), "{calls:?}");
+
+        // No closing tag (literal `<tool_call>` in prose): raw fallback at end.
+        let raw = "Use <tool_call> for calls.";
+        let (per, tail, _) = drive_parser(&[raw]);
+        let (content, calls) = assemble_parser(&flatten_events(&per, &tail));
+        assert_eq!(content, raw);
+        assert!(calls.is_empty(), "{calls:?}");
+
+        // Plain generation with no markup: byte-exact raw content, including
+        // leading/trailing whitespace and the held trailing-newline suffix.
+        let raw = "plain text  \n";
+        let (per, tail, parser) = drive_parser(&["plain ", "text  \n"]);
+        assert_eq!(per[0], vec![ToolStreamEvent::Content("plain".into())]);
+        let (content, calls) = assemble_parser(&flatten_events(&per, &tail));
+        assert_eq!(content, raw);
+        assert!(calls.is_empty(), "{calls:?}");
+        assert_eq!(parser.call_count(), 0);
+
+        // Raw content never gets a duplicate/missing prefix when the block
+        // failed after a dropped whitespace run before `<tool_call>`.
+        let raw = "  hello <tool_call>{bad}</tool_call> tail";
+        let (per, tail, _) = drive_parser(&["  hello ", "<tool_call>{bad}</tool_call>", " tail"]);
+        let (content, calls) = assemble_parser(&flatten_events(&per, &tail));
+        assert_eq!(content, raw);
+        assert!(calls.is_empty(), "{calls:?}");
+    }
+
+    #[test]
+    fn tool_stream_malformed_after_name_keeps_start_and_delivers_raw_span() {
+        // Streaming limit: once `"name"` was valid and its start chunk went out,
+        // a later malformed argument value cannot be un-emitted. The call start
+        // (empty arguments) is kept and the raw malformed span is still
+        // delivered as content, then the rest is raw fallback.
+        let span = "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": }}</tool_call>";
+        let full = format!("{span} after");
+        let (per, tail, parser) = drive_parser(&[
+            "<tool_call>{\"name\": \"get_weather\", ",
+            "\"arguments\": {\"city\": }}",
+            "</tool_call> after",
+        ]);
+        assert_eq!(
+            per[0],
+            vec![ToolStreamEvent::ToolStart {
+                index: 0,
+                name: "get_weather".into()
+            }],
+            "start emitted as soon as name parsed"
+        );
+        // No argument fragment is emitted for the malformed value.
+        assert!(
+            !per[1]
+                .iter()
+                .chain(per[2].iter())
+                .chain(tail.iter())
+                .any(|e| matches!(e, ToolStreamEvent::ToolArgs { .. })),
+            "malformed args must not be streamed as fragments"
+        );
+        let events = flatten_events(&per, &tail);
+        let (content, calls) = assemble_parser(&events);
+        assert_eq!(content, full, "raw span + rest delivered as content");
+        assert_eq!(calls, vec![(0, "get_weather".into(), String::new())]);
+        assert_eq!(parser.call_count(), 1);
+    }
+
+    #[test]
+    fn tool_stream_think_prefix_is_dropped_before_calls() {
+        // Leading ` thinking ... </think>` (Qwen3 with enable_thinking): the
+        // reasoning prefix is held and dropped when a tool call follows, so it
+        // never leaks into content.
+        let pieces = [
+            "<thi",
+            "nk>\nLet me check the weather.\n</thi",
+            "nk>\nI'll check. ",
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
+        ];
+        let full: String = pieces.concat();
+        let (per, tail, _) = drive_parser(&pieces);
+        for (i, p) in per.iter().take(3).enumerate() {
+            assert!(
+                p.is_empty(),
+                "think prefix / pending call leaked at piece {i}: {p:?}"
+            );
+        }
+        let events = flatten_events(&per, &tail);
+        let (content, calls) = assemble_parser(&events);
+        let nonstream = parse_tool_response(&full).unwrap();
+        assert_eq!(Some(content.clone()), nonstream.content);
+        assert_eq!(content, "I'll check.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "get_weather");
+        assert_eq!(calls[0].2, nonstream.calls[0].arguments_string());
+        for needle in [" thinking", "</think>", "<tool_call>"] {
+            assert!(!content.contains(needle), "leaked {needle:?}: {content}");
         }
 
-        // Tool-call generation: raw markup arrives as token deltas and r.text,
-        // but only structured tool_calls reach the wire (no markup leak).
-        let markup = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\n";
-        let (res, body) = run_buffered_tool_stream(vec![
-            Event::Token { text: "<tool_call>".into() },
-            Event::Token { text: "\n{\"name\": \"get_weather\"}".into() },
-            Event::Token { text: " markup ignored until Done".into() },
-            Event::Done(buffered_gen_result(markup, "stop")),
-        ]);
-        assert!(res.is_ok(), "{res:?}");
-        assert!(!body.contains("<tool_call>"), "leaked markup: {body}");
-        let chunks = parsed_sse(&body);
-        assert_eq!(chunks.len(), 3);
-        assert_eq!(
-            chunks[0]["choices"][0]["delta"],
-            json!({"role": "assistant", "content": null})
-        );
-        assert_eq!(
-            chunks[1]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
-            "get_weather"
-        );
-        assert_eq!(chunks[2]["choices"][0]["finish_reason"], "tool_calls");
-        assert_eq!(chunks[2]["usage"]["prompt_tokens"], 10);
+        // Leading `</think>` (template already opened thinking) + call.
+        let pieces = [
+            "</thi",
+            "nk>\nI'll check. <tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}</tool_call>",
+        ];
+        let full: String = pieces.concat();
+        let (per, tail, _) = drive_parser(&pieces);
+        assert!(per[0].is_empty(), "{:?}", per[0]);
+        let (content, calls) = assemble_parser(&flatten_events(&per, &tail));
+        let nonstream = parse_tool_response(&full).unwrap();
+        assert_eq!(Some(content.clone()), nonstream.content);
+        assert_eq!(content, "I'll check.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].2, nonstream.calls[0].arguments_string());
 
-        // Plain buffered generation: token deltas discarded, whole r.text sent
-        // once as content, then finish + usage + [DONE].
-        let (res, body) = run_buffered_tool_stream(vec![
-            Event::Token { text: "hel".into() },
-            Event::Token { text: "lo".into() },
-            Event::Done(buffered_gen_result("hello", "stop")),
-        ]);
-        assert!(res.is_ok(), "{res:?}");
-        let chunks = parsed_sse(&body);
-        assert_eq!(chunks.len(), 3);
-        assert_eq!(chunks[0]["choices"][0]["delta"], json!({"role": "assistant"}));
-        assert_eq!(chunks[1]["choices"][0]["delta"], json!({"content": "hello"}));
-        assert_eq!(chunks[2]["choices"][0]["finish_reason"], "stop");
-        assert_eq!(chunks[2]["usage"]["total_tokens"], 13);
+        // Leading ` thinking` with NO tool call: the non-stream fallback keeps
+        // the raw text (reasoning + tag included) as content; so does the
+        // stream, flushed at finish.
+        let pieces = ["<thi", "nk>\nreasoning here\n</thi", "nk>\nHello"];
+        let raw: String = pieces.concat();
+        let (per, tail, _) = drive_parser(&pieces);
+        for p in &per {
+            assert!(p.is_empty(), "think-without-call should hold: {p:?}");
+        }
+        let (content, calls) = assemble_parser(&flatten_events(&per, &tail));
+        assert_eq!(content, raw);
+        assert!(calls.is_empty(), "{calls:?}");
+    }
+    #[test]
+    fn tool_stream_error_event_matches_sse_convention() {
+        assert_eq!(
+            sse_error_event("worker exploded"),
+            json!({"error": {"message": "worker exploded", "type": "server_error"}})
+        );
+    }
 
-        // Worker error while buffering: SSE error event + [DONE], no finish
-        // chunk and no leaked generation text.
-        let (res, body) = run_buffered_tool_stream(vec![
-            Event::Token { text: "<tool_call>".into() },
-            Event::Error("worker exploded".into()),
-        ]);
+    #[test]
+    fn tool_stream_handler_emits_incremental_sse_for_json_call() {
+        let full = "I'll check. <tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+        let pieces = [
+            "I'll check. ",
+            "<tool_call>\n{\"name\": \"get_weather\", ",
+            "\"arguments\": {\"city\": \"Paris\"}}\n",
+            "</tool_call>",
+        ];
+        let mut events = token_events(&pieces);
+        events.push(Event::Done(test_gen_result(full, "stop")));
+        let (res, body) = run_tool_stream(events);
+        assert!(res.is_ok(), "{res:?}");
+        // No raw tool markup anywhere on the SSE wire.
+        for needle in ["<tool_call>", "</tool_call>", "<function=", "<parameter="] {
+            assert!(!body.contains(needle), "leaked {needle:?}: {body}");
+        }
+        let chunks = parse_sse(&body);
+        // role + prose + tool start + args + finish
+        assert_eq!(chunks.len(), 5, "{body}");
+        // Role chunk is first (with explicit null content, as before).
+        assert_eq!(chunks[0]["id"], "chatcmpl-test");
+        assert_eq!(chunks[0]["object"], "chat.completion.chunk");
+        assert_eq!(chunks[0]["created"], 123);
+        assert_eq!(chunks[0]["model"], "m");
+        assert_eq!(
+            chunks[0]["choices"][0],
+            json!({"index": 0, "delta": {"role": "assistant", "content": null}, "finish_reason": null})
+        );
+        // Prose delta comes before any tool delta and before the finish.
+        assert_eq!(chunks[1]["choices"][0]["delta"], json!({"content": "I'll check."}));
+        assert_eq!(chunks[1]["choices"][0]["finish_reason"], Value::Null);
+        // Start chunk: index/id/type/name, initial arguments "".
+        let start = &chunks[2]["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(start["index"], 0);
+        assert_eq!(start["type"], "function");
+        let id = start["id"].as_str().unwrap();
+        assert_call_id(id);
+        assert_eq!(start["function"]["name"], "get_weather");
+        assert_eq!(start["function"]["arguments"], "");
+        assert!(chunks[2]["choices"][0]["delta"].get("content").is_none());
+        // Args continuation chunk: index + arguments fragment only.
+        let cont = &chunks[3]["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(cont["index"], 0);
+        assert_eq!(cont["function"]["arguments"], "{\"city\":\"Paris\"}");
+        assert!(cont.get("id").is_none(), "{cont}");
+        assert!(cont.get("type").is_none(), "{cont}");
+        assert!(cont["function"].get("name").is_none(), "{cont}");
+        // Finish chunk: tool_calls + usage, last before [DONE].
+        let fin = chunks.last().unwrap();
+        assert_eq!(fin["choices"][0]["delta"], json!({}));
+        assert_eq!(fin["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(fin["usage"]["prompt_tokens"], 10);
+        assert_eq!(fin["usage"]["completion_tokens"], 3);
+        assert_eq!(fin["usage"]["total_tokens"], 13);
+        assert_eq!(fin["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
+
+        // Assembled stream == non-stream parse.
+        let (content, calls, finish, _usage) = assemble_sse(&chunks);
+        let nonstream = parse_tool_response(full).unwrap();
+        assert_eq!(Some(content), nonstream.content);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].kind, "function");
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].args, nonstream.calls[0].arguments_string());
+        assert_eq!(calls[0].args, "{\"city\":\"Paris\"}");
+        assert_eq!(finish.as_deref(), Some("tool_calls"));
+    }
+
+    #[test]
+    fn tool_stream_handler_emits_xml_calls_as_each_block_closes() {
+        let full = "Before. <tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>\n</tool_call>\nAfter.";
+        let pieces = [
+            "Before. ",
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_",
+            "call>\n<tool_call>\n<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>\n</tool_",
+            "call>\nAfter.",
+        ];
+        let mut events = token_events(&pieces);
+        events.push(Event::Done(test_gen_result(full, "stop")));
+        let (res, body) = run_tool_stream(events);
+        assert!(res.is_ok(), "{res:?}");
+        for needle in ["<tool_call>", "</tool_call>", "<function=", "<parameter="] {
+            assert!(!body.contains(needle), "leaked {needle:?}: {body}");
+        }
+        let chunks = parse_sse(&body);
+        // role + "Before." + call0 start + call0 args + call1 start + call1 args
+        // + "\nAfter." + finish
+        assert_eq!(chunks.len(), 8, "{body}");
+        assert_eq!(chunks[0]["choices"][0]["delta"], json!({"role": "assistant", "content": null}));
+        assert_eq!(chunks[1]["choices"][0]["delta"], json!({"content": "Before."}));
+        assert_eq!(chunks[6]["choices"][0]["delta"], json!({"content": "\nAfter."}));
+        let (content, calls, finish, usage) = assemble_sse(&chunks);
+        let nonstream = parse_tool_response(full).unwrap();
+        assert_eq!(Some(content.clone()), nonstream.content);
+        assert_eq!(content, "Before.\nAfter.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].args, "{\"city\":\"Paris\"}");
+        assert_eq!(calls[1].name, "get_time");
+        assert_eq!(calls[1].args, "{\"tz\":\"UTC\"}");
+        assert_ne!(calls[0].id, calls[1].id);
+        assert_call_id(&calls[0].id);
+        assert_call_id(&calls[1].id);
+        assert_eq!(finish.as_deref(), Some("tool_calls"));
+        let usage = usage.unwrap();
+        assert_eq!(usage["prompt_tokens"], 10);
+        // Tool chunks carry global indices 0 then 1; args only on the
+        // continuation chunk for each.
+        let tool_idx: Vec<u64> = chunks
+            .iter()
+            .filter_map(|c| c["choices"][0]["delta"]["tool_calls"][0]["index"].as_u64())
+            .collect();
+        assert_eq!(tool_idx, vec![0, 0, 1, 1]);
+        assert_eq!(nonstream.calls.len(), 2);
+        assert_eq!(calls[0].args, nonstream.calls[0].arguments_string());
+        assert_eq!(calls[1].args, nonstream.calls[1].arguments_string());
+    }
+
+    #[test]
+    fn tool_stream_handler_plain_prose_and_empty_generation() {
+        // Plain generation with tools active: token deltas stream as content
+        // (not buffered), exactly matching non-stream content, finish stop.
+        let full = "Hello world.";
+        let mut events = token_events(&["Hello ", "world."]);
+        events.push(Event::Done(test_gen_result(full, "stop")));
+        let (res, body) = run_tool_stream(events);
+        assert!(res.is_ok(), "{res:?}");
+        let chunks = parse_sse(&body);
+        assert_eq!(chunks.len(), 4, "{body}"); // role + 2 content deltas + finish
+        assert_eq!(chunks[0]["choices"][0]["delta"], json!({"role": "assistant", "content": null}));
+        assert_eq!(chunks[1]["choices"][0]["delta"], json!({"content": "Hello"}));
+        assert_eq!(chunks[2]["choices"][0]["delta"], json!({"content": " world."}));
+        let (content, calls, finish, usage) = assemble_sse(&chunks);
+        assert_eq!(content, full);
+        assert!(calls.is_empty(), "{calls:?}");
+        assert_eq!(finish.as_deref(), Some("stop"));
+        assert_eq!(usage.unwrap()["completion_tokens"], 3);
+        for c in &chunks {
+            assert!(c["choices"][0]["delta"].get("tool_calls").is_none(), "{c}");
+        }
+
+        // Empty generation: role + finish (no content delta); concatenated
+        // content "" equals non-stream content.
+        let (res, body) = run_tool_stream(vec![Event::Done(test_gen_result("", "length"))]);
+        assert!(res.is_ok(), "{res:?}");
+        let chunks = parse_sse(&body);
+        assert_eq!(chunks.len(), 2, "{body}");
+        assert_eq!(chunks[0]["choices"][0]["delta"], json!({"role": "assistant", "content": null}));
+        let (content, calls, finish, _) = assemble_sse(&chunks);
+        assert_eq!(content, "");
+        assert!(calls.is_empty(), "{calls:?}");
+        assert_eq!(finish.as_deref(), Some("length"));
+    }
+
+    #[test]
+    fn tool_stream_handler_malformed_fallback_and_errors() {
+        // Malformed markup: raw text (markup included) is delivered as content,
+        // no tool_call chunks, finish_reason is the engine's (length here).
+        let full = "prefix <tool_call>broken</tool_call> tail";
+        let mut events = token_events(&["prefix ", "<tool_call>broken</tool_call> tail"]);
+        events.push(Event::Done(test_gen_result(full, "length")));
+        let (res, body) = run_tool_stream(events);
+        assert!(res.is_ok(), "{res:?}");
+        let chunks = parse_sse(&body);
+        let (content, calls, finish, usage) = assemble_sse(&chunks);
+        assert_eq!(content, full, "raw fallback content");
+        assert!(calls.is_empty(), "{calls:?}");
+        assert_eq!(finish.as_deref(), Some("length"));
+        assert_eq!(usage.unwrap()["prompt_tokens"], 10);
+        for c in &chunks {
+            assert!(c["choices"][0]["delta"].get("tool_calls").is_none(), "{c}");
+        }
+        assert_eq!(chunks.len(), 5, "{body}"); // role + prefix + raw span + tail + finish
+        assert_eq!(chunks[0]["choices"][0]["delta"], json!({"role": "assistant", "content": null}));
+        assert_eq!(chunks[1]["choices"][0]["delta"], json!({"content": "prefix"}));
+        assert_eq!(
+            chunks[2]["choices"][0]["delta"],
+            json!({"content": " <tool_call>broken</tool_call>"})
+        );
+        assert_eq!(chunks[3]["choices"][0]["delta"], json!({"content": " tail"}));
+        assert_eq!(chunks[4]["choices"][0]["finish_reason"], "length");
+
+        // Worker error before any output: SSE error event + [DONE], no role
+        // chunk, no finish chunk (existing convention).
+        let (res, body) = run_tool_stream(vec![Event::Error("worker exploded".into())]);
         assert!(res.is_ok(), "{res:?}");
         assert_eq!(
             body,
             "data: {\"error\":{\"message\":\"worker exploded\",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n"
         );
-    }
 
-    #[test]
-    fn parse_n_accepts_and_validates() {
-        assert_eq!(parse_n(&json!({})).unwrap(), 1);
-        assert_eq!(parse_n(&json!({"n": null})).unwrap(), 1);
-        assert_eq!(parse_n(&json!({"n": 1})).unwrap(), 1);
-        assert_eq!(parse_n(&json!({"n": 8})).unwrap(), 8);
-        for bad in [
-            json!({"n": 0}),
-            json!({"n": 9}),
-            json!({"n": -1}),
-            json!({"n": 1.5}),
-            json!({"n": "2"}),
-            json!({"n": true}),
-        ] {
-            assert!(parse_n(&bad).is_err(), "should reject {bad}");
-        }
-    }
-
-    #[test]
-    fn parse_logit_bias_accepts_and_validates() {
-        assert_eq!(parse_logit_bias(&json!({})).unwrap(), vec![]);
-        assert_eq!(
-            parse_logit_bias(&json!({"logit_bias": null})).unwrap(),
-            vec![]
-        );
-        assert_eq!(
-            parse_logit_bias(&json!({"logit_bias": {}})).unwrap(),
-            vec![]
-        );
-        // Sorted by id; range edges and fractional values accepted.
-        let b = parse_logit_bias(&json!({
-            "logit_bias": {"10": 1.5, "2": -100, "5": 0, "7": 100}
-        }))
-        .unwrap();
-        assert_eq!(b, vec![(2, -100.0), (5, 0.0), (7, 100.0), (10, 1.5)]);
-        for bad in [
-            json!({"logit_bias": []}),
-            json!({"logit_bias": "x"}),
-            json!({"logit_bias": 3}),
-            json!({"logit_bias": {"abc": 1}}),
-            json!({"logit_bias": {"-1": 1}}),
-            json!({"logit_bias": {"1": "2"}}),
-            json!({"logit_bias": {"1": null}}),
-            json!({"logit_bias": {"1": 100.1}}),
-            json!({"logit_bias": {"1": -101}}),
-        ] {
-            assert!(parse_logit_bias(&bad).is_err(), "should reject {bad}");
-        }
-    }
-
-    #[test]
-    fn buffered_stream_handler_prose_before_xml_tool_call() {
-        let prose = "I'll check the weather in Paris for you right away.";
-        let markup = format!(
-            "{prose}<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
-        );
-        let (res, body) = run_buffered_tool_stream(vec![
-            Event::Token { text: prose.into() },
-            Event::Token { text: "<tool_call>".into() },
-            Event::Done(buffered_gen_result(&markup, "stop")),
+        // Worker error after some streamed output: role + content + error +
+        // [DONE], no finish chunk and no leaked pending generation text.
+        let (res, body) = run_tool_stream(vec![
+            Event::Token { text: "hel".into() },
+            Event::Error("worker exploded".into()),
         ]);
         assert!(res.is_ok(), "{res:?}");
-        // Raw tool-call XML never reaches the SSE wire.
-        for needle in ["<tool_call>", "</tool_call>", "<function=", "<parameter="] {
-            assert!(!body.contains(needle), "leaked {needle:?} in SSE body: {body}");
+        let chunks = parse_sse(&body);
+        assert_eq!(chunks.len(), 3, "{body}"); // role + content + error
+        assert_eq!(chunks[0]["choices"][0]["delta"], json!({"role": "assistant", "content": null}));
+        assert_eq!(chunks[1]["choices"][0]["delta"], json!({"content": "hel"}));
+        assert_eq!(
+            chunks[2],
+            json!({"error": {"message": "worker exploded", "type": "server_error"}})
+        );
+        // No finish chunk was emitted (only the role/content chunks carry a
+        // null finish_reason field).
+        for c in &chunks[..2] {
+            assert!(c["choices"][0]["finish_reason"].is_null(), "{c}");
         }
-        assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
-        let chunks: Vec<Value> = body
-            .lines()
-            .filter_map(|l| l.strip_prefix("data: "))
-            .filter(|p| *p != "[DONE]")
-            .map(|p| serde_json::from_str::<Value>(p).unwrap())
-            .collect();
-        // role + prose content + tool_call + finish
-        assert_eq!(chunks.len(), 4, "{body}");
-        assert_eq!(
-            chunks[0]["choices"][0]["delta"],
-            json!({"role": "assistant", "content": null})
-        );
-        assert_eq!(chunks[1]["choices"][0]["delta"], json!({"content": prose}));
-        let tc = &chunks[2]["choices"][0]["delta"]["tool_calls"][0];
-        assert_eq!(tc["index"], 0);
-        assert_eq!(tc["type"], "function");
-        assert_eq!(tc["function"]["name"], "get_weather");
-        assert_eq!(tc["function"]["arguments"], "{\"city\":\"Paris\"}");
-        assert_eq!(
-            chunks[3]["choices"][0],
-            json!({"index": 0, "delta": {}, "finish_reason": "tool_calls"})
-        );
-        assert_eq!(chunks[3]["usage"]["prompt_tokens"], 10);
-        let streamed: String = chunks
-            .iter()
-            .filter_map(|c| {
-                c["choices"][0]["delta"]
-                    .get("content")
-                    .and_then(|x| x.as_str())
-            })
-            .collect();
-        assert_eq!(streamed, prose);
+        assert!(chunks[2].get("choices").is_none(), "{body}");
     }
 
     #[test]

@@ -92,6 +92,9 @@ fn print_help() {
     println!("                                   (auto-reduced to fit the VRAM budget; minimum ~1130 MiB)");
     println!("                                   qwen35moe uses INF_Q35MOE_CACHE_MB (default 4096; max 4096 due 4 GiB offsets;");
     println!("                                   oversized requests reduce in 256 MiB steps)");
+    println!("      --femto-gpu                  inkling2_loop: run the GPU forward (round 131; default CPU reference;");
+    println!("                                   env INF_FEMTO_GPU=1; GPU expert cache size INF_FEMTO_GPU_EXPERT_MB, default auto;");
+    println!("                                   falls back to CPU if Vulkan/alloc fails; snapshots are CPU-only)");
     println!("      --yarn-factor <f>            force YaRN RoPE scaling with factor f (default: auto on when ctx > native)");
     println!("      --yarn-orig-max <n>          YaRN original max position (default 32768)");
     println!("      --yarn-beta-fast <f>         YaRN beta_fast (default 32)");
@@ -649,6 +652,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             "--image-max-tokens" => {
                 image_max_tokens = p_u32(val(args, &mut i, a)?, a)?.max(4) as usize
             }
+            "--femto-gpu" => unsafe {
+                // Round 131: opt-in GPU forward for inkling2_loop (default
+                // off; equivalent to INF_FEMTO_GPU=1). Falls back to CPU if
+                // the Vulkan device/alloc is unavailable.
+                std::env::set_var("INF_FEMTO_GPU", "1");
+            },
             _ => {
                 if try_sampling_flag(&mut sampling, args, &mut i)? {
                     i += 1;
@@ -891,6 +900,9 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
             "--image-max-tokens" => {
                 image_max_tokens = p_u32(val(args, &mut i, a)?, a)?.max(4) as usize
             }
+            "--femto-gpu" => unsafe {
+                std::env::set_var("INF_FEMTO_GPU", "1");
+            },
             _ => {
                 if try_sampling_flag(&mut sampling, args, &mut i)? {
                     i += 1;

@@ -35,15 +35,16 @@ unimplemented-architecture assessments.
 | Capability | Status |
 |---|---|
 | `info`, `m0`, `gguf`, `tok`, `q4`, `flow`, `run`, `chat`, `bench`/`profile`, `calibrate`, `serve` | Implemented; per-arch availability below |
-| OpenAI-compatible serve: `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, diagnostics `/slots` + `/metrics` (round 119), SSE streaming, non-streaming `logprobs`/`top_logprobs` (round 121), `response_format: json_object` constrained decoding (round 123), `json_schema` subset (round 129), OpenAI `tools`/`tool_choice` pass-through + `<tool_call>` parsing into `tool_calls` (prose around calls kept as `content` since round 129) + tool round-trips + buffered streaming `delta.tool_calls` (rounds 126/127), `logit_bias` (round 127), `n` choices 1..=8 non-streaming chat/completions (round 130), sampling, `usage.cached_tokens`, stop strings/ids | Yes; single-flight worker, no auth, no general JSON Schema beyond subset/incremental tool-call deltas, one model per process |
+| OpenAI-compatible serve: `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, diagnostics `/slots` + `/metrics` (round 119), SSE streaming, non-streaming `logprobs`/`top_logprobs` (round 121), `response_format: json_object` constrained decoding (round 123), `json_schema` subset (round 129), OpenAI `tools`/`tool_choice` pass-through + `<tool_call>` parsing into `tool_calls` (prose around calls kept as `content` since round 129) + tool round-trips + **incremental streaming tool deltas (round 131: prose as generated, JSON name/start + argument fragments at close, XML calls at block close)**, `logit_bias` (round 127), `n` choices 1..=8 non-streaming chat/completions (round 130), assistant token-id history (round 131; `INF_TOKEN_HISTORY=0` off), sampling, `usage.cached_tokens`, stop strings/ids | Yes; single-flight worker, no auth, no general JSON Schema beyond subset; token history only helps non-canonical tokenizations; one model per process |
 | Chat templates | GGUF Jinja (Qwen3/Qwen35/ERNIE/Muse/Qwen4) + Inkling template; Qwen4 real template renders since round 114 (generic `.get` rewrite), Muse effort fixed round 113, Inkling effort `0.9` only for `inkling2`; tool branches approximate; fallback Qwen3 template |
 | Speculative decoding | `--spec prompt` (n-gram lookup: Muse, dense/Qwen3), `--spec draft` (dense draft; Muse DFlash2 `dflash` GGUF), `--spec mtp` (qwen35 dense + qwen35moe where block present; greedy; snapshots disabled; qwen35moe verify sequential = exact but no speedup yet). Not supported for Qwen4. |
 | Prefix reuse / snapshots | Legacy KV rollback for Qwen3/30B; full-state snapshots for Qwen35/Qwen35-MoE/Muse; **Qwen4** `Q4SN` snapshots (GDN conv/delta, PLE hist, QSA K/V+pool, tokens; save ~40 ms, restore ~15 ms). Identical prompts: full reuse; multi-turn: LCP/assistant-header boundary. Round 114/115 with the real Qwen4 template: identical prompt 1548 → 297 ms (`cached_tokens=28`); short turn-2 `cached_tokens=35/53` (971 vs 2430 ms); long-prefix turn `cached_tokens=77/95` (989 vs 3864 ms). **Round 118:** multi-track self-keyed snapshot pool (LRU `INF_SNAP_CACHE_MIB` 2048 / `INF_SNAP_MAX` 48) — tracks coexist and restore across switches (A 28/28 298 ms; B 16/28 704 ms; A turn-2 35/53 873 ms; B turn-2 35/52 715 ms). **Round 120:** optional `INF_SNAP_DIR` persists prefill/end snapshots (4 files / ~270 MB for A+B) and reloads them after restart (A 28/28, B 28/28, A turn-2 35/53 cached). Round-111 17/17, 13/40, 64/90 used the earlier ChatML fallback prompt. |
 | KV formats | `q8` default (16K / Muse), `f16`, `q4` (128K path for Qwen3-30B); Qwen35/Muse use f32 KV only (`--kv` not wired); Qwen4 uses its own QSA history (q8 default, f16 via `INF_QWEN4_QSA_KV=f16`); YaRN auto when `--ctx` > native for Qwen3 dense/MoE only (not wired for Qwen35/Qwen4/Muse). |
 | MoE | Expert streaming from host arena, per-layer LRU VRAM cache, calibration hot-expert profile, CPU-share of missed experts (`--cpu-share`), grouped/chunked prefill, Qwen4 GPU-decided top-8/LRU/cache-fill + deferred GDN/QSA/ffn ring. Round 130: Qwen3-30B cache capacity tuning (`--expert-cache-mib 6144`/`INF_MOE_CACHE_FIT=1`; 69–70 slots: −3–4 % step with identical ids); hot-set/protect/preload tweaks no gain. |
 | Vision | Muse-Glimmer only: CLIP tower + injection via `--mmproj`/`--image`/serve `image_url` (data/file/local; no HTTP fetch). |
-| Qwen4 | GPU QSA attention (prep/RoPE/pool/select/attend; split-K q8 attention round 122; tiled scorer + radix top-k select round 124; row-oriented 8-heads/KV attention default on round 128, `INF_QWEN4_QSA_ROWS=0` off), GDN/mHC/PLE/head on GPU, prompt-prefix snapshots, q8/f16 QSA K/V, host fallbacks (`INF_QWEN4_HOST_QSA=1`, `INF_QWEN4_HOST_MOE=1`). Prompt non-final tokens skip the head/readback (headless prefill, round 117); decode keeps one host wait per token. **Round-130 batched prefill** (`INF_QWEN4_BATCH=1`, default off): layer-major B=16, GDN qkv_gate+ssm_out batched, QSA/PLE/MoE per row; greedy identical, 2058 −7.8 %, 4096 −7.1 %. |
-| femto-mini | Phase 1 CPU reference: PTQ1_0 (type 143) loader/dequant, Inkling2/Prism config, tokenizer `inkling2`+`ignore_merges`, Hadamard folding, full f32 forward, snapshots ≤256 positions. **Round-130 GPU forward prototype** (`FemtoGpuForward`, 12 new shaders): full token forward on gfx1032 matches CPU logits/argmax/greedy (max_abs 4.86e-5, r=1.0), ~287 ms/tok vs 1.44 s/tok in-run CPU (5.0×); expert-slice upload dominant; **not wired** to Runner/serve/snapshots; no batched/vision/--spec. |
+| Qwen4 | GPU QSA attention (prep/RoPE/pool/select/attend; split-K q8 attention round 122; tiled scorer + radix top-k select round 124; row-oriented 8-heads/KV attention default on round 128, `INF_QWEN4_QSA_ROWS=0` off), GDN/mHC/PLE/head on GPU, prompt-prefix snapshots, q8/f16 QSA K/V, host fallbacks (`INF_QWEN4_HOST_QSA=1`, `INF_QWEN4_HOST_MOE=1`). Prompt non-final tokens skip the head/readback (headless prefill, round 117); decode keeps one host wait per token. **Round-130 batched prefill** (`INF_QWEN4_BATCH=1`, default off): layer-major B=16, GDN qkv_gate+ssm_out batched, QSA/PLE/MoE per row; greedy identical, 2058 −7.8 %, 4096 −7.1 %. Round-131 QSA-projection + batched-mHC experiments were slower (+2.2–2.7 s at 2058) → reverted; r130 path retained (repeat −7.2 %). |
+| Muse | GPU layer offload + GPU attention/KV (`--ngl`); DFlash2/prompt-lookup; vision; **round-131 opt-in GPU verify/prefill chunks** (`INF_MUSE_GPU_VERIFY=1`: p2 verify −27 %, 16-gen −17 %; `INF_MUSE_GPU_PREFILL=1`: short prompt −22 %; ids identical on p2 n16/n24/n32 + prompt-lookup; near-tie caveat → opt-in) |
+| femto-mini | Phase 1 CPU reference: PTQ1_0 (type 143) loader/dequant, Inkling2/Prism config, tokenizer `inkling2`+`ignore_merges`, Hadamard folding, full f32 forward, snapshots ≤256 positions. **Round-130 GPU forward prototype** (`FemtoGpuForward`, 12 shaders) matched CPU logits/argmax/greedy (max_abs 4.86e-5, r=1.0). **Round-131 GPU engine** (`--femto-gpu` on run/chat or `INF_FEMTO_GPU=1`, default off + CPU fallback; serve via env only): LRU expert-slice cache 1232 slots/2046 MiB, 79.7 % hits, upload 129.6 MB/tok (−80.6 %), **143–145 ms/tok** (2.0× r130; ~10× in-run CPU/28× CLI CPU); Hello 16/16 + prompt1 8/8 exact; snapshots replay (`supports_state_snapshot()==false`); no batched/parallel visits yet (~82 ms/tok per-visit floor). |
 | `flow` capability table | Updated round 114: Qwen4 GPU paths (engine/QSA/GDN/PLE/MoE/snapshots fast; gaps = grouped/batched prefill + MTP), Qwen35-MoE grouped fast (only MTP-generic), femto CPU reference (loop/shortconv/prism/rel-bias features; generic CPU pieces + phase-2 gaps), Muse unchanged. `Generic`/`Partial`/`Missing` rows appear under `gaps`; still a wiring diagnostic, not a speed report (e.g. femto CPU reference is `generic`). |
 
 ## Performance detail (selected)
@@ -505,51 +506,102 @@ unimplemented-architecture assessments.
     (25 MB@ctx64), full-attn pos+1≤4096; no "Hello" 16/16 run yet.
   - Tests: engine **61 passed + 23 ignored** (3 new ignored femto GPU tests),
     gguf 10, model 3, **serve 55**, tokenizer 7 → **136 passed / 23 ignored**.
+- **131 — streaming tools, token history, femto GPU engine, Muse GPU verify, Qwen4 batch experiments:**
+  - **Incremental tool-call streaming (serve-tools, server.rs only):** removed the
+    buffered handler; `ToolStreamParser` emits prose `delta.content` as
+    generated (holds only partial `<tool_call>`/think suffix), Qwen3 JSON
+    start chunk when `"name"` parses + canonical argument fragments at
+    argument/top-level close, Qwen4 XML each call at `</tool_call>` close;
+    lazy role chunk, finish `tool_calls` iff any call, usage + `[DONE]`;
+    malformed falls back to raw content (malformed-after-name keeps start +
+    raw span); `n>1` stream 400; no-tools/`tool_choice:none` unchanged.
+    Live: Qwen3 start/name +179 ms, args +244, finish +258 (old first delta ==
+    finish); Qwen4 first content 1.25 s before finish, call 70 ms before;
+    streamed content+args == non-stream for both; 2-call prompts emit both.
+    13 new `tool_stream_*` tests replace 7 buffered; serve 65.
+  - **Assistant token-id history (serve-history + wiring):**
+    `Tokenizer::encode_with_overrides` (GPT-2/SPM state semantics; 11 tokenizer
+    tests) + `history.rs` (`TokenHistory` LRU cap `INF_TOKEN_HISTORY`=64/0 off;
+    `sanitize_messages` PUA sentinels before last user; `derive_content_ids`;
+    6 tests) wired into `handle_chat` (sanitize → render → overrides; record
+    plain chat only; `INF_TOKEN_HISTORY_DEBUG=1`). Live 2-turn Qwen4/Qwen3:
+    record/sanitize debug confirms `ids == re-encode`, `overrides=1`, but
+    `cached_tokens` delta **0** (Qwen4 43→43, Qwen3 21→21) — canonical
+    generations already matched; 6/6 sampled outputs canonical. Mechanism
+    verified with differing ids in unit test; only helps non-canonical
+    tokenizations; Qwen3 non-think think scaffold not in history rendering.
+  - **femto GPU engine (`--femto-gpu`/`INF_FEMTO_GPU=1`, default off):** LRU
+    expert-slice cache (1.74 MB/slot; default pool min(free−384 MiB, 2048 MiB)
+    = 1232 slots/2046 MiB; `INF_FEMTO_GPU_EXPERT_MB`; 3072 MiB tested),
+    `FemtoCpu.gpu` dispatch + CPU fallback on GPU open/alloc failure, CLI flag
+    on run/chat; GPU snapshots unsupported → replay. **Hello 16/16, prompt1
+    8/8 exact**; 79.7 % hits, upload 129.6 MB/tok (−80.6 %), **143–145
+    ms/tok** vs 287 ms r130 and 4.04 s/tok CPU CLI; 7 ignored GPU tests +
+    `expert_cache_lru_policy`; serve-env not live-tested; fallback not forced.
+  - **Muse GPU verify/prefill (`INF_MUSE_GPU_VERIFY=1`/`INF_MUSE_GPU_PREFILL=1`,
+    opt-in):** offloaded layers' 8 matmuls + head for verify chunks m≤16
+    (DFlash/prompt-lookup) via new `muse_gemm_iq3_soa.comp` (bit-identical to
+    generic on 4 shapes) + existing Q4_K/Q5_K kernels; prompt chunks m≤64;
+    CPU keeps norms/attention/gate/KV. p2 DFlash k14: verify 1883→1368 ms
+    (−27 %), 16-gen 2651→2196 ms (−17 %; 6.0→7.3 tok/s); n24 5093→4367, n32
+    5506→4692; prompt-lookup k8 n16 gen 2784→2153 ms (−23 %); short-prompt
+    prefill −22 %; p2 prefill +2–5 % (neutral); ids identical p2 n16/n24/n32
+    + prompt-lookup; near-tie flip on short-prompt DFlash vs CPU verify (GPU
+    matches base greedy) → keep opt-in; 2 new ignored GPU tests.
+  - **Qwen4 batch next slice (batch2): NEGATIVE — r130 path retained.** QSA
+    projection batching only: 2058 51,057→50,018 ms (−2.0 %), +2.67 s worse
+    than r130 batch; QSA + true batched mHC (4 shaders): 50,767→49,583 ms
+    (−2.3 %), +2.23 s worse; both exact `" The capital"`; 4096 run
+    asymmetric/ignored. r130 GDN-only repeat 51,023→47,351 ms (−7.2 %).
+    QSA `idx_q/idx_k/wk/wv` are BF16 → only wq+wo batchable; staging/copies/
+    barriers exceed GEMV savings; mHC down 9-WG/low occupancy. Short default-on
+    prototype: 8 ids +13.3 % slower, 16 ids −2.4 % → default-on needs ≥16–24
+    tokens. `qwen4_gpu/cpu` byte-identical to a7ab820; mHC shaders moved out.
+    Report `qwen4_batch_r131.md`.
+  - Tests: engine **62 passed + 25 ignored** (femto cache test; 2 new ignored
+    Muse GPU tests), gguf 10, model 3, **serve 65**, tokenizer **11** →
+    **151 passed / 25 ignored**; release build green.
 
 Full round index: [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md). Handoffs for these
-rounds: `tools/ref/round108_handoff.md` … `round130_handoff.md`; details for
-114–130: `tools/ref/round114_handoff.md` … `round130_handoff.md`; research:
+rounds: `tools/ref/round108_handoff.md` … `round131_handoff.md`; details for
+114–131: `tools/ref/round114_handoff.md` … `round131_handoff.md`; research:
 [PRIOR_ART.md](PRIOR_ART.md) §6 + `tools/ref/engine_list_scan.md` + round-117
 verified deep reads `tools/ref/scan_{qwen4_prefill_spec,magnitude_llama,femto_prior}.md`.
 
 ## Next steps (ranked; details in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md))
 
-1. **femto-mini phase 2:** PTQ1_0 GEMV + FWHT round 126; **round-130 full GPU
-   forward prototype** (`FemtoGpuForward`, 12 shaders) matches CPU logits/
-   argmax/greedy (max_abs 4.86e-5, r=1.0) and runs ~287 ms/tok vs 1.44 s/tok
-   in-run CPU (5.0×), but **not wired** to Runner/serve/snapshots. Expert-slice
-   upload 4.5–6.5 ms/layer dominates. Next: expert-slice cache/pool (projected
-   ~40–60 ms/tok), batched visit scheduling, Runner/serve wiring, "Hello"
-   16/16 oracle gate.
-2. **Qwen4 long-context quality/perf:** long prompts done r128: 8k quiet
-   213.3 s / 32.2 ms, 16k **451.8 s** / 34.5 ms, 32k **1,026.5 s** / 41.2 ms
-   (rows+radix on; 8k/16k `" The capital"`, 32k `" is Paris"`); 4096 104.8 s /
-      **Batched prefill B=16 is the top perf item** (assessment target 12–20 s
-   for 2058); r129 dense primitive (`batch_project` 1.36×), **r130 e2e partial
-   path** (`INF_QWEN4_BATCH=1`, default off): GDN qkv/ssm_out batched → 2058
-   **46.6 s** (token 50.6, −7.8 %), 4096 **96.6 s** (−7.1 %), identical outputs;
-   batched mHC was slower and reverted. Next: QSA 5+wo batching, true batched
-   mHC kernel, router/shared expert, grouped MoE; `qsa_attend_rows` **default
-   on r128** (−2.4/−4.0/−4.8 % prefill at 2058/4096/8000, identical);
-   `qsa_select` radix done r124/125; MTP first (blk.40 30
-   tensors/464 MiB, est. 1.1–1.3×), DFlash2 memory fits (~0.8–0.9 GiB with
-   rollback) but is second; see `tools/ref/qwen4_batch_mtp_assessment.md`.
-3. **Qwen4 serving usability:** tools r126, buffered streaming deltas +
-   `logit_bias` r127, json_schema subset + live tool calls/prose r129,
-   **`n` choices (1..=8, non-streaming chat/completions) r130**; remaining:
-   general JSON Schema features (order/format/pattern/etc.), incremental
-   (non-buffered) tool deltas, `tool_choice` enforcement, token-id history,
-   `n>1` streaming, echo/prompt logprobs, GDN snapshot cost.
-4. **Muse:** GPU prompt/DFlash verify (1–2 weeks) to move DFlash clearly ahead
-   of CPU-only; long-context KV q8 only if ≥16k matters.
+1. **femto-mini GPU:** round-131 engine is opt-in usable (`--femto-gpu`,
+   ~143–145 ms/tok, 79.7 % cache hits, Hello 16/16 + prompt1 8/8 exact).
+   Remaining: merge phase2(i)+phase1(i+1) submits / batched visits to cut the
+   ~82 ms/tok per-visit floor, wider cache/pool (>3072 MiB untested), GPU
+   snapshot/replay docs, serve-env live test, fallback-force test, then
+   maybe auto-enable for long generations.
+2. **Qwen4 long-context/perf:** r130 batch e2e remains the baseline
+   (`INF_QWEN4_BATCH=1`, 2058 46.6–47.4 s / 4096 96.6 s, −7–8 %); r131
+   QSA-projection + batched-mHC attempts were slower (+2.2–2.7 s) and
+   reverted. Next: device-local staging, dedicated multi-row mHC-down kernel
+   / row-strided shader offsets, grouped/async MoE, then QSA wq+wo; MTP first
+   (blk.40 30 tensors/464 MiB, est. 1.1–1.3×), DFlash2 second; 8k/16k/32k
+   rows+radix numbers unchanged (`qwen4_batch_mtp_assessment.md`).
+3. **Serving:** tools streaming now incremental (JSON args at close; XML at
+   block close), token history wired (no gain on canonical generations — only
+   non-canonical tokenizations; verify with adversarial/non-canonical outputs
+   before relying on it). Remaining: `tool_choice` enforcement (`required`/
+   named), `n>1` streaming, `echo`/prompt logprobs, streaming logprobs,
+   general JSON Schema features (order/format/pattern/numeric/length),
+   multi-turn history for tools/thinking shapes.
+4. **Muse:** round-131 opt-in GPU verify/prefill (`INF_MUSE_GPU_VERIFY=1`,
+   `INF_MUSE_GPU_PREFILL=1`) cut p2 16-gen −17 %, verify −27 %, short prompt
+   −22 % with identical ids on tested shapes; near-tie caveat on short-prompt
+   DFlash (GPU matches base greedy) → opt-in. Next: faster IQ3_XXS GEMM
+   (~0.8 TFLOPS; ffn 458 ms of 648 ms GPU stage), chunk attention/KV on GPU,
+   auto m≤16 prefill gate, near-tie sweep, draft on GPU.
 5. **Docs/goal 6:** keep active docs current; archive round notes as they land.
 6. **Prior-art follow-ups (round 116 scan, verified round 117; [PRIOR_ART §6](PRIOR_ART.md), PLAN P7):**
-   Qwen4 prefill: headless/split-K/rows(default on)/4k–32k e2e done, r129
-   dense primitive, **r130 e2e GDN-batch path (2058 −7.8 %, 4096 −7.1 %,
-   `INF_QWEN4_BATCH=1`)**, next QSA/mHC/router/shared + grouped MoE + MTP
-   verify; Magnitude prefetch held-out r129 disproves r127 positive → TUNE/do
-   not wire; **r130 cache tuning is the cheap lever: `--expert-cache-mib 6144`
-   / 69–70 slots −3–4 % step, identical ids; `INF_MOE_CACHE_FIT=1` opt-in**;
-   femto full GPU forward prototype r130 (5× CPU, not wired), expert cache/
-   Runner wiring next; multi-track prefix donor sharing/small serving wins
-   remain.
+   Qwen4 prefill: r130 e2e GDN-batch path (2058 −7.8 %, 4096 −7.1 %); r131
+   QSA/mHC batching negative → device-local staging/dedicated kernels next;
+   Magnitude prefetch held-out r129 disproves r127 positive → TUNE/do not
+   wire; r130 cache tuning `--expert-cache-mib 6144`/`INF_MOE_CACHE_FIT=1`
+   −3–4 % step, identical ids; femto GPU engine r131 (~143–145 ms/tok,
+   Hello 16/16) and Muse GPU verify/prefill r131 (opt-in); multi-track prefix
+   donor sharing/small serving wins remain.

@@ -7,7 +7,7 @@ GGUF-compatible quantization, expert streaming for MoE models, and a
 measured, documented performance story on one machine (Ryzen 7 5700X + RX
 6600M 8 GiB + 96 GB RAM, Windows/Adrenalin).
 
-**Status: M0–M5 functionally complete; optimization rounds 1–130 done; docs restructured (goal 6).** It runs
+**Status: M0–M5 functionally complete; optimization rounds 1–131 done; docs restructured (goal 6).** It runs
 Qwen3 dense/MoE, ERNIE-4.5-MoE, Qwen35 dense/MoE, Muse-Glimmer-1.5-30B (text +
 vision + DFlash2/prompt-lookup speculation), Qwen4-35B-A3B (GDN/QSA/mHC/PLE/MoE
 on GPU) and femto-mini-1.0_26B (`inkling2_loop`, CPU reference + GPU forward prototype). See
@@ -22,9 +22,9 @@ on GPU) and femto-mini-1.0_26B (`inkling2_loop`, CPU reference + GPU forward pro
 | ERNIE-4.5-21B-A3B | `S:\qwen4\ERNIE-4.5-21B-A3B-Thinking-UD-IQ3_XXS.gguf` (not currently on disk) | Vulkan MoE streaming | Supported/tested round 23; ~18.7 tok/s |
 | Qwen35 dense | `S:\qwen4\Qwen3.5-4B-UD-Q5_K_XL.gguf` (3.08 GiB) | Vulkan hybrid, CPU fallback | Mature; ~24.5 ms/step (40.8 tok/s) |
 | Qwen35-MoE | `S:\qwen4\Cyber-Tiel-Coder-35B-A3B-MTP-UD-IQ3_XXS.gguf` (12.67 GiB) | Vulkan hybrid MoE | Mature; ~39 ms/step (25.7 tok/s); MTP wired |
-| Muse-Glimmer-1.5-30B | `S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf` (10.42 GiB) + DFlash2 draft + `mmproj` | CPU AVX2 + Vulkan layer offload (`--ngl`) | Mature; ~230–250 ms/step, DFlash2/prompt-lookup, vision, serve |
-| Qwen4-35B-A3B (`qwen4exp`) | `S:\qwen4\qwen4-35b-iq3\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (2 shards, 34.7 GiB) | Vulkan dense/MoE/QSA/GDN/PLE/head | Mature; **~32.5–33 ms/step** 48-gen, prompt ~284 ms, prefix reuse; `INF_QWEN4_BATCH=1` prefill −7–8 % (r130) |
-| femto-mini-1.0_26B (`inkling2_loop`) | `S:\qwen4\femto-mini-1.0_26B.gguf` (5.76 GiB) | CPU reference (`FemtoCpu`) + GPU forward prototype (`FemtoGpuForward`, not wired) | Phase 1 oracle ids; ~4.25 s/tok CPU; GPU prototype ~287 ms/tok (5.0× in-run CPU; expert-upload bound; r130); no serve yet |
+| Muse-Glimmer-1.5-30B | `S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf` (10.42 GiB) + DFlash2 draft + `mmproj` | CPU AVX2 + Vulkan layer offload (`--ngl`), GPU verify/prefill opt-in | Mature; ~230–250 ms/step, DFlash2/prompt-lookup, vision, serve; **r131 `INF_MUSE_GPU_VERIFY=1`: p2 verify −27 %, 16-gen −17 %** |
+| Qwen4-35B-A3B (`qwen4exp`) | `S:\qwen4\qwen4-35b-iq3\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (2 shards, 34.7 GiB) | Vulkan dense/MoE/QSA/GDN/PLE/head | Mature; **~32.5–33 ms/step** 48-gen, prompt ~284 ms, prefix reuse; `INF_QWEN4_BATCH=1` prefill −7–8 % (r130; r131 QSA/mHC attempts slower → r130 retained) |
+| femto-mini-1.0_26B (`inkling2_loop`) | `S:\qwen4\femto-mini-1.0_26B.gguf` (5.76 GiB) | CPU reference (`FemtoCpu`) + GPU engine (`FemtoGpuForward` + expert cache; `--femto-gpu`/`INF_FEMTO_GPU=1`, opt-in) | Oracle ids; CPU ~4.25 s/tok; **GPU `--femto-gpu` ~143–145 ms/tok** (79.7 % cache hit; Hello 16/16, prompt1 8/8 exact; r131); no GPU snapshots |
 
 Each family has a focused page under [docs/MODELS/](docs/MODELS/) with
 architecture, exact commands, performance, memory, correctness/oracle notes
@@ -63,12 +63,27 @@ options, env vars, troubleshooting). Highlights:
 - **Qwen4:** `INF_QWEN4_QSA_KV=f16` (near-lossless K/V history) vs default q8;
   `INF_QWEN4_CACHE_SLOTS`, `INF_QWEN4_HOST_QSA=1` / `INF_QWEN4_HOST_MOE=1`
   fallbacks; `INF_QWEN4_BATCH=1` layer-major B=16 prefill (round 130,
-  default off; GDN qkv/ssm_out batched; 2058 −7.8 %, 4096 −7.1 %);
+  default off; GDN qkv/ssm_out batched; 2058 −7.8 %, 4096 −7.1 %; r131
+  QSA-projection/mHC batch attempts were +2.2–2.7 s slower → reverted);
   `INF_SNAP_DEBUG=1` for prefix-reuse snapshots.
 - **Qwen3-30B cache:** `--expert-cache-mib 6144` gives 69–70 slots/layer and
   −3–4 % decode step vs default 5632/65 (round 130; identical ids);
   `INF_MOE_CACHE_FIT=1` auto-fits to the device budget (opt-in, default off;
   leaves little free VRAM); load-time tradeoff documented in OPERATIONS.
+- **femto GPU (round 131):** `--femto-gpu` on `run`/`chat` or
+  `INF_FEMTO_GPU=1` (serve via env; default off, falls back to CPU if GPU
+  init/alloc fails); LRU expert-slice cache `INF_FEMTO_GPU_EXPERT_MB` (default
+  min(free−384 MiB, 2048 MiB) → 1232 slots/2046 MiB here; 3072 MiB tested).
+  Hello 16/16 and prompt1 8/8 exact; 143–145 ms/tok vs 287 ms r130 and
+  4.04 s/tok CPU CLI; 79.7 % cache hits, upload 129.6 MB/tok (−80.6 %);
+  snapshots replay; `INF_FEMTO_GPU_TRACE`/`INF_FEMTO_GPU_CACHE_TRACE`.
+- **Muse GPU verify/prefill (round 131):** `INF_MUSE_GPU_VERIFY=1` runs
+  offloaded layers' verify matmuls (+ head) on GPU (DFlash/prompt-lookup
+  chunks m≤16); `INF_MUSE_GPU_PREFILL=1` for prompt chunks m≤64 (short prompts
+  win, p2 neutral/slower); opt-in, default off. p2 DFlash k14: verify
+  1883→1368 ms (−27 %), 16-gen 2651→2196 ms (−17 %); greedy ids identical on p2
+  n16/n24/n32 + prompt-lookup; short-prompt prefill −22 %; near-tie caveat —
+  keep opt-in (docs/MODELS/muse.md).
 - **Defaults:** `--kv q8`; `--ctx 16384` (MoE/Qwen4) / `4096` (dense/Muse);
   greedy for `run`/`bench`/`calibrate`, temperature 0.7 / top-p 0.8 for
   `chat`/`serve`; YaRN auto-enabled only when `--ctx` exceeds native context.
@@ -88,18 +103,23 @@ order-preserving properties; syntax/schema-constrained, no general JSON Schema),
 sampling (`temperature`, `top_p`, `top_k`, `min_p`, penalties, `seed`, `stop`,
 `stop_token_ids`), `n` choices (round 130; non-streaming chat/completions), `logit_bias` (round 127), `usage` with `cached_tokens`, GGUF Jinja chat templates (`enable_thinking`), OpenAI `tools` /
 `tool_choice` pass-through with `<tool_call>` parsing into `message.tool_calls`
-+ tool-result round-trips (non-streaming; round-127 streaming tools buffered
-into SSE `delta.tool_calls` chunks; round-129 prose around `<tool_call>` kept as
-`content`), and Muse vision
++ tool-result round-trips (non-streaming; **round-131 incremental streaming
+tools**: prose deltas as generated, JSON name/start chunk + argument fragments
+at argument/top-level close, XML calls at block close; round-129 prose around
+`<tool_call>` kept as `content`), and Muse vision
 `image_url` (data/file/local; no HTTP fetch). It is a
 **single-flight worker** (one request at a time) with no auth, no
-general JSON Schema beyond the documented subset/incremental tool-call deltas
-(streaming tools are buffered) and no batching; one model per process. Qwen3/30B/Qwen35/Muse reuse prompt prefixes
-automatically; Qwen4 does so via full-state snapshots since round 111 and a
-multi-track self-keyed snapshot pool since round 118 (identical prompts get
-100% reuse; switching between conversation tracks restores each; multi-turn
-reuse stops at the assistant-header boundary when the re-tokenized assistant
-text differs). Full details and
+general JSON Schema beyond the documented subset (streaming tool calls are
+incremental since round 131: JSON args at argument/top-level close, XML at
+block close) and no batching; one model per process. Qwen3/30B/Qwen35/Muse
+reuse prompt prefixes automatically; Qwen4 does so via full-state snapshots
+since round 111 and a multi-track self-keyed snapshot pool since round 118
+(identical prompts get 100% reuse; switching tracks restores each). Assistant
+token-id history (round 131; `INF_TOKEN_HISTORY=0` disables) splices exact
+generated content ids when the template renders assistant history verbatim;
+measured `cached_tokens` delta was 0 on canonical generations (Qwen4 43→43,
+Qwen3 21→21) — it only helps non-canonical tokenizations; Qwen3 non-think's
+think scaffold is not part of history rendering. Full details and
 caveats: [docs/OPERATIONS.md](docs/OPERATIONS.md) and
 [docs/STATUS.md](docs/STATUS.md).
 
@@ -115,9 +135,9 @@ see the model pages and history for exact windows/conditions):
 | ERNIE-4.5-21B-A3B IQ3_XXS | ~18.7 tok/s | 42 tok/s prefill |
 | Qwen35-4B Q5_K_XL | 24.5 ms/step (40.8 tok/s) | prompt ~115 ms |
 | Qwen35-MoE 35B-A3B IQ3_XXS | 39.0 ms/step (25.7 tok/s) | prompt ~304 ms short; MTP wired; p2 16-gen ~2.63 s vs llama 4.71 s |
-| Muse-Glimmer-1.5-30B IQ3_XXS | 230–250 ms/step (short 8-gen 233.7 ms) | prompt ~1.2 s warm short / ~3.4 s p2 (cold mmap ≈ 9.6 s); DFlash2 k14 14/14 accepted, ~2.0–2.4 s per 16 gen after prompt |
-| Qwen4-35B-A3B IQ3_XXS | **32.5–33 ms/step** 48-gen (q8 K/V; f16 ~32.8–32.9) | prompt ~284 ms; 2058-tok: 32.7 ms/step, prefill 52.6 s (r122 split-K QSA; 60.5 s pre-r117; host QSA: 96.5 ms / 127.3 s); 4096-tok ctx8192: 30.2 ms/ste; **r130 `INF_QWEN4_BATCH=1`: 2058 46.6 s, 4096 96.6 s (−7.8/−7.1 %)**p, prefill 104.8 s (r128 rows on; 109.2 s rows-off); 8000-tok ctx8192: 32.2 ms/step, prefill 213.3 s (r128 quiet; 224.1 s rows-off); 16000-tok ctx16384: 34.5 ms/step, prefill 451.8 s; 32000-tok ctx32768: 41.2 ms/step, prefill 1026.5 s |
-| femto-mini-1.0_26B PTQ1_0 | ~4.25 s/token warm CPU (16 threads; in-run 1.44 s/token); **GPU forward prototype ~287 ms/token** (ctx 32, 5.0× in-run CPU; expert-upload bound; r130, not wired) | prompt1 5 tok ~14.5 s warm, ~125 s cold (5.76 GiB read); reference/prototype only |
+| Muse-Glimmer-1.5-30B IQ3_XXS | 230–250 ms/step (short 8-gen 233.7 ms) | prompt ~1.2 s warm short / ~3.4 s p2; DFlash2 k14 14/14 accepted; **r131 `INF_MUSE_GPU_VERIFY=1`: p2 verify 1883→1368 ms, 16-gen 2651→2196 ms** |
+| Qwen4-35B-A3B IQ3_XXS | **32.5–33 ms/step** 48-gen (q8 K/V; f16 ~32.8–32.9) | prompt ~284 ms; 2058-tok: 52.6 s prefill / 32.7 ms/step; 4096-tok ctx8192: 104.8 s / 30.2 ms/step (r128 rows on; 109.2 s / 31.4 rows-off); 8000: 213.3 s / 32.2 ms; 16000: 451.8 s / 34.5 ms; 32000: 1026.5 s / 41.2 ms; **r130 `INF_QWEN4_BATCH=1`: 2058 46.6 s, 4096 96.6 s (−7.8/−7.1 %); r131 QSA/mHC batch attempts slower (+2.2–2.7 s) → r130 retained** |
+| femto-mini-1.0_26B PTQ1_0 | ~4.25 s/token warm CPU (16 threads; in-run 1.44 s/token); **GPU `--femto-gpu` ~143–145 ms/token** (ctx 64–2048, 79.7 % expert-cache hit, Hello 16/16 + prompt1 8/8 exact; r131, opt-in) | prompt1 5 tok ~14.5 s warm, ~125 s cold (5.76 GiB read); GPU cache hit 79.7 %/upload 129.6 MB/tok |
 
 ## Documentation
 

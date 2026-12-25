@@ -24,6 +24,7 @@ use inferdna2_gguf::{dequantize_row, Gguf, GgmlType};
 use inferdna2_model::{Inkling2Config, ModelConfig};
 
 use crate::femto_prism::{validate_prism_weights, HadamardFold};
+use crate::femto_gpu::FemtoGpuForward;
 
 const SNAP_MAGIC: &[u8; 8] = b"FEMTSN01";
 /// Snapshots serialize the full per-slot K/V history; cap them so a long
@@ -81,6 +82,12 @@ pub struct FemtoCpu {
     last_logits: Vec<f32>,
     /// Print per-stage timings (`INF_FEMTO_TRACE=1`).
     pub trace: bool,
+    /// Round-131 optional GPU forward backend (`INF_FEMTO_GPU=1` or CLI
+    /// `--femto-gpu`; default off = CPU reference). When `Some`, the token
+    /// loop/logits/position dispatch to `FemtoGpuForward`; snapshots are
+    /// CPU-only (the GPU path reports `supports_state_snapshot() == false` and
+    /// the session replays prefixes instead of restoring).
+    gpu: Option<FemtoGpuForward>,
 }
 
 // ------------------------------------------------------------------ small math
@@ -1094,7 +1101,62 @@ fn check_tensor(g: &Gguf, name: &str, dims: &[u64]) -> Result<(), String> {
 
 impl FemtoCpu {
     /// Build the CPU reference for an `inkling2_loop` / `inkling2` GGUF.
+    /// With `INF_FEMTO_GPU=1` (or CLI `--femto-gpu`) the GPU forward is opened
+    /// instead; any GPU init/allocation failure logs and falls back to the CPU
+    /// reference. Default is CPU.
     pub fn open(g: Gguf, ctx: usize) -> Result<Self, String> {
+        let want_gpu = match std::env::var("INF_FEMTO_GPU") {
+            Ok(v) => !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "" | "0" | "off" | "false" | "no"
+            ),
+            Err(_) => false,
+        };
+        if want_gpu {
+            let path = g.path.clone();
+            match Gguf::open(&path).and_then(|g2| FemtoGpuForward::open(g2, ctx)) {
+                Ok(fwd) => {
+                    let cfg = ModelConfig::from_gguf(&g)?;
+                    let ik = cfg
+                        .inkling2
+                        .clone()
+                        .ok_or("FemtoCpu: not an inkling2 model")?;
+                    let cap = fwd.ctx_cap() as usize;
+                    let trace = std::env::var("INF_FEMTO_TRACE")
+                        .map(|v| v != "0")
+                        .unwrap_or(false);
+                    let state = FemtoState::new(&ik);
+                    eprintln!(
+                        "[femto] GPU forward backend (round 131): ctx {} (requested {}), {} expert-cache slots; snapshots disabled (replay)",
+                        cap,
+                        ctx,
+                        fwd.expert_cache_slots()
+                    );
+                    return Ok(Self {
+                        cfg,
+                        ik,
+                        g,
+                        ctx: cap,
+                        nthreads: 0,
+                        folds: HashMap::new(),
+                        embed_inv: None,
+                        state,
+                        last_logits: Vec::new(),
+                        trace,
+                        gpu: Some(fwd),
+                    });
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[femto] GPU backend unavailable ({e}); falling back to CPU reference"
+                    );
+                }
+            }
+        }
+        Self::open_cpu(g, ctx)
+    }
+
+    fn open_cpu(g: Gguf, ctx: usize) -> Result<Self, String> {
         let cfg = ModelConfig::from_gguf(&g)?;
         let ik = cfg
             .inkling2
@@ -1340,6 +1402,7 @@ impl FemtoCpu {
             state,
             last_logits: Vec::new(),
             trace,
+            gpu: None,
         })
     }
 
@@ -1365,6 +1428,11 @@ impl FemtoCpu {
     }
 
     pub fn prefill(&mut self, ids: &[u32]) -> Result<(), String> {
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.prefill(ids)?;
+            self.last_logits = gpu.logits();
+            return Ok(());
+        }
         for &t in ids {
             let logits = self.step(t)?;
             self.last_logits = logits;
@@ -1373,20 +1441,34 @@ impl FemtoCpu {
     }
 
     pub fn decode_token(&mut self, token: u32) -> Result<(), String> {
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.decode_token(token)?;
+            self.last_logits = gpu.logits();
+            return Ok(());
+        }
         let logits = self.step(token)?;
         self.last_logits = logits;
         Ok(())
     }
 
     pub fn logits(&self) -> Vec<f32> {
+        if let Some(gpu) = &self.gpu {
+            return gpu.logits();
+        }
         self.last_logits.clone()
     }
 
     pub fn pos(&self) -> u32 {
+        if let Some(gpu) = &self.gpu {
+            return gpu.pos();
+        }
         self.state.pos as u32
     }
 
     pub fn max_ctx(&self) -> u32 {
+        if let Some(gpu) = &self.gpu {
+            return gpu.ctx_cap();
+        }
         self.ctx as u32
     }
 
@@ -1396,6 +1478,11 @@ impl FemtoCpu {
     }
 
     pub fn reset(&mut self) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.reset();
+            self.last_logits.clear();
+            return;
+        }
         self.state.reset();
         self.last_logits.clear();
     }
@@ -1403,6 +1490,13 @@ impl FemtoCpu {
     /// Only full reset is exact for the recurrent conv state; snapshots are the
     /// supported way to resume at an arbitrary prefix.
     pub fn set_pos(&mut self, pos: u32) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            if pos == 0 || pos != gpu.pos() {
+                gpu.reset();
+            }
+            self.last_logits.clear();
+            return;
+        }
         if pos == 0 {
             self.reset();
         } else if pos as usize != self.state.pos {
@@ -1418,7 +1512,7 @@ impl FemtoCpu {
     /// Capped at `SNAP_MAX_POS` tokens; longer positions return an error so
     /// the session replays from scratch instead.
     pub fn supports_state_snapshot(&self) -> bool {
-        true
+        self.gpu.is_none()
     }
 
     fn write_vec(out: &mut Vec<u8>, v: &[f32]) {
@@ -1448,6 +1542,12 @@ impl FemtoCpu {
     }
 
     pub fn snapshot_state(&mut self) -> Result<Vec<u8>, String> {
+        if self.gpu.is_some() {
+            return Err(
+                "femto snapshot: GPU backend does not support state snapshots (use INF_FEMTO_GPU=0 for the CPU reference)"
+                    .into(),
+            );
+        }
         let pos = self.state.pos;
         if pos > SNAP_MAX_POS {
             return Err(format!(
@@ -1471,6 +1571,12 @@ impl FemtoCpu {
     }
 
     pub fn restore_state(&mut self, data: &[u8]) -> Result<(), String> {
+        if self.gpu.is_some() {
+            return Err(
+                "femto snapshot: GPU backend does not support state snapshots (use INF_FEMTO_GPU=0 for the CPU reference)"
+                    .into(),
+            );
+        }
         if data.len() < 8 + 12 || &data[..8] != SNAP_MAGIC {
             return Err("femto snapshot: bad magic".into());
         }
@@ -1538,6 +1644,12 @@ impl FemtoCpu {
         ids: &[u32],
         snap_after: &[usize],
     ) -> Result<Vec<(u32, Vec<u8>)>, String> {
+        if self.gpu.is_some() {
+            // GPU backend: no snapshots; the session replays prefixes instead.
+            self.prefill(ids)?;
+            let _ = snap_after;
+            return Ok(Vec::new());
+        }
         let base = self.state.pos;
         let mut out = Vec::new();
         let mut si = 0usize;

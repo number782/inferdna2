@@ -23,6 +23,7 @@
 use inferdna2_gguf::iq_tables::{IQ3XXS_GRID, KSIGNS_IQ2XS};
 use inferdna2_gguf::{dequantize_row, GgmlType, Gguf};
 use inferdna2_model::ModelConfig;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -376,7 +377,7 @@ fn quantize_q8k_into(x: &[f32], d: &mut [f32], qs: &mut [i8], bsums: &mut [i16])
     }
 }
 
-/// Dequantized Q8_K copy of `x` (block scale × int8 value). The Vulkan GEMV
+/// Dequantized Q8_K copy of `x` (block scale Ã— int8 value). The Vulkan GEMV
 /// path uses f32 activations; feeding it the CPU path's Q8_K-quantized
 /// activation keeps hybrid and CPU logits on the same side of near-ties.
 /// `x.len()` must be a multiple of 256.
@@ -2147,7 +2148,7 @@ fn attention_scalar(
     );
 }
 
-/// AVX2/FMA attention: 8-wide dot products (q·k) and 8-wide weighted V sums.
+/// AVX2/FMA attention: 8-wide dot products (qÂ·k) and 8-wide weighted V sums.
 /// Wire-level math is identical to `attention_scalar`; only the f32 reduction
 /// order differs, which is far below the Q8_K activation quantization noise.
 #[cfg(target_arch = "x86_64")]
@@ -2420,11 +2421,41 @@ pub struct MuseCpu {
     /// the GPU attention shaders run. `usize::MAX` disables GPU attention
     /// (`INF_MUSE_GPU_ATTN=0`); `INF_MUSE_GPU_ATTN_MIN` overrides (default 64).
     gpu_attn_min: usize,
+    /// Opt-in round-131 batched GPU chunk path: run offloaded layers' matmuls
+    /// on GPU for prompt prefill chunks (`INF_MUSE_GPU_PREFILL=1`) and/or for
+    /// DFlash / prompt-lookup verify chunks (`INF_MUSE_GPU_VERIFY=1`). Both
+    /// default off; the CPU paths are unchanged when false.
+    gpu_prefill: bool,
+    gpu_verify: bool,
 }
 
 /// 0-based layer indices whose residual **inputs** (before attn_norm) are the
 /// DFlash target features (GGUF `dflash.target_layers = [2,14,26,38,50]`).
 pub(crate) const TARGET_TAP_LAYERS: [usize; 5] = [2, 14, 26, 38, 50];
+
+/// Round-131 opt-in chunk-path stage timers in microseconds, printed when
+/// `INF_MUSE_GPU_CHUNK_PROF=1`: 0 qkv, 1 attn, 2 wo, 3 ffn (GPU offloaded
+/// layers), 4 batch head, 5 everything else in the chunk.
+static CHUNK_PROF: [AtomicU64; 6] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+#[inline]
+fn chunk_prof_on() -> bool {
+    std::env::var_os("INF_MUSE_GPU_CHUNK_PROF").is_some()
+}
+
+#[inline]
+fn chunk_prof_add(i: usize, t: &Instant) {
+    if chunk_prof_on() {
+        CHUNK_PROF[i].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
 
 impl MuseCpu {
     pub fn new(g: Gguf, max_ctx: u32) -> Result<Self, String> {
@@ -2614,6 +2645,12 @@ impl MuseCpu {
         };
         let ngl = gpu.as_ref().map(|g| g.ngl()).unwrap_or(0);
         let nthreads = pool.threads().max(1);
+        let gpu_prefill = std::env::var("INF_MUSE_GPU_PREFILL")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        let gpu_verify = std::env::var("INF_MUSE_GPU_VERIFY")
+            .map(|v| v != "0")
+            .unwrap_or(false);
         Ok(Self {
             cfg,
             p,
@@ -2656,12 +2693,22 @@ impl MuseCpu {
             rope_pos: u32::MAX,
             gpu_kv_pos: 0,
             gpu_attn_min,
+            gpu_prefill,
+            gpu_verify,
         })
     }
 
     /// Effective number of Vulkan-offloaded decoder layers (0 = CPU-only).
     pub fn gpu_ngl(&self) -> usize {
         self.ngl
+    }
+
+    /// Enable/disable the opt-in batched GPU chunk path per chunk kind (tests
+    /// and benchmarks); the CLI/`INF_MUSE_GPU_PREFILL`/`INF_MUSE_GPU_VERIFY`
+    /// env flags set the same fields at open.
+    pub fn set_gpu_chunk(&mut self, prefill: bool, verify: bool) {
+        self.gpu_prefill = prefill;
+        self.gpu_verify = verify;
     }
 
     pub fn config(&self) -> &ModelConfig {
@@ -3204,6 +3251,9 @@ impl MuseCpu {
         Ok(())
     }
 
+    // (Round-131 opt-in GPU chunk layer helper lives below as a free function
+    // `chunk_layer_gpu` so `forward_chunk_opts` can keep its `p`/`layer`
+    // borrows while mutating the host KV/score buffers.)
     /// Batched prompt chunk: `1..=128` tokens through all 52 layers, one pass
     /// over each weight matrix per chunk. Same math as `forward_one` (which
     /// remains the single-token decode path), with layer-major batching:
@@ -3334,6 +3384,25 @@ impl MuseCpu {
             t_emb += ts.elapsed().as_secs_f64();
         }
 
+        // Round-131 opt-in batched GPU chunk path: offloaded layers `0..ngl`
+        // run their projections/FFN on the GPU for prefill chunks
+        // (`INF_MUSE_GPU_PREFILL=1`) and/or verify chunks
+        // (`INF_MUSE_GPU_VERIFY=1`); everything else in this function is
+        // unchanged. Requires the batch staging allocated in `MuseGpu::open`.
+        let gpu_chunk = self.gpu.as_ref().map(|gpu| gpu.has_batch()).unwrap_or(false)
+            && m <= crate::muse_gpu::BATCH_M
+            && self.ngl > 0
+            && if all_logits {
+                self.gpu_verify
+            } else {
+                self.gpu_prefill
+            };
+        let mut gx: Vec<f32> = if gpu_chunk {
+            vec![0.0; m * ff.max(h).max(qd)]
+        } else {
+            Vec::new()
+        };
+
         for l in 0..p.n_layers {
             let layer = &self.layers[l];
             if self.tap_capture {
@@ -3343,6 +3412,39 @@ impl MuseCpu {
                         self.taps[dst..dst + h].copy_from_slice(&x[t * h..(t + 1) * h]);
                     }
                 }
+            }
+            if gpu_chunk && l < self.ngl {
+                let gpu = self
+                    .gpu
+                    .as_ref()
+                    .ok_or("muse: GPU offload not loaded")?;
+                chunk_layer_gpu(
+                    p,
+                    layer,
+                    gpu,
+                    &self.pool,
+                    &mut self.kcache,
+                    &mut self.vcache,
+                    &mut self.scores_par,
+                    max_ctx,
+                    l,
+                    start,
+                    m,
+                    &mut x,
+                    &mut normed,
+                    &mut q,
+                    &mut k,
+                    &mut v,
+                    &mut gate,
+                    &mut attn,
+                    &mut proj,
+                    &mut ffn_gate,
+                    &mut ffn_up,
+                    &mut ffn_act,
+                    &mut ffn_down,
+                    &mut gx,
+                )?;
+                continue;
             }
             // --- attention block
             let ts = Instant::now();
@@ -3600,6 +3702,41 @@ impl MuseCpu {
                 self.x.copy_from_slice(&x[..h]);
                 self.head_from_x(start as u32);
                 self.verify_logits.push(self.last_logits.clone());
+            } else if gpu_chunk && self.gpu.as_ref().map(|g| g.has_batch_head()).unwrap_or(false) {
+                // Round-131: batched GPU Q5_K head for the verify rows (one
+                // GEMM pass over the 924.6 MB head for up to 16 rows; the
+                // caller applies scale/softcap identically to the CPU path).
+                let gpu = self.gpu.as_ref().ok_or("muse: GPU offload not loaded")?;
+                let vocab = self.p.vocab;
+                let t_head_gpu = Instant::now();
+                let mut xq = vec![0f32; m * h];
+                for t in 0..m {
+                    rmsnorm(
+                        &x[t * h..(t + 1) * h],
+                        Some(&self.out_norm),
+                        self.p.eps,
+                        &mut self.normed,
+                    );
+                    q8k_dequant(&self.normed, &mut xq[t * h..(t + 1) * h]);
+                }
+                let mut all = vec![0f32; m * vocab];
+                gpu.batch_head(&xq, m, &mut all)?;
+                let scale = self.p.logit_scale;
+                let cap = self.p.logit_softcap;
+                for t in 0..m {
+                    let row = &mut all[t * vocab..(t + 1) * vocab];
+                    if scale != 1.0 || cap > 0.0 {
+                        for v in row.iter_mut() {
+                            let mut y = *v * scale;
+                            if cap > 0.0 {
+                                y = cap * (y / cap).tanh();
+                            }
+                            *v = y;
+                        }
+                    }
+                    self.verify_logits.push(row.to_vec());
+                }
+                chunk_prof_add(4, &t_head_gpu);
             } else {
                 // Batched LM head: quantize every position after its own
                 // RMSNorm, then read the Q5_K head once for all rows (padded
@@ -3677,6 +3814,21 @@ impl MuseCpu {
                 t_wo * 1000.0,
                 t_ffn * 1000.0,
                 (tot - t_emb - t_qkv - t_attn - t_wo - t_ffn) * 1000.0
+            );
+        }
+        if chunk_prof_on() {
+            let v: Vec<f64> = CHUNK_PROF
+                .iter()
+                .map(|a| a.swap(0, Ordering::Relaxed) as f64 / 1000.0)
+                .collect();
+            eprintln!(
+                "[muse-gpu-chunk] m={m} start={start} gpu_layers: qkv={:.1} attn={:.1} wo={:.1} ffn={:.1} head={:.1} ms | chunk total={:.1}",
+                v[0],
+                v[1],
+                v[2],
+                v[3],
+                v[4],
+                t_all.elapsed().as_secs_f64() * 1000.0
             );
         }
         Ok(())
@@ -3883,6 +4035,168 @@ impl MuseCpu {
         self.pos += 1;
         Ok(())
     }
+}
+
+/// Round-131 opt-in GPU chunk path for one offloaded decoder layer (`l < ngl`),
+/// used by prompt prefill (`INF_MUSE_GPU_PREFILL=1`) and DFlash /
+/// prompt-lookup verify (`INF_MUSE_GPU_VERIFY=1`). The eight matrix products
+/// run on the packed VRAM weights with the batched GEMM kernels
+/// (`muse_gemm_iq3_soa` for IQ3_XXS, `gemm_q4k_n64` for Q4_K); RMSNorm,
+/// qk-norm, RoPE, attention, the output gate, SwiGLU and the host KV cache
+/// stay on the CPU, so state/taps/snapshots match the CPU chunk path.
+/// `x`, `q`, ... are the caller's `[m, *]` row-major scratch buffers; `gx` is a
+/// `[m, max(h, qd, ff)]` scratch for Q8_K-dequantized activations.
+#[allow(clippy::too_many_arguments)]
+fn chunk_layer_gpu(
+    p: &MuseParams,
+    layer: &MuseLayer,
+    gpu: &crate::muse_gpu::MuseGpu,
+    pool: &MusePool,
+    kcache: &mut [f32],
+    vcache: &mut [f32],
+    scores_par: &mut [f32],
+    max_ctx: usize,
+    l: usize,
+    start: usize,
+    m: usize,
+    x: &mut [f32],
+    normed: &mut [f32],
+    q: &mut [f32],
+    k: &mut [f32],
+    v: &mut [f32],
+    gate: &mut [f32],
+    attn: &mut [f32],
+    proj: &mut [f32],
+    ffn_gate: &mut [f32],
+    ffn_up: &mut [f32],
+    ffn_act: &mut [f32],
+    ffn_down: &mut [f32],
+    gx: &mut [f32],
+) -> Result<(), String> {
+    let h = p.hidden;
+    let ff = p.ffn;
+    let qd = p.q_dim;
+    let kvd = p.kv_dim;
+    let nh = p.n_heads;
+    let nkv = p.n_kv;
+    let hd = p.hd;
+    let eps = p.eps;
+    let post_eps = p.post_eps;
+    let swa_w = p.swa_window as usize;
+    let t_stage = Instant::now();
+    // --- attention norm; IQ3_XXS GEMMs read Q8_K-dequantized rows, Q4_K
+    //     (wk/wv) reads the raw f32 rows (same activation choice as the CPU
+    //     chunk path's `gemm_iq3xxs_batch` / `gemm_q4k_batch`).
+    for t in 0..m {
+        rmsnorm(
+            &x[t * h..(t + 1) * h],
+            Some(&layer.attn_norm),
+            eps,
+            &mut normed[t * h..(t + 1) * h],
+        );
+    }
+    for t in 0..m {
+        q8k_dequant(
+            &normed[t * h..(t + 1) * h],
+            &mut gx[t * h..(t + 1) * h],
+        );
+    }
+    gpu.batch_qkv(l, &gx[..m * h], &normed[..m * h], m, q, k, v, gate)?;
+    chunk_prof_add(0, &t_stage);
+    let t_stage = Instant::now();
+    // --- qk-norm / NORM RoPE (SWA layers) / host KV write
+    let l_off = l * nkv * max_ctx * hd;
+    let l_len = nkv * max_ctx * hd;
+    for t in 0..m {
+        let pos = start + t;
+        let qs = &mut q[t * qd..(t + 1) * qd];
+        let ks = &mut k[t * kvd..(t + 1) * kvd];
+        qk_norm(qs, &layer.q_norm, nh, hd, eps);
+        qk_norm(ks, &layer.k_norm, nkv, hd, eps);
+        if layer.swa {
+            rope(qs, pos as u32, nh, hd, &p.inv_freq);
+            rope(ks, pos as u32, nkv, hd, &p.inv_freq);
+        }
+        for kvh in 0..nkv {
+            let dst = l_off + (kvh * max_ctx + pos) * hd;
+            kcache[dst..dst + hd].copy_from_slice(&ks[kvh * hd..(kvh + 1) * hd]);
+            vcache[dst..dst + hd]
+                .copy_from_slice(&v[t * kvd + kvh * hd..t * kvd + (kvh + 1) * hd]);
+        }
+    }
+    // --- causal GQA/SWA attention + sigmoid output gate, one token at a time
+    //     against the host KV cache (exactly like the CPU chunk path).
+    for t in 0..m {
+        let pos = start + t;
+        let ks = &kcache[l_off..l_off + l_len];
+        let vs = &vcache[l_off..l_off + l_len];
+        attention_par(
+            pool,
+            &q[t * qd..(t + 1) * qd],
+            ks,
+            vs,
+            &mut attn[t * qd..(t + 1) * qd],
+            scores_par,
+            pos,
+            nh,
+            nkv,
+            hd,
+            max_ctx,
+            layer.swa,
+            swa_w,
+        );
+    }
+    for i in 0..m * qd {
+        attn[i] *= sigmoid(gate[i]);
+    }
+    chunk_prof_add(1, &t_stage);
+    let t_stage = Instant::now();
+    for t in 0..m {
+        q8k_dequant(&attn[t * qd..(t + 1) * qd], &mut gx[t * qd..(t + 1) * qd]);
+    }
+    gpu.batch_wo(l, &gx[..m * qd], m, proj)?;
+    for t in 0..m {
+        let ps = &mut proj[t * h..(t + 1) * h];
+        rmsnorm_inplace(ps, &layer.post_attn_norm, post_eps);
+        for i in 0..h {
+            x[t * h + i] += ps[i];
+        }
+    }
+    chunk_prof_add(2, &t_stage);
+    let t_stage = Instant::now();
+    // --- dense SwiGLU FFN: norm -> gate/up (batch) -> SiLU*up -> down
+    for t in 0..m {
+        rmsnorm(
+            &x[t * h..(t + 1) * h],
+            Some(&layer.ffn_norm),
+            eps,
+            &mut normed[t * h..(t + 1) * h],
+        );
+        q8k_dequant(
+            &normed[t * h..(t + 1) * h],
+            &mut gx[t * h..(t + 1) * h],
+        );
+    }
+    gpu.batch_ffn_gu(l, &gx[..m * h], m, ffn_gate, ffn_up)?;
+    for i in 0..m * ff {
+        ffn_act[i] = silu(ffn_gate[i]) * ffn_up[i];
+    }
+    for t in 0..m {
+        q8k_dequant(
+            &ffn_act[t * ff..(t + 1) * ff],
+            &mut gx[t * ff..(t + 1) * ff],
+        );
+    }
+    gpu.batch_ffn_down(l, &gx[..m * ff], m, ffn_down)?;
+    for t in 0..m {
+        let ds = &mut ffn_down[t * h..(t + 1) * h];
+        rmsnorm_inplace(ds, &layer.post_ffn_norm, post_eps);
+        for i in 0..h {
+            x[t * h + i] += ds[i];
+        }
+    }
+    chunk_prof_add(3, &t_stage);
+    Ok(())
 }
 
 impl Drop for MuseCpu {
@@ -4305,6 +4619,112 @@ mod tests {
         unsafe { std::env::remove_var("INF_MUSE_BATCH") };
         let maxe = maxdiff(&e.logits(), &f.logits());
         assert!(maxe <= 1e-6, "restore single-token logits diff {maxe}");
+    }
+
+    /// Round-131 GPU DFlash verify parity: replay the short-prompt DFlash
+    /// sequence (`--spec draft --spec-k 14`, greedy) twice through the same
+    /// offloaded `MuseCpu` — CPU verify vs GPU verify — and compare the verify
+    /// logits row by row (top-1 agreement + near-tie margins). Ignored: needs
+    /// the Muse model and Vulkan (`cargo test --release -p inferdna2-engine
+    /// muse_gpu_verify_matches_cpu -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn muse_gpu_verify_matches_cpu() {
+        let path = std::env::var("INF_MUSE_SMOKE_MODEL").unwrap_or_else(|_| {
+            r"S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf".into()
+        });
+        if !std::path::Path::new(&path).exists() {
+            eprintln!("skip: {path} missing");
+            return;
+        }
+        unsafe { std::env::set_var("INF_MUSE_GPU_VERIFY", "1") };
+        let g = Gguf::open(&path).expect("open model");
+        // Optional `INF_MUSE_TEST_NGL` shrinks the offloaded layer count for
+        // diagnostics (how fast the CPU/GPU divergence grows with ngl).
+        let ngl = std::env::var("INF_MUSE_TEST_NGL")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(31);
+        let mut m = MuseCpu::new_with_ngl(g, 2048, ngl).expect("MuseCpu");
+        unsafe { std::env::remove_var("INF_MUSE_GPU_VERIFY") };
+        assert!(m.gpu_ngl() > 0, "no GPU layers fit");
+        // "The capital of France is" (BOS + 5 tokens).
+        let prompt = [200000u32, 954, 7963, 323, 11698, 373];
+        // Short-prompt DFlash step 1 and step 2 (from the debug trace).
+        let anchor1 = 13796u32;
+        let drafts1 = [26u32, 200007, 200022, 140680, 328, 41];
+        let anchor2 = 7963u32;
+        let drafts2 = [323u32, 11698, 373];
+        let top2 = |v: &[f32]| -> (u32, f32, f32) {
+            let (mut i1, mut v1, mut v2) = (0u32, f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for (i, &x) in v.iter().enumerate() {
+                if x > v1 {
+                    v2 = v1;
+                    v1 = x;
+                    i1 = i as u32;
+                } else if x > v2 {
+                    v2 = x;
+                }
+            }
+            (i1, v1, v2)
+        };
+        let run = |m: &mut MuseCpu, gpu: bool| -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+            m.reset();
+            m.set_gpu_chunk(false, false);
+            m.prefill(&prompt).expect("prefill");
+            m.set_gpu_chunk(false, gpu);
+            let v1 = m.verify_anchor_drafts(anchor1, &drafts1).expect("verify1");
+            // DFlash step 1 committed anchor + draft[0] + `next` = 589, which
+            // is decoded as a normal single-token step at position 8.
+            m.set_gpu_chunk(false, false);
+            m.set_pos(8);
+            m.decode_token(589).expect("decode 589");
+            m.set_gpu_chunk(false, gpu);
+            let v2 = m.verify_anchor_drafts(anchor2, &drafts2).expect("verify2");
+            (v1, v2)
+        };
+        let (c1, c2) = run(&mut m, false);
+        let (g1, g2) = run(&mut m, true);
+        for (label, cpu, gpu) in [("verify1", &c1, &g1), ("verify2", &c2, &g2)] {
+            assert_eq!(cpu.len(), gpu.len(), "{label}: row count");
+            let mut maxd = 0f32;
+            let mut sumd = 0f64;
+            let mut nd = 0usize;
+            let mut mism = 0usize;
+            for (i, (a, b)) in cpu.iter().zip(gpu.iter()).enumerate() {
+                let (ta, va1, va2) = top2(a);
+                let (tb, vb1, vb2) = top2(b);
+                let mut rowd = 0f32;
+                for (x, y) in a.iter().zip(b.iter()) {
+                    let d = (x - y).abs();
+                    rowd = rowd.max(d);
+                    sumd += d as f64;
+                    nd += 1;
+                }
+                maxd = maxd.max(rowd);
+                println!(
+                    "[{label}] row {i}: cpu top1={ta} ({va1:.6}, margin {:.6}) gpu top1={tb} ({vb1:.6}, margin {:.6}) row_maxdiff={rowd:.4}",
+                    va1 - va2,
+                    vb1 - vb2
+                );
+                if ta != tb {
+                    mism += 1;
+                    assert!(
+                        (va1 - va2).abs() < 0.5 || (vb1 - vb2).abs() < 0.5,
+                        "{label} row {i}: argmax differs on a non-near-tie"
+                    );
+                }
+            }
+            println!(
+                "[{label}] rows={} argmax_mismatch={mism} max_abs_diff={maxd:.6e} mean_abs_diff={:.3e}",
+                cpu.len(),
+                sumd / nd.max(1) as f64
+            );
+            // GPU f32 accumulation vs CPU tiled Q8_K integer dot: the scaled
+            // logits track closely (f32 accumulation order through 52 layers
+            // plus the tanh softcap); only near-ties may flip argmax.
+            assert!(maxd < 3.0, "{label}: logits differ by {maxd}");
+        }
     }
 
     #[test]
