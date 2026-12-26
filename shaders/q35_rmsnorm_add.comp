@@ -1,0 +1,54 @@
+#version 460
+// Round 136: fused residual add + RMSNorm for the Qwen35 dense decode path.
+//   s = x + p   (in place: x[i] = s)
+//   out = s * rsqrt(mean(s^2) + eps) * w[w_off + i]
+// Same f32 operation order as add_inplace followed by rmsnorm: one f32 add per
+// element, sum of squares accumulated per thread over idx = tid + k*256 then
+// tree-reduced in shared memory exactly like rmsnorm.comp, and the same
+// `reg[k] * scale * w[...]` output expression. Results are therefore bitwise
+// identical to the two-kernel sequence (verified: P1 8/64/128 + P2 16/32 exact
+// ids, same as the unfused path).
+// Bindings: X residual (inout), P projection residual, W norm weights, O norm
+// output. Push 16: n, w_off, eps, pad. One workgroup (256 threads) covers
+// n <= 4096.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer P { float pv[]; };
+layout(set = 0, binding = 2) readonly buffer W { float w[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint n;
+    uint w_off;
+    float eps;
+    uint pad;
+};
+shared float sdata[256];
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    float reg[16];
+    float sum = 0.0;
+    for (uint k = 0; k < 16u; k++) {
+        uint idx = tid + k * 256u;
+        if (idx < n) {
+            float v = x[idx] + pv[idx];
+            x[idx] = v;
+            reg[k] = v;
+            sum += v * v;
+        } else {
+            reg[k] = 0.0;
+        }
+    }
+    sdata[tid] = sum;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        barrier();
+    }
+    float scale = inversesqrt(sdata[0] / float(n) + eps);
+    for (uint k = 0; k < 16u; k++) {
+        uint idx = tid + k * 256u;
+        if (idx < n) {
+            o[idx] = reg[k] * scale * w[w_off + idx];
+        }
+    }
+}

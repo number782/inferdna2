@@ -1025,10 +1025,32 @@ fn dispatch_gemv(
         );
         return Ok(());
     }
+    // Round 136: 4-rows-per-wave Q5_K with flattened (row, block) slots
+    // (requires even block count and out_dim % 4 == 0). The same scheme for
+    // Q6_K regressed (head 2.7 -> 3.9ms, qkv +0.9ms) and was dropped.
+    // INF_Q35_GEMV_R4=0 restores the one-row-per-wave Q5_K kernel; small
+    // out_dim keeps the 1-row kernel (wave count drops 4x -> tail loss
+    // outweighs the issue win).
+    // INF_Q35_GEMV_R4: 0 off; 1 Q5_K r4 only; 2 Q5_K r4 + Q6_K r2 (default);
+    // 3 Q6_K r2 only.
+    let r4_mode = std::env::var("INF_Q35_GEMV_R4")
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .unwrap_or(2);
+    let r4_base = r4_mode != 0
+        && m.out_dim % 4 == 0
+        && m.in_dim % 512 == 0
+        && m.out_dim >= 4096;
+    let r4_q5 = r4_base && r4_mode != 3;
+    let r2_q6 = (r4_mode == 2 || r4_mode == 3)
+        && m.out_dim % 2 == 0
+        && m.in_dim % 512 == 0;
     let k = match m.ty {
         GgmlType::Q4_K if r4 => &kernels.gemv_q4k_r4,
         GgmlType::Q4_K => &kernels.gemv_q4k,
+        GgmlType::Q5_K if r4_q5 => &kernels.gemv_q5k_r4,
         GgmlType::Q5_K => &kernels.gemv_q5k,
+        GgmlType::Q6_K if r2_q6 => &kernels.gemv_q6k_r2,
         GgmlType::Q6_K => &kernels.gemv_q6k,
         GgmlType::Q8_0 => &kernels.gemv_q8k0,
         GgmlType::BF16 => &kernels.gemv_bf16,
@@ -1049,6 +1071,30 @@ fn dispatch_gemv(
             set,
             &push_u32s(&[m.off, m.in_dim, m.out_dim]),
             [gx, 1, 1],
+        );
+    } else if r4_q5 && m.ty == GgmlType::Q5_K {
+        // 4 rows per wave32: one wave-group per 4 outputs.
+        let total = (m.out_dim / 4).max(1);
+        let gx = total.min(2048).max(1);
+        let gy = total.div_ceil(gx);
+        k.dispatch(
+            vk,
+            cmd,
+            set,
+            &push_u32s(&[m.off, m.in_dim, m.out_dim]),
+            [gx, gy, 1],
+        );
+    } else if r2_q6 && m.ty == GgmlType::Q6_K {
+        // 2 rows per wave32: one wave-group per 2 outputs.
+        let total = (m.out_dim / 2).max(1);
+        let gx = total.min(2048).max(1);
+        let gy = total.div_ceil(gx);
+        k.dispatch(
+            vk,
+            cmd,
+            set,
+            &push_u32s(&[m.off, m.in_dim, m.out_dim]),
+            [gx, gy, 1],
         );
     } else if m.ty == GgmlType::Q4_K && r4 {
         // 8 waves x 4 rows per 256-thread workgroup -> 32 rows/WG.
@@ -1111,6 +1157,37 @@ fn dispatch_gemm(
             [gx, gy, 1],
         );
         return Ok(());
+    }
+    // Round 136: int8-dot GEMM (16 tokens x 128 rows per 128-thread WG) for the
+    // dense qwen35 prefill path: X is quantized to int8 per 32-value group in
+    // LDS and packed weights are decoded on the fly to int8 words for
+    // dotPacked4x8AccSatEXT. Numerics differ slightly from the f32 tile kernels
+    // (int8 X quantization); INF_Q35_GEMM_FAST=0 restores the old f32 kernels.
+    let i8_on = std::env::var("INF_Q35_GEMM_FAST").map(|v| v != "0").unwrap_or(true);
+    // Debug/rollback selector: INF_Q35_GEMM_ONLY=q5k,q6k,q4k,q8 restricts the
+    // int8 path to the listed quant types (default: all four).
+    let only = std::env::var("INF_Q35_GEMM_ONLY").unwrap_or_default();
+    let pick = |tag: &str| i8_on && (only.is_empty() || only.split(',').any(|x| x == tag));
+    if m.in_dim % 256 == 0 && m.out_dim % 128 == 0 {
+        let k = match m.ty {
+            GgmlType::Q5_K if pick("q5k") => Some(&kernels.gemm_i8_q5k),
+            GgmlType::Q6_K if pick("q6k") => Some(&kernels.gemm_i8_q6k),
+            GgmlType::Q4_K if pick("q4k") => Some(&kernels.gemm_i8_q4k),
+            GgmlType::Q8_0 if pick("q8") => Some(&kernels.gemm_i8_q8k0),
+            _ => None,
+        };
+        if let Some(k) = k {
+            let gx = m_tokens.div_ceil(16).max(1);
+            let gy = m.out_dim.div_ceil(128).max(1);
+            k.dispatch(
+                vk,
+                cmd,
+                set,
+                &push_u32s(&[m.off, m.in_dim, m.out_dim, m_tokens]),
+                [gx, gy, 1],
+            );
+            return Ok(());
+        }
     }
     // Round 13: 16x64 Q4_K tile (4 tokens x 2 rows/thread) halves W/dequant per
     // FMA; INF_GEMM64=0 falls back to the 16x32 kernel for A/B.

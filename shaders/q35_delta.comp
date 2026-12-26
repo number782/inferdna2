@@ -69,13 +69,15 @@ void main() {
         float dot = 0.0;
         for (uint i = 0; i < hd; i++) {
             float r = state[row + i * hd] * decay;
-            state[row + i * hd] = r;
             dot += r * (y[yt + kbase + i] * rk);
         }
         float delta = (vj - dot) * beta;
         float od = 0.0;
         for (uint i = 0; i < hd; i++) {
-            float r = state[row + i * hd] + delta * (y[yt + kbase + i] * rk);
+            // Recompute old*decay instead of storing it in pass 1: same f32
+            // value (bitwise identical), but state is read twice and written
+            // once (6 MB/layer) instead of 2 reads + 2 writes (8 MB/layer).
+            float r = state[row + i * hd] * decay + delta * (y[yt + kbase + i] * rk);
             state[row + i * hd] = r;
             od += r * (y[yt + qbase + i] * rq);
         }

@@ -17,11 +17,11 @@ numbers below are single-stream, greedy unless noted, on that machine; treat
 | Qwen3 dense (`qwen3`) | `models\Qwen3-0.6B-Q4_K_M.gguf` (0.37 GiB), `-IQ3_XXS` | Vulkan dense | 4096 | Mature; exact vs numpy/llama | ~210–240 tok/s; serve 17 tok+8 gen ≈ 0.1 s |
 | Qwen3-30B-A3B (`qwen3moe`) | `models\Qwen3-30B-A3B-IQ3_XXS.gguf` (11.38 GiB; profile auto) / `-Q4_K_M` (17.28 GiB) | Vulkan MoE streaming + expert cache | 16384 | Mature; greedy ids exact vs llama on validation prompts | ~33 ms/step (30 tok/s 8-gen; 26–28 tok/s 64-gen) |
 | ERNIE-4.5-21B-A3B (`ernie4_5-moe`) | `S:\qwen4\ERNIE-4.5-21B-A3B-Thinking-UD-IQ3_XXS.gguf` (not currently on disk) | Vulkan MoE streaming | 16384 | Supported/tested round 23; tokenizer/chat templates exact | ~18.7 tok/s |
-| Qwen35 dense (`qwen35`) | `S:\qwen4\Qwen3.5-4B-UD-Q5_K_XL.gguf` (3.08 GiB); `Ornith-1.5-9B` same arch | Vulkan hybrid (GDN+full attn), CPU fallback `INF_QWEN35_CPU=1` | 4096 | Mature; snapshots/prefix reuse; MTP when block present | ~24.5 ms/step (40.8 tok/s); prompt ~115 ms |
+| Qwen35 dense (`qwen35`) | `S:\qwen4\Qwen3.5-4B-UD-Q5_K_XL.gguf` (3.08 GiB); `Ornith-1.5-9B` same arch | Vulkan hybrid (GDN+full attn), CPU fallback `INF_QWEN35_CPU=1` | 4096 | Mature; snapshots/prefix reuse; MTP when block present | **r136: decode 18.2–18.5 ms/step (54.0–55.2 t/s; −25 %; tg8 beats/tie llama 54–55, llama still 2–5 % faster tg16/64/128); int8-dot prefill pp5 43 / pp16 50 (beats llama 82) / pp64 276 / pp512 1763 ms**; llama 27/82/110/600 ms; exact P1 8/P2 16, longer P1 near-tie token-11 drift (`INF_Q35_GEMM_FAST=0` exact, still 18.3 ms/step) |
 | Qwen35-MoE (`qwen35moe`) | `S:\qwen4\Cyber-Tiel-Coder-35B-A3B-MTP-UD-IQ3_XXS.gguf` (12.67 GiB) | Vulkan hybrid MoE + hybrid GDN/attention + native MTP | Mature; ~39 ms/step; **r134 batched-MTP opt-in retry negative** (P1 +3.7 %, P2 +22.7 %, P3 −7.1 %; aggregate +7.6 % slower than sequential MTP; k-adaptation/resident-MTP/catch-up patch saved, default sequential MTP unchanged; MTP still slower than `--spec off` on all 3 test prompts) |
 | Muse-Glimmer-1.5-30B (`muse-glimmer`) | `S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf` (10.42 GiB) + `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` + `mmproj` | CPU AVX2 + Vulkan offload (`--ngl`), **GPU verify default ON since r134** (auto gate start≥32 + margin-0.5 rollback fallback), GPU prefill opt-in; packed Q4_K DFlash draft (r133) | Mature; 230–250 ms/step; **r134 verify default: p2 DFlash n16 gen 1960→1749 ms (−10.8 %), verify 1413→1206 ms (−14.7 %), 19/19 exact**; short prompts (<32 ctx) CPU baseline; packed draft −22 % draft/−8.2 % 16-gen, 2.5 GiB RAM |
 | Qwen4-35B-A3B (`qwen4exp`) | `S:\qwen4\qwen4-35b-iq3\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (+ shard 2; 34.7 GB total) | Vulkan dense+MoE+head, GPU QSA/GDN/PLE/mHC; one host wait/token | 16384; QSA GPU up to 32768 | Mature; prefix snapshots, q8/f16 QSA K/V, host fallbacks | **32.5–33 ms/step** 48-gen (q8; f16 32.8–32.9); prompt ~284 ms |
-| femto-mini-1.0_26B (`inkling2_loop`) | `S:\qwen4\femto-mini-1.0_26B.gguf` (5.76 GiB) | CPU reference (`FemtoCpu`) + **GPU default for run/chat/serve since r133** (`--femto-cpu`/`INF_FEMTO_GPU=0` CPU ref) | Oracle ids; GPU Hello16 120.9 ms/tok (−16.3 % vs r132); **r134 64-gen: 5771–5905 ms, 217 evictions @3072, ids identical; @3584 0 evictions but same speed; 3840/4096 alloc-fail → keep 3072**; 1849 slots/3072 MiB; replay cached 0 |
+| femto-mini-1.0_26B (`inkling2_loop`) | `S:\qwen4\femto-mini-1.0_26B.gguf` (5.76 GiB) | CPU reference (`FemtoCpu`) + **GPU default for run/chat/serve since r133** (`--femto-cpu`/`INF_FEMTO_GPU=0` CPU ref) | Oracle ids; **r136: Hello16 18.1 t/s (55 ms/tok, 830 ms), prompt1 8-gen 18.1 t/s (387 ms), 64-gen 17.9 t/s (3.51 s)** at ctx64/128 — all 3072 expert slices resident (preload 1.2 s at open; two <4 GiB buffers); exact ids; default ctx4096 auto fallback 10–13 t/s; r134 64-gen 5771–5905 ms @3072; replay cached 0 |
 
 Unsupported local GGUFs (arch/quant not implemented): `deepseek2` (MLA),
 `llama`/Devstral, `gemma4`/Nemotron-Bolt, `laguna`, `lfm3`, `minicpm5_moe`,
@@ -44,7 +44,7 @@ unimplemented-architecture assessments.
 | Vision | Muse-Glimmer only: CLIP tower + injection via `--mmproj`/`--image`/serve `image_url` (data/file/local; no HTTP fetch). |
 | Qwen4 | GPU QSA attention (split-K r122, tiled scorer/radix top-k r124, rows default on r128), GDN/mHC/PLE/head on GPU, prompt-prefix snapshots, q8/f16 QSA K/V, host fallbacks. **Batch prefill default ON ≥24 tokens (r132)**; **round-133 QSA fast path** (device-local `qsa_in` rows, batched wq/wo, per-row BF16 + attention output sets): 2058 45.0→41.5 s (**−7.8 %**), 4096 96.9→86.9 s (**−10.3 %**), 32 ids and `The capital`/`is Paris` identical, snapshot serve PASS (cached 62/62 etc). Cache slots >90 blocked by u32 4 GiB cap; grouped/async MoE, multi-row mHC-down, MTP/DFlash2 (blk.40 + batched verify, no local oracle) not implemented — research backlog. |
 | Muse | GPU layer offload + GPU attention/KV (`--ngl`); DFlash2/prompt-lookup; vision; **packed Q4_K DFlash draft (r133, automatic):** 2.5 GiB RAM vs 11, draft 778→605 ms (−22 %), 16-gen 2168→1990 ms (−8.2 %; base 2177→1789/1766), 14/14 ids exact; **opt-in GPU verify/prefill:** `INF_MUSE_GPU_VERIFY=1` p2 verify 1916→1351 ms, 16-gen 2729→2163 ms, ids identical; `INF_MUSE_GPU_PREFILL=1` m≤16 gate default; GEMM variants (LDS/aligned/n32/m8) parity-clean but slower/noise → r131 kernel kept; verify stays opt-in (short-DFlash near-tie flip); draft-on-GPU VRAM-blocked. |
-| femto-mini | Phase 1 CPU reference + **GPU engine default for run/chat/serve since r133** (`--femto-cpu`/`INF_FEMTO_GPU=0` = CPU ref; Vulkan/alloc fallback); **upload overlap** double-buffered HOST_CACHED staging + parallel memcpy (4 threads): Hello16 **144.8→120.9 ms/tok (−16.3 %)**, prompt1 148.0, default-ctx Hello4 141.2, exact ids; merged phase2+phase1 submit + direct-mapped router meta; pool 3072 MiB/1849 slots; **serve replay fix** (`cached_tokens=0`, deterministic repeats); 7/7 ignored GPU tests pass serialized; 121–124 ms/tok r132; trace warm floor ~60 ms compute/head + upload ~73 ms, cold 758 ms/fwd disk-bound. |
+| femto-mini | Phase 1 CPU reference + **GPU engine default for run/chat/serve since r133** (`--femto-cpu`/`INF_FEMTO_GPU=0` = CPU ref; Vulkan/alloc fallback); **r136 fast path:** fused 8-expert MoE (`femto_ptq_gemv8`/`situ8`/`sum8`; 5 dispatches vs 40+40 barriers; bit-identical trit decode/sum order), two-buffer resident expert pool (`EXPERT_POOL_SPLIT=2048`, each <4 GiB; >4 GiB fails `maxStorageBufferRange=2^32−1`), **full preload of all 3072 slices at open** (5103 MiB; ctx≤128 + free ≥6144 MiB, ~1.2 s warm), pread upload path, host-visible logits + persistent readback staging (`read` 1.0→0.1 ms; fixes 800232 `type=3` host alloc); **Hello16 1647.5→824.8 ms (19.4 t/s total / 18.1 CLI; 55 ms/step), prompt1 8-gen 755.1→387.1 ms (20.7 t/s total), 64-gen 5630.2→3508.6 ms (18.2 t/s total / 17.9 CLI; 55.7 ms/step)**, prompt 175→55 ms / 769→275 ms; all ids exact; env `INF_FEMTO_GPU_PRELOAD=full|loop|0`, `INF_FEMTO_GPU_EXPERT_MB` (5120 tested); fallback ctx4096 auto (free 5013) no-preload: 1583 ms (10.1 t/s) / 4869 ms (13.1 t/s), loop: 1202 ms (13.3) / 4136 ms (15.5); 7/7 ignored GPU tests pass serialized; earlier upload overlap (r133) + serve replay fix retained; report `r136_femto_report.md`. |
 | `flow` capability table | Updated round 114: Qwen4 GPU paths (engine/QSA/GDN/PLE/MoE/snapshots fast; gaps = grouped/batched prefill + MTP), Qwen35-MoE grouped fast (only MTP-generic), femto CPU reference (loop/shortconv/prism/rel-bias features; generic CPU pieces + phase-2 gaps), Muse unchanged. `Generic`/`Partial`/`Missing` rows appear under `gaps`; still a wiring diagnostic, not a speed report (e.g. femto CPU reference is `generic`). |
 
 ## Performance detail (selected)
@@ -76,8 +76,19 @@ unimplemented-architecture assessments.
   greedy 16-gen ≈ 6.9 s after prompt.
 - **Qwen35-MoE 35B-A3B:** p2 16-gen prompt 1.92–1.97 s + gen 0.66 s = 2.63 s
   vs llama b13413 4.71 s (round 81 window); decode ~39 ms/step.
-- **femto-mini:** prompt1 5 tokens ~14.5 s warm / ~125 s cold; decode
-  ~4.25 s/token (16 threads); oracle patched llama.cpp ~0.56 s/token.
+- **Qwen35 dense 4B (r136):** decode **18.2–18.5 ms/step (54.0–55.2 t/s)** vs r134
+  24.5 (40.8); llama b13413 Vulkan 54.2–54.7 / 55.7–56.1 / 56.9 / 57.1 t/s
+  (tg8/16/64/128) → **we beat/tie tg8, trail 0.25–1.0 ms on tg16/64/128**.
+  Int8-dot prefill pp5 43 / pp16 50 (beats llama 82) / pp64 276 / pp512 1763 ms
+  vs llama 27/82/110/600 ms. Exact default: P1 8-gen, P2 16-gen; P1 16/64/128
+  flip at lone near-tie token 11 (int8 prefill; `INF_Q35_GEMM_FAST=0` gives exact
+  P1 64 at 18.3 ms/step); P2 64 flips at token 37 (int8 GEMV); `INF_Q35_INT8=0`
+  exact baseline 23.4 ms/step. No MTP tensors. Reports `r136_qwen35_report.md`,
+  `r136_qwen35_gemm_report.md`, `r136_qwen35_int8_report.md`.
+- **femto-mini:** r136 GPU default: Hello16 **18.1 t/s** (55 ms/tok, 830 ms),
+  prompt1 8-gen **18.1 t/s** (387 ms), 64-gen **17.9 t/s** (3.51 s) at
+  ctx64/128 with full all-3072-slice preload; default ctx4096 fallback
+  10–13 t/s. CPU ref ~4.25 s/token; oracle patched llama.cpp ~0.56 s/token.
 
 ## Memory / capacity notes
 
@@ -805,6 +816,52 @@ unimplemented-architecture assessments.
     model 3, **serve 116**, tokenizer 11 → **203 passed / 25 ignored / 0
     failed**; release build green. Logs `r134_main_tests1.log`,
     `r134_main_build1.log`. Worktrees removed; no lock/processes.
+
+  - **136 — Qwen35 dense int8 GEMV/GEMM + fused add-norm; femto 18 t/s:** (a) **Qwen35 dense**
+    decode **24.5→18.2–18.5 ms/step (54.0–55.2 t/s, −25 %)**: int8-dot GEMV for
+    Q5_K/Q6_K/Q4_K/Q8_0 (`gemv_i8_*`; 16 rows/128-thread WG; x quantized **per-16**
+    to int8 in LDS with exact f32 sums; packed weights on the fly;
+    `dotPacked4x8AccSatEXT`; `INF_Q35_INT8` default ON, `=0` f32 fallback,
+    `INF_Q35_INT8_MASK` ablation), **fused residual-add + RMSNorm**
+    (`q35_rmsnorm_add.comp`; removes 2 add kernels+2 barriers/layer;
+    `INF_Q35_ADDNORM=0` restores; bitwise identical), `q35_delta` pass-1 store
+    removal (8→6 MB/layer, bitwise identical), FP32 `gemv_q5k_r4`/`gemv_q6k_r2`
+    fallback; `INF_Q35_PROF`/`INF_Q35_ABLATE`/`INF_Q35_GEMV_R4` env-gated. Bugs
+    fixed en route: Q5_K/Q4_K high-group min nibble masked away (`c0>>4` after
+    `&0x0F`), LDS sum-array offset `slices*10` overflow at in_dim 9216, Q8_0
+    block-count 256 vs 32, per-32→per-16 x quant. **Int8-dot prefill**
+    (`gemm_i8_{q5k,q6k,q4k,q8_0}`, q8 per-32 X + exact sums, 16 tok ×128 rows/WG,
+    `BATCH_MAX` 16→64; `INF_Q35_GEMM_FAST=0` old): pp5 115→43.3 ms, pp16
+    130→50.5 ms (**1.62× faster than llama 82**), pp64 595→276 ms, pp512
+    4832→1763 ms (290 t/s). **Same-window llama b13413 Vulkan:** tg8
+    54.2–54.7 / tg16 55.7–56.1 / tg64 56.9 / tg128 57.1 t/s (17.5–18.4 ms),
+    pp 27.5/81.8/109.8/600 ms → **tg8 beats/ties; tg16/64/128 0.25–1.0 ms behind;
+    pp16 beats; pp5/pp64/pp512 still 1.6×/2.5×/2.9× behind**. **Exactness
+    (default):** P1 8-gen `[11751,13,198,32,13,2912,198,33]` and P2 16-gen exact;
+    P1 16/64/128 flip at near-tie token 11 due int8 prefill (base `…198,15666…`
+    vs `…271,248068…`; `INF_Q35_GEMM_FAST=0` → P1 64/128 exact at 18.3 ms/step);
+    P2 64 flips at token 37 (int8 GEMV); `INF_Q35_INT8=0` exact at 23.4 ms/step;
+    q35g drift rms 0.06 / top-1 ≤0.09. Rejected: Q6 r4 (+2.4 ms), Q5 hoist
+    (+4.5 ms), conv retune (no-op). No MTP tensors in GGUF. Reports
+    `r136_qwen35_report.md`, `r136_qwen35_gemm_report.md`,
+    `r136_qwen35_int8_report.md`; patches `r136_q35/`, `r136_q35g/`, `r136_q35i/`.
+    (b) **femto GPU ≥15 t/s:** fused 8-expert MoE (`femto_ptq_gemv8/situ8/sum8`;
+    5 dispatches vs 40+40 barriers, bit-identical trit/order), two-buffer expert
+    pool (`EXPERT_POOL_SPLIT=2048`, each <4 GiB; >4 GiB root cause
+    `maxStorageBufferRange=2^32−1`), **full preload 3072 slices** (5103 MiB;
+    ctx≤128, ~1.2 s at open), pread upload, host-visible logits + persistent
+    readback (fixes 800232 `type=3` alloc; read 1.0→0.1 ms); clean A/B:
+    Hello16 1647.5→**824.8 ms** (19.4 total / 18.1 CLI t/s; 55–56 ms/step),
+    prompt1 8-gen 755.1→**387.1 ms** (20.7 total), 64-gen 5630.2→**3508.6 ms**
+    (17.9 CLI / 18.2 total; 55.7 ms/step); prompt 175→55 / 769→275 ms; all ids
+    exact; ctx4096 auto (free 5013) fallback 1583/4869 ms (10.1/13.1 t/s), loop
+    preload 1202/4136 (13.3/15.5); walls: Hello16 3.12→3.32 s, 64-gen 7.84→6.13 s.
+    Report `r136_femto_report.md`; patch `r136_femto/`. (c) **Tests:** main
+    `target/release` build green; workspace **203 passed / 26 ignored / 0
+    failed**; 7/7 ignored femto GPU tests serialized (45.49 s); engine 63/25i;
+    final quiet numbers/logs `r136_final_v2.log`, `r136_final_*`,
+    `r136_q35/`, `r136_femto/`, `r136_q35g/`, `r136_q35i/`. Round 135 was
+    measurement-only (`r135_qwen35_dense_llama.md`).
 
 Full round index: [HISTORY/ROUNDS.md](HISTORY/ROUNDS.md). Handoffs for these
 rounds: `tools/ref/round108_handoff.md` … `round134_handoff.md`; details for

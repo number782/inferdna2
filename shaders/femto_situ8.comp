@@ -1,0 +1,24 @@
+#version 460
+// Round-136 batched SiTU for up to 8 experts: gu layout per expert
+// [e*2*n_ff + 0..n_ff) gate, [e*2*n_ff + n_ff..2*n_ff) up; output h[e*n_ff+j].
+// grid = [cdiv(n_ff, 256), n_exp, 1]. Same formula as femto_situ.comp.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer G { float g[]; };
+layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint n_ff;
+    uint n_exp;
+    float beta;
+    float lb;
+};
+void main() {
+    uint e = gl_WorkGroupID.y;
+    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (e >= n_exp || i >= n_ff) return;
+    uint gb = e * 2u * n_ff;
+    float gv = g[gb + i];
+    float uv = g[gb + n_ff + i];
+    float a = beta * tanh(gv / beta) * (1.0 / (1.0 + exp(-gv)));
+    float b = (lb > 0.0) ? (lb * tanh(uv / lb)) : uv;
+    o[e * n_ff + i] = a * b;
+}

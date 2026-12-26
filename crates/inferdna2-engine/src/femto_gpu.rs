@@ -130,6 +130,9 @@ pub struct FemtoGpu {
     axpy: Kernel,
     gate: Kernel,
     softcap: Kernel,
+    gemv8: Kernel,
+    situ8: Kernel,
+    sum8: Kernel,
     ctrl_apply: Kernel,
     router: Kernel,
     q3k_gemv: Kernel,
@@ -142,6 +145,8 @@ pub struct FemtoGpu {
     /// Reused staging buffer + transfer command buffer/fence for
     /// `upload_regions` (grows as needed; 16 MB minimum for expert slices).
     upload: std::cell::RefCell<Option<UploadScratch>>,
+    /// Persistent readback staging (round 136), grows to the largest read.
+    read_staging: std::cell::RefCell<Option<Buffer>>,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
@@ -176,6 +181,12 @@ impl Drop for FemtoGpu {
             let _ = self.vk.device.device_wait_idle();
             self.vk.device.destroy_fence(self.fence, None);
             self.vk.device.destroy_command_pool(self.pool, None);
+        }
+        if let Some(b) = self.read_staging.borrow_mut().take() {
+            unsafe {
+                let _ = self.vk.device.device_wait_idle();
+            }
+            self.vk.destroy_buffer(b);
         }
         if let Some(u) = self.upload.borrow_mut().take() {
             let UploadScratch { slots, pool, .. } = u;
@@ -222,6 +233,12 @@ impl FemtoGpu {
         let gemv_bf16 = vk.create_kernel(shaders::GEMV_BF16, None, 3, 12)?;
         let zero = vk.create_kernel(shaders::ZERO_F32, None, 1, 4)?;
         let add = vk.create_kernel(shaders::ADD_INPLACE, None, 2, 4)?;
+        // Round 136: batched 8-expert PTQ1_0 GEMV (52-byte push: base[8] +
+        // in/out/n_exp/x_stride_v4/o_stride), batched SiTU (16 bytes),
+        // weighted sum of 8 expert outputs (40 bytes: w[8] + n + y_stride+n_exp).
+        let gemv8 = vk.create_kernel(shaders::FEMTO_PTQ_GEMV8, None, 4, 52)?;
+        let situ8 = vk.create_kernel(shaders::FEMTO_SITU8, None, 2, 16)?;
+        let sum8 = vk.create_kernel(shaders::FEMTO_SUM8, None, 2, 44)?;
         let pool = vk.create_command_pool(vk.compute.family);
         let cmd = vk.allocate_command_buffers(pool, 1)[0];
         let fence = vk.create_fence();
@@ -238,6 +255,9 @@ impl FemtoGpu {
             axpy,
             gate,
             softcap,
+            gemv8,
+            situ8,
+            sum8,
             ctrl_apply,
             router,
             q3k_gemv,
@@ -248,6 +268,7 @@ impl FemtoGpu {
             zero,
             add,
             upload: std::cell::RefCell::new(None),
+            read_staging: std::cell::RefCell::new(None),
             pool,
             cmd,
             fence,
@@ -304,13 +325,27 @@ impl FemtoGpu {
                 b.size
             ));
         }
-        let staging = self.vk.create_buffer(
-            bytes,
-            vk::BufferUsageFlags::TRANSFER_DST,
-            vk::MemoryPropertyFlags::HOST_VISIBLE
-                | vk::MemoryPropertyFlags::HOST_COHERENT
-                | vk::MemoryPropertyFlags::HOST_CACHED,
-        )?;
+        // Round 136: reuse a persistent staging buffer (was: create + destroy
+        // an 800232-byte buffer every token; that per-token alloc was the
+        // 800232-byte allocation that failed at large expert-pool sizes).
+        let mut guard = self.read_staging.borrow_mut();
+        let need_new = match guard.as_ref() {
+            Some(b) => b.size < bytes,
+            None => true,
+        };
+        if need_new {
+            if let Some(old) = guard.take() {
+                self.vk.destroy_buffer(old);
+            }
+            *guard = Some(self.vk.create_buffer(
+                bytes,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT
+                    | vk::MemoryPropertyFlags::HOST_CACHED,
+            )?);
+        }
+        let staging = *guard.as_ref().unwrap();
         self.vk.reset_cmd(self.cmd);
         self.vk.begin_cmd(self.cmd);
         let mb = vk::MemoryBarrier {
@@ -348,7 +383,6 @@ impl FemtoGpu {
             std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), n);
             self.vk.unmap(&staging);
         }
-        self.vk.destroy_buffer(staging);
         Ok(out)
     }
 
@@ -941,6 +975,282 @@ impl FemtoGpu {
         Ok(())
     }
 
+    /// Read exactly `buf.len()` bytes at absolute file offset `off` into `buf`
+    /// (pread; does not touch the file cursor, so it is safe from worker threads).
+    fn pread_exact(file: &std::fs::File, mut buf: &mut [u8], mut off: u64) -> Result<(), String> {
+        while !buf.is_empty() {
+            #[cfg(windows)]
+            let n = {
+                use std::os::windows::fs::FileExt;
+                file.seek_read(buf, off)
+            };
+            #[cfg(not(windows))]
+            let n = {
+                use std::os::unix::fs::FileExt;
+                file.read_at(buf, off)
+            };
+            let n = n.map_err(|e| format!("upload pread at {off}: {e}"))?;
+            if n == 0 {
+                return Err(format!("upload pread: unexpected EOF at {off}"));
+            }
+            buf = &mut buf[n..];
+            off += n as u64;
+        }
+        Ok(())
+    }
+
+    /// Round 136: like `upload_regions`, but the source bytes are read straight
+    /// from the GGUF file (page cache -> persistently-mapped staging) with
+    /// `pread`, instead of copying from the process mmap. Avoids the per-page
+    /// mmap faults and the extra user-space copy; measured ~2-4x faster per
+    /// missed expert slice. `regions` = (dst buffer, dst byte offset, file
+    /// byte offset, length).
+    pub fn upload_file_regions(
+        &self,
+        file: &std::fs::File,
+        regions: &[(&Buffer, u64, u64, usize)],
+    ) -> Result<(), String> {
+        let mut total = 0u64;
+        for (b, off, _, len) in regions {
+            if *off + *len as u64 > b.size {
+                return Err(format!(
+                    "upload_file_regions: {} + {} > buffer {} bytes",
+                    off, len, b.size
+                ));
+            }
+            total += *len as u64;
+        }
+        if total == 0 {
+            return Ok(());
+        }
+        let t_all = std::time::Instant::now();
+        let env_u64 = |name: &str, default: u64| -> u64 {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(default)
+        };
+        let pipe = !matches!(
+            std::env::var("INF_FEMTO_GPU_UPLOAD_PIPE")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "off" | "false" | "no"
+        );
+        let target = env_u64("INF_FEMTO_GPU_UPLOAD_CHUNK_KB", 4096).max(256) * 1024;
+        let split_min = env_u64("INF_FEMTO_GPU_UPLOAD_SPLIT_MIN_KB", 3072) * 1024;
+        let copy_threads = env_u64("INF_FEMTO_GPU_UPLOAD_THREADS", 4).clamp(1, 8) as usize;
+        let n_chunks = if pipe && total > split_min {
+            ((total + target - 1) / target).clamp(2, 6) as usize
+        } else {
+            1
+        };
+        let chunk_bytes = (total + n_chunks as u64 - 1) / n_chunks as u64;
+        let min_cap = (chunk_bytes as usize).max(16 << 20);
+        let mut guard = self.upload.borrow_mut();
+        let need_new = match guard.as_ref() {
+            Some(u) => u.cap < min_cap,
+            None => true,
+        };
+        if need_new {
+            let trace = femto_env_flag("INF_FEMTO_GPU_UPLOAD_TRACE");
+            if let Some(old) = guard.take() {
+                let UploadScratch { slots, pool, .. } = old;
+                unsafe {
+                    let _ = self.vk.device.device_wait_idle();
+                    for s in &slots {
+                        self.vk.unmap(&s.staging);
+                        self.vk.device.destroy_fence(s.fence, None);
+                    }
+                    self.vk.device.destroy_command_pool(pool, None);
+                }
+                for s in slots {
+                    self.vk.destroy_buffer(s.staging);
+                }
+            }
+            let pool = self.vk.create_command_pool(self.vk.transfer.family);
+            let cmds = self.vk.allocate_command_buffers(pool, UPLOAD_SLOTS as u32);
+            let mut slots = Vec::with_capacity(UPLOAD_SLOTS);
+            for (i, cmd) in cmds.into_iter().enumerate() {
+                let staging = self.vk.create_buffer(
+                    min_cap as u64,
+                    vk::BufferUsageFlags::TRANSFER_SRC,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE
+                        | vk::MemoryPropertyFlags::HOST_COHERENT
+                        | vk::MemoryPropertyFlags::HOST_CACHED,
+                )?;
+                let map = unsafe { self.vk.map_raw(&staging) as usize };
+                let fence = self.vk.create_fence();
+                let _ = i;
+                slots.push(UploadSlot {
+                    staging,
+                    map,
+                    cmd,
+                    fence,
+                    in_flight: false,
+                });
+            }
+            *guard = Some(UploadScratch {
+                slots: slots.try_into().map_err(|_| "upload slots".to_string())?,
+                cap: min_cap,
+                pool,
+                trace,
+            });
+        }
+        let u = guard.as_mut().unwrap();
+        struct Unit {
+            r: usize,
+            foff: u64,
+            doff: u64,
+            soff: usize,
+            len: usize,
+        }
+        let mut chunks: Vec<Vec<Unit>> = (0..n_chunks).map(|_| Vec::new()).collect();
+        {
+            let mut pos = 0u64;
+            for (ri, (_, dst_off, foff, len)) in regions.iter().enumerate() {
+                let mut so = 0usize;
+                while so < *len {
+                    let ci = (pos / chunk_bytes) as usize;
+                    let in_chunk = (pos % chunk_bytes) as usize;
+                    let room = (chunk_bytes as usize) - in_chunk;
+                    let take = (*len - so).min(room);
+                    chunks[ci].push(Unit {
+                        r: ri,
+                        foff: *foff + so as u64,
+                        doff: *dst_off + so as u64,
+                        soff: in_chunk,
+                        len: take,
+                    });
+                    so += take;
+                    pos += take as u64;
+                }
+            }
+        }
+        let mut t_copy = 0f64;
+        let mut t_submit = 0f64;
+        let mut t_wait = 0f64;
+        for (ci, units) in chunks.iter().enumerate() {
+            if units.is_empty() {
+                continue;
+            }
+            let slot = ci % UPLOAD_SLOTS;
+            let s = &mut u.slots[slot];
+            if s.in_flight {
+                let t = std::time::Instant::now();
+                self.vk.wait_fence(s.fence);
+                t_wait += t.elapsed().as_secs_f64() * 1000.0;
+                s.in_flight = false;
+            }
+            let t = std::time::Instant::now();
+            // Split the chunk's bytes into <= copy_threads balanced read tasks.
+            let chunk_total: usize = units.iter().map(|u| u.len).sum();
+            let nt = if chunk_total >= 256 * 1024 {
+                copy_threads
+            } else {
+                1
+            };
+            let mut tasks: Vec<Vec<(u64, usize, usize)>> = (0..nt).map(|_| Vec::new()).collect();
+            if nt > 1 {
+                let target_b = (chunk_total + nt - 1) / nt;
+                let mut ti = 0usize;
+                let mut room = target_b;
+                for unit in units {
+                    let src0 = if unit.r < regions.len() { unit.r } else { 0 };
+                    let _ = src0;
+                    let mut foff = unit.foff;
+                    let mut soff = unit.soff;
+                    let mut rem = unit.len;
+                    while rem > 0 {
+                        if room == 0 {
+                            if ti + 1 < nt {
+                                ti += 1;
+                            }
+                            room = target_b;
+                        }
+                        let take = rem.min(room);
+                        tasks[ti].push((foff, s.map + soff, take));
+                        foff += take as u64;
+                        soff += take;
+                        rem -= take;
+                        room -= take;
+                    }
+                }
+            } else {
+                for unit in units {
+                    tasks[0].push((unit.foff, s.map + unit.soff, unit.len));
+                }
+            }
+            let mut rerr: Vec<Result<(), String>> = Vec::new();
+            std::thread::scope(|sc| {
+                let handles: Vec<_> = tasks
+                    .iter()
+                    .filter(|t| !t.is_empty())
+                    .map(|t| {
+                        sc.spawn(move || -> Result<(), String> {
+                            for &(foff, dst, len) in t {
+                                let buf = unsafe {
+                                    std::slice::from_raw_parts_mut(dst as *mut u8, len)
+                                };
+                                Self::pread_exact(file, buf, foff)?;
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    rerr.push(h.join().unwrap_or_else(|_| Err("upload read thread panicked".into())));
+                }
+            });
+            rerr.into_iter().collect::<Result<(), String>>()?;
+            t_copy += t.elapsed().as_secs_f64() * 1000.0;
+            let t = std::time::Instant::now();
+            self.vk.reset_cmd(s.cmd);
+            self.vk.begin_cmd(s.cmd);
+            for unit in units {
+                let (b, _, _, _) = regions[unit.r];
+                unsafe {
+                    self.vk.device.cmd_copy_buffer(
+                        s.cmd,
+                        s.staging.buffer,
+                        b.buffer,
+                        &[vk::BufferCopy {
+                            src_offset: unit.soff as u64,
+                            dst_offset: unit.doff,
+                            size: unit.len as u64,
+                        }],
+                    );
+                }
+            }
+            self.vk.end_cmd(s.cmd);
+            self.vk.submit_async(self.vk.transfer.handle, s.cmd, s.fence);
+            s.in_flight = true;
+            t_submit += t.elapsed().as_secs_f64() * 1000.0;
+        }
+        for s in &mut u.slots {
+            if s.in_flight {
+                let t = std::time::Instant::now();
+                self.vk.wait_fence(s.fence);
+                t_wait += t.elapsed().as_secs_f64() * 1000.0;
+                s.in_flight = false;
+            }
+        }
+        if u.trace {
+            let all = t_all.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "[femto_gpu] upload: bytes={:.2}MB n_chunks={} copy={:.2} submit={:.2} wait={:.2} total={:.2} ms",
+                total as f64 / 1e6,
+                n_chunks,
+                t_copy,
+                t_submit,
+                t_wait,
+                all
+            );
+        }
+        Ok(())
+    }
+
     /// femto clip/normalize: one WG per head (`n_heads` WGs).
     #[allow(clippy::too_many_arguments)]
     pub fn rec_clip(
@@ -1253,6 +1563,77 @@ impl FemtoGpu {
             [out_dim.max(1), 1, 1],
         );
     }
+
+    /// Round 136: `n_exp` PTQ1_0 GEMVs in one dispatch (grid [out_dim, n_exp]).
+    /// `bases` = word offset of row 0 per expert; X expert stride in vec4;
+    /// O expert stride in f32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rec_ptq8(
+        &self,
+        cmd: vk::CommandBuffer,
+        set: vk::DescriptorSet,
+        bases: &[u32; 8],
+        in_dim: u32,
+        out_dim: u32,
+        n_exp: u32,
+        x_stride_v4: u32,
+        o_stride: u32,
+    ) {
+        let mut words = Vec::with_capacity(13);
+        words.extend_from_slice(bases);
+        words.extend_from_slice(&[in_dim, out_dim, n_exp, x_stride_v4, o_stride]);
+        self.rec(
+            &self.gemv8,
+            cmd,
+            set,
+            &words,
+            [out_dim.max(1), n_exp.max(1), 1],
+        );
+    }
+
+    /// Round 136: batched SiTU for `n_exp` experts (grid [cdiv(n_ff,256), n_exp]).
+    pub fn rec_situ8(
+        &self,
+        cmd: vk::CommandBuffer,
+        set: vk::DescriptorSet,
+        n_ff: u32,
+        n_exp: u32,
+        beta: f32,
+        lb: f32,
+    ) {
+        self.rec(
+            &self.situ8,
+            cmd,
+            set,
+            &[n_ff, n_exp, beta.to_bits(), lb.to_bits()],
+            [Self::cdiv(n_ff, 256), n_exp.max(1), 1],
+        );
+    }
+
+    /// Round 136: weighted sum of `n_exp` expert outputs: o = sum w[t]*y[t*stride].
+    #[allow(clippy::too_many_arguments)]
+    pub fn rec_sum8(
+        &self,
+        cmd: vk::CommandBuffer,
+        set: vk::DescriptorSet,
+        w: &[f32; 8],
+        n: u32,
+        y_stride: u32,
+        n_exp: u32,
+    ) {
+        let mut words = Vec::with_capacity(11);
+        for v in w {
+            words.push(v.to_bits());
+        }
+        words.extend_from_slice(&[n, y_stride, n_exp]);
+        self.rec(
+            &self.sum8,
+            cmd,
+            set,
+            &words,
+            [Self::cdiv(n, 256), 1, 1],
+        );
+    }
 }
 
 // ===========================================================================
@@ -1284,6 +1665,10 @@ impl FemtoGpu {
 
 /// Max residual-bank blocks (`mix` state count): femto uses at most 4.
 const FEMTO_MAX_BLOCKS: usize = 8;
+/// Round 136: the expert pool is split at 2048 slices (~3.56 GiB) into two
+/// storage buffers so each stays below Vulkan's 2^32-1 maxStorageBufferRange;
+/// slice slots `0..2048` live in pool 0, the rest in pool 1.
+const EXPERT_POOL_SPLIT: usize = 2048;
 /// Full-attention shared weight tile limit in `femto_attn.comp`.
 const FEMTO_MAX_KEYS: u32 = 4096;
 
@@ -1321,6 +1706,11 @@ struct FemtoLayerW {
     sink: u32,
     k_conv_proj: u32,
     v_conv_proj: u32,
+    // Round 136: absolute GGUF file offsets of the two PTQ1_0 expert tensors
+    // (expert e slice at file_off + e * per-expert bytes) for the direct
+    // file-read upload path.
+    gu_file_off: u64,
+    dn_file_off: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1469,10 +1859,11 @@ struct FemtoSets {
     ctrl2: vk::DescriptorSet,
     ctrl3: vk::DescriptorSet,
     router: vk::DescriptorSet,
-    situ: vk::DescriptorSet,
+    situ8: vk::DescriptorSet,
     softcap: vk::DescriptorSet,
-    ptq_gu: vk::DescriptorSet,
-    ptq_down: vk::DescriptorSet,
+    ptq_gu8: vk::DescriptorSet,
+    ptq_down8: vk::DescriptorSet,
+    sum8: vk::DescriptorSet,
 }
 
 // ------------------------------------------------------------------ round 131: expert-slice cache
@@ -1506,6 +1897,10 @@ struct CachePlan {
 /// GPU). One slot holds one expert's `gate_up` + `down` PTQ1_0 slices.
 struct ExpertCache {
     slots: usize,
+    /// Slots `0..pin_slots` hold preloaded loop-layer slices with a static
+    /// mapping (`slot = (phys - loop_start) * n_experts + expert`); they are
+    /// never evicted and are not touched by LRU. Round 136 preload.
+    pin_slots: usize,
     keys: Vec<Option<ExpertKey>>,
     last: Vec<u64>,
     map: HashMap<ExpertKey, usize>,
@@ -1517,12 +1912,33 @@ impl ExpertCache {
     fn new(slots: usize) -> Self {
         Self {
             slots: slots.max(1),
+            pin_slots: 0,
             keys: vec![None; slots.max(1)],
             last: vec![0; slots.max(1)],
             map: HashMap::new(),
             stamp: 0,
             stats: CacheStats::default(),
         }
+    }
+
+    /// Register `n_layers * n_exp` preloaded keys (physical layers
+    /// `phys_start..phys_start+n_layers`, all experts) in slots
+    /// `0..n_layers*n_exp` with the static mapping
+    /// `slot = (phys - phys_start) * n_exp + e`. Must be called before any
+    /// plan(); pinned slots are never evicted nor LRU-touched.
+    fn pin_static(&mut self, phys_start: usize, n_layers: usize, n_exp: usize) {
+        let n = (n_layers * n_exp).min(self.slots);
+        for li in 0..n_layers {
+            for e in 0..n_exp {
+                let slot = li * n_exp + e;
+                if slot < self.slots {
+                    let key = ((phys_start + li) as u32, e as u32);
+                    self.keys[slot] = Some(key);
+                    self.map.insert(key, slot);
+                }
+            }
+        }
+        self.pin_slots = n;
     }
 
     /// Plan one visit for `keys` (usually 8 routed experts). Hits are touched
@@ -1539,8 +1955,10 @@ impl ExpertCache {
         for (i, &k) in keys.iter().enumerate() {
             if let Some(&s) = self.map.get(&k) {
                 self.stats.hits += 1;
-                self.stamp += 1;
-                self.last[s] = self.stamp;
+                if s >= self.pin_slots {
+                    self.stamp += 1;
+                    self.last[s] = self.stamp;
+                }
                 chosen[i] = s;
                 used[s] = true;
             } else if let Some(j) = keys[..i].iter().position(|&kk| kk == k) {
@@ -1555,11 +1973,12 @@ impl ExpertCache {
         let mut misses = Vec::with_capacity(miss_idx.len());
         for i in miss_idx {
             let k = keys[i];
-            let mut victim = (0..self.slots).find(|&s| self.keys[s].is_none() && !used[s]);
+            let mut victim =
+                (self.pin_slots..self.slots).find(|&s| self.keys[s].is_none() && !used[s]);
             if victim.is_none() {
                 let mut best = usize::MAX;
                 let mut best_t = u64::MAX;
-                for s in 0..self.slots {
+                for s in self.pin_slots..self.slots {
                     if !used[s] && self.last[s] < best_t {
                         best_t = self.last[s];
                         best = s;
@@ -1584,8 +2003,10 @@ impl ExpertCache {
         for i in 0..n {
             if dup_of[i] != usize::MAX {
                 let s = chosen[dup_of[i]];
-                self.stamp += 1;
-                self.last[s] = self.stamp;
+                if s >= self.pin_slots {
+                    self.stamp += 1;
+                    self.last[s] = self.stamp;
+                }
                 chosen[i] = s;
                 self.stats.hits += 1;
             }
@@ -1638,6 +2059,10 @@ pub struct FemtoGpuForward {
     /// Round-131 expert-slice pool: `slots` × `expert_stride` bytes; each slot
     /// holds one expert's `gate_up` slice at +0 and `down` slice at `dn_off`.
     expert_pool: Buffer,
+    /// Round 136: second half of the expert pool (slots >= EXPERT_POOL_SPLIT).
+    expert_pool2: Buffer,
+    /// Round 136: second handle on the GGUF file for the pread upload path.
+    src_file: std::fs::File,
     expert_stride: usize,
     expert_dn_off: usize,
     expert_cache: std::cell::RefCell<ExpertCache>,
@@ -1802,6 +2227,8 @@ impl FemtoGpuForward {
         }
 
         let gpu = FemtoGpu::new()?;
+        let src_file = std::fs::File::open(&g.path)
+            .map_err(|e| format!("femto_gpu: reopen {} for upload: {e}", g.path.display()))?;
         eprintln!(
             "[femto_gpu] forward device: {} (ctx cap {ctx} per slot)",
             gpu.device_name()
@@ -1893,6 +2320,21 @@ impl FemtoGpuForward {
             lw.sink = bf(&t("attn_sink_proj.weight"))?;
             lw.k_conv_proj = bf16_off.get(&t("attn_k_conv_proj.weight")).copied().unwrap_or(0);
             lw.v_conv_proj = bf16_off.get(&t("attn_v_conv_proj.weight")).copied().unwrap_or(0);
+            for (nm, slot) in [
+                (t("ffn_gate_up_exps.weight"), 0usize),
+                (t("ffn_down_exps.weight"), 1usize),
+            ] {
+                let fo = g
+                    .tensor_index
+                    .get(&nm)
+                    .map(|&i| g.tensors[i].file_offset)
+                    .unwrap_or(0);
+                if slot == 0 {
+                    lw.gu_file_off = fo;
+                } else {
+                    lw.dn_file_off = fo;
+                }
+            }
             layers.push(lw);
         }
 
@@ -2024,10 +2466,11 @@ impl FemtoGpuForward {
             // instead of staging alloc + transfer submit_wait (~0.5 ms/visit in
             // r131 trace).
             meta: femto_mk_f32_host(&gpu, 16)?,
-            gu_out: femto_mk_f32(&gpu, 2 * nffs)?,
-            h: femto_mk_f32(&gpu, nffs)?,
-            h_fold: femto_mk_f32(&gpu, nffs)?,
-            y_out: femto_mk_f32(&gpu, h)?,
+            // Round 136: per-expert batched buffers (8 experts).
+            gu_out: femto_mk_f32(&gpu, 16 * nffs)?,
+            h: femto_mk_f32(&gpu, 8 * nffs)?,
+            h_fold: femto_mk_f32(&gpu, 8 * nffs)?,
+            y_out: femto_mk_f32(&gpu, 8 * h)?,
             acc: femto_mk_f32(&gpu, h)?,
             ffn_post: femto_mk_f32(&gpu, h)?,
             ctrl_z: femto_mk_f32(&gpu, 2 * h)?,
@@ -2036,7 +2479,11 @@ impl FemtoGpuForward {
             ctrl_f: femto_mk_f32(&gpu, h)?,
             out_normed: femto_mk_f32(&gpu, h)?,
             fold_out: femto_mk_f32(&gpu, h)?,
-            logits: femto_mk_f32(&gpu, ik.vocab_unpadded as usize)?,
+            // Round 136: logits live in host-visible/cached memory so the token
+            // logits are read directly (no per-token staging alloc + transfer
+            // submit; `read_f32`'s 800232-byte staging alloc was what failed at
+            // large expert-pool sizes).
+            logits: femto_mk_f32_host(&gpu, ik.vocab_unpadded as usize)?,
             z_row: femto_mk_f32(&gpu, h)?,
             z_inv: femto_mk_f32(&gpu, h)?,
             ones: femto_mk_f32(&gpu, h)?,
@@ -2044,8 +2491,14 @@ impl FemtoGpuForward {
             kbig: femto_mk_f32(&gpu, n_slots * ctx * kv)?,
             vbig: femto_mk_f32(&gpu, n_slots * ctx * kv)?,
             signs1152: {
+                // Round 136: signs repeated 8x so one fwht32 dispatch handles all
+                // 8 experts' 1152-wide SiTU outputs (block 32, n_blocks = 8*36).
                 let s = prism.signs_for_width(1152).ok_or("femto_gpu: no signs for width 1152")?;
-                gpu.upload_f32(s)?
+                let mut v = Vec::with_capacity(8 * s.len());
+                for _ in 0..8 {
+                    v.extend_from_slice(s);
+                }
+                gpu.upload_f32(&v)?
             },
             signs2304: {
                 let s = prism.signs_for_width(2304).ok_or("femto_gpu: no signs for width 2304")?;
@@ -2057,34 +2510,80 @@ impl FemtoGpuForward {
             },
         };
         // ---- round-131 expert-slice pool: LRU cache of (phys layer, expert) ----
+        // Round 136: two storage buffers (split at EXPERT_POOL_SPLIT slices) so
+        // a >4 GiB resident pool works; static-mapped preload of the loop
+        // layers (or all layers) is done below.
         let dn_off = (gu_per + 255) & !255;
         let expert_stride = (dn_off + dn_per + 255) & !255;
         let cache_trace = femto_env_flag("INF_FEMTO_GPU_CACHE_TRACE");
         let cache_env_mb = std::env::var("INF_FEMTO_GPU_EXPERT_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok());
+        // Preload mode: 0 = none, 1 = loop layers 6..17 only (1536 slices,
+        // static slots 0..1536 + LRU for prelude/postlude), 2 = full resident
+        // pool (all 24x128 = 3072 slices preloaded at open; static slots). Full
+        // needs a 5120 MiB pool (3082 slots, two buffers), loop needs 4096 MiB.
+        // Env `INF_FEMTO_GPU_PRELOAD`: 0/off | loop | 1/full | unset = auto
+        // (full when ctx <= 128, else none).
+        let preload_req: u8 = match std::env::var("INF_FEMTO_GPU_PRELOAD")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+        {
+            Some(v) if matches!(v.as_str(), "0" | "off" | "false" | "no" | "") => 0,
+            Some(v) if v == "loop" => 1,
+            Some(v) if matches!(v.as_str(), "1" | "on" | "true" | "yes" | "full") => 2,
+            _ => {
+                if ctx <= 128 {
+                    2
+                } else {
+                    0
+                }
+            }
+        };
         let free_after_arena = gpu
             .vk
             .device_memory_budget()
             .map(|(b, u)| b.saturating_sub(u))
             .unwrap_or(0);
+        // Auto-guard: only preload when >= 1 GiB remains free after the pool
+        // the preload needs (pool + 1 GiB); otherwise fall back to no preload
+        // and the normal 3072 MiB cap (e.g. default ctx4096: free 5013 MiB).
+        let full_guard = (5120u64 + 1024) << 20;
+        let loop_guard = (4096u64 + 1024) << 20;
+        let (preload_mode, auto_cap): (u8, u64) = match preload_req {
+            2 => {
+                if free_after_arena >= full_guard {
+                    (2, 5120u64 << 20)
+                } else if free_after_arena >= loop_guard {
+                    (1, 4096u64 << 20)
+                } else {
+                    (0, 3072u64 << 20)
+                }
+            }
+            1 => {
+                if free_after_arena >= loop_guard {
+                    (1, 4096u64 << 20)
+                } else {
+                    (0, 3072u64 << 20)
+                }
+            }
+            _ => (0, 3072u64 << 20),
+        };
         let min_slots = (ik.n_experts_used as usize).max(8);
         let target_bytes = match cache_env_mb {
             Some(0) => 0u64,
-            Some(mb) => (mb.min(4096)) << 20,
+            // Two-pool addressing allows up to 5120 MiB (all 3072 slices).
+            Some(mb) => (mb.min(5120)) << 20,
             None => {
                 let auto = if free_after_arena > 0 {
                     free_after_arena.saturating_sub(384 << 20)
                 } else {
                     1024 << 20
                 };
-                // Round 132: default cap raised 2048 -> 3072 MiB. At default
-                // ctx4096 the budget still allows 3072 (free before pool
-                // ~5013 MiB -> ~1.9 GiB left after); c3072 removed the last 16
-                // evictions in the Hello-16 run and was ~2 ms/tok faster than
-                // c2048. Alloc failure still halves+retries below;
-                // `INF_FEMTO_GPU_EXPERT_MB` overrides.
-                auto.min(3072 << 20)
+                // Round 132: default cap 3072 MiB. Round 136: when preloading
+                // the auto cap rises to 5120 (full) / 4096 (loop) MiB; the
+                // guard above already checked the free headroom.
+                auto.min(auto_cap)
             }
         };
         let mut cache_slots = if target_bytes == 0 {
@@ -2092,10 +2591,30 @@ impl FemtoGpuForward {
         } else {
             ((target_bytes as usize) / expert_stride).max(min_slots)
         };
-        let expert_pool = loop {
-            match femto_mk_bytes(&gpu, cache_slots * expert_stride) {
-                Ok(b) => break b,
+        let (expert_pool, expert_pool2) = loop {
+            let n0 = cache_slots.min(EXPERT_POOL_SPLIT);
+            let p0 = match femto_mk_bytes(&gpu, (n0 * expert_stride).max(4)) {
+                Ok(b) => b,
                 Err(e) => {
+                    if cache_slots <= min_slots {
+                        return Err(format!(
+                            "femto_gpu: expert pool alloc failed at {cache_slots} slots: {e}"
+                        ));
+                    }
+                    let next = (cache_slots / 2).max(min_slots);
+                    eprintln!(
+                        "[femto_gpu] expert pool alloc {} slots failed ({e}); retry {next} slots",
+                        cache_slots
+                    );
+                    cache_slots = next;
+                    continue;
+                }
+            };
+            let n1 = cache_slots.saturating_sub(EXPERT_POOL_SPLIT);
+            match femto_mk_bytes(&gpu, (n1 * expert_stride).max(4)) {
+                Ok(p1) => break (p0, p1),
+                Err(e) => {
+                    gpu.vk.destroy_buffer(p0);
                     if cache_slots <= min_slots {
                         return Err(format!(
                             "femto_gpu: expert pool alloc failed at {cache_slots} slots: {e}"
@@ -2111,10 +2630,12 @@ impl FemtoGpuForward {
             }
         };
         eprintln!(
-            "[femto_gpu] expert pool: {} slots x {} B = {} MiB (gu {} B, down {} B; free before pool {:.0} MiB; target {} MiB{})",
+            "[femto_gpu] expert pool: {} slots x {} B = {} MiB in 2 buffers ({} + {}; gu {} B, down {} B; free before pool {:.0} MiB; target {} MiB{})",
             cache_slots,
             expert_stride,
             (cache_slots * expert_stride) >> 20,
+            cache_slots.min(EXPERT_POOL_SPLIT),
+            cache_slots.saturating_sub(EXPERT_POOL_SPLIT),
             gu_per,
             dn_per,
             free_after_arena as f64 / 1048576.0,
@@ -2125,6 +2646,77 @@ impl FemtoGpuForward {
                 ""
             }
         );
+        // ---- round 136: preload expert slices into static slots ----
+        // Static slot map: loop layer `phys` (loop_start..loop_end), expert e ->
+        // slot (phys - loop_start) * n_experts + e (mode 1) or full resident
+        // pool slot `phys * n_experts + e` (mode 2). All preloaded keys hit, so
+        // their visits need no host upload. Remaining slots stay a normal LRU
+        // (dynamic) for any non-preloaded layer/expert.
+        let loop_layers = ik.loop_end.saturating_sub(ik.loop_start) as usize;
+        let n_exp_total = ik.n_experts as usize;
+        let n_phys_total = ik.n_phys_layers as usize;
+        let loop_slices = loop_layers * n_exp_total;
+        let all_slices = n_phys_total * n_exp_total;
+        let pool_bytes = (cache_slots * expert_stride) as u64;
+        let mut preloaded = 0usize;
+        let mut preload_phys_start = 0usize;
+        let mut preload_layers_n = 0usize;
+        if preload_mode != 0 && free_after_arena >= pool_bytes + (1024u64 << 20) {
+            let (want, phys_start, nlay, dyn_min): (usize, usize, usize, usize) =
+                if preload_mode == 2 {
+                    (all_slices, 0, n_phys_total, 8)
+                } else {
+                    (loop_slices, ik.loop_start as usize, loop_layers, 384)
+                };
+            if cache_slots >= want + dyn_min {
+                let t_pre = std::time::Instant::now();
+                let mut bytes = 0u64;
+                for li in 0..nlay {
+                    let phys = phys_start + li;
+                    let lw = &layers[phys];
+                    let mut regions: Vec<(&Buffer, u64, u64, usize)> =
+                        Vec::with_capacity(2 * n_exp_total);
+                    for e in 0..n_exp_total {
+                        let slot = li * n_exp_total + e;
+                        let (pool, local) = if slot < EXPERT_POOL_SPLIT {
+                            (&expert_pool, slot)
+                        } else {
+                            (&expert_pool2, slot - EXPERT_POOL_SPLIT)
+                        };
+                        let base = (local * expert_stride) as u64;
+                        regions.push((
+                            pool,
+                            base,
+                            lw.gu_file_off + (e * gu_per) as u64,
+                            gu_per,
+                        ));
+                        regions.push((
+                            pool,
+                            base + dn_off as u64,
+                            lw.dn_file_off + (e * dn_per) as u64,
+                            dn_per,
+                        ));
+                        bytes += (gu_per + dn_per) as u64;
+                    }
+                    gpu.upload_file_regions(&src_file, &regions)?;
+                }
+                let preload_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+                preloaded = want;
+                preload_phys_start = phys_start;
+                preload_layers_n = nlay;
+                eprintln!(
+                    "[femto_gpu] preload: {} slices ({} layers x {} experts, mode {}) = {:.0} MiB in {:.0} ms; {} dynamic slots",
+                    want,
+                    nlay,
+                    n_exp_total,
+                    if preload_mode == 2 { "full" } else { "loop" },
+                    bytes as f64 / 1048576.0,
+                    preload_ms,
+                    cache_slots.saturating_sub(want)
+                );
+            }
+        }
+
         // ones vector for unweighted RMSNorm, and zeroed shortconv state.
         let ones_host = vec![1.0f32; h];
         gpu.upload_regions(&[(&a.ones, 0, unsafe {
@@ -2266,16 +2858,27 @@ impl FemtoGpuForward {
                 &[(&a.ffn_cur, 0), (&a.ctrl_g, 0), (&a.ctrl_f, 0), (&a.msg, 0)],
             ),
             router: gpu.set(&gpu.router, &[(&a.rlogits, 0), (&f32_buf, 0), (&a.meta, 0)]),
-            situ: gpu.set(&gpu.situ, &[(&a.gu_out, 0), (&a.h, 0)]),
+            situ8: gpu.set(&gpu.situ8, &[(&a.gu_out, 0), (&a.h, 0)]),
             softcap: gpu.set(&gpu.softcap, &[(&a.logits, 0)]),
-            ptq_gu: gpu.set(
-                &gpu.gemv,
-                &[(&expert_pool, 0), (&a.fold_moe, 0), (&a.gu_out, 0)],
+            ptq_gu8: gpu.set(
+                &gpu.gemv8,
+                &[
+                    (&expert_pool, 0),
+                    (&expert_pool2, 0),
+                    (&a.fold_moe, 0),
+                    (&a.gu_out, 0),
+                ],
             ),
-            ptq_down: gpu.set(
-                &gpu.gemv,
-                &[(&expert_pool, 0), (&a.h_fold, 0), (&a.y_out, 0)],
+            ptq_down8: gpu.set(
+                &gpu.gemv8,
+                &[
+                    (&expert_pool, 0),
+                    (&expert_pool2, 0),
+                    (&a.h_fold, 0),
+                    (&a.y_out, 0),
+                ],
             ),
+            sum8: gpu.set(&gpu.sum8, &[(&a.y_out, 0), (&a.acc, 0)]),
         };
 
         let inv_sqrt_hidden = 1.0f32 / (cfg.hidden as f32).sqrt();
@@ -2297,9 +2900,17 @@ impl FemtoGpuForward {
             gu_per,
             dn_per,
             expert_pool,
+            expert_pool2,
+            src_file,
             expert_stride,
             expert_dn_off: dn_off,
-            expert_cache: std::cell::RefCell::new(ExpertCache::new(cache_slots)),
+            expert_cache: std::cell::RefCell::new({
+                let mut c = ExpertCache::new(cache_slots);
+                if preloaded > 0 {
+                    c.pin_static(preload_phys_start, preload_layers_n, n_exp_total);
+                }
+                c
+            }),
             cache_trace,
             pending_phase2: std::cell::Cell::new(false),
         })
@@ -2420,6 +3031,18 @@ impl FemtoGpuForward {
         gpu.rec_ctrl_apply(cmd, set_c, hidden, j as u32 * hidden);
         gpu.barrier();
         let _ = a;
+    }
+
+    /// Round 136: u32 word offset of a pool slot (+ `extra_bytes` inside the
+    /// slice) in the gemv8 encoding: bit 31 selects pool 1 (`expert_pool2`),
+    /// bits 0..30 are the word offset inside that buffer.
+    fn slot_word_off(&self, slot: usize, extra_bytes: usize) -> u32 {
+        if slot < EXPERT_POOL_SPLIT {
+            ((slot * self.expert_stride + extra_bytes) / 4) as u32
+        } else {
+            0x8000_0000u32
+                | ((((slot - EXPERT_POOL_SPLIT) * self.expert_stride + extra_bytes) / 4) as u32)
+        }
     }
 
     /// One physical-layer visit in cache slot `il` at logical position `ip`.
@@ -2727,8 +3350,6 @@ impl FemtoGpuForward {
         }
         // round 131: resolve the 8 routed experts through the VRAM slice cache;
         // only misses are streamed from the mmap into their cache slots.
-        let gu_name = format!("blk.{phys}.ffn_gate_up_exps.weight");
-        let dn_name = format!("blk.{phys}.ffn_down_exps.weight");
         let gu_per = self.gu_per;
         let dn_per = self.dn_per;
         let keys: Vec<ExpertKey> = ids.iter().map(|&e| (phys, e as u32)).collect();
@@ -2738,55 +3359,62 @@ impl FemtoGpuForward {
             (p.slots, p.misses, p.hits)
         };
         if !misses.is_empty() {
-            let gu_data = self
-                .g
-                .tensor_bytes(&gu_name)
-                .ok_or_else(|| format!("femto_gpu: cannot read {gu_name}"))?;
-            let dn_data = self
-                .g
-                .tensor_bytes(&dn_name)
-                .ok_or_else(|| format!("femto_gpu: cannot read {dn_name}"))?;
-            let mut regions: Vec<(&Buffer, u64, &[u8])> = Vec::with_capacity(2 * misses.len());
+            // Round 136: pread the missed slices straight from the GGUF file
+            // into the staging buffers (no mmap page faults / user copy).
+            let mut regions: Vec<(&Buffer, u64, u64, usize)> = Vec::with_capacity(2 * misses.len());
             let mut bytes = 0u64;
             for &(cache_slot, (_, e)) in &misses {
                 let e = e as usize;
-                let base = (cache_slot * self.expert_stride) as u64;
-                let off = e * gu_per;
-                if off + gu_per > gu_data.len() {
-                    return Err(format!("femto_gpu: expert {e} out of range for {gu_name}"));
-                }
-                regions.push((&self.expert_pool, base, &gu_data[off..off + gu_per]));
-                let off = e * dn_per;
-                if off + dn_per > dn_data.len() {
-                    return Err(format!("femto_gpu: expert {e} out of range for {dn_name}"));
-                }
+                let (pool, local) = if cache_slot < EXPERT_POOL_SPLIT {
+                    (&self.expert_pool, cache_slot)
+                } else {
+                    (&self.expert_pool2, cache_slot - EXPERT_POOL_SPLIT)
+                };
+                let base = (local * self.expert_stride) as u64;
                 regions.push((
-                    &self.expert_pool,
+                    pool,
+                    base,
+                    lw.gu_file_off + (e * gu_per) as u64,
+                    gu_per,
+                ));
+                regions.push((
+                    pool,
                     base + self.expert_dn_off as u64,
-                    &dn_data[off..off + dn_per],
+                    lw.dn_file_off + (e * dn_per) as u64,
+                    dn_per,
                 ));
                 bytes += (gu_per + dn_per) as u64;
             }
-            gpu.upload_regions(&regions)?;
+            gpu.upload_file_regions(&self.src_file, &regions)?;
             self.expert_cache.borrow_mut().note_upload(misses.len(), bytes);
         }
         let t_upload = t_start.elapsed();
         let _ = a;
 
         // ================= phase 2: MoE experts + FFN post-conv + residual =================
+        // Round 136: stage-wise fused MoE — one dispatch per stage for all 8
+        // experts (was 8 x 5 dispatches + 40 barriers):
+        //   gu gemv8 -> situ8 -> fwht32 (8*nff) -> down gemv8 -> sum8.
         gpu.begin();
-        for (t, &wt) in ws.iter().enumerate() {
-            let base = ((plan_slots[t] * self.expert_stride) / 4) as u32;
-            let dn_off_words = (self.expert_dn_off as u32) / 4;
-            gpu.record_gemv(cmd, s.ptq_gu, base, hidden, 2 * nff);
+        {
+            let k = k_used.min(8) as usize;
+            let mut bases = [0u32; 8];
+            let mut bases_dn = [0u32; 8];
+            let mut w8 = [0.0f32; 8];
+            for t in 0..k {
+                bases[t] = self.slot_word_off(plan_slots[t], 0);
+                bases_dn[t] = self.slot_word_off(plan_slots[t], self.expert_dn_off);
+                w8[t] = ws[t];
+            }
+            gpu.rec_ptq8(cmd, s.ptq_gu8, &bases, hidden, 2 * nff, k as u32, 0, 2 * nff);
             gpu.barrier();
-            gpu.rec_situ(cmd, s.situ, nff, self.ik.situ_beta, self.ik.situ_linear_beta);
+            gpu.rec_situ8(cmd, s.situ8, nff, k as u32, self.ik.situ_beta, self.ik.situ_linear_beta);
             gpu.barrier();
-            gpu.record_fwht32(cmd, s.fwht32_h, nff / 32, false);
+            gpu.record_fwht32(cmd, s.fwht32_h, k as u32 * (nff / 32), false);
             gpu.barrier();
-            gpu.record_gemv(cmd, s.ptq_down, base + dn_off_words, nff, hidden);
+            gpu.rec_ptq8(cmd, s.ptq_down8, &bases_dn, nff, hidden, k as u32, nff / 4, hidden);
             gpu.barrier();
-            gpu.rec_axpy(cmd, s.axpy_y_acc, hidden, wt, t == 0, 0, 0);
+            gpu.rec_sum8(cmd, s.sum8, &w8, hidden, hidden, k as u32);
             gpu.barrier();
         }
         // FFN post-conv (static) + residual: cur = ffn_inp + ffn_post
@@ -2997,7 +3625,7 @@ impl FemtoGpuForward {
         }
         gpu.submit();
         let t_head = t_tok.elapsed();
-        let logits = gpu.read_f32(&a.logits, voc as usize)?;
+        let logits = gpu.read_f32_host(&a.logits, voc as usize)?;
         if tok_trace {
             let t_read = t_tok.elapsed();
             eprintln!(

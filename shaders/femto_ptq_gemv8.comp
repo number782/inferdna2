@@ -1,0 +1,123 @@
+#version 460
+// Round-136 PTQ1_0 (ggml type 143) GEMV for 1..8 expert slices in one
+// dispatch: out[e, row] = dot(dequant(W_e[row]), x_e), e in 0..n_exp.
+//
+// Same exact ggml ternary dequant as ptq1_0_gemv.comp (bit-identical trit
+// decode); work decomposition so that all 32 lanes of the wave own 4
+// consecutive elements of every 128-weight block:
+//   lanes  0..19: elements 16n+4w..+3 (n = lane>>2, w = lane&3 = qs word 0..3)
+//   lanes 20..29: elements 80+8n+4w..+3 (n = (lane-20)>>1, w = 4+((lane-20)&1))
+//   lanes 30..31: elements 120..127 (qh bytes 0/1 of word 6, two powers each)
+// The per-lane (word, byte shift, power) selection is precomputed before the
+// block loop, so the inner loop is branch-free.
+//
+// Two expert pools: the resident expert pool is split at 2048 slices so each
+// storage buffer stays below Vulkan's 2^32-1 maxStorageBufferRange. `base[e]`
+// is the u32 word offset inside the selected pool; bit 31 selects pool 1
+// (W2). W1 = binding 0, W2 = binding 1, X = 2, O = 3.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W1 { uint w1[]; };
+layout(set = 0, binding = 1) readonly buffer W2 { uint w2[]; };
+layout(set = 0, binding = 2) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint base[8];      // word offset in W1, or 0x80000000|word offset in W2
+    uint in_dim;       // multiple of 128
+    uint out_dim;
+    uint n_exp;        // 1..8; grid.y
+    uint x_stride_v4;  // vec4 stride between experts in X
+    uint o_stride;     // f32 stride between experts in O
+};
+const uint POW3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+
+float trit_w(uint byte, uint p, float d) {
+    uint q = (byte * p) & 0xFFu; // u8 truncation of byte * 3^n is essential
+    uint xi = (q * 3u) >> 8u;    // 0, 1, 2
+    return xi == 0u ? -d : (xi == 2u ? d : 0.0);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint e = gl_WorkGroupID.y;
+    if (row >= out_dim || e >= n_exp) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint nblocks = in_dim >> 7u;
+    uint be = base[e];
+    bool second = (be & 0x80000000u) != 0u;
+    uint wrow = (be & 0x7FFFFFFFu) + row * (nblocks * 7u);
+    uint xrow = e * x_stride_v4;
+    uint wsel;
+    uint sh0;
+    uint sh1;
+    uint sh2;
+    uint sh3;
+    uint p0;
+    uint p1;
+    uint p2;
+    uint p3;
+    if (lane < 20u) {
+        wsel = lane & 3u;
+        sh0 = 0u;
+        sh1 = 8u;
+        sh2 = 16u;
+        sh3 = 24u;
+        p0 = POW3[lane >> 2u];
+        p1 = p0;
+        p2 = p0;
+        p3 = p0;
+    } else if (lane < 30u) {
+        uint l = lane - 20u;
+        wsel = 4u + (l & 1u);
+        sh0 = 0u;
+        sh1 = 8u;
+        sh2 = 16u;
+        sh3 = 24u;
+        p0 = POW3[l >> 1u];
+        p1 = p0;
+        p2 = p0;
+        p3 = p0;
+    } else {
+        // qh bytes b0 = byte 0, b1 = byte 1 of word 6; elements 120+j use
+        // b(j&1) with power 3^(2*ql + (j>>1)): (b0,p0),(b1,p0),(b0,p1),(b1,p1).
+        uint ql = lane - 30u;
+        wsel = 6u;
+        sh0 = 0u;
+        sh1 = 8u;
+        sh2 = 0u;
+        sh3 = 8u;
+        p0 = POW3[2u * ql];
+        p1 = p0;
+        p2 = POW3[2u * ql + 1u];
+        p3 = p2;
+    }
+    float acc = 0.0;
+    if (second) {
+        for (uint b = 0u; b < nblocks; b++) {
+            uint wb = wrow + b * 7u;
+            uint wd = w2[wb + wsel];
+            float d = unpackHalf2x16(w2[wb + 6u] >> 16u).x;
+            vec4 x = xv[xrow + b * 32u + lane];
+            float s = trit_w((wd >> sh0) & 0xFFu, p0, d) * x.x;
+            s += trit_w((wd >> sh1) & 0xFFu, p1, d) * x.y;
+            s += trit_w((wd >> sh2) & 0xFFu, p2, d) * x.z;
+            s += trit_w((wd >> sh3) & 0xFFu, p3, d) * x.w;
+            acc += s;
+        }
+    } else {
+        for (uint b = 0u; b < nblocks; b++) {
+            uint wb = wrow + b * 7u;
+            uint wd = w1[wb + wsel];
+            float d = unpackHalf2x16(w1[wb + 6u] >> 16u).x;
+            vec4 x = xv[xrow + b * 32u + lane];
+            float s = trit_w((wd >> sh0) & 0xFFu, p0, d) * x.x;
+            s += trit_w((wd >> sh1) & 0xFFu, p1, d) * x.y;
+            s += trit_w((wd >> sh2) & 0xFFu, p2, d) * x.z;
+            s += trit_w((wd >> sh3) & 0xFFu, p3, d) * x.w;
+            acc += s;
+        }
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) o[e * o_stride + row] = acc;
+}

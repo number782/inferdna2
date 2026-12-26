@@ -1249,3 +1249,52 @@ startup log no longer says "no prompt-prefix reuse yet".
   README, `round134_handoff.md`, `round134_verify.md`, reports
   `muse_verify_r134.md`, `serve_r134.md`, `json_schema_r134.md`,
   `qwen35_mtp_r134.md`, `femto_gpu_r134.md`.
+
+### Round 136 — Qwen35 int8 GEMV/GEMM + fused add-norm; femto 18 t/s
+
+- **Goal:** user asked to make Qwen35-4B faster than llama.cpp and femto
+  ≥15 t/s on GPU. Round 135 was measurement-only: llama b13413 Vulkan
+  reference for Qwen35-4B (`r135_qwen35_dense_llama.md`) and femto GPU t/s.
+- **femto — ≥15 t/s MET at ctx64/128 (task-38, `femto-fast`):** fused
+  8-expert MoE (`femto_ptq_gemv8`/`femto_situ8`/`femto_sum8`; 5 dispatches/
+  visit vs 40+40 barriers; bit-identical trit decode/sum order), two-buffer
+  resident expert pool (split 2048 slices, each <4 GiB; >4 GiB root cause is
+  `maxStorageBufferRange=2^32−1`, not VRAM), **full preload of all 3072
+  slices** (5103 MiB; auto at ctx≤128, free ≥6144 MiB, ~1.2 s warm), pread
+  upload, host-visible logits + persistent readback staging (fixes 800232
+  `type=3` host alloc; read 1.0→0.1 ms). Clean A/B: Hello16 ctx64
+  1647.5→**824.8 ms** (18.1 CLI / 19.4 total t/s; 55–56 ms/step), prompt1
+  8-gen 755.1→**387.1 ms** (20.7 total), 64-gen ctx128 5630.2→**3508.6 ms**
+  (17.9 CLI / 18.2 total); prompt 175→55 / 769→275 ms; preload 1.17–1.30 s;
+  all ids exact; walls: Hello16 3.12→3.32 s, 64-gen 7.84→6.13 s. Fallbacks:
+  ctx4096 auto (free 5013) no-preload 1583 ms (10.1) / 4869 ms (13.1);
+  `PRELOAD=loop` 1202 (13.3) / 4136 (15.5); `EXPERT_MB=5120` tested; partial
+  ctx4096 preload tried/reverted. 7/7 ignored GPU tests pass serialized.
+- **Qwen35 dense — large gains, still not faster than llama on most rows
+  (task-37 `qwen35-fast`, task-39 `qwen35-gemm`, task-40 `qwen35-int8`):**
+  decode 24.5→**18.2–18.5 ms/step (54.0–55.2 t/s; −25 %)** via int8-dot GEMV
+  for Q5_K/Q6_K/Q4_K/Q8_0 (`gemv_i8_*`, per-16 x quant in LDS + exact f32
+  sums, packed weights on the fly, `dotPacked4x8AccSatEXT`, 16 rows/WG),
+  **fused residual-add+RMSNorm** (`q35_rmsnorm_add.comp`; removes 2 adds+2
+  barriers/layer; bitwise identical), `q35_delta` pass-1 store removal, FP32
+  `gemv_q5k_r4`/`gemv_q6k_r2` fallback (`INF_Q35_INT8=0` → 23.4 ms). Bugs
+  fixed: Q5_K/Q4_K high-group min nibble masked away; LDS sum offset
+  `slices*10` overflow at 9216; Q8_0 block count; per-32→per-16 quant.
+  Int8 prefill (`gemm_i8_{q5k,q6k,q4k,q8_0}`, q8 per-32 X + exact sums,
+  `BATCH_MAX` 16→64, `INF_Q35_GEMM_FAST=0` fallback): pp5 115→**43.3 ms**,
+  pp16 130→**50.5 ms (beats llama 81.8)**, pp64 595→**276 ms**, pp512
+  4832→**1763 ms** (290 t/s; 2.74×). **llama b13413 Vulkan same window:**
+  tg8 54.2–54.7 / tg16 55.7–56.1 / tg64 56.9 / tg128 57.1 t/s; pp
+  27.5/81.8/109.8/600 ms → **tg8 we beat/tie llama; tg16/64/128 0.25–1.0 ms
+  behind; pp16 beats llama; pp5/pp64/pp512 still trail 1.6×/2.5×/2.9×**.
+  Exactness default: P1 8-gen `[11751,13,198,32,13,2912,198,33]` and P2
+  16-gen exact; P1 16/64/128 flip at lone near-tie token 11 from int8 prefill
+  (`INF_Q35_GEMM_FAST=0` → exact P1 64/128 at 18.3 ms/step; prefill slow);
+  P2 64 flips at token 37 (int8 GEMV); `INF_Q35_INT8=0` exact baseline.
+  Rejected: Q6 r4 (+2.4 ms), Q5 hoist (+4.5 ms), conv retune (no-op). No MTP
+  tensors in GGUF. Reports `r136_qwen35_report.md`,
+  `r136_qwen35_gemm_report.md`, `r136_qwen35_int8_report.md`; patches
+  `r136_q35/`, `r136_q35g/`, `r136_q35i/`.
+- **Tests/state:** main build green; workspace **203 passed / 26 ignored /
+  0 failed**; 7/7 ignored femto GPU tests serialized (45.49 s); no
+  lock/processes. Reports `round136_report.md`, `round136_handoff.md`.

@@ -107,8 +107,12 @@ fn mat_f32(g: &Gguf, name: &str) -> Result<MatRef, String> {
     })
 }
 
-/// Maximum tokens per batched qwen35 dense forward (matches GEMM_TILE_M).
-const BATCH_MAX: usize = 16;
+/// Maximum tokens per batched qwen35 dense forward. Round 136: raised 16 -> 64
+/// so prefill reads layer weights once per 64 tokens (the int8-dot GEMM tiles
+/// 16 tokens x 128 rows per WG and shares weights across token blocks through
+/// L2); `INF_Q35_BATCH` can lower it (0 = token-by-token) and
+/// `INF_Q35_GEMM_FAST=0` restores the old 16x64 f32 tile kernels.
+const BATCH_MAX: usize = 64;
 
 /// Buffers + descriptor sets for the batched dense forward (`forward_batch`).
 /// All buffers are kept alive in `keep`; descriptor sets only hold Vulkan
@@ -581,6 +585,13 @@ pub struct Qwen35Engine {
     batch: Batch,
     mtp: Option<Mtp>,
     mtp_active: bool,
+    /// Round 136: use the int8-dot GEMV kernels for the dense decode path
+    /// (`INF_Q35_INT8=0` restores the f32 GEMV kernels).
+    i8_gemv: bool,
+    /// Round 136: fuse the residual adds into the following RMSNorm
+    /// (`INF_Q35_ADDNORM=0` restores separate add_inplace + rmsnorm; results
+    /// are bitwise identical).
+    addnorm: bool,
     layers: Vec<Layer>,
     max_ctx: u32,
     pos: u32,
@@ -637,6 +648,8 @@ pub struct Qwen35Engine {
     set_silu: vk::DescriptorSet,
     set_add_proj: vk::DescriptorSet,
     set_add_down: vk::DescriptorSet,
+    set_addnorm_proj: vk::DescriptorSet,
+    set_addnorm_down: vk::DescriptorSet,
     set_qprep: vk::DescriptorSet,
     set_kprep: vk::DescriptorSet,
     set_vstore: vk::DescriptorSet,
@@ -952,6 +965,17 @@ impl Qwen35Engine {
         let set_silu = mk_set(vk, &kernels.silu_mul, &[(&ffn_gate, 0), (&ffn_up, 0), (&gu, 0)]);
         let set_add_proj = mk_set(vk, &kernels.add, &[(&x, 0), (&proj, 0)]);
         let set_add_down = mk_set(vk, &kernels.add, &[(&x, 0), (&down, 0)]);
+        // Round 136 fused residual add + RMSNorm: x += residual, xn = norm(x).
+        let set_addnorm_proj = mk_set(
+            vk,
+            &kernels.q35_rmsnorm_add,
+            &[(&x, 0), (&proj, 0), (&weights, 0), (&xn, 0)],
+        );
+        let set_addnorm_down = mk_set(
+            vk,
+            &kernels.q35_rmsnorm_add,
+            &[(&x, 0), (&down, 0), (&weights, 0), (&xn, 0)],
+        );
         let set_qprep = mk_set(
             vk,
             &kernels.q35_qprep,
@@ -997,6 +1021,8 @@ impl Qwen35Engine {
             batch,
             mtp,
             mtp_active: false,
+            i8_gemv: std::env::var("INF_Q35_INT8").map(|v| v != "0").unwrap_or(true),
+            addnorm: std::env::var("INF_Q35_ADDNORM").map(|v| v != "0").unwrap_or(true),
             layers,
             max_ctx: max_ctx.max(1),
             pos: 0,
@@ -1050,6 +1076,8 @@ impl Qwen35Engine {
             set_silu,
             set_add_proj,
             set_add_down,
+            set_addnorm_proj,
+            set_addnorm_down,
             set_qprep,
             set_kprep,
             set_vstore,
@@ -1685,6 +1713,56 @@ impl Qwen35Engine {
         v
     }
 
+    /// Round 136: int8-dot GEMV for the dense decode path. Uses the same
+    /// descriptor set as the f32 GEMV kernels (bindings W/X/O, push 12) so the
+    /// existing sets are reused; the kernel quantizes x into LDS itself.
+    /// `INF_Q35_INT8=0`, a non-fitting shape, or an unsupported type falls
+    /// back to `dispatch_gemv` (f32 kernels).
+    fn gemv(&self, cmd: vk::CommandBuffer, set: vk::DescriptorSet, m: &MatRef) -> Result<(), String> {
+        if self.i8_gemv && m.in_dim % 512 == 0 && m.out_dim % 16 == 0 {
+            // Debug/ablation: INF_Q35_INT8_MASK bitmask (1 Q5_K, 2 Q4_K, 4 Q6_K,
+            // 8 Q8_0; default 15 = all).
+            let mask: u32 = std::env::var("INF_Q35_INT8_MASK")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(15);
+            let k = match m.ty {
+                GgmlType::Q5_K if mask & 1 != 0 => Some(&self.kernels.gemv_i8_q5k),
+                GgmlType::Q4_K if mask & 2 != 0 => Some(&self.kernels.gemv_i8_q4k),
+                GgmlType::Q6_K if mask & 4 != 0 => Some(&self.kernels.gemv_i8_q6k),
+                GgmlType::Q8_0 if mask & 8 != 0 => Some(&self.kernels.gemv_i8_q8k0),
+                _ => None,
+            };
+            if let Some(k) = k {
+                // 16 rows per 128-thread workgroup.
+                let total = m.out_dim / 16;
+                let gx = total.min(2048).max(1);
+                let gy = total.div_ceil(gx);
+                k.dispatch(
+                    self.vk,
+                    cmd,
+                    set,
+                    &push_u32s(&[m.off, m.in_dim, m.out_dim]),
+                    [gx, gy, 1],
+                );
+                return Ok(());
+            }
+        }
+        dispatch_gemv(self.vk, &self.kernels, cmd, set, m, 0)
+    }
+
+    /// Round 136: fused residual add + RMSNorm: `x += residual` (in place) and
+    /// `xn = rmsnorm(x) * w[w_off]`; bitwise identical to `add` + `rmsnorm`.
+    fn rmsnorm_add(&self, cmd: vk::CommandBuffer, set: vk::DescriptorSet, n: u32, w_off: u32, eps: f32) {
+        self.kernels.q35_rmsnorm_add.dispatch(
+            self.vk,
+            cmd,
+            set,
+            &push_u32s(&[n, w_off, eps.to_bits(), 0]),
+            [1, 1, 1],
+        );
+    }
+
     fn deq_row(&self, cmd: vk::CommandBuffer, ty: GgmlType, w_off: u32, out_off: u32, n: u32) -> Result<(), String> {
         self.deq_row_to(cmd, ty, w_off, out_off, n, self.set_deq)
     }
@@ -1717,12 +1795,19 @@ impl Qwen35Engine {
     }
 
     fn head(&self, cmd: vk::CommandBuffer, out_w: &MatRef) -> Result<(), String> {
-        dispatch_rmsnorm(
-            self.vk, &self.kernels.rmsnorm, cmd, self.set_rms_xn,
-            self.p.hidden as u32, 1, self.p.hidden as u32, 0, self.out_norm.off_f32, 0, self.p.eps,
-        );
+        if self.addnorm {
+            // fused with the last layer's pending ffn_down residual add.
+            self.rmsnorm_add(
+                cmd, self.set_addnorm_down, self.p.hidden as u32, self.out_norm.off_f32, self.p.eps,
+            );
+        } else {
+            dispatch_rmsnorm(
+                self.vk, &self.kernels.rmsnorm, cmd, self.set_rms_xn,
+                self.p.hidden as u32, 1, self.p.hidden as u32, 0, self.out_norm.off_f32, 0, self.p.eps,
+            );
+        }
         barrier(self.vk, cmd);
-        dispatch_gemv(self.vk, &self.kernels, cmd, self.set_lm, out_w, 0)?;
+        self.gemv(cmd, self.set_lm, out_w)?;
         barrier(self.vk, cmd);
         let mb = vk::MemoryBarrier {
             src_access_mask: vk::AccessFlags::SHADER_WRITE,
@@ -1757,8 +1842,53 @@ impl Qwen35Engine {
         }
         let pos = self.pos;
         let cmd = self.cmd;
+        // Ablation timing (INF_Q35_ABLATE=head,ffn,attn): skips stages to
+        // measure their true cost end-to-end (outputs are garbage; timing only).
+        let ablate = std::env::var("INF_Q35_ABLATE").unwrap_or_default();
+        let ab = |k: &str| ablate.split(',').any(|s| s.trim() == k);
         self.vk.reset_cmd(cmd);
         self.vk.begin_cmd(cmd);
+        // Temporary profiling (INF_Q35_PROF=1): Vulkan timestamp marks per stage.
+        let prof_on = std::env::var("INF_Q35_PROF").map(|v| v != "0").unwrap_or(false);
+        let qpool = if prof_on {
+            unsafe {
+                self.vk
+                    .device
+                    .create_query_pool(
+                        &vk::QueryPoolCreateInfo::default()
+                            .query_type(vk::QueryType::TIMESTAMP)
+                            .query_count(512),
+                        None,
+                    )
+                    .map_err(|e| format!("prof query pool: {e}"))?
+            }
+        } else {
+            vk::QueryPool::null()
+        };
+        let mut prof_labels: Vec<&'static str> = Vec::new();
+        let mut prof_idx = 0u32;
+        macro_rules! pmark {
+            ($l:expr) => {
+                if prof_on {
+                    unsafe {
+                        self.vk.device.cmd_write_timestamp(
+                            cmd,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            qpool,
+                            prof_idx,
+                        );
+                    }
+                    prof_labels.push($l);
+                    prof_idx += 1;
+                }
+            };
+        }
+        if prof_on {
+            unsafe {
+                self.vk.device.cmd_reset_query_pool(cmd, qpool, 0, 512);
+            }
+        }
+        pmark!("start");
         if self.mtp_active {
             self.mtp_forward(cmd, pos, token, false, false)?;
         }
@@ -1768,6 +1898,7 @@ impl Qwen35Engine {
         let rb = row_bytes(self.tok_embd.ty, self.tok_embd.in_dim)?;
         self.deq_row(cmd, self.tok_embd.ty, self.tok_embd.off + token * rb, 0, h)?;
         barrier(self.vk, cmd);
+        pmark!("embed");
         let out_w = MatRef {
             off: self.tok_embd.off,
             ty: self.tok_embd.ty,
@@ -1778,15 +1909,27 @@ impl Qwen35Engine {
         let _ = n_slots;
         for l in 0..p.n_layer {
             let lw = &self.layers[l];
-            dispatch_rmsnorm(
-                self.vk, &self.kernels.rmsnorm, cmd, self.set_rms_xn,
-                h, 1, h, 0, lw.attn_norm.off_f32, 0, p.eps,
-            );
+            // Layer input norm: for l > 0 the previous layer's ffn_down output
+            // is still pending in `down`, so fuse its residual add here.
+            if self.addnorm && l > 0 {
+                self.rmsnorm_add(cmd, self.set_addnorm_down, h, lw.attn_norm.off_f32, p.eps);
+            } else {
+                dispatch_rmsnorm(
+                    self.vk, &self.kernels.rmsnorm, cmd, self.set_rms_xn,
+                    h, 1, h, 0, lw.attn_norm.off_f32, 0, p.eps,
+                );
+            }
             barrier(self.vk, cmd);
-            if lw.full {
-                dispatch_gemv(self.vk, &self.kernels, cmd, self.set_qg, &lw.wq, 0)?;
-                dispatch_gemv(self.vk, &self.kernels, cmd, self.set_kraw, &lw.wk, 0)?;
-                dispatch_gemv(self.vk, &self.kernels, cmd, self.set_vraw, &lw.wv, 0)?;
+            pmark!("norm1");
+            if ab("attn") {
+                // ablation: skip attention / GDN block
+            } else if lw.full {
+                self.gemv(cmd, self.set_qg, &lw.wq)?;
+                pmark!("fq");
+                self.gemv(cmd, self.set_kraw, &lw.wk)?;
+                pmark!("fk");
+                self.gemv(cmd, self.set_vraw, &lw.wv)?;
+                pmark!("fv");
                 barrier(self.vk, cmd);
                 let slot = l as u32 / p.full_interval as u32;
                 let slot_base = slot * self.max_ctx * p.n_kv as u32 * p.hd as u32;
@@ -1808,6 +1951,7 @@ impl Qwen35Engine {
                     [kv_n.div_ceil(64), 1, 1],
                 );
                 barrier(self.vk, cmd);
+                pmark!("attn");
                 let scale = 1.0 / (p.hd as f32).sqrt();
                 self.kernels.q35_attn.dispatch(
                     self.vk, cmd, self.set_attn,
@@ -1815,70 +1959,122 @@ impl Qwen35Engine {
                     [p.n_head as u32, 1, 1],
                 );
                 barrier(self.vk, cmd);
-                dispatch_gemv(self.vk, &self.kernels, cmd, self.set_o, &lw.wo, 0)?;
+                pmark!("o");
+                if !ab("o") {
+                    self.gemv(cmd, self.set_o, &lw.wo)?;
+                }
+                pmark!("o_gemv");
                 barrier(self.vk, cmd);
-                dispatch_add(self.vk, &self.kernels.add, cmd, self.set_add_proj, h);
-                barrier(self.vk, cmd);
+                pmark!("o_add");
+                if !self.addnorm {
+                    dispatch_add(self.vk, &self.kernels.add, cmd, self.set_add_proj, h);
+                    barrier(self.vk, cmd);
+                }
             } else {
-                dispatch_gemv(self.vk, &self.kernels, cmd, self.set_qkv, &lw.wqkv, 0)?;
-                dispatch_gemv(self.vk, &self.kernels, cmd, self.set_z, &lw.wz, 0)?;
+                if !ab("qkv") {
+                    self.gemv(cmd, self.set_qkv, &lw.wqkv)?;
+                }
+                pmark!("gqkv");
+                self.gemv(cmd, self.set_z, &lw.wz)?;
+                pmark!("gz");
                 self.kernels.gemv_f32.dispatch(
                     self.vk, cmd, self.set_alpha,
                     &push_u32s(&[lw.walpha.off, lw.walpha.in_dim, lw.walpha.out_dim]),
                     [lw.walpha.out_dim, 1, 1],
                 );
+                pmark!("ga");
                 self.kernels.gemv_f32.dispatch(
                     self.vk, cmd, self.set_beta,
                     &push_u32s(&[lw.wbeta.off, lw.wbeta.in_dim, lw.wbeta.out_dim]),
                     [lw.wbeta.out_dim, 1, 1],
                 );
+                pmark!("gb");
                 barrier(self.vk, cmd);
+                pmark!("gab");
                 let conv_off = l as u32 * self.conv_state_stride;
-                self.kernels.q35_conv.dispatch(
-                    self.vk, cmd, self.set_conv,
-                    &push_u32s(&[lw.ssm_conv_f32, conv_off, p.conv_ch as u32, p.ssm_conv as u32, 1]),
-                    [(p.conv_ch as u32).div_ceil(256), 1, 1],
-                );
+                if !ab("conv") {
+                    self.kernels.q35_conv.dispatch(
+                        self.vk, cmd, self.set_conv,
+                        &push_u32s(&[lw.ssm_conv_f32, conv_off, p.conv_ch as u32, p.ssm_conv as u32, 1]),
+                        [(p.conv_ch as u32).div_ceil(256), 1, 1],
+                    );
+                }
                 barrier(self.vk, cmd);
+                pmark!("conv");
                 let delta_off = l as u32 * self.delta_state_stride;
-                self.kernels.q35_delta.dispatch(
-                    self.vk, cmd, self.set_delta,
-                    &push_u32s(&[
-                        delta_off, lw.ssm_dt_f32, lw.ssm_a_f32, p.eps.to_bits(),
-                        p.ssm_groups as u32, p.ssm_rank as u32, p.ssm_state as u32, 1,
-                    ]),
-                    [p.ssm_rank as u32, 1, 1],
-                );
+                if !ab("delta") {
+                    self.kernels.q35_delta.dispatch(
+                        self.vk, cmd, self.set_delta,
+                        &push_u32s(&[
+                            delta_off, lw.ssm_dt_f32, lw.ssm_a_f32, p.eps.to_bits(),
+                            p.ssm_groups as u32, p.ssm_rank as u32, p.ssm_state as u32, 1,
+                        ]),
+                        [p.ssm_rank as u32, 1, 1],
+                    );
+                }
                 barrier(self.vk, cmd);
-                self.kernels.q35_gnorm.dispatch(
-                    self.vk, cmd, self.set_gnorm,
-                    &push_u32s(&[lw.ssm_norm_f32, p.eps.to_bits(), p.ssm_rank as u32, p.ssm_head as u32, 1]),
-                    [p.ssm_rank as u32, 1, 1],
-                );
+                pmark!("delta");
+                if !ab("gnorm") {
+                    self.kernels.q35_gnorm.dispatch(
+                        self.vk, cmd, self.set_gnorm,
+                        &push_u32s(&[lw.ssm_norm_f32, p.eps.to_bits(), p.ssm_rank as u32, p.ssm_head as u32, 1]),
+                        [p.ssm_rank as u32, 1, 1],
+                    );
+                }
                 barrier(self.vk, cmd);
-                dispatch_gemv(self.vk, &self.kernels, cmd, self.set_ssm_out, &lw.ssm_out, 0)?;
+                pmark!("gnorm");
+                if !ab("ssm") {
+                    self.gemv(cmd, self.set_ssm_out, &lw.ssm_out)?;
+                }
+                pmark!("ssm_out");
                 barrier(self.vk, cmd);
-                dispatch_add(self.vk, &self.kernels.add, cmd, self.set_add_proj, h);
-                barrier(self.vk, cmd);
+                pmark!("ssm_add");
+                if !self.addnorm {
+                    dispatch_add(self.vk, &self.kernels.add, cmd, self.set_add_proj, h);
+                    barrier(self.vk, cmd);
+                }
+            }
+            if ab("ffn") {
+                continue;
             }
             // post-attention RMSNorm -> FFN -> residual
-            dispatch_rmsnorm(
-                self.vk, &self.kernels.rmsnorm, cmd, self.set_rms_xn,
-                h, 1, h, 0, lw.post_norm.off_f32, 0, p.eps,
-            );
+            if self.addnorm {
+                // fused with the residual add skipped above (x += proj).
+                self.rmsnorm_add(cmd, self.set_addnorm_proj, h, lw.post_norm.off_f32, p.eps);
+            } else {
+                dispatch_rmsnorm(
+                    self.vk, &self.kernels.rmsnorm, cmd, self.set_rms_xn,
+                    h, 1, h, 0, lw.post_norm.off_f32, 0, p.eps,
+                );
+            }
             barrier(self.vk, cmd);
-            dispatch_gemv(self.vk, &self.kernels, cmd, self.set_ffn_gate, &lw.ffn_gate, 0)?;
-            dispatch_gemv(self.vk, &self.kernels, cmd, self.set_ffn_up, &lw.ffn_up, 0)?;
+            pmark!("norm2");
+            if !ab("gateup") {
+                self.gemv(cmd, self.set_ffn_gate, &lw.ffn_gate)?;
+            }
+            pmark!("fgate");
+            if !ab("gateup") {
+                self.gemv(cmd, self.set_ffn_up, &lw.ffn_up)?;
+            }
+            pmark!("fup");
             barrier(self.vk, cmd);
             dispatch_silu(self.vk, &self.kernels.silu_mul, cmd, self.set_silu, ff);
             barrier(self.vk, cmd);
-            dispatch_gemv(self.vk, &self.kernels, cmd, self.set_ffn_down, &lw.ffn_down, 0)?;
+            pmark!("silu");
+            if !ab("down") {
+                self.gemv(cmd, self.set_ffn_down, &lw.ffn_down)?;
+            }
+            pmark!("ffn_down");
             barrier(self.vk, cmd);
-            dispatch_add(self.vk, &self.kernels.add, cmd, self.set_add_down, h);
-            barrier(self.vk, cmd);
+            pmark!("add_down");
+            if !self.addnorm {
+                dispatch_add(self.vk, &self.kernels.add, cmd, self.set_add_down, h);
+                barrier(self.vk, cmd);
+            }
         }
-        if want_logits {
+        if want_logits && !ab("head") {
             self.head(cmd, &out_w)?;
+            pmark!("head");
         }
         if self.mtp_active {
             // h_nextn fed to the MTP block is the post-output-norm hidden
@@ -1886,10 +2082,15 @@ impl Qwen35Engine {
             // res->t_h_nextn = cur`). When head() already normalized x into
             // xn, reuse it; otherwise normalize now.
             if !want_logits {
-                dispatch_rmsnorm(
-                    self.vk, &self.kernels.rmsnorm, cmd, self.set_rms_xn,
-                    h, 1, h, 0, self.out_norm.off_f32, 0, p.eps,
-                );
+                if self.addnorm {
+                    // ffn_down output still pending in `down`.
+                    self.rmsnorm_add(cmd, self.set_addnorm_down, h, self.out_norm.off_f32, p.eps);
+                } else {
+                    dispatch_rmsnorm(
+                        self.vk, &self.kernels.rmsnorm, cmd, self.set_rms_xn,
+                        h, 1, h, 0, self.out_norm.off_f32, 0, p.eps,
+                    );
+                }
                 barrier(self.vk, cmd);
             }
             if let Some(mtp) = self.mtp.as_ref() {
@@ -1898,6 +2099,32 @@ impl Qwen35Engine {
         }
         self.vk.end_cmd(cmd);
         self.vk.submit_wait(self.vk.compute.handle, cmd, self.fence);
+        if prof_on {
+            let n = prof_idx;
+            let mut data = vec![0u64; n as usize];
+            unsafe {
+                self.vk
+                    .device
+                    .get_query_pool_results(qpool, 0, &mut data, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT)
+                    .map_err(|e| format!("prof read: {e}"))?;
+                self.vk.device.destroy_query_pool(qpool, None);
+            }
+            let period = self.vk.props.limits.timestamp_period as f64; // ns per tick
+            let mut agg: std::collections::BTreeMap<&'static str, f64> = Default::default();
+            let mut total = 0.0f64;
+            for i in 1..n as usize {
+                let dt = (data[i].saturating_sub(data[i - 1])) as f64 * period / 1e6;
+                *agg.entry(*prof_labels.get(i).unwrap_or(&"?")).or_insert(0.0) += dt;
+                total += dt;
+            }
+            if std::env::var("INF_Q35_PROF").map(|v| v == "1").unwrap_or(false) {
+                let mut s = format!("[q35prof] step pos={pos} total={total:.2}ms:");
+                for (k, v) in &agg {
+                    s.push_str(&format!(" {k}={v:.2}"));
+                }
+                eprintln!("{s}");
+            }
+        }
         self.pos += 1;
         Ok(())
     }
@@ -2318,3 +2545,4 @@ impl Qwen35Engine {
         self.forward_token(token, true)
     }
 }
+

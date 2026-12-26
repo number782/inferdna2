@@ -1,0 +1,21 @@
+#version 460
+// Round-136 weighted sum of up to 8 expert down-projection outputs:
+//   o[i] = sum_{t=0..7} w[t] * y[t * y_stride + i]
+// Order t=0..7 with the first term added to 0.0 matches the old sequence
+// (acc = w0*y0 via axpy init; acc += wt*yt), so it is bit-identical.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Y { float y[]; };
+layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    float w[8];
+    uint n;
+    uint y_stride;
+    uint n_exp;
+};
+void main() {
+    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (i >= n) return;
+    float acc = 0.0;
+    for (uint t = 0u; t < n_exp; t++) acc += w[t] * y[t * y_stride + i];
+    o[i] = acc;
+}

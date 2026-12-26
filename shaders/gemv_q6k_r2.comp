@@ -1,0 +1,137 @@
+#version 460
+// Q6_K GEMV, 2 output rows per wave32 with flattened (row, block) slots:
+// lane-group g = lane>>2 owns slot s = i*8 + g; row = s / nblocks (0 or 1),
+// block = s % nblocks; 4 lanes per block (sub = lane&3) cover its 256 values.
+// For even nblocks the 2 rows x nblocks blocks fill most of the 32 lanes
+// (nblocks=10 -> 3 iterations, 20/24 slots; nblocks=36 -> 9 iterations
+// exactly), cutting the 3/4-idle second block iteration of the 1-row kernel.
+// Per-(row, block) math and accumulation order are identical to gemv_q6_k;
+// only the per-row summation order across blocks changes.
+layout(local_size_x = 32) in;
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint in_dim;
+    uint out_dim;
+};
+uint w8(uint b) {
+    return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu;
+}
+uint w16(uint b) {
+    return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu;
+}
+float wh(uint b) {
+    return unpackHalf2x16(w16(b)).x;
+}
+int s8(uint b) {
+    uint v = w8(b);
+    return int(v) - (v >= 128u ? 256 : 0);
+}
+uint pack4(uint a, uint b, uint sh) {
+    return sh == 0u ? a : ((a >> sh) | (b << ((32u - sh) & 31u)));
+}
+void q6_dot4(uint qa, uint qb, uint qh, vec4 x0, vec4 x1, vec4 x2, vec4 x3,
+             float d, float s1, float s2, float s3, float s4, inout float acc) {
+    uint qlb0, qlb1, qhb;
+    int q1, q2, q3, q4;
+    qlb0 = qa & 0xFFu;
+    qlb1 = qb & 0xFFu;
+    qhb = qh & 0xFFu;
+    q1 = int((qlb0 & 0x0Fu) | (((qhb >> 0u) & 3u) << 4)) - 32;
+    q2 = int((qlb1 & 0x0Fu) | (((qhb >> 2u) & 3u) << 4)) - 32;
+    q3 = int((qlb0 >> 4u) | (((qhb >> 4u) & 3u) << 4)) - 32;
+    q4 = int((qlb1 >> 4u) | (((qhb >> 6u) & 3u) << 4)) - 32;
+    acc += d * (s1 * float(q1) * x0.x + s2 * float(q2) * x1.x
+              + s3 * float(q3) * x2.x + s4 * float(q4) * x3.x);
+    qlb0 = (qa >> 8u) & 0xFFu;
+    qlb1 = (qb >> 8u) & 0xFFu;
+    qhb = (qh >> 8u) & 0xFFu;
+    q1 = int((qlb0 & 0x0Fu) | (((qhb >> 0u) & 3u) << 4)) - 32;
+    q2 = int((qlb1 & 0x0Fu) | (((qhb >> 2u) & 3u) << 4)) - 32;
+    q3 = int((qlb0 >> 4u) | (((qhb >> 4u) & 3u) << 4)) - 32;
+    q4 = int((qlb1 >> 4u) | (((qhb >> 6u) & 3u) << 4)) - 32;
+    acc += d * (s1 * float(q1) * x0.y + s2 * float(q2) * x1.y
+              + s3 * float(q3) * x2.y + s4 * float(q4) * x3.y);
+    qlb0 = (qa >> 16u) & 0xFFu;
+    qlb1 = (qb >> 16u) & 0xFFu;
+    qhb = (qh >> 16u) & 0xFFu;
+    q1 = int((qlb0 & 0x0Fu) | (((qhb >> 0u) & 3u) << 4)) - 32;
+    q2 = int((qlb1 & 0x0Fu) | (((qhb >> 2u) & 3u) << 4)) - 32;
+    q3 = int((qlb0 >> 4u) | (((qhb >> 4u) & 3u) << 4)) - 32;
+    q4 = int((qlb1 >> 4u) | (((qhb >> 6u) & 3u) << 4)) - 32;
+    acc += d * (s1 * float(q1) * x0.z + s2 * float(q2) * x1.z
+              + s3 * float(q3) * x2.z + s4 * float(q4) * x3.z);
+    qlb0 = qa >> 24u;
+    qlb1 = qb >> 24u;
+    qhb = qh >> 24u;
+    q1 = int((qlb0 & 0x0Fu) | (((qhb >> 0u) & 3u) << 4)) - 32;
+    q2 = int((qlb1 & 0x0Fu) | (((qhb >> 2u) & 3u) << 4)) - 32;
+    q3 = int((qlb0 >> 4u) | (((qhb >> 4u) & 3u) << 4)) - 32;
+    q4 = int((qlb1 >> 4u) | (((qhb >> 6u) & 3u) << 4)) - 32;
+    acc += d * (s1 * float(q1) * x0.w + s2 * float(q2) * x1.w
+              + s3 * float(q3) * x2.w + s4 * float(q4) * x3.w);
+}
+void main() {
+    uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint row0 = wg * 2u;
+    if (row0 >= out_dim) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint sub = lane & 3u;
+    uint g = lane >> 2u;
+    uint n = sub >> 1;
+    uint hi = sub & 1u;
+    uint l_start = hi * 16u;
+    uint is = hi;
+    uint nblocks = in_dim / 256u;
+    uint row_bytes = nblocks * 210u;
+    uint n2 = nblocks * 2u;
+    uint niter = (n2 + 7u) >> 3u;
+    float acc0 = 0.0, acc1 = 0.0;
+    for (uint i = 0u; i < niter; i++) {
+        uint slot = i * 8u + g;
+        if (slot >= n2) break;
+        uint r = slot >= nblocks ? 1u : 0u;
+        uint b = slot - r * nblocks;
+        uint row = row0 + r;
+        if (row >= out_dim) continue;
+        uint base = w_byte_off + row * row_bytes + b * 210u;
+        float d = wh(base + 208u);
+        uint ql = base + n * 64u + l_start;
+        uint qh = base + 128u + n * 32u + l_start;
+        uint scn = base + 192u + n * 8u + is;
+        float s1 = float(s8(scn + 0u));
+        float s2 = float(s8(scn + 2u));
+        float s3 = float(s8(scn + 4u));
+        float s4 = float(s8(scn + 6u));
+        uint eb = b * 256u + n * 128u + l_start;
+        uint e4 = eb >> 2;
+        uint sh = (ql & 3u) << 3u;
+        uint wl0 = ql >> 2u;
+        uint wl1 = (ql + 32u) >> 2u;
+        uint whb = qh >> 2u;
+        uint l0 = w[wl0 + 0u], l1 = w[wl0 + 1u], l2 = w[wl0 + 2u], l3 = w[wl0 + 3u], l4 = w[wl0 + 4u];
+        uint m0 = w[wl1 + 0u], m1 = w[wl1 + 1u], m2 = w[wl1 + 2u], m3 = w[wl1 + 3u], m4 = w[wl1 + 4u];
+        uint h0 = w[whb + 0u], h1 = w[whb + 1u], h2 = w[whb + 2u], h3 = w[whb + 3u], h4 = w[whb + 4u];
+        float t = 0.0;
+        vec4 a0 = xv[e4 + 0u], b0v = xv[e4 + 8u], c0 = xv[e4 + 16u], e0 = xv[e4 + 24u];
+        q6_dot4(pack4(l0, l1, sh), pack4(m0, m1, sh), pack4(h0, h1, sh), a0, b0v, c0, e0, d, s1, s2, s3, s4, t);
+        vec4 a1 = xv[e4 + 1u], b1v = xv[e4 + 9u], c1 = xv[e4 + 17u], e1 = xv[e4 + 25u];
+        q6_dot4(pack4(l1, l2, sh), pack4(m1, m2, sh), pack4(h1, h2, sh), a1, b1v, c1, e1, d, s1, s2, s3, s4, t);
+        vec4 a2 = xv[e4 + 2u], b2v = xv[e4 + 10u], c2 = xv[e4 + 18u], e2 = xv[e4 + 26u];
+        q6_dot4(pack4(l2, l3, sh), pack4(m2, m3, sh), pack4(h2, h3, sh), a2, b2v, c2, e2, d, s1, s2, s3, s4, t);
+        vec4 a3 = xv[e4 + 3u], b3v = xv[e4 + 11u], c3 = xv[e4 + 19u], e3 = xv[e4 + 27u];
+        q6_dot4(pack4(l3, l4, sh), pack4(m3, m4, sh), pack4(h3, h4, sh), a3, b3v, c3, e3, d, s1, s2, s3, s4, t);
+        acc0 += (r == 0u) ? t : 0.0;
+        acc1 += (r == 1u) ? t : 0.0;
+    }
+    float o0 = subgroupAdd(acc0);
+    float o1 = subgroupAdd(acc1);
+    if (lane == 0u) {
+        if (row0 + 0u < out_dim) o[row0 + 0u] = o0;
+        if (row0 + 1u < out_dim) o[row0 + 1u] = o1;
+    }
+}

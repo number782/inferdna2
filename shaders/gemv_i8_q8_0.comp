@@ -1,0 +1,106 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Round 136 int8-dot GEMV (Q8_0): out[row] = dot(W_row, x), f32 out.
+// 128 threads = 4 waves x 4 rows = 16 rows/WG; x quantized to int8 in LDS
+// once per WG (swizzled: 5 uvec4/slice -> conflict-free reads); weights
+// decoded on the fly from the GGUF packed layout to packed int8 words and
+// dotted with dotPacked4x8AccSatEXT. Not bit-identical to the f32 kernels
+// (int8 x quantization); INF_Q35_INT8=0 restores the f32 kernels.
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint in_dim;
+    uint out_dim;
+};
+shared uvec4 lds[512];
+float amax4(vec4 v) {
+    return max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+}
+float sum4(vec4 v) {
+    return (v.x + v.y) + (v.z + v.w);
+}
+uint pack4f(vec4 v, float inv) {
+    int q0 = int(round(v.x * inv));
+    int q1 = int(round(v.y * inv));
+    int q2 = int(round(v.z * inv));
+    int q3 = int(round(v.w * inv));
+    return (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8u)
+         | ((uint(q2) & 0xFFu) << 16u) | ((uint(q3) & 0xFFu) << 24u);
+}
+
+uint pack4(uint x, uint y, uint sh) {
+    return sh == 0u ? x : ((x >> sh) | (y << (32u - sh)));
+}
+void main() {
+
+// ---- quantize x into LDS for Q8_0: one thread per 32-value block, per-16 x ----
+uint tid = gl_LocalInvocationIndex;
+uint lane = tid & 31u;
+uint nblocks = in_dim >> 5u;
+uint slices = nblocks;
+for (uint t = tid; t < slices; t += 128u) {{
+    uint xb = t * 8u;
+    vec4 v0 = x4[xb + 0u], v1 = x4[xb + 1u], v2 = x4[xb + 2u], v3 = x4[xb + 3u];
+    vec4 v4 = x4[xb + 4u], v5 = x4[xb + 5u], v6 = x4[xb + 6u], v7 = x4[xb + 7u];
+    float ma0 = max(max(amax4(v0), amax4(v1)), max(amax4(v2), amax4(v3)));
+    float ma1 = max(max(amax4(v4), amax4(v5)), max(amax4(v6), amax4(v7)));
+    float inv0 = ma0 > 0.0 ? 127.0 / ma0 : 0.0;
+    float inv1 = ma1 > 0.0 ? 127.0 / ma1 : 0.0;
+    float sx0 = ma0 * (1.0 / 127.0);
+    float sx1 = ma1 * (1.0 / 127.0);
+    lds[t * 3u + 0u] = uvec4(pack4f(v0, inv0), pack4f(v1, inv0), pack4f(v2, inv0), pack4f(v3, inv0));
+    lds[t * 3u + 1u] = uvec4(pack4f(v4, inv1), pack4f(v5, inv1), pack4f(v6, inv1), pack4f(v7, inv1));
+    lds[slices * 3u + t] = uvec4(floatBitsToUint(sx0), floatBitsToUint(sx1), 0u, 0u);
+}}
+    barrier();
+
+// ---- compute: lane l owns row_local=l>>3, slot=l&7; block=2k+grp ----
+uint wave = tid >> 5u;
+uint row_local = lane >> 3u;
+uint slot = lane & 7u;
+uint sub = slot & 3u;
+uint grp = slot >> 2u;
+uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+uint row = wg * 16u + wave * 4u + row_local;
+bool rv = row < out_dim;
+if (!rv) row = out_dim - 1u;
+float a = 0.0;
+    uint rbase = w_byte_off + row * (nblocks * 34u);
+    uint nrounds = (nblocks + 7u) >> 3u;
+    for (uint k = 0u; k < nrounds; k++) {
+        uint block = k * 8u + slot;
+        if (block < nblocks) {
+            uint slice = block;
+            uvec4 xc0 = lds[slice * 3u + 0u];
+            uvec4 xc1 = lds[slice * 3u + 1u];
+            vec4 sxv = uintBitsToFloat(lds[slices * 3u + slice]);
+            uint boff = rbase + block * 34u;
+            uint wd = boff >> 2u;
+            float d = unpackHalf2x16(w[wd] >> ((boff & 3u) << 3u)).x;
+            uint wq = (boff + 2u) >> 2u;
+            uint sh = ((boff + 2u) & 3u) << 3u;
+            int acc0 = 0, acc1 = 0;
+            acc0 = dotPacked4x8AccSatEXT(int(pack4(w[wq + 0u], w[wq + 1u], sh)), int(xc0.x), acc0);
+            acc0 = dotPacked4x8AccSatEXT(int(pack4(w[wq + 1u], w[wq + 2u], sh)), int(xc0.y), acc0);
+            acc0 = dotPacked4x8AccSatEXT(int(pack4(w[wq + 2u], w[wq + 3u], sh)), int(xc0.z), acc0);
+            acc0 = dotPacked4x8AccSatEXT(int(pack4(w[wq + 3u], w[wq + 4u], sh)), int(xc0.w), acc0);
+            acc1 = dotPacked4x8AccSatEXT(int(pack4(w[wq + 4u], w[wq + 5u], sh)), int(xc1.x), acc1);
+            acc1 = dotPacked4x8AccSatEXT(int(pack4(w[wq + 5u], w[wq + 6u], sh)), int(xc1.y), acc1);
+            acc1 = dotPacked4x8AccSatEXT(int(pack4(w[wq + 6u], w[wq + 7u], sh)), int(xc1.z), acc1);
+            acc1 = dotPacked4x8AccSatEXT(int(pack4(w[wq + 7u], w[wq + 8u], sh)), int(xc1.w), acc1);
+            a = fma(d * sxv.x, float(acc0), a);
+            a = fma(d * sxv.y, float(acc1), a);
+        }
+    }
+
+a += subgroupShuffleXor(a, 1u);
+a += subgroupShuffleXor(a, 2u);
+a += subgroupShuffleXor(a, 4u);
+if (rv && slot == 0u) o[row] = a;
+}

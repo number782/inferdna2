@@ -1,0 +1,114 @@
+#version 460
+// Q5_K GEMV, 4 output rows per wave32 with flattened (row, block) slots:
+// lane-group g = lane>>2 owns slot s = i*8 + g; row = s / nblocks,
+// block = s % nblocks; 4 lanes per block (sub = lane&3) cover its 256 values
+// (sub selects the 64-value j group: low 32 via ql low nibbles, high 32 via
+// high nibbles). For even nblocks the 4 rows x nblocks blocks fill all 32
+// lanes exactly (nblocks=10 -> 5 iterations), removing the 3/4-idle tail of
+// the one-row-per-wave kernel. Per-(row, block) math and accumulation order
+// are identical to gemv_q5k; only the per-row summation order across blocks
+// changes.
+layout(local_size_x = 32) in;
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint in_dim;
+    uint out_dim;
+};
+float wh(uint b) {
+    return unpackHalf2x16((w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu).x;
+}
+void scmn_at(uint j, uint sw, uint sh, out uint sc, out uint mn) {
+    uint s1 = (w[sw] >> sh) | (sh == 0u ? 0u : (w[sw + 1u] << (32u - sh)));
+    uint s2 = (w[sw + 1u] >> sh) | (sh == 0u ? 0u : (w[sw + 2u] << (32u - sh)));
+    uint s3 = (w[sw + 2u] >> sh) | (sh == 0u ? 0u : (w[sw + 3u] << (32u - sh)));
+    uint shb = (j & 3u) * 8u;
+    uint a = (s1 >> shb) & 0xFFu;
+    uint b = (s2 >> shb) & 0xFFu;
+    uint c = (s3 >> shb) & 0xFFu;
+    sc = (j < 4u) ? (a & 63u) : ((c & 15u) | ((a >> 6u) << 4u));
+    mn = (j < 4u) ? (b & 63u) : ((c >> 4u) | ((b >> 6u) << 4u));
+}
+void main() {
+    uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint row0 = wg * 4u;
+    if (row0 >= out_dim) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint sub = lane & 3u;
+    uint g = lane >> 2u;
+    uint nblocks = in_dim >> 8u;
+    uint row_bytes = nblocks * 176u;
+    uint niter = (nblocks + 1u) >> 1u;
+    uint n2 = nblocks * 2u;
+    uint n3 = nblocks * 3u;
+    uint n4 = nblocks * 4u;
+    uint e4b = sub * 16u;
+    uint u1 = 1u << (2u * sub);
+    uint u2 = 1u << (2u * sub + 1u);
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    for (uint i = 0u; i < niter; i++) {
+        uint slot = i * 8u + g;
+        if (slot >= n4) break;
+        uint r = (slot >= nblocks ? 1u : 0u) + (slot >= n2 ? 1u : 0u) + (slot >= n3 ? 1u : 0u);
+        uint b = slot - r * nblocks;
+        uint row = row0 + r;
+        if (row >= out_dim) continue;
+        uint boff = w_byte_off + row * row_bytes + b * 176u;
+        float d = wh(boff + 0u);
+        float dmin = wh(boff + 2u);
+        uint sbase = boff + 4u;
+        uint sw = sbase >> 2u;
+        uint sh = (sbase & 3u) * 8u;
+        uint sc1, mn1, sc2, mn2;
+        scmn_at(sub * 2u, sw, sh, sc1, mn1);
+        scmn_at(sub * 2u + 1u, sw, sh, sc2, mn2);
+        float d1 = d * float(sc1);
+        float m1 = dmin * float(mn1);
+        float d2 = d * float(sc2);
+        float m2 = dmin * float(mn2);
+        uint qlw = (boff + 48u + sub * 32u) >> 2u;
+        uint qhw = (boff + 16u) >> 2u;
+        uint e4 = b * 64u + e4b;
+        float t = 0.0;
+        for (uint gg = 0; gg < 8u; gg++) {
+            uint wl = w[qlw + gg];
+            uint wh_ = w[qhw + gg];
+            vec4 xlo = xv[e4 + gg];
+            vec4 xhi = xv[e4 + 8u + gg];
+            uint qb = wl & 0xFFu;
+            uint hb = wh_ & 0xFFu;
+            t += (d1 * float((qb & 0x0Fu) + ((hb & u1) != 0u ? 16u : 0u)) - m1) * xlo.x;
+            t += (d2 * float((qb >> 4u) + ((hb & u2) != 0u ? 16u : 0u)) - m2) * xhi.x;
+            qb = (wl >> 8u) & 0xFFu;
+            hb = (wh_ >> 8u) & 0xFFu;
+            t += (d1 * float((qb & 0x0Fu) + ((hb & u1) != 0u ? 16u : 0u)) - m1) * xlo.y;
+            t += (d2 * float((qb >> 4u) + ((hb & u2) != 0u ? 16u : 0u)) - m2) * xhi.y;
+            qb = (wl >> 16u) & 0xFFu;
+            hb = (wh_ >> 16u) & 0xFFu;
+            t += (d1 * float((qb & 0x0Fu) + ((hb & u1) != 0u ? 16u : 0u)) - m1) * xlo.z;
+            t += (d2 * float((qb >> 4u) + ((hb & u2) != 0u ? 16u : 0u)) - m2) * xhi.z;
+            qb = wl >> 24u;
+            hb = wh_ >> 24u;
+            t += (d1 * float((qb & 0x0Fu) + ((hb & u1) != 0u ? 16u : 0u)) - m1) * xlo.w;
+            t += (d2 * float((qb >> 4u) + ((hb & u2) != 0u ? 16u : 0u)) - m2) * xhi.w;
+        }
+        acc0 += (r == 0u) ? t : 0.0;
+        acc1 += (r == 1u) ? t : 0.0;
+        acc2 += (r == 2u) ? t : 0.0;
+        acc3 += (r == 3u) ? t : 0.0;
+    }
+    float o0 = subgroupAdd(acc0);
+    float o1 = subgroupAdd(acc1);
+    float o2 = subgroupAdd(acc2);
+    float o3 = subgroupAdd(acc3);
+    if (lane == 0u) {
+        if (row0 + 0u < out_dim) o[row0 + 0u] = o0;
+        if (row0 + 1u < out_dim) o[row0 + 1u] = o1;
+        if (row0 + 2u < out_dim) o[row0 + 2u] = o2;
+        if (row0 + 3u < out_dim) o[row0 + 3u] = o3;
+    }
+}

@@ -80,6 +80,19 @@ pub struct FwdKernels {
     /// 4 output rows per wave32 (shared x vec4 loads, 4x fewer waves);
     /// bitwise identical per row to gemv_q4k.
     pub gemv_q4k_r4: Kernel,
+    /// Q5_K GEMV, 4 rows/wave with flattened (row, block) slots.
+    pub gemv_q5k_r4: Kernel,
+    /// Q6_K GEMV, 2 rows/wave with flattened (row, block) slots.
+    pub gemv_q6k_r2: Kernel,
+    /// Round 136 int8-dot GEMVs (Qwen35 dense decode): 16 rows per 128-thread
+    /// workgroup (4 waves x 4 rows), x quantized per 32 values (per 16 for
+    /// Q6_K) into LDS once per WG, weights decoded on the fly to packed int8
+    /// words and dotted with dotPacked4x8AccSatEXT. Bindings W/X/O, push 12
+    /// (w_byte_off, in_dim, out_dim) -- same layout as the f32 GEMV kernels.
+    pub gemv_i8_q5k: Kernel,
+    pub gemv_i8_q4k: Kernel,
+    pub gemv_i8_q6k: Kernel,
+    pub gemv_i8_q8k0: Kernel,
     /// bindings: weights, out; local 32; push 12 (w_byte_off, out_off, n)
     pub deq_q4k: Kernel,
     pub deq_q6k: Kernel,
@@ -111,6 +124,14 @@ pub struct FwdKernels {
     pub gemm_iq4nl_n64: Kernel,
     /// 16 tokens x 64 outputs (4 tokens x 2 rows/thread): halves W/dequant per FMA.
     pub gemm_q4k_n64: Kernel,
+    /// Round 136 int8-dot GEMMs (Qwen35 dense prefill): 16 tokens x 128 rows
+    /// per 128-thread WG, X quantized per 32 values to int8 in LDS, weights
+    /// decoded on the fly to packed int8 words (dotPacked4x8AccSatEXT);
+    /// bindings weights/X/out, push 16 (w_byte_off, in_dim, out_dim, m).
+    pub gemm_i8_q5k: Kernel,
+    pub gemm_i8_q6k: Kernel,
+    pub gemm_i8_q4k: Kernel,
+    pub gemm_i8_q8k0: Kernel,
     /// bindings: src, kv, block_table; local 32; push 24
     pub kv_store_f16: Kernel,
     pub kv_store_q8: Kernel,
@@ -205,6 +226,9 @@ pub struct FwdKernels {
     pub q35_delta_restore: Kernel,
     /// qwen35 Gated DeltaNet gated RMSNorm: IN, Z, W, OUT; local 128; push 20
     pub q35_gnorm: Kernel,
+    /// Round 136 fused residual add + RMSNorm: X += P (in place), O = rmsnorm(X)*W.
+    /// Bindings x, p, weights, out; push 16 (n, w_off, eps, pad); 1 WG of 256.
+    pub q35_rmsnorm_add: Kernel,
     /// qwen35moe shared-expert gated residual add: W(f32), XN, FFN, X; local 256; push 8
     pub q35_shexp_add: Kernel,
     /// BF16 GEMV: W(bf16 bytes), X(f32), O; wave32 per row; push 12
@@ -263,6 +287,8 @@ impl FwdKernels {
             silu_mul_multi: vk.create_kernel(shaders::SILU_MUL_MULTI, None, 2, 4)?,
             moe_reduce_mix: vk.create_kernel(shaders::MOE_REDUCE_MIX, None, 4, 44)?,
             gemv_q4k: vk.create_kernel(shaders::GEMV_Q4_K, Some(32), 3, 12)?,
+            gemv_q5k_r4: vk.create_kernel(shaders::GEMV_Q5K_R4, Some(32), 3, 12)?,
+            gemv_q6k_r2: vk.create_kernel(shaders::GEMV_Q6K_R2, Some(32), 3, 12)?,
             gemv_q6k: vk.create_kernel(shaders::GEMV_Q6_K, Some(32), 3, 12)?,
             gemv_q8k0: vk.create_kernel(shaders::GEMV_Q8_0, Some(32), 3, 12)?,
             gemv_q5k: vk.create_kernel(shaders::GEMV_Q5K, Some(32), 3, 12)?,
@@ -293,6 +319,10 @@ impl FwdKernels {
         // Force wave32 subgroups: local 256 => 8 subgroups, one per query head.
         qsa_attend_gqa: vk.create_kernel(shaders::QSA_ATTEND_GQA, Some(32), 5, 16)?,
             gemv_q4k_r4: vk.create_kernel(shaders::GEMV_Q4_K_R4, Some(32), 3, 12)?,
+            gemv_i8_q5k: vk.create_kernel(shaders::GEMV_I8_Q5K, Some(32), 3, 12)?,
+            gemv_i8_q4k: vk.create_kernel(shaders::GEMV_I8_Q4K, Some(32), 3, 12)?,
+            gemv_i8_q6k: vk.create_kernel(shaders::GEMV_I8_Q6K, Some(32), 3, 12)?,
+            gemv_i8_q8k0: vk.create_kernel(shaders::GEMV_I8_Q8_0, Some(32), 3, 12)?,
             deq_q4k: vk.create_kernel(shaders::DEQUANT_ROW_Q4K, None, 2, 12)?,
             deq_q6k: vk.create_kernel(shaders::DEQUANT_ROW_Q6K, None, 2, 12)?,
             deq_q5k: vk.create_kernel(shaders::DEQUANT_ROW_Q5K, None, 2, 16)?,
@@ -311,6 +341,10 @@ impl FwdKernels {
             gemm_iq4xs_n64: vk.create_kernel(shaders::GEMM_IQ4XS_N64, None, 3, 24)?,
             gemm_iq4nl_n64: vk.create_kernel(shaders::GEMM_IQ4NL_N64, None, 3, 24)?,
             gemm_q4k_n64: vk.create_kernel(shaders::GEMM_Q4_K_N64, None, 3, 16)?,
+            gemm_i8_q5k: vk.create_kernel(shaders::GEMM_I8_Q5K, None, 3, 16)?,
+            gemm_i8_q6k: vk.create_kernel(shaders::GEMM_I8_Q6K, None, 3, 16)?,
+            gemm_i8_q4k: vk.create_kernel(shaders::GEMM_I8_Q4K, None, 3, 16)?,
+            gemm_i8_q8k0: vk.create_kernel(shaders::GEMM_I8_Q8_0, None, 3, 16)?,
             kv_store_f16: vk.create_kernel(shaders::KV_STORE_F16, None, 3, 24)?,
             kv_store_q8: vk.create_kernel(shaders::KV_STORE_Q8, None, 3, 24)?,
             kv_store_q4: vk.create_kernel(shaders::KV_STORE_Q4, None, 3, 24)?,
@@ -364,7 +398,8 @@ impl FwdKernels {
             q35_delta: vk.create_kernel(shaders::Q35_DELTA, None, 6, 32)?,
             q35_delta_ck: vk.create_kernel(shaders::Q35_DELTA_CK, None, 7, 40)?,
             q35_delta_restore: vk.create_kernel(shaders::Q35_DELTA_RESTORE, None, 2, 16)?,
-            q35_gnorm: vk.create_kernel(shaders::Q35_GNORM, None, 4, 20)?,
+    q35_gnorm: vk.create_kernel(shaders::Q35_GNORM, None, 4, 20)?,
+    q35_rmsnorm_add: vk.create_kernel(shaders::Q35_RMSNORM_ADD, None, 4, 16)?,
             q35_shexp_add: vk.create_kernel(shaders::Q35_SHEXP_ADD, None, 4, 8)?,
             gemv_bf16: vk.create_kernel(shaders::GEMV_BF16, Some(32), 3, 12)?,
             deq_bf16: vk.create_kernel(shaders::DEQUANT_ROW_BF16, None, 2, 12)?,
