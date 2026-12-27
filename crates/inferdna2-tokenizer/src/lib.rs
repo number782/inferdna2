@@ -961,9 +961,13 @@ fn render_chat_template(
         //    HTML-safe escaping);
         //  - Python string methods used in tool/assistant branches
         //    (`split`, `strip`/`lstrip`/`rstrip`, `startswith`, ...).
-        // Install them only when tools or tool messages are present so plain
-        // text/vision prompts render exactly as before.
-        if tool_mode {
+        // Install them when tools or tool messages are present, and for
+        // Dory 2.0 (`pixtral`/Tekken): its chat template uses
+        // `content.split(' response')[-1]` on plain multi-turn history even
+        // without tools (it wraps assistant history in think tags), which
+        // minijinja does not implement natively. Other plain text/vision
+        // prompts are unchanged.
+        if tool_mode || pre == "pixtral" {
             env.add_filter(
                 "tojson",
                 |v: minijinja::Value| -> Result<minijinja::Value, minijinja::Error> {
@@ -2408,5 +2412,37 @@ mod tests {
             }
         }
         eprintln!("checked {checked} Dory prompt/model pairs against llama.cpp oracle");
+    }
+
+    /// Dory 2.0's pixtral chat template calls `content.split(' response')[-1]`
+    /// on plain multi-turn assistant history (it wraps old assistant turns in
+    /// think tags); the Python string-method shim must be installed for
+    /// `pre == "pixtral"` even without tools.
+    #[test]
+    fn pixtral_chat_template_splits_history_without_tools() {
+        let tmpl = "{% for m in messages %}[{{ m.content.split('</think>')[-1] }}]{{ (m.content.split('</think>'))[-1] }}|{% endfor %}";
+        let msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: "Hello".into(),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "<think>secret</think>Hello! How can I help you today".into(),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "What is 2+2?".into(),
+                ..Default::default()
+            },
+        ];
+        let out = render_chat_template("pixtral", Some(tmpl), &msgs, true, &[]).unwrap();
+        eprintln!("pixtral split out: {out:?}");
+        assert_eq!(
+            out,
+            "[Hello]Hello|[Hello! How can I help you today]Hello! How can I help you today|[What is 2+2?]What is 2+2?|"
+        );
     }
 }

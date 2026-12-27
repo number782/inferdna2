@@ -4,7 +4,7 @@
 use inferdna2_model::ModelConfig;
 
 use crate::{
-    Engine, FemtoCpu, KvFormat, MoeEngine, MoeStats, MuseCpu, Qwen35Cpu, Qwen35Engine,
+    Dory2Cpu, Dory2Gpu, Engine, FemtoCpu, KvFormat, MoeEngine, MoeStats, MuseCpu, Qwen35Cpu, Qwen35Engine,
     Qwen35MoeEngine, Qwen4Cpu,
 };
 
@@ -57,6 +57,76 @@ pub enum Runner<'a> {
     Qwen4(Qwen4Cpu),
     /// Inkling-2-Looped (`inkling2_loop`, femto-mini-1.0_26B) CPU reference.
     FemtoCpu(FemtoCpu),
+    /// Dory 2.0 4B (`dory2`) looped-depth hybrid: Vulkan engine (default) or
+    /// CPU f32 reference. Session/chat/serve backend (single-token steps; no
+    /// state snapshots, no speculation).
+    Dory2(Dory2Backend),
+}
+
+/// Dory 2.0 backend behind [`Runner`]: Vulkan GPU engine (default) or the
+/// CPU f32 reference (`INF_DORY_GPU=0` / `--dory-cpu`).
+pub enum Dory2Backend {
+    Gpu(Dory2Gpu),
+    /// CPU f32 reference: engine + parsed ModelConfig/context for the Runner
+    /// accessors (`Dory2Cpu` itself exposes only the `dory2` section).
+    Cpu {
+        eng: Dory2Cpu,
+        cfg: ModelConfig,
+        max_ctx: u32,
+    },
+}
+
+impl Dory2Backend {
+    fn config(&self) -> &ModelConfig {
+        match self {
+            Dory2Backend::Gpu(e) => e.config(),
+            Dory2Backend::Cpu { cfg, .. } => cfg,
+        }
+    }
+    fn max_ctx(&self) -> u32 {
+        match self {
+            Dory2Backend::Gpu(e) => e.max_ctx() as u32,
+            Dory2Backend::Cpu { max_ctx, .. } => *max_ctx,
+        }
+    }
+    fn prefill(&mut self, ids: &[u32]) -> Result<(), String> {
+        match self {
+            Dory2Backend::Gpu(e) => e.prefill(ids),
+            Dory2Backend::Cpu { eng, .. } => eng.prefill(ids),
+        }
+    }
+    fn decode_token(&mut self, t: u32) -> Result<(), String> {
+        match self {
+            Dory2Backend::Gpu(e) => e.decode_token(t),
+            Dory2Backend::Cpu { eng, .. } => eng.decode_token(t),
+        }
+    }
+    fn logits(&self) -> Vec<f32> {
+        match self {
+            Dory2Backend::Gpu(e) => e.logits(),
+            Dory2Backend::Cpu { eng, .. } => eng.logits(),
+        }
+    }
+    fn reset(&mut self) {
+        match self {
+            Dory2Backend::Gpu(e) => {
+                let _ = e.reset();
+            }
+            Dory2Backend::Cpu { eng, .. } => eng.reset(),
+        }
+    }
+    fn pos(&self) -> u32 {
+        match self {
+            Dory2Backend::Gpu(e) => e.pos(),
+            Dory2Backend::Cpu { eng, .. } => eng.pos(),
+        }
+    }
+    fn set_pos(&mut self, pos: u32) {
+        match self {
+            Dory2Backend::Gpu(e) => e.set_pos(pos),
+            Dory2Backend::Cpu { eng, .. } => eng.set_pos(pos),
+        }
+    }
 }
 
 impl Runner<'_> {
@@ -70,6 +140,7 @@ impl Runner<'_> {
             Runner::MuseCpu(e) => e.config(),
             Runner::Qwen4(e) => &e.cfg,
             Runner::FemtoCpu(e) => &e.cfg,
+            Runner::Dory2(e) => e.config(),
         }
     }
     pub fn kv_format(&self) -> KvFormat {
@@ -82,6 +153,7 @@ impl Runner<'_> {
             Runner::MuseCpu(_) => KvFormat::F16,
             Runner::Qwen4(_) => KvFormat::F16,
             Runner::FemtoCpu(_) => KvFormat::F16,
+            Runner::Dory2(_) => KvFormat::F16,
         }
     }
     pub fn max_ctx(&self) -> u32 {
@@ -94,6 +166,7 @@ impl Runner<'_> {
             Runner::MuseCpu(e) => e.max_ctx(),
             Runner::Qwen4(e) => e.max_ctx(),
             Runner::FemtoCpu(e) => e.max_ctx(),
+            Runner::Dory2(e) => e.max_ctx(),
         }
     }
     pub fn chunk_size(&self) -> u32 {
@@ -108,6 +181,7 @@ impl Runner<'_> {
             Runner::MuseCpu(_) => 16,
             Runner::Qwen4(_) => 1,
             Runner::FemtoCpu(_) => 1,
+            Runner::Dory2(_) => 1,
         }
     }
     pub fn prefill(&mut self, ids: &[u32]) -> Result<(), String> {
@@ -120,6 +194,7 @@ impl Runner<'_> {
             Runner::MuseCpu(e) => e.prefill(ids),
             Runner::Qwen4(e) => e.prefill(ids),
             Runner::FemtoCpu(e) => e.prefill(ids),
+            Runner::Dory2(e) => e.prefill(ids),
         }
     }
     /// Prefill and capture full-state snapshots after the given token counts
@@ -151,6 +226,7 @@ impl Runner<'_> {
             Runner::MuseCpu(e) => e.decode_token(t),
             Runner::Qwen4(e) => e.decode_token(t),
             Runner::FemtoCpu(e) => e.decode_token(t),
+            Runner::Dory2(e) => e.decode_token(t),
         }
     }
     /// Round 138 greedy fast path: forward `t` and return the argmax token
@@ -190,6 +266,9 @@ impl Runner<'_> {
             }
             Runner::FemtoCpu(_) => {
                 Err("speculative decoding is not supported with the inkling2_loop CPU reference".into())
+            }
+            Runner::Dory2(_) => {
+                Err("speculative decoding is not supported with the dory2 backend".into())
             }
         }
     }
@@ -265,6 +344,7 @@ impl Runner<'_> {
             Runner::MuseCpu(e) => e.logits(),
             Runner::Qwen4(e) => e.logits(),
             Runner::FemtoCpu(e) => e.logits(),
+            Runner::Dory2(e) => e.logits(),
         }
     }
     pub fn stats(&self) -> Option<MoeStats> {
@@ -276,7 +356,8 @@ impl Runner<'_> {
             | Runner::Qwen35Moe(_)
             | Runner::MuseCpu(_)
             | Runner::Qwen4(_)
-            | Runner::FemtoCpu(_) => None,
+            | Runner::FemtoCpu(_)
+            | Runner::Dory2(_) => None,
         }
     }
     pub fn reset(&mut self) {
@@ -289,6 +370,7 @@ impl Runner<'_> {
             Runner::MuseCpu(e) => e.reset(),
             Runner::Qwen4(e) => e.reset(),
             Runner::FemtoCpu(e) => e.reset(),
+            Runner::Dory2(e) => e.reset(),
         }
     }
     /// Current KV sequence position (tokens already in the KV cache).
@@ -302,6 +384,7 @@ impl Runner<'_> {
             Runner::MuseCpu(e) => e.pos(),
             Runner::Qwen4(e) => e.pos(),
             Runner::FemtoCpu(e) => e.pos(),
+            Runner::Dory2(e) => e.pos(),
         }
     }
     /// Move the sequence position (resume prefill from a cached prefix).
@@ -315,6 +398,7 @@ impl Runner<'_> {
             Runner::MuseCpu(e) => e.set_pos(pos),
             Runner::Qwen4(e) => e.set_pos(pos),
             Runner::FemtoCpu(e) => e.set_pos(pos),
+            Runner::Dory2(e) => e.set_pos(pos),
         }
     }
     pub fn start_calibration(&mut self) {
@@ -331,7 +415,8 @@ impl Runner<'_> {
             | Runner::Qwen35Moe(_)
             | Runner::MuseCpu(_)
             | Runner::Qwen4(_)
-            | Runner::FemtoCpu(_) => None,
+            | Runner::FemtoCpu(_)
+            | Runner::Dory2(_) => None,
         }
     }
     /// Apply a calibrated hot-set profile; returns true if it was applied (MoE only).
@@ -347,7 +432,8 @@ impl Runner<'_> {
             | Runner::Qwen35Moe(_)
             | Runner::MuseCpu(_)
             | Runner::Qwen4(_)
-            | Runner::FemtoCpu(_) => Ok(false),
+            | Runner::FemtoCpu(_)
+            | Runner::Dory2(_) => Ok(false),
         }
     }
 
@@ -362,7 +448,8 @@ impl Runner<'_> {
             | Runner::Qwen35Moe(_)
             | Runner::MuseCpu(_)
             | Runner::Qwen4(_)
-            | Runner::FemtoCpu(_) => Ok(0),
+            | Runner::FemtoCpu(_)
+            | Runner::Dory2(_) => Ok(0),
         }
     }
 

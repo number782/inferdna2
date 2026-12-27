@@ -98,9 +98,9 @@ fn print_help() {
     println!("      --femto-cpu                  force the CPU reference (same as INF_FEMTO_GPU=0; oracle/slow path);");
     println!("                                   GPU expert cache INF_FEMTO_GPU_EXPERT_MB (default auto); Vulkan/alloc failure falls back to CPU;");
     println!("                                   GPU snapshots unsupported (prefix reuse replays from 0));");
-    println!("      --dory-gpu / --dory-cpu      dory2: Vulkan engine (default) or CPU f32 reference (oracle/slow; INF_DORY_GPU=0);");
-    println!("                                   --loops <1..4> overrides dory2.num_loops; INF_DORY_KV_MODE=per_loop|last_loop;");
-    println!("                                   INF_DORY_CTX (default 4096), INF_DORY_GEMV_R4=0, INF_DORY_GPU_PURE=1 (diagnostics)");
+    println!("      --dory-gpu / --dory-cpu      dory2: Vulkan engine (default; run/chat/serve) or CPU f32 reference (oracle/slow; INF_DORY_GPU=0);");
+    println!("                                   run: --loops <1..4> overrides dory2.num_loops; chat/serve: INF_DORY_LOOPS; all: INF_DORY_KV_MODE=per_loop|last_loop;");
+    println!("                                   INF_DORY_CTX (default 4096), INF_DORY_Q8K=1 (Q8_K activation emulation; slower), INF_DORY_GEMV_R4=0, INF_DORY_R4_MIN");
     println!("      --yarn-factor <f>            force YaRN RoPE scaling with factor f (default: auto on when ctx > native)");
     println!("      --yarn-orig-max <n>          YaRN original max position (default 32768)");
     println!("      --yarn-beta-fast <f>         YaRN beta_fast (default 32)");

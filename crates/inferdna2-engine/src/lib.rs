@@ -62,7 +62,7 @@ pub use qwen4exp::{
 pub use qwen4_cpu::Qwen4Cpu;
 pub use femto_cpu::FemtoCpu;
 pub use femto_prism::{fwht_in_place, hadamard_matrix, HadamardFold};
-pub use runner::{MoeProfile, Runner};
+pub use runner::{Dory2Backend, MoeProfile, Runner};
 pub use sampling::{Sampler, SamplingParams, build_dist, prob_of, residual_dist};
 
 pub const BLOCK_TOKENS: u32 = 64;

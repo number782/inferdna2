@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use inferdna2_engine::{
-    Engine, EngineOpts, FemtoCpu, KvFormat, MoeEngine, MoeOpts, MoeProfile, RopeScale, Runner,
+    Dory2Backend, Dory2Cpu, Dory2Gpu, Engine, EngineOpts, FemtoCpu, KvFormat, MoeEngine, MoeOpts,
+    MoeProfile, RopeScale, Runner,
     Sampler, SamplingParams, argmax, build_dist, prob_of, residual_dist, yarn_params, MuseCpu,
     Qwen35Cpu, Qwen35Engine, Qwen35MoeEngine, Qwen4Cpu, MuseDraft, DFLASH_TAP_ROW,
     SPEC_MAX_DRAFTS,
@@ -950,6 +951,88 @@ impl Session {
         Ok(s)
     }
 
+    /// Dory 2.0 4B (`dory2`): looped-depth hybrid. Vulkan engine by default
+    /// (single-token steps; f16 KV; GDP/conv state), CPU f32 reference with
+    /// `INF_DORY_GPU=0`. No state snapshots/speculation, so every request is a
+    /// full replay from position 0 (Session prefix reuse is disabled).
+    fn open_dory2(
+        model: &str,
+        o: &ModelConfigOpts,
+        tok: Arc<Tokenizer>,
+        cfg: ModelConfig,
+    ) -> Result<Self, String> {
+        if !matches!(o.spec_mode, SpecMode::Off | SpecMode::Auto) || o.draft_model.is_some() {
+            return Err(
+                "dory2 supports --spec off only (no draft/MTP/prompt-lookup speculation yet)".into(),
+            );
+        }
+        let native_ctx = cfg.context_length.max(1);
+        let ctx = o.ctx.unwrap_or(4096).max(1).min(native_ctx);
+        let loops: u32 = std::env::var("INF_DORY_LOOPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let kv_mode = std::env::var("INF_DORY_KV_MODE")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let gpu = std::env::var("INF_DORY_GPU")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let runner = if gpu {
+            let eng = Dory2Gpu::load(model, loops, kv_mode.as_deref(), ctx as usize)?;
+            eprintln!(
+                "[inferdna2] dory2 Vulkan engine: {} physical layers ({} virtual at L={}), kv_mode={}, {} KV slots, {} GDP states, max_ctx {}; chat/serve session (f16 KV; replay, no snapshots/spec)",
+                eng.config().n_layers,
+                eng.virtual_layers(),
+                eng.loop_count(),
+                eng.kv_cache_mode(),
+                eng.n_kv_slots(),
+                eng.n_gdp_states(),
+                eng.max_ctx()
+            );
+            Runner::Dory2(Dory2Backend::Gpu(eng))
+        } else {
+            let mut eng = Dory2Cpu::load_with(model, loops, kv_mode.as_deref())?;
+            eng.reserve_ctx(ctx as usize);
+            eprintln!(
+                "[inferdna2] dory2 CPU f32 reference: {} loops, kv_mode={}, ctx {}; slow oracle path",
+                eng.loop_count(),
+                eng.kv_cache_mode(),
+                ctx
+            );
+            Runner::Dory2(Dory2Backend::Cpu {
+                eng,
+                cfg: cfg.clone(),
+                max_ctx: ctx,
+            })
+        };
+        let spec_k = 1u32;
+        let mut s = Self {
+            model: model.to_string(),
+            runner,
+            cfg,
+            tok,
+            kv: KvFormat::F16,
+            ctx,
+            yarn: RopeScale::default(),
+            profile_loaded: None,
+            kv_tokens: Vec::new(),
+            snapshots: Vec::new(),
+            snap_clock: 0,
+            snap_dir: snap_dir_from_env(),
+            snap_model_key: snap_model_key(model),
+            draft: None,
+            muse_draft: None,
+            spec_mode: SpecMode::Off,
+            spec_k,
+            spec_k_cur: spec_k,
+            spec_ngram: o.spec_ngram.max(1),
+            json_token_bytes: None,
+        };
+        s.load_persisted_snapshots();
+        Ok(s)
+    }
+
     pub fn open(model: &str, o: &ModelConfigOpts) -> Result<Self, String> {
         let g = Gguf::open(model)?;
         let tok = Arc::new(Tokenizer::from_gguf(&g)?);
@@ -959,6 +1042,9 @@ impl Session {
         }
         if cfg0.arch == "inkling2_loop" || cfg0.arch == "inkling2" {
             return Self::open_femto(model, o, tok, cfg0, g);
+        }
+        if cfg0.arch == "dory2" {
+            return Self::open_dory2(model, o, tok, cfg0);
         }
         let vk: &'static Vulkan = Box::leak(Box::new(Vulkan::new()?));
         let is_qwen35 = cfg0.arch == "qwen35" || cfg0.arch == "qwen35moe";
@@ -1607,8 +1693,9 @@ impl Session {
         // current position, and `set_pos(reuse != pos)` resets it) must not
         // resume from a partial prefix: force full replay (`reset`, reuse=0,
         // cached_tokens=0). CPU femto and the other engines are unchanged.
-        let no_rewind_state = matches!(self.cfg.arch.as_str(), "inkling2_loop" | "inkling2")
-            && !self.runner.supports_state_snapshot();
+        let no_rewind_state = (matches!(self.cfg.arch.as_str(), "inkling2_loop" | "inkling2")
+            && !self.runner.supports_state_snapshot())
+            || self.cfg.arch == "dory2";
         // Prompt-position logprobs need every prompt position's logits, which
         // batched prefill does not expose; force a full token-by-token replay
         // (no prefix reuse, no snapshot restore/save) for this request.

@@ -1,5 +1,7 @@
 # Handoff — goal round 3/16 → round 4/16: Dory `inf` phase 3 (batched prefill, GEMV throughput, serve)
 
+**Update (round 4/16): phase 3 is done — see `round141_report.md` / `round141_handoff.md`.** Prefill now beats the oracle too (pure-f32 default + lm_head skip + grouped GEMV), `last_loop` is 4/4 exact, and `chat`/`serve` work through `Runner::Dory2` / `Session::open_dory2`; the timing/priority notes below describe the round-3 starting point.
+
 State: Qwen35-4B objective done (`151c57c`). Active deliverable: **Dory in inf** (task-49; `DELIVERABLES.md` item 2).
 - Phase 1 (oracle/tokenizer/config/CPU ref/CLI) = `1b09532`; phase 2 (Vulkan GPU engine, GPU default) = this commit.
 - Reports: `tools/ref/round139_report.md` (phase 1), `tools/ref/round140_report.md` (phase 2), sub-reports `tools/ref/scan_work/dory_gpu/{gdp,attn}/*_report.md`; oracle `tools/ref/scan_work/dory_oracle/`; CPU ref `tools/ref/scan_work/dory_ref/`; GPU artifacts `tools/ref/scan_work/dory_gpu/`.

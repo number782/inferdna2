@@ -212,6 +212,9 @@ pub struct Dory2Gpu {
     kv_mode: String,
     max_ctx: usize,
     pos: usize,
+    /// Logits of the most recent token whose forward computed lm_head
+    /// (Session/chat/serve `Runner::logits`).
+    last_logits: Vec<f32>,
     eps: f32,
     globals: Globals,
     layers: Vec<LayerW>,
@@ -227,9 +230,11 @@ pub struct Dory2Gpu {
     kernels: FwdKernels,
     elem: Kernel,
     actq: Kernel,
-    /// Q8_K activation round-trip before each quantized matmul (fork CPU
-    /// `vec_dot_type=Q8_K` emulation). `INF_DORY_GPU_PURE=1` disables it for
-    /// diagnostics / pure-f32 comparison against `INF_DORY_PURE_F32=1`.
+    /// Optional Q8_K activation round-trip before each quantized matmul (fork
+    /// CPU `vec_dot_type=Q8_K` emulation). Default **off**: pure f32 activations
+    /// are faster and keep every oracle mismatch at fragile steps (see
+    /// round140_report.md). Enable with `INF_DORY_Q8K=1` (or
+    /// `INF_DORY_GPU_PURE=0`) for the closer-to-CPU-ref trajectory.
     actq_on: bool,
     r4_on: bool,
     /// Minimum out_dim for the 4-rows/wave Q4_K GEMV (default 4096; lower
@@ -603,7 +608,12 @@ impl Dory2Gpu {
         let kernels = FwdKernels::new(&vk)?;
         let elem = vk.create_kernel(shaders::DORY2_ELEM, None, 5, 40)?;
         let actq = vk.create_kernel(shaders::DORY2_ACT_Q8K, None, 2, 4)?;
-        let actq_on = std::env::var_os("INF_DORY_GPU_PURE").is_none();
+        let actq_on = std::env::var("INF_DORY_Q8K")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+            || std::env::var("INF_DORY_GPU_PURE")
+                .map(|v| v == "0")
+                .unwrap_or(false);
         let r4_on = std::env::var("INF_DORY_GEMV_R4")
             .map(|v| v != "0")
             .unwrap_or(true);
@@ -760,6 +770,7 @@ impl Dory2Gpu {
             kv_mode,
             max_ctx,
             pos: 0,
+            last_logits: Vec::new(),
             eps,
             globals,
             layers,
@@ -833,6 +844,55 @@ impl Dory2Gpu {
     pub fn max_ctx(&self) -> usize {
         self.max_ctx
     }
+    pub fn pos(&self) -> u32 {
+        self.pos as u32
+    }
+    pub fn logits(&self) -> Vec<f32> {
+        self.last_logits.clone()
+    }
+    /// No state rewind: a non-zero `set_pos` is ignored (Session forces full
+    /// replay for stateful `dory2`); position 0 resets.
+    pub fn set_pos(&mut self, pos: u32) {
+        if pos == 0 {
+            let _ = self.hard_reset();
+        }
+    }
+    /// Session prefill: feed prompt tokens token-by-token; only the last token
+    /// computes lm_head + logits (intermediate logits are never observed).
+    pub fn prefill(&mut self, ids: &[u32]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if self.pos + ids.len() > self.max_ctx {
+            return Err(format!(
+                "dory2 GPU: prompt ({} tokens at pos {}) exceeds max_ctx {}",
+                ids.len(),
+                self.pos,
+                self.max_ctx
+            ));
+        }
+        let mut got = false;
+        for (i, &t) in ids.iter().enumerate() {
+            got = self.forward_token_impl(t, i + 1 == ids.len())?.is_some();
+        }
+        if !got {
+            return Err("dory2 GPU: prefill produced no logits".into());
+        }
+        Ok(())
+    }
+    /// Session decode: one token forward + logits (prime for sampling/EOS).
+    pub fn decode_token(&mut self, tok: u32) -> Result<(), String> {
+        if self.pos >= self.max_ctx {
+            return Err(format!(
+                "dory2 GPU: context overflow at max_ctx {}",
+                self.max_ctx
+            ));
+        }
+        if self.forward_token_impl(tok, true)?.is_none() {
+            return Err("dory2 GPU: decode produced no logits".into());
+        }
+        Ok(())
+    }
     pub fn config(&self) -> &ModelConfig {
         &self.cfg
     }
@@ -855,6 +915,7 @@ impl Dory2Gpu {
         self.fill_zero(&self.gdp_state)?;
         self.fill_zero(&self.gdp_hist)?;
         self.pos = 0;
+        self.last_logits.clear();
         self.actq_cache.set(None);
         Ok(())
     }
@@ -1243,8 +1304,14 @@ impl Dory2Gpu {
         Ok(())
     }
 
-    /// One token forward: appends KV/GDP state at `self.pos`, returns vocab logits.
-    pub fn forward_token(&mut self, tok: u32) -> Result<Vec<f32>, String> {
+    /// One token forward: appends KV/GDP state at `self.pos`. When
+    /// `want_logits` is false the final RMSNorm + lm_head (330 MB Q6_K read on
+    /// this model) is skipped — prefill only needs logits for its last token.
+    fn forward_token_impl(
+        &mut self,
+        tok: u32,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>, String> {
         if self.pos >= self.max_ctx {
             return Err(format!(
                 "dory2 GPU: context overflow at pos {} (max_ctx {})",
@@ -1322,39 +1389,51 @@ impl Dory2Gpu {
             self.run_layer(il, x, o)?;
             x = o;
         }
-        self.rmsnorm(x, gl.output_norm, OUT_NORM, self.eps);
-        if self.actq_on {
-            self.actq_round(OUT_NORM, HIDDEN);
+        if want_logits {
+            self.rmsnorm(x, gl.output_norm, OUT_NORM, self.eps);
+            if self.actq_on {
+                self.actq_round(OUT_NORM, HIDDEN);
+            }
+            // lm_head: X=arena[QACT] (or OUT_NORM pure), O=logits_host
+            let outm = gl.output;
+            let total = match self.head_kind {
+                0 | 2 => outm.out_dim,
+                1 => outm.out_dim.div_ceil(32).max(1),
+                _ => outm.out_dim.div_ceil(2).max(1),
+            };
+            let gx = total.min(2048).max(1);
+            let gy = total.div_ceil(gx);
+            let pc = push_u32s(&[outm.off, outm.in_dim, outm.out_dim]);
+            match self.head_kind {
+                0 => self.kernels.gemv_q4k.dispatch(&self.vk, self.cmd, self.head_set, &pc, [gx, gy, 1]),
+                1 => self.kernels.gemv_q4k_r4.dispatch(&self.vk, self.cmd, self.head_set, &pc, [gx, gy, 1]),
+                2 => self.kernels.gemv_q6k.dispatch(&self.vk, self.cmd, self.head_set, &pc, [gx, gy, 1]),
+                _ => self.kernels.gemv_q6k_r2.dispatch(&self.vk, self.cmd, self.head_set, &pc, [gx, gy, 1]),
+            }
+            self.barrier();
         }
-        // lm_head: X=arena[OUT_NORM], O=logits_host
-        let outm = gl.output;
-        let total = match self.head_kind {
-            0 | 2 => outm.out_dim,
-            1 => outm.out_dim.div_ceil(32).max(1),
-            _ => outm.out_dim.div_ceil(2).max(1),
-        };
-        let gx = total.min(2048).max(1);
-        let gy = total.div_ceil(gx);
-        let pc = push_u32s(&[outm.off, outm.in_dim, outm.out_dim]);
-        match self.head_kind {
-            0 => self.kernels.gemv_q4k.dispatch(&self.vk, self.cmd, self.head_set, &pc, [gx, gy, 1]),
-            1 => self.kernels.gemv_q4k_r4.dispatch(&self.vk, self.cmd, self.head_set, &pc, [gx, gy, 1]),
-            2 => self.kernels.gemv_q6k.dispatch(&self.vk, self.cmd, self.head_set, &pc, [gx, gy, 1]),
-            _ => self.kernels.gemv_q6k_r2.dispatch(&self.vk, self.cmd, self.head_set, &pc, [gx, gy, 1]),
-        }
-        self.barrier();
         unsafe {
             self.vk.end_cmd(self.cmd);
             self.vk.submit_wait(self.vk.compute.handle, self.cmd, self.fence);
         }
         self.pos += 1;
+        if !want_logits {
+            return Ok(None);
+        }
         let mut logits = vec![0f32; self.cfg.vocab as usize];
         unsafe {
             let p = self.vk.map_raw(&self.logits_host) as *const f32;
             std::ptr::copy_nonoverlapping(p, logits.as_mut_ptr(), logits.len());
             self.vk.unmap(&self.logits_host);
         }
-        Ok(logits)
+        self.last_logits = logits.clone();
+        Ok(Some(logits))
+    }
+
+    /// One token forward: appends KV/GDP state at `self.pos`, returns vocab logits.
+    pub fn forward_token(&mut self, tok: u32) -> Result<Vec<f32>, String> {
+        self.forward_token_impl(tok, true)?
+            .ok_or_else(|| "dory2 GPU: internal error (missing logits)".to_string())
     }
 
     /// Greedy generation: process `prompt_ids` token by token, then generate
@@ -1390,8 +1469,11 @@ impl Dory2Gpu {
         }
         let t0 = Instant::now();
         let mut logits = Vec::new();
-        for &t in prompt_ids {
-            logits = self.forward_token(t)?;
+        for (i, &t) in prompt_ids.iter().enumerate() {
+            let last = i + 1 == prompt_ids.len();
+            if let Some(l) = self.forward_token_impl(t, last)? {
+                logits = l;
+            }
         }
         let prefill_seconds = t0.elapsed().as_secs_f64();
         if keep_logits {
@@ -1487,7 +1569,18 @@ mod tests {
         );
         let oracle = root.join(r"tools\ref\scan_work\dory_oracle\gen");
         let cpu = root.join(r"tools\ref\scan_work\dory_ref\out");
-        let out = root.join(r"tools\ref\scan_work\dory_gpu\out");
+        let kv_env = env_or("INF_DORY_KV_MODE", "");
+        let kv_mode = if kv_env.is_empty() {
+            None
+        } else {
+            Some(kv_env.as_str())
+        };
+        let last_loop = kv_mode == Some("last_loop");
+        let out = if last_loop {
+            root.join(r"tools\ref\scan_work\dory_gpu\out_lastloop")
+        } else {
+            root.join(r"tools\ref\scan_work\dory_gpu\out")
+        };
         std::fs::create_dir_all(&out).unwrap();
         let cases_s = env_or("INF_DORY_CASES", "P1_L1,P1_L2,P1_L4,P2_L1,P2_L2,P2_L4");
         let n_predict: usize = env_or("INF_DORY_GEN", "16").parse().unwrap_or(16);
@@ -1500,20 +1593,41 @@ mod tests {
         for case in cases_s.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
             let (pname, loops_s) = case.split_once('_').expect("case like P1_L4");
             let loops: u32 = loops_s.trim_start_matches('L').parse().expect("loop count");
-            let o_dir = oracle.join(case);
-            let c_dir = cpu.join(case);
+            // per_loop: oracle gen/<case>, CPU ref out/<case>.
+            // last_loop: oracle gen/<P>_L<L>_lastloop, CPU ref out_lastloop/<case> (P1_L2 only).
+            let o_dir = if last_loop {
+                oracle.join(format!("{pname}_L{loops}_lastloop"))
+            } else {
+                oracle.join(case)
+            };
+            let c_dir = if last_loop {
+                cpu.parent().unwrap().join("out_lastloop").join(case)
+            } else {
+                cpu.join(case)
+            };
             let pids = read_ids(&o_dir.join("prompt_ids.txt"));
             let o_ids = read_ids(&o_dir.join("gen_ids.txt"));
             let o_log = read_f32(&o_dir.join("logits.bin"));
-            let c_ids = read_ids(&c_dir.join("gen_ids.txt"));
-            let c_log = read_f32(&c_dir.join("logits.bin"));
+            let have_cpu = c_dir.join("gen_ids.txt").exists() && c_dir.join("logits.bin").exists();
+            let c_ids = if have_cpu {
+                read_ids(&c_dir.join("gen_ids.txt"))
+            } else {
+                Vec::new()
+            };
+            let c_log = if have_cpu {
+                read_f32(&c_dir.join("logits.bin"))
+            } else {
+                Vec::new()
+            };
             let nv = 131072usize;
             assert_eq!(o_log.len(), n_predict * nv);
-            assert_eq!(c_log.len(), n_predict * nv);
+            if have_cpu {
+                assert_eq!(c_log.len(), n_predict * nv);
+            }
             if engine.as_ref().map(|e| e.0) != Some(loops) {
                 engine = None;
                 let t0 = Instant::now();
-                let eng = Dory2Gpu::load(&model, loops, None, 64)
+                let eng = Dory2Gpu::load(&model, loops, kv_mode, 64)
                     .unwrap_or_else(|e| panic!("load dory2 GPU (L={loops}): {e}"));
                 println!(
                     "[dory2-gpu] loaded L={loops}: virtual={} kv={} gdp={} max_ctx={} ({:.2}s)",
@@ -1553,18 +1667,28 @@ mod tests {
                 .take_while(|(a, b)| a == b)
                 .count();
             let o_all = res.generated_ids == o_ids;
-            let c_match = res
-                .generated_ids
-                .iter()
-                .zip(c_ids.iter())
-                .take_while(|(a, b)| a == b)
-                .count();
-            let c_all = res.generated_ids == c_ids;
+            let (c_match, c_all) = if have_cpu {
+                (
+                    res.generated_ids
+                        .iter()
+                        .zip(c_ids.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count(),
+                    res.generated_ids == c_ids,
+                )
+            } else {
+                (0, false)
+            };
             // Row 0 = prefill, rows 1.. = decode.
             let (omx0, orms0, _) = diff(&res.logits[..nv], &o_log[..nv]);
             let (omx, orms, _) = diff(&res.logits, &o_log);
-            let (cmx0, crms0, _) = diff(&res.logits[..nv], &c_log[..nv]);
-            let (cmx, crms, _) = diff(&res.logits, &c_log);
+            let (cmx0, crms0, cmx, crms) = if have_cpu {
+                let (a, b, _) = diff(&res.logits[..nv], &c_log[..nv]);
+                let (c, d, _) = diff(&res.logits, &c_log);
+                (a, b, c, d)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
             let steps = n_predict.saturating_sub(1) as f64;
             println!(
                 "[dory2-gpu] {case}: ids vs oracle {o_match}/{n_predict} (all={o_all}) | vs CPU {c_match}/{n_predict} (all={c_all})"
@@ -1592,7 +1716,12 @@ mod tests {
             ));
         }
         summary.push_str("\n  ]\n}\n");
-        std::fs::write(out.join("gpu_validate.json"), &summary).unwrap();
-        println!("[dory2-gpu] wrote {}", out.join("gpu_validate.json").display());
+        let jname = if last_loop {
+            "gpu_validate_lastloop.json"
+        } else {
+            "gpu_validate.json"
+        };
+        std::fs::write(out.join(jname), &summary).unwrap();
+        println!("[dory2-gpu] wrote {}", out.join(jname).display());
     }
 }

@@ -248,6 +248,8 @@ pub struct Dory2GenResult {
 pub struct Dory2Cpu {
     core: Core,
     state: Dory2State,
+    /// Logits from the latest prefill/decode token (Session/chat/serve).
+    last_logits: Vec<f32>,
 }
 
 impl Dory2Cpu {
@@ -272,7 +274,11 @@ impl Dory2Cpu {
             });
         let core = Core::load(path, loops, kv_mode, threads)?;
         let state = core.new_state(0);
-        Ok(Self { core, state })
+        Ok(Self {
+            core,
+            state,
+            last_logits: Vec::new(),
+        })
     }
 
     pub fn loop_count(&self) -> u32 {
@@ -315,6 +321,68 @@ impl Dory2Cpu {
     /// Reset all recurrent/conv/KV state (start of a new prompt).
     pub fn reset(&mut self) {
         self.state.reset();
+        self.last_logits.clear();
+    }
+
+    /// Pre-allocate state buffers for `ctx` positions (Session ctx). Call before
+    /// prefill so decoding never has to grow the buffers mid-sequence.
+    pub fn reserve_ctx(&mut self, ctx: usize) {
+        let need = ctx.max(1);
+        if self.state.max_ctx < need {
+            self.state = self.core.new_state(need);
+        }
+    }
+
+    /// Ensure capacity for `need` positions; only grows a fresh (pos == 0)
+    /// state, never reallocating mid-sequence.
+    fn ensure_ctx(&mut self, need: usize) -> Result<(), String> {
+        if self.state.max_ctx >= need {
+            return Ok(());
+        }
+        if self.state.pos == 0 {
+            self.state = self.core.new_state(need.max(4096));
+            Ok(())
+        } else {
+            Err(format!(
+                "dory2 CPU: context capacity {} exceeded at pos {} (set ctx before prefill)",
+                self.state.max_ctx, self.state.pos
+            ))
+        }
+    }
+
+    /// Session prefill (token-by-token; the stateful recurrent/conv/KV caches
+    /// make prompt batching non-trivial). Stores the final position's logits.
+    pub fn prefill(&mut self, ids: &[u32]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.ensure_ctx(self.state.pos + ids.len() + 1)?;
+        let logits = self.core.forward(&mut self.state, ids)?;
+        self.last_logits = logits;
+        Ok(())
+    }
+
+    /// Session decode: one token forward + logits.
+    pub fn decode_token(&mut self, tok: u32) -> Result<(), String> {
+        self.ensure_ctx(self.state.pos + 2)?;
+        let logits = self.core.forward(&mut self.state, &[tok])?;
+        self.last_logits = logits;
+        Ok(())
+    }
+
+    pub fn logits(&self) -> Vec<f32> {
+        self.last_logits.clone()
+    }
+
+    pub fn pos(&self) -> u32 {
+        self.state.pos as u32
+    }
+
+    /// No state rewind (recurrent/KV state is not snapshotted); position 0 resets.
+    pub fn set_pos(&mut self, pos: u32) {
+        if pos == 0 {
+            self.reset();
+        }
     }
 
     /// Greedy decode: prefill `prompt_ids`, then generate `n_predict` tokens
