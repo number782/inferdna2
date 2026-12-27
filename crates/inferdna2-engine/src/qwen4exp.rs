@@ -999,7 +999,7 @@ pub struct MoeShape {
     pub shexp_ff: usize,
 }
 
-fn topk_softmax_rows(logits: &[f32], k: usize) -> (Vec<usize>, Vec<f32>) {
+pub(crate) fn topk_softmax_rows(logits: &[f32], k: usize) -> (Vec<usize>, Vec<f32>) {
     let mut order: Vec<usize> = (0..logits.len()).collect();
     order.sort_by(|&a, &b| {
         logits[b]

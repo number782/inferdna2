@@ -32,6 +32,7 @@ mod qwen35moe;
 mod qwen4exp;
 mod qwen4_cpu;
 mod qwen4_gpu;
+mod qwen4_mtp;
 mod femto_prism;
 mod femto_cpu;
 mod femto_gpu;
@@ -60,6 +61,7 @@ pub use qwen4exp::{
     MoeShape, MoeWeights, PleShape, PleWeights, QsaAttnShape, QsaAttnWeights, QsaKeyPool,
 };
 pub use qwen4_cpu::Qwen4Cpu;
+pub use qwen4_mtp::{evaluate_mtp, MtpEval, MtpForward, MtpRound, Qwen4Mtp};
 pub use femto_cpu::FemtoCpu;
 pub use femto_prism::{fwht_in_place, hadamard_matrix, HadamardFold};
 pub use runner::{Dory2Backend, MoeProfile, Runner};

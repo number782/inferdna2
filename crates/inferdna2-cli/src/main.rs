@@ -4,7 +4,8 @@
 mod m0;
 
 use inferdna2_engine::{
-    expand_image_placeholders, KvFormat, MoeStats, MuseVision, SamplingParams, VisionEmbeddings,
+    argmax, evaluate_mtp, expand_image_placeholders, KvFormat, MoeStats, MuseVision, Qwen4Cpu,
+    Qwen4Mtp, SamplingParams, VisionEmbeddings,
 };
 use inferdna2_gguf::{Gguf, GgufSet, GgmlType, Value};
 use inferdna2_serve::server::{ServerOpts, run_server};
@@ -55,6 +56,7 @@ fn main() {
         "run" => cmd_run(rest),
         "chat" => cmd_chat(rest),
         "bench" | "profile" => cmd_bench(rest),
+        "mtpcheck" | "q4mtp" => cmd_mtpcheck(rest),
         "calibrate" => cmd_calibrate(rest),
         "serve" => cmd_serve(rest),
         _ => {
@@ -75,6 +77,9 @@ fn print_help() {
     println!("  inferdna2 m0                           run M0 hardware-spike microbenchmarks");
     println!("  inferdna2 gguf <model.gguf>            inspect a GGUF file or split GGUF set (metadata + tensors)");
     println!("  inferdna2 q4 <model.gguf>              qwen4exp inference plan: config, mHC/PLE/QSA/MoE roles, quant gaps");
+    println!("  inferdna2 mtpcheck <target.gguf> --mtp <mtp.gguf> [--prompt TEXT] [--prompt-ids a,b,c]");
+    println!("                                          [--max-new N] [--ctx N] [--draft-k K] [--debug]");
+    println!("                                          qwen4exp MTP draft math + greedy acceptance probe (host MTP; target path)");
     println!("  inferdna2 flow <model.gguf>            feature -> capability -> reusable module flow + gaps (alias: plan)");
     println!("  inferdna2 tok <model.gguf> <text...>   tokenizer round-trip / piece dump (--chat, --think)");
     println!("  inferdna2 run <model.gguf> [opts]      generate (qwen3/qwen3moe/ernie4_5-moe/qwen35/qwen35moe/muse-glimmer/qwen4exp/inkling2_loop/dory2)");
@@ -939,6 +944,171 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if let Some(st) = sess.runner.stats() {
         eprintln!("[moe] {}", st.summary());
     }
+    Ok(())
+}
+
+/// Qwen4 MTP draft probe: run the target greedy trajectory, then the
+/// standalone MTP head over it and report per-round greedy acceptance and
+/// draft latency. Target speculation itself (batched verify + rollback) is not
+/// performed here; this validates the MTP math and measures the acceptance and
+/// draft-cost inputs of the MTP round model.
+fn cmd_mtpcheck(args: &[String]) -> Result<(), String> {
+    let Some(model) = args.first() else {
+        return Err(
+            "usage: inferdna2 mtpcheck <target.gguf> --mtp <mtp.gguf> [--prompt TEXT] [--prompt-ids a,b,c] [--max-new N] [--ctx N] [--draft-k K] [--debug]".into(),
+        );
+    };
+    let mut mtp_path: Option<String> = None;
+    let mut prompt: Option<String> = None;
+    let mut prompt_ids: Option<Vec<u32>> = None;
+    let mut max_new: usize = 16;
+    let mut ctx: usize = 4096;
+    let mut draft_k: usize = 3;
+    let mut debug = false;
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--mtp" => mtp_path = Some(val(args, &mut i, a)?.to_string()),
+            "--prompt" => prompt = Some(val(args, &mut i, a)?.to_string()),
+            "--prompt-ids" => {
+                let s = val(args, &mut i, a)?;
+                prompt_ids = Some(
+                    s.split(',')
+                        .filter(|x| !x.trim().is_empty())
+                        .map(|x| x.trim().parse::<u32>())
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| format!("bad --prompt-ids: {e}"))?,
+                );
+            }
+            "--max-new" => max_new = p_u32(val(args, &mut i, a)?, a)? as usize,
+            "--ctx" => ctx = p_u32(val(args, &mut i, a)?, a)? as usize,
+            "--draft-k" => draft_k = p_u32(val(args, &mut i, a)?, a)? as usize,
+            "--debug" => debug = true,
+            _ => return Err(format!("unknown option '{a}'")),
+        }
+        i += 1;
+    }
+    let mtp_path = mtp_path.ok_or("mtpcheck requires --mtp <mtp.gguf>")?;
+    if max_new == 0 {
+        return Err("--max-new must be >= 1".into());
+    }
+    let g = Gguf::open(model)?;
+    let cfg = inferdna2_model::ModelConfig::from_gguf(&g)?;
+    if cfg.arch != "qwen4exp" {
+        return Err(format!(
+            "mtpcheck: target arch '{}' is not qwen4exp",
+            cfg.arch
+        ));
+    }
+    let tok = Tokenizer::from_gguf(&g)?;
+    let prompt_ids = if let Some(ids) = prompt_ids {
+        ids
+    } else {
+        let text = prompt.unwrap_or_else(|| "The capital of France is".to_string());
+        tok.encode(&text)
+    };
+    if prompt_ids.is_empty() {
+        return Err("empty prompt".into());
+    }
+    let prompt_len = prompt_ids.len();
+    let mut tgt = Qwen4Cpu::open_with_ctx(model, ctx)?;
+    tgt.set_max_ctx(ctx);
+    tgt.reset();
+    eprintln!(
+        "[qwen4-mtp] target: {} prompt tokens, max_new {}, ctx {} (gpu={}, host_moe={})",
+        prompt_len,
+        max_new,
+        ctx,
+        tgt.gpu_enabled(),
+        std::env::var_os("INF_QWEN4_HOST_MOE").is_some()
+    );
+    let mut mtp = Qwen4Mtp::open(&cfg, &mtp_path)?;
+    // Target greedy trajectory. Every step runs the head so the final residual
+    // (MTP h_nextn) is available for every position the drafts need.
+    let mut h_rows: Vec<Vec<f32>> = Vec::with_capacity(prompt_len + max_new);
+    let mut logits: Vec<f32> = Vec::new();
+    let t_pre = Instant::now();
+    for &t in &prompt_ids {
+        tgt.decode_token(t)?;
+        h_rows.push(tgt.last_residual()?);
+        logits = tgt.logits();
+    }
+    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+    let mut gen_toks: Vec<u32> = Vec::with_capacity(max_new);
+    let mut decode_ms = 0f64;
+    let mut decode_n = 0usize;
+    for _ in 0..max_new {
+        let t = argmax(&logits);
+        gen_toks.push(t);
+        if gen_toks.len() >= max_new {
+            break;
+        }
+        let ts = Instant::now();
+        tgt.decode_token(t)?;
+        decode_ms += ts.elapsed().as_secs_f64() * 1000.0;
+        decode_n += 1;
+        logits = tgt.logits();
+        h_rows.push(tgt.last_residual()?);
+    }
+    let mut all = prompt_ids.clone();
+    all.extend_from_slice(&gen_toks);
+    let target_text = tok.decode(&gen_toks);
+    let per_step = decode_ms / decode_n.max(1) as f64;
+    println!("[qwen4-mtp] target greedy ids: {:?}", gen_toks);
+    println!("[qwen4-mtp] target text: {:?}", target_text);
+    eprintln!(
+        "[qwen4-mtp] target prefill {} tok in {:.1} ms; decode {} steps in {:.1} ms ({:.1} ms/tok)",
+        prompt_len, prefill_ms, decode_n, decode_ms, per_step
+    );
+    let te = Instant::now();
+    let ev = evaluate_mtp(&mut mtp, &all, &h_rows, prompt_len, draft_k, debug)?;
+    let eval_ms = te.elapsed().as_secs_f64() * 1000.0;
+    let rounds = ev.rounds.len().max(1);
+    let emitted = ev.covered.saturating_sub(prompt_len);
+    let round_stats: Vec<String> = ev
+        .rounds
+        .iter()
+        .map(|r| format!("{}/{}", r.accepted, r.drafts.len()))
+        .collect();
+    let mtp_only = ev.accepted.saturating_sub(ev.rounds.len());
+    println!(
+        "[qwen4-mtp] draft_k={draft_k} ({} drafted tokens/round incl. anchor): rounds={} drafted={} accepted={} ({:.1}%) emitted={} tokens/round={:.2} MTP-accepted-after-anchor={} ({} per round)",
+        draft_k + 1,
+        ev.rounds.len(),
+        ev.drafted,
+        ev.accepted,
+        100.0 * ev.accepted as f64 / ev.drafted.max(1) as f64,
+        emitted,
+        emitted as f64 / rounds as f64,
+        mtp_only,
+        mtp_only as f64 / rounds as f64
+    );
+    println!("[qwen4-mtp] per-round accepted/drafted: {}", round_stats.join(" "));
+    let draft_per = ev.draft_ms / ev.drafted.max(1) as f64;
+    println!(
+        "[qwen4-mtp] MTP draft (host reference): {:.0} ms total, {:.1} ms/draft, {:.1} ms/round; eval total {:.0} ms",
+        ev.draft_ms,
+        draft_per,
+        ev.draft_ms / rounds as f64,
+        eval_ms
+    );
+    // Round cost model: baseline for the same emitted tokens = emitted * target_step.
+    // Round cost = batched target verify (k+1 rows) + drafted * draft_per.
+    let baseline_round_ms = (emitted as f64 / rounds as f64) * per_step;
+    let mtp_round_ms = ev.draft_ms / rounds as f64;
+    let verify_budget_ms = baseline_round_ms - mtp_round_ms;
+    let rows = draft_k as f64 + 1.0;
+    println!(
+        "[qwen4-mtp] cost model: target {:.1} ms/tok; emitted {:.2} tok/round; baseline {:.1} ms/round; draft {:.1} ms/round; batched verify budget {:.1} ms/round ({:.1} ms per verified row, {:.0}% of target step)",
+        per_step,
+        emitted as f64 / rounds as f64,
+        baseline_round_ms,
+        mtp_round_ms,
+        verify_budget_ms,
+        verify_budget_ms / rows,
+        100.0 * verify_budget_ms / (rows * per_step.max(1e-9))
+    );
     Ok(())
 }
 

@@ -24,7 +24,7 @@ use crate::MatRef;
 
 /// Dequantize a whole 1-D/2-D tensor to row-major f32 (`rows = n_elements /
 /// dims[0]`; each row's contiguous dimension is `dims[0]`).
-fn dequant_tensor(g: &GgufSet, name: &str) -> Result<Vec<f32>, String> {
+pub(crate) fn dequant_tensor(g: &GgufSet, name: &str) -> Result<Vec<f32>, String> {
     let t = g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
     let data = g.tensor_bytes(name).ok_or_else(|| format!("cannot read {name}"))?;
     let (be, bb) = t
@@ -113,7 +113,7 @@ fn matvec(w: &[f32], out_dim: usize, in_dim: usize, x: &[f32]) -> Vec<f32> {
 }
 
 /// Row-parallel mHC read (`mhc_mix` with the same per-row accumulation order).
-fn mhc_mix_par(
+pub(crate) fn mhc_mix_par(
     x: &[f32],
     hc: usize,
     hidden: usize,
@@ -170,7 +170,7 @@ fn mhc_mix_par(
 }
 
 /// Row-parallel head mixer (= `mhc_head_mix` with the same per-row order).
-fn mhc_head_mix_par(
+pub(crate) fn mhc_head_mix_par(
     x: &[f32],
     hc: usize,
     hidden: usize,
@@ -342,6 +342,9 @@ pub struct Qwen4Cpu {
     /// touching host-mapped staging buffers again.
     gpu_dirty: bool,
     last_logits: Vec<f32>,
+    /// Residual streams of the most recent token that ran the head (CPU path;
+    /// GPU path reads the device residual on demand). Used by Qwen4 MTP.
+    last_res: Vec<f32>,
     max_ctx: usize,
     pub trace: bool,
 }
@@ -725,6 +728,7 @@ impl Qwen4Cpu {
             gpu,
             gpu_dirty: false,
             last_logits: Vec::new(),
+            last_res: Vec::new(),
             max_ctx: default_max_ctx,
             trace: std::env::var("INF_QWEN4_CPU_TRACE").is_ok(),
         };
@@ -1673,6 +1677,9 @@ impl Qwen4Cpu {
         };
         let t_head = ts_head.elapsed().as_secs_f64();
         t_mix_ffn += t_head;
+        if self.gpu.is_none() {
+            self.last_res = res;
+        }
         if gpu_moe {
             let want_stats = std::env::var_os("INF_QWEN4_MOE_STATS").is_some();
             let trace_path = std::env::var("INF_QWEN4_MOE_TRACE").ok();
@@ -1744,6 +1751,23 @@ impl Qwen4Cpu {
             self.gpu_dirty = true;
         }
         Ok(logits)
+    }
+
+    /// Residual streams `[hc][hidden]` of the last token that ran the head
+    /// (`decode_token`/`step`, or the final prefill token): the Qwen4 MTP
+    /// `h_nextn` input. GPU path reads the device residual (`finish_head`
+    /// already combined the final MoE block); CPU path returns the saved copy.
+    pub fn last_residual(&self) -> Result<Vec<f32>, String> {
+        if let Some(gpu) = &self.gpu {
+            if self.gpu_dirty {
+                return Err("last_residual: a non-head step left the residual uncombined".into());
+            }
+            return Ok(gpu.read_residual());
+        }
+        if self.last_res.is_empty() {
+            return Err("last_residual: no head step yet".into());
+        }
+        Ok(self.last_res.clone())
     }
 }
 
