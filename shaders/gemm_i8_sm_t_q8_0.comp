@@ -1,0 +1,307 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+// Round 138 pp5 token-split small-m int8-dot GEMM (T-split Q8_0): C[M,N] = X[M,K] @ W[N,K]^T.
+// One thread = (1 output row, 1 token). WG = 128 threads -> R = 128/m rows x m
+// tokens (row_local = tid/m, tg = tid % m; lanes of the same row are adjacent
+// and read the same weight address -> broadcast). X quantized per WG into LDS
+// (padded token strides); weights decoded on the fly from packed GGUF bytes;
+// per (row, token) weight decode + dot/fma order are identical to R1/SM ->
+// bitwise identical to R1 on active tokens. Push 16 (w_byte_off, in_dim,
+// out_dim, m_tokens). Grid: x = 1 (m<16), y = ceil(out_dim / (128/m)).
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_byte_off;
+    uint in_dim;
+    uint out_dim;
+    uint m_tokens;
+};
+shared uvec4 xq4[272];     // [token*17 + group*2 + half] = 4 int8 words
+shared float xsx[144];     // [token*9 + group] x quant scale
+shared float xsum32[144];  // [token*9 + group] exact sum over the 32-group
+shared float xsum16[272];  // [token*17 + half] exact sum over each 16-half
+void main() {
+
+    uint tid = gl_LocalInvocationIndex;
+    uint m = m_tokens;
+    uint tokbase = gl_WorkGroupID.x * 16u;
+    uint R = max(1u, 128u / m);          // rows per WG
+    uint tg = tid % m;                   // token lane (0..m-1)
+    uint rl = tid / m;                   // row slot within the WG (0..R-1)
+    uint row = gl_WorkGroupID.y * R + rl;
+    bool rv = (rl < R) && (row < out_dim);
+    uint wr = rv ? row : (out_dim - 1u);
+    uint nblocks = in_dim >> 8u;
+    uint row_bytes = nblocks * 272u;
+    uint in_base = w_byte_off + wr * row_bytes;
+    uint t = tokbase + tg;
+    float a = 0.0;
+    for (uint kc = 0u; kc < nblocks; kc++) {
+        for (uint idx = tid; idx < 8u * m; idx += 128u) {
+            uint st_t = idx >> 3u;
+            uint st_g = idx & 7u;
+            uint sgt = tokbase + st_t;
+            bool stok = sgt < m_tokens;
+            uint sgtc = stok ? sgt : 0u;
+            uint xb = (sgtc * in_dim + (kc << 8u) + (st_g << 5u)) >> 2u;
+            vec4 v0 = vec4(0.0), v1 = vec4(0.0), v2 = vec4(0.0), v3 = vec4(0.0);
+            vec4 v4 = vec4(0.0), v5 = vec4(0.0), v6 = vec4(0.0), v7 = vec4(0.0);
+            if (stok) {
+                v0 = x4[xb + 0u]; v1 = x4[xb + 1u]; v2 = x4[xb + 2u]; v3 = x4[xb + 3u];
+                v4 = x4[xb + 4u]; v5 = x4[xb + 5u]; v6 = x4[xb + 6u]; v7 = x4[xb + 7u];
+            }
+            float ma = max(max(abs(v0.x), abs(v0.y)), max(abs(v0.z), abs(v0.w)));
+            ma = max(ma, max(max(abs(v1.x), abs(v1.y)), max(abs(v1.z), abs(v1.w))));
+            ma = max(ma, max(max(abs(v2.x), abs(v2.y)), max(abs(v2.z), abs(v2.w))));
+            ma = max(ma, max(max(abs(v3.x), abs(v3.y)), max(abs(v3.z), abs(v3.w))));
+            ma = max(ma, max(max(abs(v4.x), abs(v4.y)), max(abs(v4.z), abs(v4.w))));
+            ma = max(ma, max(max(abs(v5.x), abs(v5.y)), max(abs(v5.z), abs(v5.w))));
+            ma = max(ma, max(max(abs(v6.x), abs(v6.y)), max(abs(v6.z), abs(v6.w))));
+            ma = max(ma, max(max(abs(v7.x), abs(v7.y)), max(abs(v7.z), abs(v7.w))));
+            float sa = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w))
+                     + ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
+            float sb = ((v4.x + v4.y) + (v4.z + v4.w)) + ((v5.x + v5.y) + (v5.z + v5.w))
+                     + ((v6.x + v6.y) + (v6.z + v6.w)) + ((v7.x + v7.y) + (v7.z + v7.w));
+            float inv = (ma > 0.0) ? (127.0 / ma) : 0.0;
+            float sxv = ma * (1.0 / 127.0);
+            int q0 = clamp(int(round(v0.x * inv)), -127, 127);
+            int q1 = clamp(int(round(v0.y * inv)), -127, 127);
+            int q2 = clamp(int(round(v0.z * inv)), -127, 127);
+            int q3 = clamp(int(round(v0.w * inv)), -127, 127);
+            int q4 = clamp(int(round(v1.x * inv)), -127, 127);
+            int q5 = clamp(int(round(v1.y * inv)), -127, 127);
+            int q6 = clamp(int(round(v1.z * inv)), -127, 127);
+            int q7 = clamp(int(round(v1.w * inv)), -127, 127);
+            int q8 = clamp(int(round(v2.x * inv)), -127, 127);
+            int q9 = clamp(int(round(v2.y * inv)), -127, 127);
+            int q10 = clamp(int(round(v2.z * inv)), -127, 127);
+            int q11 = clamp(int(round(v2.w * inv)), -127, 127);
+            int q12 = clamp(int(round(v3.x * inv)), -127, 127);
+            int q13 = clamp(int(round(v3.y * inv)), -127, 127);
+            int q14 = clamp(int(round(v3.z * inv)), -127, 127);
+            int q15 = clamp(int(round(v3.w * inv)), -127, 127);
+            int q16 = clamp(int(round(v4.x * inv)), -127, 127);
+            int q17 = clamp(int(round(v4.y * inv)), -127, 127);
+            int q18 = clamp(int(round(v4.z * inv)), -127, 127);
+            int q19 = clamp(int(round(v4.w * inv)), -127, 127);
+            int q20 = clamp(int(round(v5.x * inv)), -127, 127);
+            int q21 = clamp(int(round(v5.y * inv)), -127, 127);
+            int q22 = clamp(int(round(v5.z * inv)), -127, 127);
+            int q23 = clamp(int(round(v5.w * inv)), -127, 127);
+            int q24 = clamp(int(round(v6.x * inv)), -127, 127);
+            int q25 = clamp(int(round(v6.y * inv)), -127, 127);
+            int q26 = clamp(int(round(v6.z * inv)), -127, 127);
+            int q27 = clamp(int(round(v6.w * inv)), -127, 127);
+            int q28 = clamp(int(round(v7.x * inv)), -127, 127);
+            int q29 = clamp(int(round(v7.y * inv)), -127, 127);
+            int q30 = clamp(int(round(v7.z * inv)), -127, 127);
+            int q31 = clamp(int(round(v7.w * inv)), -127, 127);
+            uint w0 = (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8u) | ((uint(q2) & 0xFFu) << 16u) | ((uint(q3) & 0xFFu) << 24u);
+            uint w1 = (uint(q4) & 0xFFu) | ((uint(q5) & 0xFFu) << 8u) | ((uint(q6) & 0xFFu) << 16u) | ((uint(q7) & 0xFFu) << 24u);
+            uint w2 = (uint(q8) & 0xFFu) | ((uint(q9) & 0xFFu) << 8u) | ((uint(q10) & 0xFFu) << 16u) | ((uint(q11) & 0xFFu) << 24u);
+            uint w3 = (uint(q12) & 0xFFu) | ((uint(q13) & 0xFFu) << 8u) | ((uint(q14) & 0xFFu) << 16u) | ((uint(q15) & 0xFFu) << 24u);
+            uint w4 = (uint(q16) & 0xFFu) | ((uint(q17) & 0xFFu) << 8u) | ((uint(q18) & 0xFFu) << 16u) | ((uint(q19) & 0xFFu) << 24u);
+            uint w5 = (uint(q20) & 0xFFu) | ((uint(q21) & 0xFFu) << 8u) | ((uint(q22) & 0xFFu) << 16u) | ((uint(q23) & 0xFFu) << 24u);
+            uint w6 = (uint(q24) & 0xFFu) | ((uint(q25) & 0xFFu) << 8u) | ((uint(q26) & 0xFFu) << 16u) | ((uint(q27) & 0xFFu) << 24u);
+            uint w7 = (uint(q28) & 0xFFu) | ((uint(q29) & 0xFFu) << 8u) | ((uint(q30) & 0xFFu) << 16u) | ((uint(q31) & 0xFFu) << 24u);
+            xq4[st_t * 17u + st_g * 2u] = uvec4(w0, w1, w2, w3);
+            xq4[st_t * 17u + st_g * 2u + 1u] = uvec4(w4, w5, w6, w7);
+            xsx[st_t * 9u + st_g] = sxv;
+            xsum32[st_t * 9u + st_g] = sa + sb;
+            xsum16[st_t * 17u + st_g * 2u] = sa;
+            xsum16[st_t * 17u + st_g * 2u + 1u] = sb;
+        }
+        barrier();
+        if (rv) {
+            uint wb = (in_base + kc * 272u) >> 2u;
+            { // pair g=0,1
+                uint w0 = w[wb + 0u];
+                uint wd1 = w[wb + 8u];
+                float de = unpackHalf2x16(w0 & 0xFFFFu).x;
+                float do_ = unpackHalf2x16(wd1 >> 16u).x;
+                uint qe0 = (w[wb + 0u] >> 16u) | (w[wb + 1u] << 16u);
+                uint qe1 = (w[wb + 1u] >> 16u) | (w[wb + 2u] << 16u);
+                uint qe2 = (w[wb + 2u] >> 16u) | (w[wb + 3u] << 16u);
+                uint qe3 = (w[wb + 3u] >> 16u) | (w[wb + 4u] << 16u);
+                uint qe4 = (w[wb + 4u] >> 16u) | (w[wb + 5u] << 16u);
+                uint qe5 = (w[wb + 5u] >> 16u) | (w[wb + 6u] << 16u);
+                uint qe6 = (w[wb + 6u] >> 16u) | (w[wb + 7u] << 16u);
+                uint qe7 = (w[wb + 7u] >> 16u) | (w[wb + 8u] << 16u);
+                uint qo0 = w[wb + 9u];
+                uint qo1 = w[wb + 10u];
+                uint qo2 = w[wb + 11u];
+                uint qo3 = w[wb + 12u];
+                uint qo4 = w[wb + 13u];
+                uint qo5 = w[wb + 14u];
+                uint qo6 = w[wb + 15u];
+                uint qo7 = w[wb + 16u];
+                uvec4 xa = xq4[t * 17u + 0u];
+                uvec4 xb = xq4[t * 17u + 0u + 1u];
+                int d0 = 0, d1 = 0;
+                d0 = dotPacked4x8AccSatEXT(int(qe0), int(xa.x), d0);
+                d1 = dotPacked4x8AccSatEXT(int(qe1), int(xa.y), d1);
+                d0 = dotPacked4x8AccSatEXT(int(qe2), int(xa.z), d0);
+                d1 = dotPacked4x8AccSatEXT(int(qe3), int(xa.w), d1);
+                d0 = dotPacked4x8AccSatEXT(int(qe4), int(xb.x), d0);
+                d1 = dotPacked4x8AccSatEXT(int(qe5), int(xb.y), d1);
+                d0 = dotPacked4x8AccSatEXT(int(qe6), int(xb.z), d0);
+                d1 = dotPacked4x8AccSatEXT(int(qe7), int(xb.w), d1);
+                uvec4 xc = xq4[t * 17u + 2u];
+                uvec4 xd = xq4[t * 17u + 2u + 1u];
+                int e0 = 0, e1 = 0;
+                e0 = dotPacked4x8AccSatEXT(int(qo0), int(xc.x), e0);
+                e1 = dotPacked4x8AccSatEXT(int(qo1), int(xc.y), e1);
+                e0 = dotPacked4x8AccSatEXT(int(qo2), int(xc.z), e0);
+                e1 = dotPacked4x8AccSatEXT(int(qo3), int(xc.w), e1);
+                e0 = dotPacked4x8AccSatEXT(int(qo4), int(xd.x), e0);
+                e1 = dotPacked4x8AccSatEXT(int(qo5), int(xd.y), e1);
+                e0 = dotPacked4x8AccSatEXT(int(qo6), int(xd.z), e0);
+                e1 = dotPacked4x8AccSatEXT(int(qo7), int(xd.w), e1);
+                a = fma(de * xsx[t * 9u + 0u], float(d0 + d1), a);
+                a = fma(do_ * xsx[t * 9u + 1u], float(e0 + e1), a);
+            }
+            { // pair g=2,3
+                uint w0 = w[wb + 17u];
+                uint wd1 = w[wb + 25u];
+                float de = unpackHalf2x16(w0 & 0xFFFFu).x;
+                float do_ = unpackHalf2x16(wd1 >> 16u).x;
+                uint qe0 = (w[wb + 17u] >> 16u) | (w[wb + 18u] << 16u);
+                uint qe1 = (w[wb + 18u] >> 16u) | (w[wb + 19u] << 16u);
+                uint qe2 = (w[wb + 19u] >> 16u) | (w[wb + 20u] << 16u);
+                uint qe3 = (w[wb + 20u] >> 16u) | (w[wb + 21u] << 16u);
+                uint qe4 = (w[wb + 21u] >> 16u) | (w[wb + 22u] << 16u);
+                uint qe5 = (w[wb + 22u] >> 16u) | (w[wb + 23u] << 16u);
+                uint qe6 = (w[wb + 23u] >> 16u) | (w[wb + 24u] << 16u);
+                uint qe7 = (w[wb + 24u] >> 16u) | (w[wb + 25u] << 16u);
+                uint qo0 = w[wb + 26u];
+                uint qo1 = w[wb + 27u];
+                uint qo2 = w[wb + 28u];
+                uint qo3 = w[wb + 29u];
+                uint qo4 = w[wb + 30u];
+                uint qo5 = w[wb + 31u];
+                uint qo6 = w[wb + 32u];
+                uint qo7 = w[wb + 33u];
+                uvec4 xa = xq4[t * 17u + 4u];
+                uvec4 xb = xq4[t * 17u + 4u + 1u];
+                int d0 = 0, d1 = 0;
+                d0 = dotPacked4x8AccSatEXT(int(qe0), int(xa.x), d0);
+                d1 = dotPacked4x8AccSatEXT(int(qe1), int(xa.y), d1);
+                d0 = dotPacked4x8AccSatEXT(int(qe2), int(xa.z), d0);
+                d1 = dotPacked4x8AccSatEXT(int(qe3), int(xa.w), d1);
+                d0 = dotPacked4x8AccSatEXT(int(qe4), int(xb.x), d0);
+                d1 = dotPacked4x8AccSatEXT(int(qe5), int(xb.y), d1);
+                d0 = dotPacked4x8AccSatEXT(int(qe6), int(xb.z), d0);
+                d1 = dotPacked4x8AccSatEXT(int(qe7), int(xb.w), d1);
+                uvec4 xc = xq4[t * 17u + 6u];
+                uvec4 xd = xq4[t * 17u + 6u + 1u];
+                int e0 = 0, e1 = 0;
+                e0 = dotPacked4x8AccSatEXT(int(qo0), int(xc.x), e0);
+                e1 = dotPacked4x8AccSatEXT(int(qo1), int(xc.y), e1);
+                e0 = dotPacked4x8AccSatEXT(int(qo2), int(xc.z), e0);
+                e1 = dotPacked4x8AccSatEXT(int(qo3), int(xc.w), e1);
+                e0 = dotPacked4x8AccSatEXT(int(qo4), int(xd.x), e0);
+                e1 = dotPacked4x8AccSatEXT(int(qo5), int(xd.y), e1);
+                e0 = dotPacked4x8AccSatEXT(int(qo6), int(xd.z), e0);
+                e1 = dotPacked4x8AccSatEXT(int(qo7), int(xd.w), e1);
+                a = fma(de * xsx[t * 9u + 2u], float(d0 + d1), a);
+                a = fma(do_ * xsx[t * 9u + 3u], float(e0 + e1), a);
+            }
+            { // pair g=4,5
+                uint w0 = w[wb + 34u];
+                uint wd1 = w[wb + 42u];
+                float de = unpackHalf2x16(w0 & 0xFFFFu).x;
+                float do_ = unpackHalf2x16(wd1 >> 16u).x;
+                uint qe0 = (w[wb + 34u] >> 16u) | (w[wb + 35u] << 16u);
+                uint qe1 = (w[wb + 35u] >> 16u) | (w[wb + 36u] << 16u);
+                uint qe2 = (w[wb + 36u] >> 16u) | (w[wb + 37u] << 16u);
+                uint qe3 = (w[wb + 37u] >> 16u) | (w[wb + 38u] << 16u);
+                uint qe4 = (w[wb + 38u] >> 16u) | (w[wb + 39u] << 16u);
+                uint qe5 = (w[wb + 39u] >> 16u) | (w[wb + 40u] << 16u);
+                uint qe6 = (w[wb + 40u] >> 16u) | (w[wb + 41u] << 16u);
+                uint qe7 = (w[wb + 41u] >> 16u) | (w[wb + 42u] << 16u);
+                uint qo0 = w[wb + 43u];
+                uint qo1 = w[wb + 44u];
+                uint qo2 = w[wb + 45u];
+                uint qo3 = w[wb + 46u];
+                uint qo4 = w[wb + 47u];
+                uint qo5 = w[wb + 48u];
+                uint qo6 = w[wb + 49u];
+                uint qo7 = w[wb + 50u];
+                uvec4 xa = xq4[t * 17u + 8u];
+                uvec4 xb = xq4[t * 17u + 8u + 1u];
+                int d0 = 0, d1 = 0;
+                d0 = dotPacked4x8AccSatEXT(int(qe0), int(xa.x), d0);
+                d1 = dotPacked4x8AccSatEXT(int(qe1), int(xa.y), d1);
+                d0 = dotPacked4x8AccSatEXT(int(qe2), int(xa.z), d0);
+                d1 = dotPacked4x8AccSatEXT(int(qe3), int(xa.w), d1);
+                d0 = dotPacked4x8AccSatEXT(int(qe4), int(xb.x), d0);
+                d1 = dotPacked4x8AccSatEXT(int(qe5), int(xb.y), d1);
+                d0 = dotPacked4x8AccSatEXT(int(qe6), int(xb.z), d0);
+                d1 = dotPacked4x8AccSatEXT(int(qe7), int(xb.w), d1);
+                uvec4 xc = xq4[t * 17u + 10u];
+                uvec4 xd = xq4[t * 17u + 10u + 1u];
+                int e0 = 0, e1 = 0;
+                e0 = dotPacked4x8AccSatEXT(int(qo0), int(xc.x), e0);
+                e1 = dotPacked4x8AccSatEXT(int(qo1), int(xc.y), e1);
+                e0 = dotPacked4x8AccSatEXT(int(qo2), int(xc.z), e0);
+                e1 = dotPacked4x8AccSatEXT(int(qo3), int(xc.w), e1);
+                e0 = dotPacked4x8AccSatEXT(int(qo4), int(xd.x), e0);
+                e1 = dotPacked4x8AccSatEXT(int(qo5), int(xd.y), e1);
+                e0 = dotPacked4x8AccSatEXT(int(qo6), int(xd.z), e0);
+                e1 = dotPacked4x8AccSatEXT(int(qo7), int(xd.w), e1);
+                a = fma(de * xsx[t * 9u + 4u], float(d0 + d1), a);
+                a = fma(do_ * xsx[t * 9u + 5u], float(e0 + e1), a);
+            }
+            { // pair g=6,7
+                uint w0 = w[wb + 51u];
+                uint wd1 = w[wb + 59u];
+                float de = unpackHalf2x16(w0 & 0xFFFFu).x;
+                float do_ = unpackHalf2x16(wd1 >> 16u).x;
+                uint qe0 = (w[wb + 51u] >> 16u) | (w[wb + 52u] << 16u);
+                uint qe1 = (w[wb + 52u] >> 16u) | (w[wb + 53u] << 16u);
+                uint qe2 = (w[wb + 53u] >> 16u) | (w[wb + 54u] << 16u);
+                uint qe3 = (w[wb + 54u] >> 16u) | (w[wb + 55u] << 16u);
+                uint qe4 = (w[wb + 55u] >> 16u) | (w[wb + 56u] << 16u);
+                uint qe5 = (w[wb + 56u] >> 16u) | (w[wb + 57u] << 16u);
+                uint qe6 = (w[wb + 57u] >> 16u) | (w[wb + 58u] << 16u);
+                uint qe7 = (w[wb + 58u] >> 16u) | (w[wb + 59u] << 16u);
+                uint qo0 = w[wb + 60u];
+                uint qo1 = w[wb + 61u];
+                uint qo2 = w[wb + 62u];
+                uint qo3 = w[wb + 63u];
+                uint qo4 = w[wb + 64u];
+                uint qo5 = w[wb + 65u];
+                uint qo6 = w[wb + 66u];
+                uint qo7 = w[wb + 67u];
+                uvec4 xa = xq4[t * 17u + 12u];
+                uvec4 xb = xq4[t * 17u + 12u + 1u];
+                int d0 = 0, d1 = 0;
+                d0 = dotPacked4x8AccSatEXT(int(qe0), int(xa.x), d0);
+                d1 = dotPacked4x8AccSatEXT(int(qe1), int(xa.y), d1);
+                d0 = dotPacked4x8AccSatEXT(int(qe2), int(xa.z), d0);
+                d1 = dotPacked4x8AccSatEXT(int(qe3), int(xa.w), d1);
+                d0 = dotPacked4x8AccSatEXT(int(qe4), int(xb.x), d0);
+                d1 = dotPacked4x8AccSatEXT(int(qe5), int(xb.y), d1);
+                d0 = dotPacked4x8AccSatEXT(int(qe6), int(xb.z), d0);
+                d1 = dotPacked4x8AccSatEXT(int(qe7), int(xb.w), d1);
+                uvec4 xc = xq4[t * 17u + 14u];
+                uvec4 xd = xq4[t * 17u + 14u + 1u];
+                int e0 = 0, e1 = 0;
+                e0 = dotPacked4x8AccSatEXT(int(qo0), int(xc.x), e0);
+                e1 = dotPacked4x8AccSatEXT(int(qo1), int(xc.y), e1);
+                e0 = dotPacked4x8AccSatEXT(int(qo2), int(xc.z), e0);
+                e1 = dotPacked4x8AccSatEXT(int(qo3), int(xc.w), e1);
+                e0 = dotPacked4x8AccSatEXT(int(qo4), int(xd.x), e0);
+                e1 = dotPacked4x8AccSatEXT(int(qo5), int(xd.y), e1);
+                e0 = dotPacked4x8AccSatEXT(int(qo6), int(xd.z), e0);
+                e1 = dotPacked4x8AccSatEXT(int(qo7), int(xd.w), e1);
+                a = fma(de * xsx[t * 9u + 6u], float(d0 + d1), a);
+                a = fma(do_ * xsx[t * 9u + 7u], float(e0 + e1), a);
+            }
+        }
+        barrier();
+    }
+    if (rv) o[t * out_dim + row] = a;
+}

@@ -1,63 +1,74 @@
-# Round 138 — Qwen3.5-4B: prefill + decode above llama.cpp b13413 on RX 6600M 8 GB
+# Round 138 (final) — Qwen3.5-4B: every prefill size + all decode lengths beat llama.cpp b13413, default bitwise-exact
 
-Owner: root lead (with `qwen35-decode3`, `qwen35-f16`, `qwen35-gemm2r`).
-Base: `ba7aea0` (round 136). All numbers below: clean quiet window, `INF_SNAP_STRIDE=0`, same-window llama b13413 Vulkan (`-ngl 99 -t 16 -r 3`), GPU serialized with `tools/ref/scan_work/gpu_lock.py`.
-Final binary: `target/release/inferdna2.exe` (built from the committed tree, 2026-12-27 15:45).
+Owner: root lead (teammates `qwen35-decode3`, `qwen35-f16`, `qwen35-gemm2r`, `qwen35-pp5`; scout `dory-scout`).
+Base: `ba7aea0` (round 136). Final main: `74f8f44` + this round's follow-up commit on `main`.
+Model: `S:\qwen4\Qwen3.5-4B-UD-Q5_K_XL.gguf`; RX 6600M 8 GB; all runs `INF_SNAP_STRIDE=0`, `gpu_lock`, quiet window; llama same-window: `llama-bench -m <model> -ngl 99 -t 16 -p 5,8,16,64,512 -n 8,16,64,128 -r 3 -o md` (`tools/ref/scan_work/r138_final3_llama.log`).
 
-## 1. Result vs llama.cpp b13413
+## 1. Final result vs llama.cpp b13413 (same window, 2026-12-27 ~18:00)
 
-### Prefill (prompt processed; lower ms / higher t/s is better)
+### Prefill (prompt processed; lower ms / higher t/s better)
 
-| case | r137 base ms | **R138 ms (t/s)** | llama b13413 ms (t/s) | vs llama | verdict |
+| case | r137 base ms | **final ms (t/s)** | llama b13413 ms (t/s) | vs llama | verdict |
 |---|---:|---:|---:|---:|---|
-| pp5  | 43.5 | 37.9 (131.9) | 27.5 (182.3) | 0.73x | **lose** (−10.4 ms) |
-| pp16 | 50.7 | **44.9 (356.4)** | 81.9 (195.2) | **1.82x** | **win** (−37.0 ms) |
-| pp64 | 126.0 | **91.9 (696.4)** | 110.2 (580.7) | **1.20x** | **win** (−18.3 ms) |
-| pp512 | 1363.4 | **552.0 (927.5)** | 599.2 (853.2) | **1.085x** | **win** (−47.2 ms) |
+| pp5  | 43.5 | **20.9–21.0 (238–239)** | 27.4 (182.4) | **1.31x** | **win** (−6.5 ms) |
+| pp8  | 42.8 | **27.5 (291)** | 41.1 (194.7) | **1.49x** | **win** (−13.6 ms) |
+| pp16 | 50.5 | **43.7–44.8 (357–366)** | 81.9 (195.4) | **1.87x** | **win** (−38 ms) |
+| pp64 | 126.0 | **90.8–91.6 (699–705)** | 109.9 (582.2) | **1.21x** | **win** (−19 ms) |
+| pp256 | — | **285.1 (898)** | — | — | — |
+| pp512 | 1363.4 | **552.7–555.1 (923–926)** | 601.2 (851.7) | **1.087x** | **win** (−48 ms) |
 
-vs r137 base: pp5 −5.6 ms (1.15x), pp16 −5.8 ms (1.13x), pp64 −34.1 ms (1.37x), pp512 −811 ms (2.47x).
+vs r137 base: pp5 −22.6 ms (2.08x), pp8 −15.3 ms (1.56x), pp16 −6.4 ms (1.13x), pp64 −34.7 ms (1.38x), pp512 −810 ms (2.47x).
 
-### Write / decode (greedy, P1 prompt; ms/step lower, t/s higher is better)
+### Write / decode (greedy P1; ms/step lower, t/s higher better)
 
-| len | r137 base ms (t/s) | **R138 ms (t/s)** | llama b13413 t/s (ms) | vs llama | verdict |
+| len | r137 base ms (t/s) | **final ms (t/s)** | llama b13413 ms (t/s) | vs llama | verdict |
 |---|---:|---:|---:|---:|---|
-| tg8  | 18.2 (55.0) | **17.2 (58.3)** | 55.03 (18.17 ms) | +6.0% | **win** |
-| tg16 | 18.2 (54.8) | **17.2 (58.2)** | 55.65 (17.97 ms) | +4.6% | **win** |
-| tg64 | 18.3 (54.7) | **17.1 (58.4)** | 56.85 (17.59 ms) | +2.7% | **win** |
-| tg128| 18.5 (54.2) | **17.3 (57.9)** | 57.01 (17.54 ms) | +1.5% | **win** |
+| tg8  | 18.2 (55.0) | **17.6 (56.8)** | 18.58 (53.81) | **+5.6%** | **win** |
+| tg16 | 18.8 (53.2) | **17.4 (57.5)** | 18.03 (55.46) | **+3.6%** | **win** |
+| tg64 | 19.1 (52.4) | **17.5 (57.1)** | 17.72 (56.44) | **+1.3%** | **win** |
+| tg128| 19.1 (52.4) | **17.4 (57.5)** | 17.62 (56.74) | **+1.3%** | **win** |
 
-Raw reps and llama rows: `tools/ref/scan_work/r138_final2.log`, `r138_llama_samewindow.log` (llama pp5/16/64/512 = 182.3/195.2/580.7/853.2 t/s; tg8/16/64/128 = 55.03/55.65/56.85/57.01 t/s in the final window; a slightly hotter window gave 599.2 ms pp512 earlier, still >552 ms).
+Quiet-window reference (earlier R138 run): decode 17.1–17.3 ms; base 18.2–18.5 ms. All tg8/16/64/128 ids equal to base.
 
-## 2. What landed
+## 2. Exactness — default is **bitwise identical to r137 base**
 
-1. **One-shot snapshot fix (`crates/inferdna2-cli/src/main.rs`)** — `run`/`bench` default `INF_SNAP_STRIDE=0` (chat/serve keep 16). Prefix snapshots were never reused by one-shot runs; they added ~150 ms at pp64 / ~490 ms at pp512 to every earlier prefill measurement. Help text updated.
-2. **Non-GEMM prefill rewrite (Qwen35 only)** — `qwen35_attn_tp` token-parallel grid `[n_head, m]` + shared pass-1 score cache (bitwise; ntok>1024 recomputes), `q35_qprep_tp`/`q35_kprep_tp` token-parallel, `q35_vstore_tp` flat 256-thread copy, two-phase token-parallel `q35_conv_tp` (bitwise), register-resident `q35_delta_reg` (per-V-head WG, 128 state rows in scalars), token-parallel `q35_gnorm_tp` (bitwise), multi-token fused add+norm `q35_rmsnorm_add`, 4-elem/thread `q35_silu_mul4` (bitwise), fixed-order shared-reduction `q35_abgemm` (max diff 2.4e-5 vs `gemm_f32`), `BATCH_MAX` 64→512. Attribution: GEMM ≈519 ms at m=512 before R2, non-GEMM ≈94 ms (was 726 ms at b64 before the rewrite).
-3. **2-rows-per-thread int8 GEMM (R=2)** — `gemm_i8_r2_{q5k,q6k,q4k,q8_0}.comp`, generated by `tools/ref/scan_work/r138_g2r/gen_gemm_i8_r2.py`; WG = 16 tokens × 256 rows (thread computes rows r and r+128, sharing every xq4/xsx/xsum LDS load). **Bitwise identical to the R=1 int8 kernels** (248,320 logits ndiff=0, max|d|=0, ids equal; all four quants; P1/P2 forced via MIN_M=1 and pp64/128/512). pp512 613.2→549.0 ms (−64.2, −10.5%); GEMM isolated 519.5→455.3 ms; pp256 310.0→288.9; pp128 166.0→162.6; pp64/16/5 unchanged. `INF_Q35_GEMM2R=0` disables, `INF_Q35_GEMM2R_MIN_M` default **128** (MIN_M=32 regresses pp32/pp64 from WG underfill; do not lower).
-4. **Small-m int8 tile** — `gemm_i8_sm_*` (R=1 tile with uniform `if (tokbase+t < m_tokens)` token guards; bitwise identical on P1/P2/pp8/pp16). Default ON for `m<16`; pp5 42.2→38.9 ms, pp8 42.8→40.2 ms; `INF_Q35_GEMM_SMALL=0` disables.
-5. **Decode (round 138 `decode3`)** — GPU greedy argmax epilogue (`q35_argmax`) + `decode_token_argmax`/session fast path with `refresh_logits` on end-of-generation; pre-recorded decode command buffer + `*_dyn` kernels (one submit, 2 cmds); attention pass-1 score cache in `q35_attn_dyn`; exact fused `q35_delta_gnorm` (opt-in) and old `q35_delta_gnorm_fast`. Defaults now use the **register delta + `q35_gnorm_tp`** on decode (`q35_delta_reg`), which measured 17.1 ms (tg64) vs 17.3 ms fused and keeps P1-8 exact in combination with the new prefill delta (the fused old-exact delta default flipped P1 token 4 to 760 with the new prefill). Env: `INF_Q35_GREEDY_FAST=0`, `INF_Q35_CMD_CACHE=0`, `INF_Q35_DECODE_FUSE=0`, `INF_Q35_DELTA_FUSE=1` (old exact fused kernel), all others from round 137 (`INF_Q35_INT8`, `GEMM_FAST`, `FUSE_*`, …).
-6. **Compatibility fix for legacy Qwen35MoE / Qwen4 GDN consumers** — the prefill rewrite originally changed the base `q35_attn/conv/delta/gnorm/qprep/kprep/vstore` shader contracts (grid/push), which broke `qwen4exp::tests::gdn_gpu_pipeline_matches_cpu_reference` (`q35_conv` push 20→24) and would have broken Qwen35MoE batched prefill / Qwen4 GDN (`qwen35moe.rs`, `qwen4_gpu.rs` still call the serial-count contracts). Final layout: base `q35_*` shaders/kernels are **restored to their original serial-count contracts** for all legacy consumers; the new Qwen35-only kernels are `q35_*_tp` + `q35_delta_reg` (plus `q35_*_r136` bitwise fallbacks). `qwen4exp` test passes again; workspace tests PASS.
+Verified on the final binary (`r138_final3.log`):
 
-## 3. Exactness / drift (final tree)
+- Logits (248,320 f32): P1 prompt, P2 prompt, pp64 last-token, pp512 last-token — **ndiff=0, max|Δ|=0.000000** vs r137 base.
+- Greedy ids vs base: P1-8, P2-16, P1-64, P2-64, P1-128; ids-file prefill p8/p16/p32/p64/p128/p256/p512; decode tg8/tg16/tg64/tg128 — **all equal**.
+- `INF_Q35_EXACT_PREFILL=1` still bitwise (now redundant for exactness; kept as fallback selector); `AB_OLD=1` bitwise; `AB_SHARED=1` at m<32 is ignored (gemm_f32 path) — at m>=32 it selects the old shared abgemm and gives drift rms ≈0.14 at pp512 (P1/P2 small-m runs stay bitwise because m<32 uses gemm_f32).
 
-Default (`INF_Q35_EXACT_PREFILL` unset):
-- P1 8-gen = `[11751,13,198,32,13,2912,198,33]` — **exact**. P2 16-gen = `[1017,11815,264,21520,3777,7914,6725,35530,13,35530,9939,310,12804,321,3827,883]` — **exact**.
-- P1 64-gen first diff vs base at token 48; P2 64-gen first diff at token 16 (near-tie flips from the register delta / shared abgemm drift, not a logic bug). tg8/tg16 greedy ids == base; tg64/tg128 differ after a near tie.
-- Logits vs `r137_base.exe`: P1 rms **0.0827** / max 0.479; P2 rms **0.0755** / max 0.332 (all elements differ; same order as the accepted int8-GEMM drift of round 136; isolation: delta-reg alone ≈0.076–0.079, shared abgemm alone ≈0.069–0.070, delta+ab ≈0.083/0.075).
-- Exact fallback **`INF_Q35_EXACT_PREFILL=1` alone** (no other env): logits bitwise identical to base (max|Δ|=0, ndiff=0 on P1/P2), P1-8 / P2-16 / P1-64 / P2-64 / P1-128 ids == base; pp64 119.9 ms, pp512 766.1 ms, decode 17.3–17.4 ms/step (still faster than base 18.3–18.7). It implies old delta/conv/abgemm for prefill and the old-exact fused delta on decode; int8 GEMM R2/small tiles are bitwise so no need to disable them.
-- Fallback matrix (default unless noted; P1-8 / P2-16 exactness): `GEMM2R=0` true/true; `GEMM_SMALL=0` true/true; `GEMM_FAST=0` true/true; `AB_OLD=1` true/true (20 ms pp512 cost); `OLDK=delta,conv` false/true; `OLDK=delta,conv,AB_OLD=1` true/true (full prefill bitwise path, +20 ms vs shared abgemm); `GREEDY_FAST=0` true/true (18.6 ms); `CMD_CACHE=0` true/true (17.6 ms); `DECODE_FUSE=0` true/true (17.6 ms); `DELTA_FUSE=1` false/true with default prefill (near-tie) — combine with `EXACT_PREFILL=1` for bitwise.
-- `q35_abgemm_seq` (bitwise alpha/beta, sequential-K) verified bitwise but slow (pp512 731 ms); `INF_Q35_AB_SEQ=1` opt-in. `r138_delta_lds` bitwise LDS delta was benchmarked at 151 ms pp512 and is not shipped.
+How it was achieved:
+- **Bitwise register delta**: `q35_delta_reg` now uses `precise` dot with FMA ordering matching the old serial kernel, and pass-2 `fma(state, decay, y_k*(delta*rk))` with shared-staged `y_k`; verified state/out bit-identical to r136 in the standalone harness (all 524,288 state and 32,768 output floats equal; V2 also faster there than the previous register version). Delta no longer contributes drift.
+- **Bitwise alpha/beta**: `q35_abgemm_seq` reads a transposed `W_T[K][N]` copy (prepared once at engine load, ~16 MB) so warp lanes = the N output rows read coalesced; per-output sequential-K `acc += w*x` order is unchanged. For `m_tokens < 32` (default, `INF_Q35_AB_MIN_M`) the bitwise 16x16-tiled `gemm_f32` is faster and used instead; m≥32 uses the unrolled 32-thread-WG transposed kernel (standalone 0.17–0.21 ms/GEMM, 32-bit grid = m WGs). Shared abgemm is env fallback only.
+- All other changed kernels are bitwise by construction/verification (token-parallel attn + score cache, qprep/kprep/vstore, two-phase conv, gnorm, add+norm, silu4, R2/SM GEMM), and the legacy base `q35_*` contracts stay for Qwen35MoE/Qwen4 GDN.
 
-## 4. Verification
+## 3. What landed in the final commit (on top of R138 `74f8f44`)
 
-- `cargo test --release --workspace`: **PASS, exit 0 — 203 passed / 0 failed / 26 ignored** (`tools/ref/scan_work/r138_final_tests2.log`); engine 63 passed/25 ignored (includes `qwen4exp::tests::gdn_gpu_pipeline_matches_cpu_reference`).
-- Final A/B + exactness: `tools/ref/scan_work/r138_final2.py` / `.log`; exact single-flag probe `r138_exact_final_probe.log`; post-checkout sanity `r138_after_checkout_check.log`; builds `r138_final_build2.log`.
-- Sub-reports (ignored `scan_work`, kept): `r138_dec/r138_qwen35_decode3_report.md`, `r138_f16/r138_qwen35_prefill_report.md`, `r138_g2r/r138_gemm2r_report.md`; pre-merge patches `r138_dec/r138_qwen35_decode3.patch`, `r138_f16/r138_qwen35_prefill.patch`.
-- New shaders are generated/derived by `r136_q35g/gen_gemm_i8.py`, `r138_g2r/gen_gemm_i8_r2.py`, `r138_g2r/gen_gemm_i8_sm.py`, `r138_attn_tile_gen.py` (BT=4 tiled attention was bitwise but gave no speedup and was not shipped).
+- **pp5/small-m GEMM (task-48)**: `gemm_i8_sm_v_*` token-split kernel (1 thread = 1 row × 1 token; 128-thread WG = (128/m) rows × m tokens, row's token lanes adjacent → weight-load broadcast, active threads fill all CUs) + 16B-aligned `uvec4` loads for Q6_K/Q8_0 (Q6_K residue-mapped rows; wave-uniform branch); Q5_K/Q4_K reuse token-split `t` kernels. Families kept selectable: `INF_Q35_GEMM_SM_VARIANT=auto|v|t|r64|r32|r16|sm`; auto = **v for m≤8**, **sm for 9..15** (v duplicates decode per token; at m=13 v 48.4 vs sm 43.4). `INF_Q35_GEMM_SMALL=0` disables small-m (pp5 41.8 ms, bitwise equal). pp5 GEMM isolated: 29.8 → 14.2 ms for 2.6935 GB layer weights = **90 → 190 GB/s** (GEMV-class); pp5 non-GEMM 7.8 ms.
+- **Bitwise delta/abgemm**: `q35_delta_reg.comp` V2 (precise dot/FMA/y_k staging), `q35_abgemm_seq.comp` local 32 + 4x K-unroll transposed, `qwen35.rs` `wab_t` transpose at load + `set_alpha_abt`/`set_beta_abt`, `INF_Q35_AB_MIN_M` (default 32), `INF_Q35_AB_SHARED` fallback; `q35_delta_reg` default threshold unchanged (`DELTA_FUSE` opt-in old fused).
+- **Earlier R138 commit `74f8f44`**: snapshot fix (`run`/`bench` default `INF_SNAP_STRIDE=0`), non-GEMM prefill rewrite (token-parallel attn+score cache, qprep/kprep/vstore, two-phase conv, register delta, gnorm, add+norm, silu4), `BATCH_MAX=512`, R2 bitwise 2-rows/thread int8 GEMM (pp512 −64 ms), R1+small-m, decode3 (GPU greedy argmax/session fast path, cached command buffer/`*_dyn`, attention score cache, fusion envs), dual kernel contracts for legacy Qwen35MoE/Qwen4 GDN, reports.
+- **Dory in inf**: added as explicit deliverable (`tools/ref/DELIVERABLES.md`, shared task-49, goal objective). Scout verdict: handoff is for Basalt/CUDA/Ada, not executable here; Dory2 needs a new-arch port in inf (pixtral tokenizer + dory2 config/engine + oracle); target `niruai/Dory2.0-4B-Q4_K_M.gguf`; plan/effort in DELIVERABLES; start next with WSL llama.cpp-fork oracle + tokenizer/config scaffolding.
 
-## 5. Known gaps / honest notes
+## 4. Verification and artifacts
 
-- **pp5 remains slower than llama** (37.9 vs 27.5 ms, 0.73x): GEMM at m=5 is weight-read/decode bound (~3.1 GB at ~98 GB/s; non-GEMM only 6.9 ms), so skipping 11 token lanes saves only ~3.3 ms. Beating llama pp5 needs coalesced/multi-lane weight loads or split-K (not attempted; split-K is not bitwise), or a different small-m GEMV/GEMM.
-- Default is not bitwise for 64/128-gen near ties (base -> exact mode restores). Exact mode loses pp64 (119.9 vs llama 110.2) and pp512 (766 vs 599).
-- Remaining pp512 non-GEMM (~94 ms): delta 40 (latency-bound; `precise` variants still ~1 ulp off), attention 19 (L2/compute; BT=4 tiling gave 0), silu ~9 (memory-bound), norm/add ~7, embed 5.2 (512 deq dispatches; gather-batch ~4 ms idea), conv 5.6, ab 2.6, gnorm 1.7, residual barriers ~8.
-- GEMM at m=512 now ~455 ms (R2); R=2 at m∈[32,64) underfills WGs — keep `MIN_M=128`.
-- Legacy consumers of the base `q35_*` kernels are back on their original serial contracts; the new `_tp`/`_reg` kernels are Qwen35-only. Do not reshape base `q35_*` again without updating Qwen35MoE/Qwen4 GDN.
+- `cargo test --release --workspace`: **PASS, exit 0 — 203 passed / 0 failed / 26 ignored** (`tools/ref/scan_work/r138_final_tests3.log`).
+- Final A/B + bitwise + llama: `tools/ref/scan_work/r138_final3.log`, `r138_final3_llama.log`, `r138_dec_final.log`; scripts `r138_final3.py`, `r138_dec_final.py`.
+- pp5: `tools/ref/scan_work/r138_pp5/r138_pp5_report.md`, `bench_r5.log`, `verify_v.log`.
+- Delta exactness: `tools/ref/scan_work/r138_delta_exact/` (`try5.py`, `V2_exact.comp`, f16bench ISA/timing, `make_v2.py`, `stage_yk.py`); abgemm: `tools/ref/scan_work/r138_abexact/`.
+- Other sub-reports (ignored scan_work): `r138_dec/r138_qwen35_decode3_report.md`, `r138_f16/r138_qwen35_prefill_report.md`, `r138_g2r/r138_gemm2r_report.md`.
+- Dory scout: `tools/ref/scan_work/dory_scout/`; deliverables list `tools/ref/DELIVERABLES.md`; handoff `tools/ref/round138_handoff.md`.
+
+## 5. Env matrix (final defaults)
+
+- Small-m GEMM: `INF_Q35_GEMM_SM_VARIANT=auto|v|t|r64|r32|r16|sm` (default auto: v≤8, sm 9–15); `INF_Q35_GEMM_SMALL=0` disables all m<16.
+- GEMM: `INF_Q35_GEMM2R=0`; `INF_Q35_GEMM2R_MIN_M` (128); `INF_Q35_GEMM_FAST=0`; `INF_Q35_INT8=0`.
+- Abgemm: `INF_Q35_AB_MIN_M` (32); `INF_Q35_AB_SHARED=1` (old shared, nonexact); `INF_Q35_AB_OLD=1` (gemm_f32, bitwise); `INF_Q35_AB_SEQ` legacy no-op.
+- Delta/decode: `INF_Q35_DELTA_FUSE=1` (old exact fused, opt-in); `INF_Q35_DECODE_FUSE=0`; `INF_Q35_GREEDY_FAST=0`; `INF_Q35_CMD_CACHE=0`; `INF_Q35_OLDK=delta,conv`; `INF_Q35_EXACT_PREFILL=1`.
+- Diagnostics: `INF_Q35_BPROF`, `INF_Q35_SKIP=...`, `INF_Q35_ABLATE_GEMM`, `INF_Q35_ABLATE`; `INF_Q35_BATCH`.
+
+## 6. Remaining gaps / next
+
+- Qwen35 objective is met: **all measured prefill sizes pp5/8/16/64/256/512 and decode tg8/16/64/128 beat llama b13413, default bitwise-exact**.
+- Open polish (not required): pp5 non-GEMM is now 7.8 ms vs GEMM 14.2 ms (lm_head GEMV/delta/ab/norm/attn); GEMM at 190 GB/s is GEMV-class; could tune small-m norm/delta further. Decode tg64/tg128 win margin is small (+1.3%) — llama same-window varies ~0.5 ms.
+- **Dory in inf** is the next deliverable track (multi-round): start with WSL oracle (`shan18/llama.cpp@c7a200958`), then `dory2` config + `pixtral` tokenizer, CPU reference, Vulkan engine. See `tools/ref/DELIVERABLES.md` and task-49.

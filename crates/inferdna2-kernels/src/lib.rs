@@ -164,6 +164,45 @@ pub struct FwdKernels {
     pub gemm_i8_sm_q6k: Kernel,
     pub gemm_i8_sm_q4k: Kernel,
     pub gemm_i8_sm_q8k0: Kernel,
+    /// Round 138 pp5 token-split small-m int8 GEMMs (m_tokens < 16): one
+    /// thread = (1 row, 1 token); 128-thread WG = R=128/m rows x m tokens
+    /// (row_local = tid/m, tg = tid % m; lanes of one row are adjacent and
+    /// broadcast the weight load). Per (row, token) decode/dot/fma order is
+    /// identical to R1/SM -> bitwise same output. Bindings weights/X/out,
+    /// push 16 (w_byte_off, in_dim, out_dim, m). Grid gy = ceil(out/(128/m)).
+    pub gemm_i8_sm_t_q5k: Kernel,
+    pub gemm_i8_sm_t_q6k: Kernel,
+    pub gemm_i8_sm_t_q4k: Kernel,
+    pub gemm_i8_sm_t_q8k0: Kernel,
+    /// Round 138 pp5 rows-per-WG small-m int8 GEMMs (m_tokens < 16): the SM
+    /// kernel with local_size_x = ROWS (64/32/16), row = gy*ROWS + tid, and
+    /// the X-quant stage looping over active tokens only. Bitwise identical
+    /// to R1/SM. Bindings weights/X/out, push 16; grid gy = ceil(out/ROWS).
+    pub gemm_i8_sm_r64_q5k: Kernel,
+    pub gemm_i8_sm_r64_q6k: Kernel,
+    pub gemm_i8_sm_r64_q4k: Kernel,
+    pub gemm_i8_sm_r64_q8k0: Kernel,
+    pub gemm_i8_sm_r32_q5k: Kernel,
+    pub gemm_i8_sm_r32_q6k: Kernel,
+    pub gemm_i8_sm_r32_q4k: Kernel,
+    pub gemm_i8_sm_r32_q8k0: Kernel,
+    pub gemm_i8_sm_r16_q5k: Kernel,
+    pub gemm_i8_sm_r16_q6k: Kernel,
+    pub gemm_i8_sm_r16_q4k: Kernel,
+    pub gemm_i8_sm_r16_q8k0: Kernel,
+    /// Round 138 pp5 token-split small-m int8 GEMMs with 16B-aligned uvec4
+    /// weight loads for the two quant types whose SM/T kernels use scalar u32
+    /// loads. Q8_0: per 34-B pair of blocks, 5 aligned uvec4s cover the 17
+    /// words (words selected by compile-time component). Q6_K: 15 aligned
+    /// uvec4 loads + shift extraction of the 53-word stream; rows are mapped
+    /// by residue class (row = gx + 4*slot, gx in 0..3) so the 2-byte row
+    /// alignment (d = start & 15) is wave-uniform and the 8-way extraction
+    /// branch does not diverge. Per (row, token) arithmetic is identical to
+    /// R1/SM -> bitwise same output. Bindings weights/X/out, push 16.
+    /// Grid: Q8_0 gx=1, gy=ceil(out/(128/m)); Q6_K gx=4,
+    /// gy=ceil(ceil(out/4)/(128/m)).
+    pub gemm_i8_sm_v_q6k: Kernel,
+    pub gemm_i8_sm_v_q8k0: Kernel,
     /// bindings: src, kv, block_table; local 32; push 24
     pub kv_store_f16: Kernel,
     pub kv_store_q8: Kernel,
@@ -448,6 +487,24 @@ impl FwdKernels {
             gemm_i8_sm_q6k: vk.create_kernel(shaders::GEMM_I8_SM_Q6K, None, 3, 16)?,
             gemm_i8_sm_q4k: vk.create_kernel(shaders::GEMM_I8_SM_Q4K, None, 3, 16)?,
             gemm_i8_sm_q8k0: vk.create_kernel(shaders::GEMM_I8_SM_Q8_0, None, 3, 16)?,
+            gemm_i8_sm_t_q5k: vk.create_kernel(shaders::GEMM_I8_SM_T_Q5K, None, 3, 16)?,
+            gemm_i8_sm_t_q6k: vk.create_kernel(shaders::GEMM_I8_SM_T_Q6K, None, 3, 16)?,
+            gemm_i8_sm_t_q4k: vk.create_kernel(shaders::GEMM_I8_SM_T_Q4K, None, 3, 16)?,
+            gemm_i8_sm_t_q8k0: vk.create_kernel(shaders::GEMM_I8_SM_T_Q8_0, None, 3, 16)?,
+            gemm_i8_sm_r64_q5k: vk.create_kernel(shaders::GEMM_I8_SM_R64_Q5K, None, 3, 16)?,
+            gemm_i8_sm_r64_q6k: vk.create_kernel(shaders::GEMM_I8_SM_R64_Q6K, None, 3, 16)?,
+            gemm_i8_sm_r64_q4k: vk.create_kernel(shaders::GEMM_I8_SM_R64_Q4K, None, 3, 16)?,
+            gemm_i8_sm_r64_q8k0: vk.create_kernel(shaders::GEMM_I8_SM_R64_Q8_0, None, 3, 16)?,
+            gemm_i8_sm_r32_q5k: vk.create_kernel(shaders::GEMM_I8_SM_R32_Q5K, None, 3, 16)?,
+            gemm_i8_sm_r32_q6k: vk.create_kernel(shaders::GEMM_I8_SM_R32_Q6K, None, 3, 16)?,
+            gemm_i8_sm_r32_q4k: vk.create_kernel(shaders::GEMM_I8_SM_R32_Q4K, None, 3, 16)?,
+            gemm_i8_sm_r32_q8k0: vk.create_kernel(shaders::GEMM_I8_SM_R32_Q8_0, None, 3, 16)?,
+            gemm_i8_sm_r16_q5k: vk.create_kernel(shaders::GEMM_I8_SM_R16_Q5K, None, 3, 16)?,
+            gemm_i8_sm_r16_q6k: vk.create_kernel(shaders::GEMM_I8_SM_R16_Q6K, None, 3, 16)?,
+            gemm_i8_sm_r16_q4k: vk.create_kernel(shaders::GEMM_I8_SM_R16_Q4K, None, 3, 16)?,
+            gemm_i8_sm_r16_q8k0: vk.create_kernel(shaders::GEMM_I8_SM_R16_Q8_0, None, 3, 16)?,
+            gemm_i8_sm_v_q6k: vk.create_kernel(shaders::GEMM_I8_SM_V_Q6K, None, 3, 16)?,
+            gemm_i8_sm_v_q8k0: vk.create_kernel(shaders::GEMM_I8_SM_V_Q8_0, None, 3, 16)?,
             kv_store_f16: vk.create_kernel(shaders::KV_STORE_F16, None, 3, 24)?,
             kv_store_q8: vk.create_kernel(shaders::KV_STORE_Q8, None, 3, 24)?,
             kv_store_q4: vk.create_kernel(shaders::KV_STORE_Q4, None, 3, 24)?,

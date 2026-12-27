@@ -5,7 +5,15 @@
 // k = 0..K-1 with `acc += w * x`, matching the old gemm_f32 accumulation order
 // exactly (one output per thread, sequential k) so results are bitwise
 // identical to gemm_f32 while avoiding its 16x16 tile / shared staging.
-layout(local_size_x = 256) in;
+//
+// Round 138: W is read from a transposed copy W_T[K][N] (prepared once at
+// engine load; see Qwen35Engine::new), so a warp's 32 lanes (= the N rows of
+// one token) read 32 consecutive floats of W_T per k -> coalesced 128 B
+// loads, while X[token][k] is a warp-uniform broadcast. 32-thread WGs (one
+// warp) with a 4x-unrolled K loop give enough WGs/MLP for m>=32; small m uses
+// gemm_f32 (also bitwise) instead. Values and accumulation order unchanged ->
+// bitwise identical to gemm_f32.
+layout(local_size_x = 32) in;
 layout(set = 0, binding = 0) readonly buffer W { float w[]; };
 layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
@@ -16,17 +24,32 @@ layout(push_constant) uniform PC {
     uint m_tokens;
 };
 void main() {
-    uint idx = gl_GlobalInvocationID.x;
+    uint idx = gl_WorkGroupID.x * 32u + gl_LocalInvocationID.x;
     uint total = m_tokens * out_dim;
     if (idx >= total) return;
     uint tok = idx / out_dim;
     uint row = idx - tok * out_dim;
     uint K = in_dim;
-    uint wb = w_off_f32 + row * K;
+    uint wb = w_off_f32 + row;
     uint xb = tok * K;
     float acc = 0.0;
-    for (uint k = 0u; k < K; k++) {
-        acc += w[wb + k] * x[xb + k];
+    uint k = 0u;
+    for (; k + 4u <= K; k += 4u) {
+        float w0 = w[wb + k * out_dim];
+        float w1 = w[wb + (k + 1u) * out_dim];
+        float w2 = w[wb + (k + 2u) * out_dim];
+        float w3 = w[wb + (k + 3u) * out_dim];
+        float x0 = x[xb + k];
+        float x1 = x[xb + k + 1u];
+        float x2 = x[xb + k + 2u];
+        float x3 = x[xb + k + 3u];
+        acc += w0 * x0;
+        acc += w1 * x1;
+        acc += w2 * x2;
+        acc += w3 * x3;
+    }
+    for (; k < K; k++) {
+        acc += w[wb + k * out_dim] * x[xb + k];
     }
     o[idx] = acc;
 }

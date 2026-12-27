@@ -30,6 +30,7 @@ shared float sq[128];
 shared float sk[128];
 shared float kn[128];
 shared float qn[128];
+shared float yk[128];
 float softplus(float x) {
     return x > 20.0 ? x : log(1.0 + exp(x));
 }
@@ -194,398 +195,400 @@ void main() {
         float decay = exp(gate);
         float beta = 1.0 / (1.0 + exp(-beta_raw[t * n_v_heads + hv]));
         float vj = y[yt + vbase + j];
-        kn[j] = y[yt + kbase + j] * rk;
+        float kraw_j = y[yt + kbase + j];
+        yk[j] = kraw_j;
+        kn[j] = kraw_j * rk;
         qn[j] = y[yt + qbase + j] * rq;
         barrier();
-        float dot = 0.0;
+        precise float dot = 0.0;
         // pass 1: dot = sum_i (state[i] * decay) * (k[i] * rk)
-        { float r = s0 * decay; dot += r * kn[0u]; }
-        { float r = s1 * decay; dot += r * kn[1u]; }
-        { float r = s2 * decay; dot += r * kn[2u]; }
-        { float r = s3 * decay; dot += r * kn[3u]; }
-        { float r = s4 * decay; dot += r * kn[4u]; }
-        { float r = s5 * decay; dot += r * kn[5u]; }
-        { float r = s6 * decay; dot += r * kn[6u]; }
-        { float r = s7 * decay; dot += r * kn[7u]; }
-        { float r = s8 * decay; dot += r * kn[8u]; }
-        { float r = s9 * decay; dot += r * kn[9u]; }
-        { float r = s10 * decay; dot += r * kn[10u]; }
-        { float r = s11 * decay; dot += r * kn[11u]; }
-        { float r = s12 * decay; dot += r * kn[12u]; }
-        { float r = s13 * decay; dot += r * kn[13u]; }
-        { float r = s14 * decay; dot += r * kn[14u]; }
-        { float r = s15 * decay; dot += r * kn[15u]; }
-        { float r = s16 * decay; dot += r * kn[16u]; }
-        { float r = s17 * decay; dot += r * kn[17u]; }
-        { float r = s18 * decay; dot += r * kn[18u]; }
-        { float r = s19 * decay; dot += r * kn[19u]; }
-        { float r = s20 * decay; dot += r * kn[20u]; }
-        { float r = s21 * decay; dot += r * kn[21u]; }
-        { float r = s22 * decay; dot += r * kn[22u]; }
-        { float r = s23 * decay; dot += r * kn[23u]; }
-        { float r = s24 * decay; dot += r * kn[24u]; }
-        { float r = s25 * decay; dot += r * kn[25u]; }
-        { float r = s26 * decay; dot += r * kn[26u]; }
-        { float r = s27 * decay; dot += r * kn[27u]; }
-        { float r = s28 * decay; dot += r * kn[28u]; }
-        { float r = s29 * decay; dot += r * kn[29u]; }
-        { float r = s30 * decay; dot += r * kn[30u]; }
-        { float r = s31 * decay; dot += r * kn[31u]; }
-        { float r = s32 * decay; dot += r * kn[32u]; }
-        { float r = s33 * decay; dot += r * kn[33u]; }
-        { float r = s34 * decay; dot += r * kn[34u]; }
-        { float r = s35 * decay; dot += r * kn[35u]; }
-        { float r = s36 * decay; dot += r * kn[36u]; }
-        { float r = s37 * decay; dot += r * kn[37u]; }
-        { float r = s38 * decay; dot += r * kn[38u]; }
-        { float r = s39 * decay; dot += r * kn[39u]; }
-        { float r = s40 * decay; dot += r * kn[40u]; }
-        { float r = s41 * decay; dot += r * kn[41u]; }
-        { float r = s42 * decay; dot += r * kn[42u]; }
-        { float r = s43 * decay; dot += r * kn[43u]; }
-        { float r = s44 * decay; dot += r * kn[44u]; }
-        { float r = s45 * decay; dot += r * kn[45u]; }
-        { float r = s46 * decay; dot += r * kn[46u]; }
-        { float r = s47 * decay; dot += r * kn[47u]; }
-        { float r = s48 * decay; dot += r * kn[48u]; }
-        { float r = s49 * decay; dot += r * kn[49u]; }
-        { float r = s50 * decay; dot += r * kn[50u]; }
-        { float r = s51 * decay; dot += r * kn[51u]; }
-        { float r = s52 * decay; dot += r * kn[52u]; }
-        { float r = s53 * decay; dot += r * kn[53u]; }
-        { float r = s54 * decay; dot += r * kn[54u]; }
-        { float r = s55 * decay; dot += r * kn[55u]; }
-        { float r = s56 * decay; dot += r * kn[56u]; }
-        { float r = s57 * decay; dot += r * kn[57u]; }
-        { float r = s58 * decay; dot += r * kn[58u]; }
-        { float r = s59 * decay; dot += r * kn[59u]; }
-        { float r = s60 * decay; dot += r * kn[60u]; }
-        { float r = s61 * decay; dot += r * kn[61u]; }
-        { float r = s62 * decay; dot += r * kn[62u]; }
-        { float r = s63 * decay; dot += r * kn[63u]; }
-        { float r = s64 * decay; dot += r * kn[64u]; }
-        { float r = s65 * decay; dot += r * kn[65u]; }
-        { float r = s66 * decay; dot += r * kn[66u]; }
-        { float r = s67 * decay; dot += r * kn[67u]; }
-        { float r = s68 * decay; dot += r * kn[68u]; }
-        { float r = s69 * decay; dot += r * kn[69u]; }
-        { float r = s70 * decay; dot += r * kn[70u]; }
-        { float r = s71 * decay; dot += r * kn[71u]; }
-        { float r = s72 * decay; dot += r * kn[72u]; }
-        { float r = s73 * decay; dot += r * kn[73u]; }
-        { float r = s74 * decay; dot += r * kn[74u]; }
-        { float r = s75 * decay; dot += r * kn[75u]; }
-        { float r = s76 * decay; dot += r * kn[76u]; }
-        { float r = s77 * decay; dot += r * kn[77u]; }
-        { float r = s78 * decay; dot += r * kn[78u]; }
-        { float r = s79 * decay; dot += r * kn[79u]; }
-        { float r = s80 * decay; dot += r * kn[80u]; }
-        { float r = s81 * decay; dot += r * kn[81u]; }
-        { float r = s82 * decay; dot += r * kn[82u]; }
-        { float r = s83 * decay; dot += r * kn[83u]; }
-        { float r = s84 * decay; dot += r * kn[84u]; }
-        { float r = s85 * decay; dot += r * kn[85u]; }
-        { float r = s86 * decay; dot += r * kn[86u]; }
-        { float r = s87 * decay; dot += r * kn[87u]; }
-        { float r = s88 * decay; dot += r * kn[88u]; }
-        { float r = s89 * decay; dot += r * kn[89u]; }
-        { float r = s90 * decay; dot += r * kn[90u]; }
-        { float r = s91 * decay; dot += r * kn[91u]; }
-        { float r = s92 * decay; dot += r * kn[92u]; }
-        { float r = s93 * decay; dot += r * kn[93u]; }
-        { float r = s94 * decay; dot += r * kn[94u]; }
-        { float r = s95 * decay; dot += r * kn[95u]; }
-        { float r = s96 * decay; dot += r * kn[96u]; }
-        { float r = s97 * decay; dot += r * kn[97u]; }
-        { float r = s98 * decay; dot += r * kn[98u]; }
-        { float r = s99 * decay; dot += r * kn[99u]; }
-        { float r = s100 * decay; dot += r * kn[100u]; }
-        { float r = s101 * decay; dot += r * kn[101u]; }
-        { float r = s102 * decay; dot += r * kn[102u]; }
-        { float r = s103 * decay; dot += r * kn[103u]; }
-        { float r = s104 * decay; dot += r * kn[104u]; }
-        { float r = s105 * decay; dot += r * kn[105u]; }
-        { float r = s106 * decay; dot += r * kn[106u]; }
-        { float r = s107 * decay; dot += r * kn[107u]; }
-        { float r = s108 * decay; dot += r * kn[108u]; }
-        { float r = s109 * decay; dot += r * kn[109u]; }
-        { float r = s110 * decay; dot += r * kn[110u]; }
-        { float r = s111 * decay; dot += r * kn[111u]; }
-        { float r = s112 * decay; dot += r * kn[112u]; }
-        { float r = s113 * decay; dot += r * kn[113u]; }
-        { float r = s114 * decay; dot += r * kn[114u]; }
-        { float r = s115 * decay; dot += r * kn[115u]; }
-        { float r = s116 * decay; dot += r * kn[116u]; }
-        { float r = s117 * decay; dot += r * kn[117u]; }
-        { float r = s118 * decay; dot += r * kn[118u]; }
-        { float r = s119 * decay; dot += r * kn[119u]; }
-        { float r = s120 * decay; dot += r * kn[120u]; }
-        { float r = s121 * decay; dot += r * kn[121u]; }
-        { float r = s122 * decay; dot += r * kn[122u]; }
-        { float r = s123 * decay; dot += r * kn[123u]; }
-        { float r = s124 * decay; dot += r * kn[124u]; }
-        { float r = s125 * decay; dot += r * kn[125u]; }
-        { float r = s126 * decay; dot += r * kn[126u]; }
-        { float r = s127 * decay; dot += r * kn[127u]; }
+        { float r = s0 * decay; dot = fma(r, kn[0u], dot); }
+        { float r = s1 * decay; dot = fma(r, kn[1u], dot); }
+        { float r = s2 * decay; dot = fma(r, kn[2u], dot); }
+        { float r = s3 * decay; dot = fma(r, kn[3u], dot); }
+        { float r = s4 * decay; dot = fma(r, kn[4u], dot); }
+        { float r = s5 * decay; dot = fma(r, kn[5u], dot); }
+        { float r = s6 * decay; dot = fma(r, kn[6u], dot); }
+        { float r = s7 * decay; dot = fma(r, kn[7u], dot); }
+        { float r = s8 * decay; dot = fma(r, kn[8u], dot); }
+        { float r = s9 * decay; dot = fma(r, kn[9u], dot); }
+        { float r = s10 * decay; dot = fma(r, kn[10u], dot); }
+        { float r = s11 * decay; dot = fma(r, kn[11u], dot); }
+        { float r = s12 * decay; dot = fma(r, kn[12u], dot); }
+        { float r = s13 * decay; dot = fma(r, kn[13u], dot); }
+        { float r = s14 * decay; dot = fma(r, kn[14u], dot); }
+        { float r = s15 * decay; dot = fma(r, kn[15u], dot); }
+        { float r = s16 * decay; dot = fma(r, kn[16u], dot); }
+        { float r = s17 * decay; dot = fma(r, kn[17u], dot); }
+        { float r = s18 * decay; dot = fma(r, kn[18u], dot); }
+        { float r = s19 * decay; dot = fma(r, kn[19u], dot); }
+        { float r = s20 * decay; dot = fma(r, kn[20u], dot); }
+        { float r = s21 * decay; dot = fma(r, kn[21u], dot); }
+        { float r = s22 * decay; dot = fma(r, kn[22u], dot); }
+        { float r = s23 * decay; dot = fma(r, kn[23u], dot); }
+        { float r = s24 * decay; dot = fma(r, kn[24u], dot); }
+        { float r = s25 * decay; dot = fma(r, kn[25u], dot); }
+        { float r = s26 * decay; dot = fma(r, kn[26u], dot); }
+        { float r = s27 * decay; dot = fma(r, kn[27u], dot); }
+        { float r = s28 * decay; dot = fma(r, kn[28u], dot); }
+        { float r = s29 * decay; dot = fma(r, kn[29u], dot); }
+        { float r = s30 * decay; dot = fma(r, kn[30u], dot); }
+        { float r = s31 * decay; dot = fma(r, kn[31u], dot); }
+        { float r = s32 * decay; dot = fma(r, kn[32u], dot); }
+        { float r = s33 * decay; dot = fma(r, kn[33u], dot); }
+        { float r = s34 * decay; dot = fma(r, kn[34u], dot); }
+        { float r = s35 * decay; dot = fma(r, kn[35u], dot); }
+        { float r = s36 * decay; dot = fma(r, kn[36u], dot); }
+        { float r = s37 * decay; dot = fma(r, kn[37u], dot); }
+        { float r = s38 * decay; dot = fma(r, kn[38u], dot); }
+        { float r = s39 * decay; dot = fma(r, kn[39u], dot); }
+        { float r = s40 * decay; dot = fma(r, kn[40u], dot); }
+        { float r = s41 * decay; dot = fma(r, kn[41u], dot); }
+        { float r = s42 * decay; dot = fma(r, kn[42u], dot); }
+        { float r = s43 * decay; dot = fma(r, kn[43u], dot); }
+        { float r = s44 * decay; dot = fma(r, kn[44u], dot); }
+        { float r = s45 * decay; dot = fma(r, kn[45u], dot); }
+        { float r = s46 * decay; dot = fma(r, kn[46u], dot); }
+        { float r = s47 * decay; dot = fma(r, kn[47u], dot); }
+        { float r = s48 * decay; dot = fma(r, kn[48u], dot); }
+        { float r = s49 * decay; dot = fma(r, kn[49u], dot); }
+        { float r = s50 * decay; dot = fma(r, kn[50u], dot); }
+        { float r = s51 * decay; dot = fma(r, kn[51u], dot); }
+        { float r = s52 * decay; dot = fma(r, kn[52u], dot); }
+        { float r = s53 * decay; dot = fma(r, kn[53u], dot); }
+        { float r = s54 * decay; dot = fma(r, kn[54u], dot); }
+        { float r = s55 * decay; dot = fma(r, kn[55u], dot); }
+        { float r = s56 * decay; dot = fma(r, kn[56u], dot); }
+        { float r = s57 * decay; dot = fma(r, kn[57u], dot); }
+        { float r = s58 * decay; dot = fma(r, kn[58u], dot); }
+        { float r = s59 * decay; dot = fma(r, kn[59u], dot); }
+        { float r = s60 * decay; dot = fma(r, kn[60u], dot); }
+        { float r = s61 * decay; dot = fma(r, kn[61u], dot); }
+        { float r = s62 * decay; dot = fma(r, kn[62u], dot); }
+        { float r = s63 * decay; dot = fma(r, kn[63u], dot); }
+        { float r = s64 * decay; dot = fma(r, kn[64u], dot); }
+        { float r = s65 * decay; dot = fma(r, kn[65u], dot); }
+        { float r = s66 * decay; dot = fma(r, kn[66u], dot); }
+        { float r = s67 * decay; dot = fma(r, kn[67u], dot); }
+        { float r = s68 * decay; dot = fma(r, kn[68u], dot); }
+        { float r = s69 * decay; dot = fma(r, kn[69u], dot); }
+        { float r = s70 * decay; dot = fma(r, kn[70u], dot); }
+        { float r = s71 * decay; dot = fma(r, kn[71u], dot); }
+        { float r = s72 * decay; dot = fma(r, kn[72u], dot); }
+        { float r = s73 * decay; dot = fma(r, kn[73u], dot); }
+        { float r = s74 * decay; dot = fma(r, kn[74u], dot); }
+        { float r = s75 * decay; dot = fma(r, kn[75u], dot); }
+        { float r = s76 * decay; dot = fma(r, kn[76u], dot); }
+        { float r = s77 * decay; dot = fma(r, kn[77u], dot); }
+        { float r = s78 * decay; dot = fma(r, kn[78u], dot); }
+        { float r = s79 * decay; dot = fma(r, kn[79u], dot); }
+        { float r = s80 * decay; dot = fma(r, kn[80u], dot); }
+        { float r = s81 * decay; dot = fma(r, kn[81u], dot); }
+        { float r = s82 * decay; dot = fma(r, kn[82u], dot); }
+        { float r = s83 * decay; dot = fma(r, kn[83u], dot); }
+        { float r = s84 * decay; dot = fma(r, kn[84u], dot); }
+        { float r = s85 * decay; dot = fma(r, kn[85u], dot); }
+        { float r = s86 * decay; dot = fma(r, kn[86u], dot); }
+        { float r = s87 * decay; dot = fma(r, kn[87u], dot); }
+        { float r = s88 * decay; dot = fma(r, kn[88u], dot); }
+        { float r = s89 * decay; dot = fma(r, kn[89u], dot); }
+        { float r = s90 * decay; dot = fma(r, kn[90u], dot); }
+        { float r = s91 * decay; dot = fma(r, kn[91u], dot); }
+        { float r = s92 * decay; dot = fma(r, kn[92u], dot); }
+        { float r = s93 * decay; dot = fma(r, kn[93u], dot); }
+        { float r = s94 * decay; dot = fma(r, kn[94u], dot); }
+        { float r = s95 * decay; dot = fma(r, kn[95u], dot); }
+        { float r = s96 * decay; dot = fma(r, kn[96u], dot); }
+        { float r = s97 * decay; dot = fma(r, kn[97u], dot); }
+        { float r = s98 * decay; dot = fma(r, kn[98u], dot); }
+        { float r = s99 * decay; dot = fma(r, kn[99u], dot); }
+        { float r = s100 * decay; dot = fma(r, kn[100u], dot); }
+        { float r = s101 * decay; dot = fma(r, kn[101u], dot); }
+        { float r = s102 * decay; dot = fma(r, kn[102u], dot); }
+        { float r = s103 * decay; dot = fma(r, kn[103u], dot); }
+        { float r = s104 * decay; dot = fma(r, kn[104u], dot); }
+        { float r = s105 * decay; dot = fma(r, kn[105u], dot); }
+        { float r = s106 * decay; dot = fma(r, kn[106u], dot); }
+        { float r = s107 * decay; dot = fma(r, kn[107u], dot); }
+        { float r = s108 * decay; dot = fma(r, kn[108u], dot); }
+        { float r = s109 * decay; dot = fma(r, kn[109u], dot); }
+        { float r = s110 * decay; dot = fma(r, kn[110u], dot); }
+        { float r = s111 * decay; dot = fma(r, kn[111u], dot); }
+        { float r = s112 * decay; dot = fma(r, kn[112u], dot); }
+        { float r = s113 * decay; dot = fma(r, kn[113u], dot); }
+        { float r = s114 * decay; dot = fma(r, kn[114u], dot); }
+        { float r = s115 * decay; dot = fma(r, kn[115u], dot); }
+        { float r = s116 * decay; dot = fma(r, kn[116u], dot); }
+        { float r = s117 * decay; dot = fma(r, kn[117u], dot); }
+        { float r = s118 * decay; dot = fma(r, kn[118u], dot); }
+        { float r = s119 * decay; dot = fma(r, kn[119u], dot); }
+        { float r = s120 * decay; dot = fma(r, kn[120u], dot); }
+        { float r = s121 * decay; dot = fma(r, kn[121u], dot); }
+        { float r = s122 * decay; dot = fma(r, kn[122u], dot); }
+        { float r = s123 * decay; dot = fma(r, kn[123u], dot); }
+        { float r = s124 * decay; dot = fma(r, kn[124u], dot); }
+        { float r = s125 * decay; dot = fma(r, kn[125u], dot); }
+        { float r = s126 * decay; dot = fma(r, kn[126u], dot); }
+        { float r = s127 * decay; dot = fma(r, kn[127u], dot); }
         float delta = (vj - dot) * beta;
         float od = 0.0;
         // pass 2: state[i] = state[i]*decay + delta*(k[i]*rk); od += state[i]*(q[i]*rq)
-        { s0 = s0 * decay + delta * kn[0u]; }
-        { s1 = s1 * decay + delta * kn[1u]; }
-        { s2 = s2 * decay + delta * kn[2u]; }
-        { s3 = s3 * decay + delta * kn[3u]; }
-        { s4 = s4 * decay + delta * kn[4u]; }
-        { s5 = s5 * decay + delta * kn[5u]; }
-        { s6 = s6 * decay + delta * kn[6u]; }
-        { s7 = s7 * decay + delta * kn[7u]; }
-        { s8 = s8 * decay + delta * kn[8u]; }
-        { s9 = s9 * decay + delta * kn[9u]; }
-        { s10 = s10 * decay + delta * kn[10u]; }
-        { s11 = s11 * decay + delta * kn[11u]; }
-        { s12 = s12 * decay + delta * kn[12u]; }
-        { s13 = s13 * decay + delta * kn[13u]; }
-        { s14 = s14 * decay + delta * kn[14u]; }
-        { s15 = s15 * decay + delta * kn[15u]; }
-        { s16 = s16 * decay + delta * kn[16u]; }
-        { s17 = s17 * decay + delta * kn[17u]; }
-        { s18 = s18 * decay + delta * kn[18u]; }
-        { s19 = s19 * decay + delta * kn[19u]; }
-        { s20 = s20 * decay + delta * kn[20u]; }
-        { s21 = s21 * decay + delta * kn[21u]; }
-        { s22 = s22 * decay + delta * kn[22u]; }
-        { s23 = s23 * decay + delta * kn[23u]; }
-        { s24 = s24 * decay + delta * kn[24u]; }
-        { s25 = s25 * decay + delta * kn[25u]; }
-        { s26 = s26 * decay + delta * kn[26u]; }
-        { s27 = s27 * decay + delta * kn[27u]; }
-        { s28 = s28 * decay + delta * kn[28u]; }
-        { s29 = s29 * decay + delta * kn[29u]; }
-        { s30 = s30 * decay + delta * kn[30u]; }
-        { s31 = s31 * decay + delta * kn[31u]; }
-        { s32 = s32 * decay + delta * kn[32u]; }
-        { s33 = s33 * decay + delta * kn[33u]; }
-        { s34 = s34 * decay + delta * kn[34u]; }
-        { s35 = s35 * decay + delta * kn[35u]; }
-        { s36 = s36 * decay + delta * kn[36u]; }
-        { s37 = s37 * decay + delta * kn[37u]; }
-        { s38 = s38 * decay + delta * kn[38u]; }
-        { s39 = s39 * decay + delta * kn[39u]; }
-        { s40 = s40 * decay + delta * kn[40u]; }
-        { s41 = s41 * decay + delta * kn[41u]; }
-        { s42 = s42 * decay + delta * kn[42u]; }
-        { s43 = s43 * decay + delta * kn[43u]; }
-        { s44 = s44 * decay + delta * kn[44u]; }
-        { s45 = s45 * decay + delta * kn[45u]; }
-        { s46 = s46 * decay + delta * kn[46u]; }
-        { s47 = s47 * decay + delta * kn[47u]; }
-        { s48 = s48 * decay + delta * kn[48u]; }
-        { s49 = s49 * decay + delta * kn[49u]; }
-        { s50 = s50 * decay + delta * kn[50u]; }
-        { s51 = s51 * decay + delta * kn[51u]; }
-        { s52 = s52 * decay + delta * kn[52u]; }
-        { s53 = s53 * decay + delta * kn[53u]; }
-        { s54 = s54 * decay + delta * kn[54u]; }
-        { s55 = s55 * decay + delta * kn[55u]; }
-        { s56 = s56 * decay + delta * kn[56u]; }
-        { s57 = s57 * decay + delta * kn[57u]; }
-        { s58 = s58 * decay + delta * kn[58u]; }
-        { s59 = s59 * decay + delta * kn[59u]; }
-        { s60 = s60 * decay + delta * kn[60u]; }
-        { s61 = s61 * decay + delta * kn[61u]; }
-        { s62 = s62 * decay + delta * kn[62u]; }
-        { s63 = s63 * decay + delta * kn[63u]; }
-        { s64 = s64 * decay + delta * kn[64u]; }
-        { s65 = s65 * decay + delta * kn[65u]; }
-        { s66 = s66 * decay + delta * kn[66u]; }
-        { s67 = s67 * decay + delta * kn[67u]; }
-        { s68 = s68 * decay + delta * kn[68u]; }
-        { s69 = s69 * decay + delta * kn[69u]; }
-        { s70 = s70 * decay + delta * kn[70u]; }
-        { s71 = s71 * decay + delta * kn[71u]; }
-        { s72 = s72 * decay + delta * kn[72u]; }
-        { s73 = s73 * decay + delta * kn[73u]; }
-        { s74 = s74 * decay + delta * kn[74u]; }
-        { s75 = s75 * decay + delta * kn[75u]; }
-        { s76 = s76 * decay + delta * kn[76u]; }
-        { s77 = s77 * decay + delta * kn[77u]; }
-        { s78 = s78 * decay + delta * kn[78u]; }
-        { s79 = s79 * decay + delta * kn[79u]; }
-        { s80 = s80 * decay + delta * kn[80u]; }
-        { s81 = s81 * decay + delta * kn[81u]; }
-        { s82 = s82 * decay + delta * kn[82u]; }
-        { s83 = s83 * decay + delta * kn[83u]; }
-        { s84 = s84 * decay + delta * kn[84u]; }
-        { s85 = s85 * decay + delta * kn[85u]; }
-        { s86 = s86 * decay + delta * kn[86u]; }
-        { s87 = s87 * decay + delta * kn[87u]; }
-        { s88 = s88 * decay + delta * kn[88u]; }
-        { s89 = s89 * decay + delta * kn[89u]; }
-        { s90 = s90 * decay + delta * kn[90u]; }
-        { s91 = s91 * decay + delta * kn[91u]; }
-        { s92 = s92 * decay + delta * kn[92u]; }
-        { s93 = s93 * decay + delta * kn[93u]; }
-        { s94 = s94 * decay + delta * kn[94u]; }
-        { s95 = s95 * decay + delta * kn[95u]; }
-        { s96 = s96 * decay + delta * kn[96u]; }
-        { s97 = s97 * decay + delta * kn[97u]; }
-        { s98 = s98 * decay + delta * kn[98u]; }
-        { s99 = s99 * decay + delta * kn[99u]; }
-        { s100 = s100 * decay + delta * kn[100u]; }
-        { s101 = s101 * decay + delta * kn[101u]; }
-        { s102 = s102 * decay + delta * kn[102u]; }
-        { s103 = s103 * decay + delta * kn[103u]; }
-        { s104 = s104 * decay + delta * kn[104u]; }
-        { s105 = s105 * decay + delta * kn[105u]; }
-        { s106 = s106 * decay + delta * kn[106u]; }
-        { s107 = s107 * decay + delta * kn[107u]; }
-        { s108 = s108 * decay + delta * kn[108u]; }
-        { s109 = s109 * decay + delta * kn[109u]; }
-        { s110 = s110 * decay + delta * kn[110u]; }
-        { s111 = s111 * decay + delta * kn[111u]; }
-        { s112 = s112 * decay + delta * kn[112u]; }
-        { s113 = s113 * decay + delta * kn[113u]; }
-        { s114 = s114 * decay + delta * kn[114u]; }
-        { s115 = s115 * decay + delta * kn[115u]; }
-        { s116 = s116 * decay + delta * kn[116u]; }
-        { s117 = s117 * decay + delta * kn[117u]; }
-        { s118 = s118 * decay + delta * kn[118u]; }
-        { s119 = s119 * decay + delta * kn[119u]; }
-        { s120 = s120 * decay + delta * kn[120u]; }
-        { s121 = s121 * decay + delta * kn[121u]; }
-        { s122 = s122 * decay + delta * kn[122u]; }
-        { s123 = s123 * decay + delta * kn[123u]; }
-        { s124 = s124 * decay + delta * kn[124u]; }
-        { s125 = s125 * decay + delta * kn[125u]; }
-        { s126 = s126 * decay + delta * kn[126u]; }
-        { s127 = s127 * decay + delta * kn[127u]; }
-        { od += s0 * qn[0u]; }
-        { od += s1 * qn[1u]; }
-        { od += s2 * qn[2u]; }
-        { od += s3 * qn[3u]; }
-        { od += s4 * qn[4u]; }
-        { od += s5 * qn[5u]; }
-        { od += s6 * qn[6u]; }
-        { od += s7 * qn[7u]; }
-        { od += s8 * qn[8u]; }
-        { od += s9 * qn[9u]; }
-        { od += s10 * qn[10u]; }
-        { od += s11 * qn[11u]; }
-        { od += s12 * qn[12u]; }
-        { od += s13 * qn[13u]; }
-        { od += s14 * qn[14u]; }
-        { od += s15 * qn[15u]; }
-        { od += s16 * qn[16u]; }
-        { od += s17 * qn[17u]; }
-        { od += s18 * qn[18u]; }
-        { od += s19 * qn[19u]; }
-        { od += s20 * qn[20u]; }
-        { od += s21 * qn[21u]; }
-        { od += s22 * qn[22u]; }
-        { od += s23 * qn[23u]; }
-        { od += s24 * qn[24u]; }
-        { od += s25 * qn[25u]; }
-        { od += s26 * qn[26u]; }
-        { od += s27 * qn[27u]; }
-        { od += s28 * qn[28u]; }
-        { od += s29 * qn[29u]; }
-        { od += s30 * qn[30u]; }
-        { od += s31 * qn[31u]; }
-        { od += s32 * qn[32u]; }
-        { od += s33 * qn[33u]; }
-        { od += s34 * qn[34u]; }
-        { od += s35 * qn[35u]; }
-        { od += s36 * qn[36u]; }
-        { od += s37 * qn[37u]; }
-        { od += s38 * qn[38u]; }
-        { od += s39 * qn[39u]; }
-        { od += s40 * qn[40u]; }
-        { od += s41 * qn[41u]; }
-        { od += s42 * qn[42u]; }
-        { od += s43 * qn[43u]; }
-        { od += s44 * qn[44u]; }
-        { od += s45 * qn[45u]; }
-        { od += s46 * qn[46u]; }
-        { od += s47 * qn[47u]; }
-        { od += s48 * qn[48u]; }
-        { od += s49 * qn[49u]; }
-        { od += s50 * qn[50u]; }
-        { od += s51 * qn[51u]; }
-        { od += s52 * qn[52u]; }
-        { od += s53 * qn[53u]; }
-        { od += s54 * qn[54u]; }
-        { od += s55 * qn[55u]; }
-        { od += s56 * qn[56u]; }
-        { od += s57 * qn[57u]; }
-        { od += s58 * qn[58u]; }
-        { od += s59 * qn[59u]; }
-        { od += s60 * qn[60u]; }
-        { od += s61 * qn[61u]; }
-        { od += s62 * qn[62u]; }
-        { od += s63 * qn[63u]; }
-        { od += s64 * qn[64u]; }
-        { od += s65 * qn[65u]; }
-        { od += s66 * qn[66u]; }
-        { od += s67 * qn[67u]; }
-        { od += s68 * qn[68u]; }
-        { od += s69 * qn[69u]; }
-        { od += s70 * qn[70u]; }
-        { od += s71 * qn[71u]; }
-        { od += s72 * qn[72u]; }
-        { od += s73 * qn[73u]; }
-        { od += s74 * qn[74u]; }
-        { od += s75 * qn[75u]; }
-        { od += s76 * qn[76u]; }
-        { od += s77 * qn[77u]; }
-        { od += s78 * qn[78u]; }
-        { od += s79 * qn[79u]; }
-        { od += s80 * qn[80u]; }
-        { od += s81 * qn[81u]; }
-        { od += s82 * qn[82u]; }
-        { od += s83 * qn[83u]; }
-        { od += s84 * qn[84u]; }
-        { od += s85 * qn[85u]; }
-        { od += s86 * qn[86u]; }
-        { od += s87 * qn[87u]; }
-        { od += s88 * qn[88u]; }
-        { od += s89 * qn[89u]; }
-        { od += s90 * qn[90u]; }
-        { od += s91 * qn[91u]; }
-        { od += s92 * qn[92u]; }
-        { od += s93 * qn[93u]; }
-        { od += s94 * qn[94u]; }
-        { od += s95 * qn[95u]; }
-        { od += s96 * qn[96u]; }
-        { od += s97 * qn[97u]; }
-        { od += s98 * qn[98u]; }
-        { od += s99 * qn[99u]; }
-        { od += s100 * qn[100u]; }
-        { od += s101 * qn[101u]; }
-        { od += s102 * qn[102u]; }
-        { od += s103 * qn[103u]; }
-        { od += s104 * qn[104u]; }
-        { od += s105 * qn[105u]; }
-        { od += s106 * qn[106u]; }
-        { od += s107 * qn[107u]; }
-        { od += s108 * qn[108u]; }
-        { od += s109 * qn[109u]; }
-        { od += s110 * qn[110u]; }
-        { od += s111 * qn[111u]; }
-        { od += s112 * qn[112u]; }
-        { od += s113 * qn[113u]; }
-        { od += s114 * qn[114u]; }
-        { od += s115 * qn[115u]; }
-        { od += s116 * qn[116u]; }
-        { od += s117 * qn[117u]; }
-        { od += s118 * qn[118u]; }
-        { od += s119 * qn[119u]; }
-        { od += s120 * qn[120u]; }
-        { od += s121 * qn[121u]; }
-        { od += s122 * qn[122u]; }
-        { od += s123 * qn[123u]; }
-        { od += s124 * qn[124u]; }
-        { od += s125 * qn[125u]; }
-        { od += s126 * qn[126u]; }
-        { od += s127 * qn[127u]; }
+        { precise float dr = delta * rk; precise float t = yk[0u] * dr; s0 = fma(s0, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[1u] * dr; s1 = fma(s1, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[2u] * dr; s2 = fma(s2, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[3u] * dr; s3 = fma(s3, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[4u] * dr; s4 = fma(s4, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[5u] * dr; s5 = fma(s5, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[6u] * dr; s6 = fma(s6, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[7u] * dr; s7 = fma(s7, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[8u] * dr; s8 = fma(s8, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[9u] * dr; s9 = fma(s9, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[10u] * dr; s10 = fma(s10, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[11u] * dr; s11 = fma(s11, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[12u] * dr; s12 = fma(s12, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[13u] * dr; s13 = fma(s13, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[14u] * dr; s14 = fma(s14, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[15u] * dr; s15 = fma(s15, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[16u] * dr; s16 = fma(s16, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[17u] * dr; s17 = fma(s17, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[18u] * dr; s18 = fma(s18, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[19u] * dr; s19 = fma(s19, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[20u] * dr; s20 = fma(s20, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[21u] * dr; s21 = fma(s21, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[22u] * dr; s22 = fma(s22, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[23u] * dr; s23 = fma(s23, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[24u] * dr; s24 = fma(s24, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[25u] * dr; s25 = fma(s25, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[26u] * dr; s26 = fma(s26, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[27u] * dr; s27 = fma(s27, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[28u] * dr; s28 = fma(s28, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[29u] * dr; s29 = fma(s29, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[30u] * dr; s30 = fma(s30, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[31u] * dr; s31 = fma(s31, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[32u] * dr; s32 = fma(s32, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[33u] * dr; s33 = fma(s33, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[34u] * dr; s34 = fma(s34, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[35u] * dr; s35 = fma(s35, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[36u] * dr; s36 = fma(s36, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[37u] * dr; s37 = fma(s37, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[38u] * dr; s38 = fma(s38, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[39u] * dr; s39 = fma(s39, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[40u] * dr; s40 = fma(s40, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[41u] * dr; s41 = fma(s41, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[42u] * dr; s42 = fma(s42, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[43u] * dr; s43 = fma(s43, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[44u] * dr; s44 = fma(s44, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[45u] * dr; s45 = fma(s45, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[46u] * dr; s46 = fma(s46, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[47u] * dr; s47 = fma(s47, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[48u] * dr; s48 = fma(s48, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[49u] * dr; s49 = fma(s49, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[50u] * dr; s50 = fma(s50, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[51u] * dr; s51 = fma(s51, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[52u] * dr; s52 = fma(s52, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[53u] * dr; s53 = fma(s53, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[54u] * dr; s54 = fma(s54, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[55u] * dr; s55 = fma(s55, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[56u] * dr; s56 = fma(s56, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[57u] * dr; s57 = fma(s57, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[58u] * dr; s58 = fma(s58, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[59u] * dr; s59 = fma(s59, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[60u] * dr; s60 = fma(s60, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[61u] * dr; s61 = fma(s61, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[62u] * dr; s62 = fma(s62, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[63u] * dr; s63 = fma(s63, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[64u] * dr; s64 = fma(s64, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[65u] * dr; s65 = fma(s65, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[66u] * dr; s66 = fma(s66, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[67u] * dr; s67 = fma(s67, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[68u] * dr; s68 = fma(s68, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[69u] * dr; s69 = fma(s69, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[70u] * dr; s70 = fma(s70, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[71u] * dr; s71 = fma(s71, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[72u] * dr; s72 = fma(s72, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[73u] * dr; s73 = fma(s73, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[74u] * dr; s74 = fma(s74, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[75u] * dr; s75 = fma(s75, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[76u] * dr; s76 = fma(s76, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[77u] * dr; s77 = fma(s77, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[78u] * dr; s78 = fma(s78, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[79u] * dr; s79 = fma(s79, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[80u] * dr; s80 = fma(s80, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[81u] * dr; s81 = fma(s81, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[82u] * dr; s82 = fma(s82, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[83u] * dr; s83 = fma(s83, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[84u] * dr; s84 = fma(s84, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[85u] * dr; s85 = fma(s85, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[86u] * dr; s86 = fma(s86, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[87u] * dr; s87 = fma(s87, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[88u] * dr; s88 = fma(s88, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[89u] * dr; s89 = fma(s89, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[90u] * dr; s90 = fma(s90, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[91u] * dr; s91 = fma(s91, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[92u] * dr; s92 = fma(s92, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[93u] * dr; s93 = fma(s93, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[94u] * dr; s94 = fma(s94, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[95u] * dr; s95 = fma(s95, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[96u] * dr; s96 = fma(s96, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[97u] * dr; s97 = fma(s97, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[98u] * dr; s98 = fma(s98, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[99u] * dr; s99 = fma(s99, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[100u] * dr; s100 = fma(s100, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[101u] * dr; s101 = fma(s101, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[102u] * dr; s102 = fma(s102, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[103u] * dr; s103 = fma(s103, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[104u] * dr; s104 = fma(s104, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[105u] * dr; s105 = fma(s105, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[106u] * dr; s106 = fma(s106, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[107u] * dr; s107 = fma(s107, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[108u] * dr; s108 = fma(s108, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[109u] * dr; s109 = fma(s109, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[110u] * dr; s110 = fma(s110, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[111u] * dr; s111 = fma(s111, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[112u] * dr; s112 = fma(s112, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[113u] * dr; s113 = fma(s113, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[114u] * dr; s114 = fma(s114, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[115u] * dr; s115 = fma(s115, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[116u] * dr; s116 = fma(s116, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[117u] * dr; s117 = fma(s117, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[118u] * dr; s118 = fma(s118, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[119u] * dr; s119 = fma(s119, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[120u] * dr; s120 = fma(s120, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[121u] * dr; s121 = fma(s121, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[122u] * dr; s122 = fma(s122, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[123u] * dr; s123 = fma(s123, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[124u] * dr; s124 = fma(s124, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[125u] * dr; s125 = fma(s125, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[126u] * dr; s126 = fma(s126, decay, t); }
+        { precise float dr = delta * rk; precise float t = yk[127u] * dr; s127 = fma(s127, decay, t); }
+        { od = fma(s0, qn[0u], od); }
+        { od = fma(s1, qn[1u], od); }
+        { od = fma(s2, qn[2u], od); }
+        { od = fma(s3, qn[3u], od); }
+        { od = fma(s4, qn[4u], od); }
+        { od = fma(s5, qn[5u], od); }
+        { od = fma(s6, qn[6u], od); }
+        { od = fma(s7, qn[7u], od); }
+        { od = fma(s8, qn[8u], od); }
+        { od = fma(s9, qn[9u], od); }
+        { od = fma(s10, qn[10u], od); }
+        { od = fma(s11, qn[11u], od); }
+        { od = fma(s12, qn[12u], od); }
+        { od = fma(s13, qn[13u], od); }
+        { od = fma(s14, qn[14u], od); }
+        { od = fma(s15, qn[15u], od); }
+        { od = fma(s16, qn[16u], od); }
+        { od = fma(s17, qn[17u], od); }
+        { od = fma(s18, qn[18u], od); }
+        { od = fma(s19, qn[19u], od); }
+        { od = fma(s20, qn[20u], od); }
+        { od = fma(s21, qn[21u], od); }
+        { od = fma(s22, qn[22u], od); }
+        { od = fma(s23, qn[23u], od); }
+        { od = fma(s24, qn[24u], od); }
+        { od = fma(s25, qn[25u], od); }
+        { od = fma(s26, qn[26u], od); }
+        { od = fma(s27, qn[27u], od); }
+        { od = fma(s28, qn[28u], od); }
+        { od = fma(s29, qn[29u], od); }
+        { od = fma(s30, qn[30u], od); }
+        { od = fma(s31, qn[31u], od); }
+        { od = fma(s32, qn[32u], od); }
+        { od = fma(s33, qn[33u], od); }
+        { od = fma(s34, qn[34u], od); }
+        { od = fma(s35, qn[35u], od); }
+        { od = fma(s36, qn[36u], od); }
+        { od = fma(s37, qn[37u], od); }
+        { od = fma(s38, qn[38u], od); }
+        { od = fma(s39, qn[39u], od); }
+        { od = fma(s40, qn[40u], od); }
+        { od = fma(s41, qn[41u], od); }
+        { od = fma(s42, qn[42u], od); }
+        { od = fma(s43, qn[43u], od); }
+        { od = fma(s44, qn[44u], od); }
+        { od = fma(s45, qn[45u], od); }
+        { od = fma(s46, qn[46u], od); }
+        { od = fma(s47, qn[47u], od); }
+        { od = fma(s48, qn[48u], od); }
+        { od = fma(s49, qn[49u], od); }
+        { od = fma(s50, qn[50u], od); }
+        { od = fma(s51, qn[51u], od); }
+        { od = fma(s52, qn[52u], od); }
+        { od = fma(s53, qn[53u], od); }
+        { od = fma(s54, qn[54u], od); }
+        { od = fma(s55, qn[55u], od); }
+        { od = fma(s56, qn[56u], od); }
+        { od = fma(s57, qn[57u], od); }
+        { od = fma(s58, qn[58u], od); }
+        { od = fma(s59, qn[59u], od); }
+        { od = fma(s60, qn[60u], od); }
+        { od = fma(s61, qn[61u], od); }
+        { od = fma(s62, qn[62u], od); }
+        { od = fma(s63, qn[63u], od); }
+        { od = fma(s64, qn[64u], od); }
+        { od = fma(s65, qn[65u], od); }
+        { od = fma(s66, qn[66u], od); }
+        { od = fma(s67, qn[67u], od); }
+        { od = fma(s68, qn[68u], od); }
+        { od = fma(s69, qn[69u], od); }
+        { od = fma(s70, qn[70u], od); }
+        { od = fma(s71, qn[71u], od); }
+        { od = fma(s72, qn[72u], od); }
+        { od = fma(s73, qn[73u], od); }
+        { od = fma(s74, qn[74u], od); }
+        { od = fma(s75, qn[75u], od); }
+        { od = fma(s76, qn[76u], od); }
+        { od = fma(s77, qn[77u], od); }
+        { od = fma(s78, qn[78u], od); }
+        { od = fma(s79, qn[79u], od); }
+        { od = fma(s80, qn[80u], od); }
+        { od = fma(s81, qn[81u], od); }
+        { od = fma(s82, qn[82u], od); }
+        { od = fma(s83, qn[83u], od); }
+        { od = fma(s84, qn[84u], od); }
+        { od = fma(s85, qn[85u], od); }
+        { od = fma(s86, qn[86u], od); }
+        { od = fma(s87, qn[87u], od); }
+        { od = fma(s88, qn[88u], od); }
+        { od = fma(s89, qn[89u], od); }
+        { od = fma(s90, qn[90u], od); }
+        { od = fma(s91, qn[91u], od); }
+        { od = fma(s92, qn[92u], od); }
+        { od = fma(s93, qn[93u], od); }
+        { od = fma(s94, qn[94u], od); }
+        { od = fma(s95, qn[95u], od); }
+        { od = fma(s96, qn[96u], od); }
+        { od = fma(s97, qn[97u], od); }
+        { od = fma(s98, qn[98u], od); }
+        { od = fma(s99, qn[99u], od); }
+        { od = fma(s100, qn[100u], od); }
+        { od = fma(s101, qn[101u], od); }
+        { od = fma(s102, qn[102u], od); }
+        { od = fma(s103, qn[103u], od); }
+        { od = fma(s104, qn[104u], od); }
+        { od = fma(s105, qn[105u], od); }
+        { od = fma(s106, qn[106u], od); }
+        { od = fma(s107, qn[107u], od); }
+        { od = fma(s108, qn[108u], od); }
+        { od = fma(s109, qn[109u], od); }
+        { od = fma(s110, qn[110u], od); }
+        { od = fma(s111, qn[111u], od); }
+        { od = fma(s112, qn[112u], od); }
+        { od = fma(s113, qn[113u], od); }
+        { od = fma(s114, qn[114u], od); }
+        { od = fma(s115, qn[115u], od); }
+        { od = fma(s116, qn[116u], od); }
+        { od = fma(s117, qn[117u], od); }
+        { od = fma(s118, qn[118u], od); }
+        { od = fma(s119, qn[119u], od); }
+        { od = fma(s120, qn[120u], od); }
+        { od = fma(s121, qn[121u], od); }
+        { od = fma(s122, qn[122u], od); }
+        { od = fma(s123, qn[123u], od); }
+        { od = fma(s124, qn[124u], od); }
+        { od = fma(s125, qn[125u], od); }
+        { od = fma(s126, qn[126u], od); }
+        { od = fma(s127, qn[127u], od); }
         outv[t * out_stride + hv * hd + j] = od * inversesqrt(float(hd));
         barrier();
     }

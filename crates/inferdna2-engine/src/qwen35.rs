@@ -68,6 +68,10 @@ struct Layer {
     wz: MatRef,
     walpha: MatRef,
     wbeta: MatRef,
+    // Round 138: transposed f32 alpha/beta weights [K][N] in `wab_t` (bitwise
+    // sequential-K projection; 0 when the matrix does not pass `ab_small`).
+    walpha_t_f32: u32,
+    wbeta_t_f32: u32,
     ssm_conv_f32: u32,
     ssm_dt_f32: u32,
     ssm_a_f32: u32,
@@ -119,6 +123,8 @@ const BATCH_MAX: usize = 512;
 /// handles.
 struct Batch {
     keep: Vec<Buffer>,
+    /// Round 138: transposed f32 alpha/beta weights for q35_abgemm_seq.
+    wab_t: Buffer,
     bx: Buffer,
     bxn: Buffer,
     bqkv: Buffer,
@@ -144,6 +150,8 @@ struct Batch {
     set_z: vk::DescriptorSet,
     set_alpha: vk::DescriptorSet,
     set_beta: vk::DescriptorSet,
+    set_alpha_abt: vk::DescriptorSet,
+    set_beta_abt: vk::DescriptorSet,
     set_ssm_out: vk::DescriptorSet,
     set_ffn_gate: vk::DescriptorSet,
     set_ffn_up: vk::DescriptorSet,
@@ -168,6 +176,7 @@ impl Batch {
         vcache: &Buffer,
         conv_state: &Buffer,
         delta_state: &Buffer,
+        wab_t: Buffer,
         xn: &Buffer,
         p: &Params,
         hidden: usize,
@@ -226,6 +235,16 @@ impl Batch {
         let set_z = g(&bxn, &bz);
         let set_alpha = mk_set(vk, &kernels.gemm_f32, &[(weights, 0), (&bxn, 0), (&balpha, 0)]);
         let set_beta = mk_set(vk, &kernels.gemm_f32, &[(weights, 0), (&bxn, 0), (&bbeta, 0)]);
+        let set_alpha_abt = mk_set(
+            vk,
+            &kernels.q35_abgemm_seq,
+            &[(&wab_t, 0), (&bxn, 0), (&balpha, 0)],
+        );
+        let set_beta_abt = mk_set(
+            vk,
+            &kernels.q35_abgemm_seq,
+            &[(&wab_t, 0), (&bxn, 0), (&bbeta, 0)],
+        );
         let set_ssm_out = g(&bgn, &bproj);
         let set_ffn_gate = g(&bxn, &bffn_gate);
         let set_ffn_up = g(&bxn, &bffn_up);
@@ -256,9 +275,10 @@ impl Batch {
             bproj, bdown, bqg, bkraw, bvraw, bqn, bgate, battn, bz, bgn, bffn_gate,
             bffn_up, bgu,
         ];
-        Ok(Self {
-            keep,
-            bx,
+    Ok(Self {
+        keep,
+        wab_t,
+        bx,
             bxn,
             bqkv,
             bconv,
@@ -281,9 +301,11 @@ impl Batch {
             set_o,
             set_qkv,
             set_z,
-            set_alpha,
-            set_beta,
-            set_ssm_out,
+        set_alpha,
+        set_beta,
+        set_alpha_abt,
+        set_beta_abt,
+        set_ssm_out,
             set_ffn_gate,
             set_ffn_up,
             set_ffn_down,
@@ -847,11 +869,13 @@ impl Qwen35Engine {
                 wo: mat(g, "token_embd.weight")?,
                 q_norm_f32: 0,
                 k_norm_f32: 0,
-                wqkv: mat(g, "token_embd.weight")?,
-                wz: mat(g, "token_embd.weight")?,
-                walpha: mat(g, "token_embd.weight")?,
-                wbeta: mat(g, "token_embd.weight")?,
-                ssm_conv_f32: 0,
+            wqkv: mat(g, "token_embd.weight")?,
+            wz: mat(g, "token_embd.weight")?,
+            walpha: mat(g, "token_embd.weight")?,
+            wbeta: mat(g, "token_embd.weight")?,
+            walpha_t_f32: 0,
+            wbeta_t_f32: 0,
+            ssm_conv_f32: 0,
                 ssm_dt_f32: 0,
                 ssm_a_f32: 0,
                 ssm_norm_f32: 0,
@@ -1205,14 +1229,55 @@ impl Qwen35Engine {
         );
         let set_zero_conv = mk_set(vk, &kernels.zero_f32, &[(&conv_state, 0)]);
         let set_zero_delta = mk_set(vk, &kernels.zero_f32, &[(&delta_state, 0)]);
-        let cmd_pool = vk.create_command_pool(vk.compute.family);
-        let cmd = vk.allocate_command_buffers(cmd_pool, 1)[0];
-        let fence = vk.create_fence();
-        let mtp = Mtp::new(gguf, n_layer, &p, cfg.vocab, max_ctx, vk, &kernels, &weights)?;
-        let batch = Batch::new(
-            vk, &kernels, &weights, &kcache, &vcache, &conv_state, &delta_state, &xn, &p,
-            hidden, ffn, conv_ch, value_dim, cfg.vocab as usize,
-        )?;
+    let cmd_pool = vk.create_command_pool(vk.compute.family);
+    let cmd = vk.allocate_command_buffers(cmd_pool, 1)[0];
+    let fence = vk.create_fence();
+    // Round 138: transpose the small f32 alpha/beta matrices to W_T[K][N] once
+    // so the bitwise sequential-K q35_abgemm_seq reads weights coalesced (a
+    // warp = the N output rows of one token). Same f32 values and k order ->
+    // bitwise identical to gemm_f32; ~16 MB extra VRAM for Qwen35-4B.
+    let mut wab_bytes: Vec<u8> = Vec::new();
+    let mut wab_f32: u32 = 0;
+    let transpose_ab = |m: &MatRef, out: &mut Vec<u8>, base: &mut u32| -> Result<u32, String> {
+        let ok = m.ty == GgmlType::F32
+            && m.out_dim <= 32
+            && m.out_dim % 4 == 0
+            && m.in_dim % 32 == 0;
+        if !ok {
+            return Ok(0);
+        }
+        let k_dim = m.in_dim as usize;
+        let n_dim = m.out_dim as usize;
+        let n_bytes = k_dim * n_dim * 4;
+        let src_off = m.off as usize * 4;
+        let src = data
+            .get(src_off..src_off + n_bytes)
+            .ok_or_else(|| "ssm_alpha/ssm_beta weight bytes out of range".to_string())?;
+        out.reserve(n_bytes);
+        for k in 0..k_dim {
+            for r in 0..n_dim {
+                let p = (r * k_dim + k) * 4;
+                out.extend_from_slice(&src[p..p + 4]);
+            }
+        }
+        let off = *base;
+        *base += (k_dim * n_dim) as u32;
+        Ok(off)
+    };
+    for layer in layers.iter_mut() {
+        layer.walpha_t_f32 = transpose_ab(&layer.walpha, &mut wab_bytes, &mut wab_f32)?;
+        layer.wbeta_t_f32 = transpose_ab(&layer.wbeta, &mut wab_bytes, &mut wab_f32)?;
+    }
+    if wab_bytes.is_empty() {
+        wab_bytes.extend_from_slice(&[0u8; 4]);
+    }
+    let wab_t = alloc_bytes(vk, wab_bytes.len() as u64)?;
+    upload_bytes(vk, &wab_t, &wab_bytes)?;
+    let mtp = Mtp::new(gguf, n_layer, &p, cfg.vocab, max_ctx, vk, &kernels, &weights)?;
+    let batch = Batch::new(
+        vk, &kernels, &weights, &kcache, &vcache, &conv_state, &delta_state, wab_t, &xn, &p,
+        hidden, ffn, conv_ch, value_dim, cfg.vocab as usize,
+    )?;
         Ok(Self {
             vk,
             cfg,
@@ -2842,54 +2907,62 @@ impl Qwen35Engine {
                 dispatch_gemm(self.vk, &self.kernels, cmd, self.batch.set_qkv, &lw.wqkv, m_u, 0)?;
                 dispatch_gemm(self.vk, &self.kernels, cmd, self.batch.set_z, &lw.wz, m_u, 0)?;
                 pmark!("g_qkvz");
-                // alpha/beta projection (f32 [2560,32]): default = q35_abgemm
-                // (dedicated 1-WG-per-token kernel, fixed-order shared reduction;
-                // <=2.4e-5 vs gemm_f32, logits drift rms ~0.069). Fallbacks:
-                // INF_Q35_AB_OLD=1 -> r136 gemm_f32 (bitwise, slower);
-                // INF_Q35_AB_SEQ=1 -> q35_abgemm_seq (bitwise, slower still: strided W).
+                // alpha/beta projection (f32 [2560,32]): default = q35_abgemm_seq
+                // on the transposed W_T[K][N] copy (bitwise identical to
+                // gemm_f32, coalesced warp reads). Fallbacks: INF_Q35_AB_OLD=1
+                // -> r136 gemm_f32 (also bitwise); INF_Q35_AB_SHARED=1 -> old
+                // shared-reduction q35_abgemm (<=2.4e-5 vs gemm_f32, drift
+                // rms ~0.069); INF_Q35_AB_SEQ kept as a no-op alias of default.
                 let ab_old = exact_prefill || std::env::var("INF_Q35_AB_OLD").is_ok();
-                let ab_seq = std::env::var("INF_Q35_AB_SEQ").is_ok();
+                let ab_shared = std::env::var("INF_Q35_AB_SHARED").is_ok();
+                // Transposed-W seq needs m>=32 to fill warps; below that the
+                // 16x16-tiled gemm_f32 is both faster (~0.5 ms total) and
+                // bitwise identical. INF_Q35_AB_MIN_M overrides.
+                let ab_min_m: u32 = std::env::var("INF_Q35_AB_MIN_M")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(32);
                 let ab_small = |m: &MatRef| m.out_dim <= 32 && m.out_dim % 4 == 0 && m.in_dim % 32 == 0;
                 if !skip("ab") {
-                    if ab_old || !ab_small(&lw.walpha) {
+                    if ab_old || !ab_small(&lw.walpha) || m_u < ab_min_m {
                         self.kernels.gemm_f32.dispatch(
                             self.vk, cmd, self.batch.set_alpha,
                             &push_u32s(&[lw.walpha.off, lw.walpha.in_dim, lw.walpha.out_dim, m_u]),
                             [lw.walpha.out_dim.div_ceil(16), m_u.div_ceil(16), 1],
                         );
-                    } else if ab_seq {
-                        self.kernels.q35_abgemm_seq.dispatch(
-                            self.vk, cmd, self.batch.set_alpha,
-                            &push_u32s(&[lw.walpha.off, lw.walpha.in_dim, lw.walpha.out_dim, m_u]),
-                            [(m_u * lw.walpha.out_dim).div_ceil(256).max(1), 1, 1],
-                        );
-                    } else {
+                    } else if ab_shared {
                         self.kernels.q35_abgemm.dispatch(
                             self.vk, cmd, self.batch.set_alpha,
                             &push_u32s(&[lw.walpha.off, lw.walpha.in_dim, lw.walpha.out_dim, m_u]),
                             [m_u, 1, 1],
+                        );
+                    } else {
+                        self.kernels.q35_abgemm_seq.dispatch(
+                            self.vk, cmd, self.batch.set_alpha_abt,
+                            &push_u32s(&[lw.walpha_t_f32, lw.walpha.in_dim, lw.walpha.out_dim, m_u]),
+                            [(m_u * lw.walpha.out_dim).div_ceil(32).max(1), 1, 1],
                         );
                     }
                 }
                 pmark!("g_alpha");
                 if !skip("ab") {
-                    if ab_old || !ab_small(&lw.wbeta) {
+                    if ab_old || !ab_small(&lw.wbeta) || m_u < ab_min_m {
                         self.kernels.gemm_f32.dispatch(
                             self.vk, cmd, self.batch.set_beta,
                             &push_u32s(&[lw.wbeta.off, lw.wbeta.in_dim, lw.wbeta.out_dim, m_u]),
                             [lw.wbeta.out_dim.div_ceil(16), m_u.div_ceil(16), 1],
                         );
-                    } else if ab_seq {
-                        self.kernels.q35_abgemm_seq.dispatch(
-                            self.vk, cmd, self.batch.set_beta,
-                            &push_u32s(&[lw.wbeta.off, lw.wbeta.in_dim, lw.wbeta.out_dim, m_u]),
-                            [(m_u * lw.wbeta.out_dim).div_ceil(256).max(1), 1, 1],
-                        );
-                    } else {
+                    } else if ab_shared {
                         self.kernels.q35_abgemm.dispatch(
                             self.vk, cmd, self.batch.set_beta,
                             &push_u32s(&[lw.wbeta.off, lw.wbeta.in_dim, lw.wbeta.out_dim, m_u]),
                             [m_u, 1, 1],
+                        );
+                    } else {
+                        self.kernels.q35_abgemm_seq.dispatch(
+                            self.vk, cmd, self.batch.set_beta_abt,
+                            &push_u32s(&[lw.wbeta_t_f32, lw.wbeta.in_dim, lw.wbeta.out_dim, m_u]),
+                            [(m_u * lw.wbeta.out_dim).div_ceil(32).max(1), 1, 1],
                         );
                     }
                 }

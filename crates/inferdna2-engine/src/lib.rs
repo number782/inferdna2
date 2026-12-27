@@ -1195,17 +1195,135 @@ fn dispatch_gemm(
     let sm_on = i8_on
         && std::env::var("INF_Q35_GEMM_SMALL").map(|v| v != "0").unwrap_or(true)
         && m_tokens < 16;
+    // Round 138 pp5 small-m variants (m_tokens < 16), selected by
+    // INF_Q35_GEMM_SM_VARIANT (all produce bitwise-identical results to the
+    // SM/R1 kernels; only the work decomposition changes):
+    //   unset/"auto" (default): "v" token-split for m_tokens <= 8 (pp5 38.4 ->
+    //          21.0 ms, pp8 40.7 -> 27.0 ms), "sm" for 9..15 (token-split
+    //          duplicates the weight decode per token, so it loses above m=8;
+    //          kept on the guarded R=1 tile there);
+    //   "sm": guarded R=1 16-token x 128-row tile (round 138, pre-existing);
+    //   "t":   token-split: 1 thread = (1 row, 1 token), 128-thread WG covers
+    //          R = 128/m rows x m tokens (row_local = tid/m, tg = tid % m), so
+    //          consecutive lanes hold the same row and broadcast its weight
+    //          loads while total active threads = N*m (fills all CUs);
+    //          grid gy = ceil(out_dim / (128/m));
+    //   "r64"/"r32"/"r16": SM kernel with local_size_x = ROWS and
+    //          row = gy*ROWS + tid (more, smaller WGs -> better CU spread);
+    //          grid gy = ceil(out_dim / ROWS);
+    //   "v":   token-split with 16B-aligned uvec4 loads for Q6_K/Q8_0 (the
+    //          scalar-load quant types): Q8_0 grid like "t"; Q6_K maps rows by
+    //          residue class (gx=4, row = gx + 4*slot) so the 2-byte row
+    //          alignment is wave-uniform, gy = ceil(ceil(out/4)/(128/m)).
+    //          Requires m.off % 16 == 0 (always true for GGUF 32B-aligned
+    //          tensors); falls back to "t" kernels otherwise.
+    let sm_var = std::env::var("INF_Q35_GEMM_SM_VARIANT").unwrap_or_default();
+    // Default (auto): token-split "v" for m <= 8, guarded R=1 "sm" for 9..15.
+    let variant: &str = match sm_var.as_str() {
+        "" | "auto" => {
+            if m_tokens <= 8 {
+                "v"
+            } else {
+                "sm"
+            }
+        }
+        x => x,
+    };
     if m.in_dim % 256 == 0 && sm_on {
-        let k = match m.ty {
-            GgmlType::Q5_K if pick("q5k") => Some(&kernels.gemm_i8_sm_q5k),
-            GgmlType::Q6_K if pick("q6k") => Some(&kernels.gemm_i8_sm_q6k),
-            GgmlType::Q4_K if pick("q4k") => Some(&kernels.gemm_i8_sm_q4k),
-            GgmlType::Q8_0 if pick("q8") => Some(&kernels.gemm_i8_sm_q8k0),
-            _ => None,
+        let gx_tok = m_tokens.div_ceil(16).max(1);
+        let (k, gx, gy): (Option<&Kernel>, u32, u32) = match variant {
+            "t" => {
+                let rows = (128u32 / m_tokens.max(1)).max(1);
+                let k = match m.ty {
+                    GgmlType::Q5_K if pick("q5k") => Some(&kernels.gemm_i8_sm_t_q5k),
+                    GgmlType::Q6_K if pick("q6k") => Some(&kernels.gemm_i8_sm_t_q6k),
+                    GgmlType::Q4_K if pick("q4k") => Some(&kernels.gemm_i8_sm_t_q4k),
+                    GgmlType::Q8_0 if pick("q8") => Some(&kernels.gemm_i8_sm_t_q8k0),
+                    _ => None,
+                };
+                (k, gx_tok, m.out_dim.div_ceil(rows).max(1))
+            }
+            "r64" => {
+                let k = match m.ty {
+                    GgmlType::Q5_K if pick("q5k") => Some(&kernels.gemm_i8_sm_r64_q5k),
+                    GgmlType::Q6_K if pick("q6k") => Some(&kernels.gemm_i8_sm_r64_q6k),
+                    GgmlType::Q4_K if pick("q4k") => Some(&kernels.gemm_i8_sm_r64_q4k),
+                    GgmlType::Q8_0 if pick("q8") => Some(&kernels.gemm_i8_sm_r64_q8k0),
+                    _ => None,
+                };
+                (k, gx_tok, m.out_dim.div_ceil(64).max(1))
+            }
+            "r32" => {
+                let k = match m.ty {
+                    GgmlType::Q5_K if pick("q5k") => Some(&kernels.gemm_i8_sm_r32_q5k),
+                    GgmlType::Q6_K if pick("q6k") => Some(&kernels.gemm_i8_sm_r32_q6k),
+                    GgmlType::Q4_K if pick("q4k") => Some(&kernels.gemm_i8_sm_r32_q4k),
+                    GgmlType::Q8_0 if pick("q8") => Some(&kernels.gemm_i8_sm_r32_q8k0),
+                    _ => None,
+                };
+                (k, gx_tok, m.out_dim.div_ceil(32).max(1))
+            }
+            "r16" => {
+                let k = match m.ty {
+                    GgmlType::Q5_K if pick("q5k") => Some(&kernels.gemm_i8_sm_r16_q5k),
+                    GgmlType::Q6_K if pick("q6k") => Some(&kernels.gemm_i8_sm_r16_q6k),
+                    GgmlType::Q4_K if pick("q4k") => Some(&kernels.gemm_i8_sm_r16_q4k),
+                    GgmlType::Q8_0 if pick("q8") => Some(&kernels.gemm_i8_sm_r16_q8k0),
+                    _ => None,
+                };
+                (k, gx_tok, m.out_dim.div_ceil(16).max(1))
+            }
+            "v" => {
+                let rows = (128u32 / m_tokens.max(1)).max(1);
+                let ok16 = m.off % 16 == 0;
+                match m.ty {
+                    GgmlType::Q6_K if pick("q6k") && ok16 => (
+                        Some(&kernels.gemm_i8_sm_v_q6k),
+                        4,
+                        m.out_dim.div_ceil(4).div_ceil(rows).max(1),
+                    ),
+                    GgmlType::Q8_0 if pick("q8") && ok16 => (
+                        Some(&kernels.gemm_i8_sm_v_q8k0),
+                        gx_tok,
+                        m.out_dim.div_ceil(rows).max(1),
+                    ),
+                    // Q5_K/Q4_K and non-16B-aligned tensors reuse the T-split
+                    // kernels (same token-split decomposition, bitwise same).
+                    GgmlType::Q5_K if pick("q5k") => (
+                        Some(&kernels.gemm_i8_sm_t_q5k),
+                        gx_tok,
+                        m.out_dim.div_ceil(rows).max(1),
+                    ),
+                    GgmlType::Q6_K if pick("q6k") => (
+                        Some(&kernels.gemm_i8_sm_t_q6k),
+                        gx_tok,
+                        m.out_dim.div_ceil(rows).max(1),
+                    ),
+                    GgmlType::Q4_K if pick("q4k") => (
+                        Some(&kernels.gemm_i8_sm_t_q4k),
+                        gx_tok,
+                        m.out_dim.div_ceil(rows).max(1),
+                    ),
+                    GgmlType::Q8_0 if pick("q8") => (
+                        Some(&kernels.gemm_i8_sm_t_q8k0),
+                        gx_tok,
+                        m.out_dim.div_ceil(rows).max(1),
+                    ),
+                    _ => (None, gx_tok, 1),
+                }
+            }
+            _ => {
+                let k = match m.ty {
+                    GgmlType::Q5_K if pick("q5k") => Some(&kernels.gemm_i8_sm_q5k),
+                    GgmlType::Q6_K if pick("q6k") => Some(&kernels.gemm_i8_sm_q6k),
+                    GgmlType::Q4_K if pick("q4k") => Some(&kernels.gemm_i8_sm_q4k),
+                    GgmlType::Q8_0 if pick("q8") => Some(&kernels.gemm_i8_sm_q8k0),
+                    _ => None,
+                };
+                (k, gx_tok, m.out_dim.div_ceil(128).max(1))
+            }
         };
         if let Some(k) = k {
-            let gx = m_tokens.div_ceil(16).max(1);
-            let gy = m.out_dim.div_ceil(128).max(1);
             k.dispatch(
                 vk,
                 cmd,
