@@ -338,13 +338,16 @@ impl Vulkan {
 
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
-            descriptor_count: 4096,
+            // Generous headroom: engines cache one set per (kernel, buffer,
+            // offset) combination; Dory batched prefill adds per-token
+            // attention/GEMM sets on top of the per-slot GDP sets.
+            descriptor_count: 32768,
             ..Default::default()
         }];
         let desc_pool = device
             .create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo {
-                    max_sets: 1024,
+                    max_sets: 4096,
                         pool_size_count: 1,
                         p_pool_sizes: pool_sizes.as_ptr(),
                         ..Default::default()

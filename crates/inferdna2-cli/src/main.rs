@@ -98,8 +98,9 @@ fn print_help() {
     println!("      --femto-cpu                  force the CPU reference (same as INF_FEMTO_GPU=0; oracle/slow path);");
     println!("                                   GPU expert cache INF_FEMTO_GPU_EXPERT_MB (default auto); Vulkan/alloc failure falls back to CPU;");
     println!("                                   GPU snapshots unsupported (prefix reuse replays from 0));");
-    println!("      --dory-gpu / --dory-cpu      dory2: Vulkan engine (default; run/chat/serve) or CPU f32 reference (oracle/slow; INF_DORY_GPU=0);");
-    println!("                                   run: --loops <1..4> overrides dory2.num_loops; chat/serve: INF_DORY_LOOPS; all: INF_DORY_KV_MODE=per_loop|last_loop;");
+    println!("      --dory-gpu / --dory-cpu      dory2: Vulkan engine (default; run/chat/serve/bench) or CPU f32 reference (oracle/slow; INF_DORY_GPU=0);");
+    println!("      --loops <1..4>               dory2: override GGUF dory2.num_loops (run/chat/serve/bench; default 4; INF_DORY_LOOPS);");
+    println!("                                   dory2: INF_DORY_KV_MODE=per_loop|last_loop;");
     println!("                                   INF_DORY_CTX (default 4096), INF_DORY_Q8K=1 (Q8_K activation emulation; slower), INF_DORY_GEMV_R4=0, INF_DORY_R4_MIN");
     println!("      --yarn-factor <f>            force YaRN RoPE scaling with factor f (default: auto on when ctx > native)");
     println!("      --yarn-orig-max <n>          YaRN original max position (default 32768)");
@@ -243,6 +244,8 @@ struct ModelFlags {
     spec_k: u32,
     spec_ngram: u32,
     cpu_share: u32,
+    dory_loops: Option<u32>,
+    dory_gpu: Option<bool>,
     ngl: Option<u32>,
 }
 
@@ -269,6 +272,8 @@ impl Default for ModelFlags {
             spec_k: 4,
             spec_ngram: 3,
             cpu_share: 0,
+            dory_loops: None,
+            dory_gpu: None,
             ngl: None,
         }
     }
@@ -297,6 +302,8 @@ impl ModelFlags {
             spec_k: self.spec_k,
             spec_ngram: self.spec_ngram,
             cpu_share: self.cpu_share,
+            dory_loops: self.dory_loops,
+            dory_gpu: self.dory_gpu,
             ngl: self.ngl,
         }
     }
@@ -325,6 +332,12 @@ fn try_model_flag(mf: &mut ModelFlags, args: &[String], i: &mut usize) -> Result
         "--spec-k" | "--spec-draft-k" => mf.spec_k = p_u32(val(args, i, a)?, a)?,
         "--spec-ngram" => mf.spec_ngram = p_u32(val(args, i, a)?, a)?,
         "--cpu-share" => mf.cpu_share = p_u32(val(args, i, a)?, a)?,
+        // Dory 2.0 (`dory2`) common flags: accepted by run/chat/serve/bench/
+        // calibrate. `run` also has explicit arms that feed its dedicated
+        // dory2 path; these cover the Session-based commands.
+        "--loops" => mf.dory_loops = Some(p_u32(val(args, i, a)?, a)?),
+        "--dory-gpu" => mf.dory_gpu = Some(true),
+        "--dory-cpu" => mf.dory_gpu = Some(false),
         "--ngl" | "-ngl" => mf.ngl = Some(p_u32(val(args, i, a)?, a)?),
         _ => return Ok(false),
     }

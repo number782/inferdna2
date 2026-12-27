@@ -58,8 +58,8 @@ pub enum Runner<'a> {
     /// Inkling-2-Looped (`inkling2_loop`, femto-mini-1.0_26B) CPU reference.
     FemtoCpu(FemtoCpu),
     /// Dory 2.0 4B (`dory2`) looped-depth hybrid: Vulkan engine (default) or
-    /// CPU f32 reference. Session/chat/serve backend (single-token steps; no
-    /// state snapshots, no speculation).
+    /// CPU f32 reference. Session/chat/serve backend (GPU full-state snapshots
+    /// + prompt-prefix reuse; no speculation).
     Dory2(Dory2Backend),
 }
 
@@ -198,7 +198,8 @@ impl Runner<'_> {
         }
     }
     /// Prefill and capture full-state snapshots after the given token counts
-    /// (hybrid qwen35/qwen35moe and Muse CPU; other backends ignore snapshots).
+    /// (hybrid qwen35/qwen35moe, Muse CPU and Dory2 GPU; other backends ignore
+    /// snapshots).
     pub fn prefill_with_snapshots(
         &mut self,
         ids: &[u32],
@@ -210,6 +211,7 @@ impl Runner<'_> {
             Runner::MuseCpu(e) => e.prefill_with_snapshots(ids, snap_after),
             Runner::Qwen4(e) => e.prefill_with_snapshots(ids, snap_after),
             Runner::FemtoCpu(e) => e.prefill_with_snapshots(ids, snap_after),
+            Runner::Dory2(Dory2Backend::Gpu(e)) => e.prefill_with_snapshots(ids, snap_after),
             _ => {
                 self.prefill(ids)?;
                 Ok(Vec::new())
@@ -463,6 +465,7 @@ impl Runner<'_> {
             Runner::MuseCpu(_) => true,
             Runner::Qwen4(e) => e.supports_state_snapshot(),
             Runner::FemtoCpu(e) => e.supports_state_snapshot(),
+            Runner::Dory2(Dory2Backend::Gpu(e)) => e.supports_state_snapshot(),
             _ => false,
         }
     }
@@ -474,7 +477,8 @@ impl Runner<'_> {
             Runner::MuseCpu(e) => e.snapshot_state(),
             Runner::Qwen4(e) => e.snapshot_state(),
             Runner::FemtoCpu(e) => e.snapshot_state(),
-            _ => Err("state snapshots are supported for qwen35/qwen35moe, muse-glimmer and qwen4exp (GPU) only".into()),
+            Runner::Dory2(Dory2Backend::Gpu(e)) => e.snapshot_state(),
+            _ => Err("state snapshots are supported for qwen35/qwen35moe, muse-glimmer, qwen4exp (GPU) and dory2 (GPU) only".into()),
         }
     }
 
@@ -485,7 +489,8 @@ impl Runner<'_> {
             Runner::MuseCpu(e) => e.restore_state(data),
             Runner::Qwen4(e) => e.restore_state(data),
             Runner::FemtoCpu(e) => e.restore_state(data),
-            _ => Err("state snapshots are supported for qwen35/qwen35moe, muse-glimmer and qwen4exp (GPU) only".into()),
+            Runner::Dory2(Dory2Backend::Gpu(e)) => e.restore_state(data).map(|_| ()),
+            _ => Err("state snapshots are supported for qwen35/qwen35moe, muse-glimmer, qwen4exp (GPU) and dory2 (GPU) only".into()),
         }
     }
 

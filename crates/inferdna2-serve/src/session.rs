@@ -94,6 +94,12 @@ pub struct ModelConfigOpts {
     pub spec_ngram: u32,
     /// CPU-share worker threads for missed MoE experts during decode (0 = off).
     pub cpu_share: u32,
+    /// Dory 2.0 (`dory2`) loop count override (`--loops N`; `None` = fall back
+    /// to `INF_DORY_LOOPS`, then the GGUF `dory2.num_loops` = 4).
+    pub dory_loops: Option<u32>,
+    /// Dory 2.0 (`dory2`) backend override (`--dory-gpu` / `--dory-cpu`;
+    /// `None` = fall back to `INF_DORY_GPU`, default Vulkan).
+    pub dory_gpu: Option<bool>,
     /// Muse-Glimmer: decoder layers whose projections/FFN (and LM head) run on
     /// Vulkan instead of the AVX2 CPU path. `None` = default (31 layers + GPU
     /// head when VRAM allows, greedy fallback otherwise; chosen because it
@@ -125,6 +131,8 @@ impl Default for ModelConfigOpts {
             spec_k: 4,
             spec_ngram: 3,
             cpu_share: 0,
+            dory_loops: None,
+            dory_gpu: None,
             ngl: None,
         }
     }
@@ -953,8 +961,12 @@ impl Session {
 
     /// Dory 2.0 4B (`dory2`): looped-depth hybrid. Vulkan engine by default
     /// (single-token steps; f16 KV; GDP/conv state), CPU f32 reference with
-    /// `INF_DORY_GPU=0`. No state snapshots/speculation, so every request is a
-    /// full replay from position 0 (Session prefix reuse is disabled).
+    /// `--dory-cpu` / `INF_DORY_GPU=0`. `--loops N` (preferred) overrides
+    /// `INF_DORY_LOOPS`; `--dory-gpu`/`--dory-cpu` override `INF_DORY_GPU`.
+    /// The Vulkan engine saves/restores full state (used KV rows for every
+    /// slot, GDP delta state and conv history) for Session prompt-prefix reuse
+    /// and periodic/header checkpoints; the CPU reference replays from 0.
+    /// No speculation/draft support.
     fn open_dory2(
         model: &str,
         o: &ModelConfigOpts,
@@ -968,16 +980,20 @@ impl Session {
         }
         let native_ctx = cfg.context_length.max(1);
         let ctx = o.ctx.unwrap_or(4096).max(1).min(native_ctx);
-        let loops: u32 = std::env::var("INF_DORY_LOOPS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let loops: u32 = o.dory_loops.unwrap_or_else(|| {
+            std::env::var("INF_DORY_LOOPS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+        });
         let kv_mode = std::env::var("INF_DORY_KV_MODE")
             .ok()
             .filter(|s| !s.is_empty());
-        let gpu = std::env::var("INF_DORY_GPU")
-            .map(|v| v != "0")
-            .unwrap_or(true);
+        let gpu = o.dory_gpu.unwrap_or_else(|| {
+            std::env::var("INF_DORY_GPU")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        });
         let runner = if gpu {
             let eng = Dory2Gpu::load(model, loops, kv_mode.as_deref(), ctx as usize)?;
             eprintln!(
@@ -1692,10 +1708,13 @@ impl Session {
         // false`; its per-slot K/V + short-conv state is only valid at the
         // current position, and `set_pos(reuse != pos)` resets it) must not
         // resume from a partial prefix: force full replay (`reset`, reuse=0,
-        // cached_tokens=0). CPU femto and the other engines are unchanged.
+        // cached_tokens=0). Dory2 GPU follows the same rule when snapshots are
+        // unsupported; with full-state snapshots (KV + GDP state/conv history)
+        // it restores exact prefixes like qwen35, while the dory2 CPU reference
+        // stays full replay. CPU femto and the other engines are unchanged.
         let no_rewind_state = (matches!(self.cfg.arch.as_str(), "inkling2_loop" | "inkling2")
             && !self.runner.supports_state_snapshot())
-            || self.cfg.arch == "dory2";
+            || (self.cfg.arch == "dory2" && !self.runner.supports_state_snapshot());
         // Prompt-position logprobs need every prompt position's logits, which
         // batched prefill does not expose; force a full token-by-token replay
         // (no prefix reuse, no snapshot restore/save) for this request.

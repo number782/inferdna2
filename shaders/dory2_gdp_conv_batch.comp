@@ -1,0 +1,48 @@
+#version 460
+// Batched Dory 2.0 GDP depthwise causal conv1d (d_conv = 4) + SiLU + history.
+// Processes `ntok` consecutive tokens in order (stateful); mirrors
+// `dory2_gdp_conv.comp` per token. The three GDP projections live in separate
+// batch buffers: GV [ntok][9216], GK [ntok][1536], GQ [ntok][512]; out CV is
+// packed [ntok][11264] as [v | k | q], matching the delta kernel's layout.
+// Grid [44, 1, 1] (one thread per channel), local_size 256.
+// Bindings: 0 GV, 1 GK, 2 GQ, 3 HIST f32[3*11264] (per slot, in/out),
+//   4 WCONV f32[4*11264], 5 CV f32[ntok*11264]. Push (4 B): ntok.
+layout(local_size_x = 256) in;
+const uint VD = 3072u;
+const uint MV = 9216u; // 3 * VD
+const uint KD = 512u;
+const uint MK = 1536u; // 3 * KD
+const uint CD = 11264u; // MV + MK + KD
+layout(set = 0, binding = 0) readonly buffer GV { float gv[]; };
+layout(set = 0, binding = 1) readonly buffer GK { float gk[]; };
+layout(set = 0, binding = 2) readonly buffer GQ { float gq[]; };
+layout(set = 0, binding = 3) buffer HIST { float hist[]; };
+layout(set = 0, binding = 4) readonly buffer WCONV { float wconv[]; };
+layout(set = 0, binding = 5) writeonly buffer CV { float cv[]; };
+layout(push_constant) uniform PC { uint ntok; };
+float mixed(uint t, uint c) {
+    if (c < MV) return gv[t * MV + c];
+    if (c < MV + MK) return gk[t * MK + (c - MV)];
+    return gq[t * KD + (c - MV - MK)];
+}
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= CD) return;
+    float h0 = hist[c];
+    float h1 = hist[CD + c];
+    float h2 = hist[2u * CD + c];
+    for (uint t = 0u; t < ntok; t++) {
+        float m = mixed(t, c);
+        float acc = wconv[c * 4u] * h0
+            + wconv[c * 4u + 1u] * h1
+            + wconv[c * 4u + 2u] * h2
+            + wconv[c * 4u + 3u] * m;
+        cv[t * CD + c] = acc / (1.0 + exp(-acc));
+        h0 = h1;
+        h1 = h2;
+        h2 = m;
+    }
+    hist[c] = h0;
+    hist[CD + c] = h1;
+    hist[2u * CD + c] = h2;
+}

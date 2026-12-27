@@ -23,6 +23,13 @@
 //  13  film_arena:  o = a*(b+1) + c
 //  14  silu:        o = a/(1+exp(-a))
 //  15  sub:         o = a - b
+// Batched broadcast ops (p1 = row length D, i mod D indexes the vector):
+//  16  film_bcast:     o = a*(b[i%D]+1) + c[i%D]
+//  17  mul_bcast_b:    o = a*b[i%D]
+//  18  mad3_bcast_c:   o = a + b*c[i%D]
+//  19  add_vec_bcast:  o = a + v0[i%D]
+//  20  beta_bcast:     o = sigmoid(a)*softplus(v0[i%D])
+//  21  lerp_bcast_b:   o = a + b[i%D]*(c-a)
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer A { float a[]; };
 layout(set = 0, binding = 1) readonly buffer B { float b[]; };
@@ -65,6 +72,12 @@ void main() {
         case 13u: r = av * (b[b_off + i] + 1.0) + c[c_off + i]; break;
         case 14u: r = av / (1.0 + exp(-av)); break;
         case 15u: r = av - b[b_off + i]; break;
+        case 16u: { uint D = p1_bits; r = av * (b[b_off + (i % D)] + 1.0) + c[c_off + (i % D)]; } break;
+        case 17u: { uint D = p1_bits; r = av * b[b_off + (i % D)]; } break;
+        case 18u: { uint D = p1_bits; r = av + b[b_off + i] * c[c_off + (i % D)]; } break;
+        case 19u: { uint D = p1_bits; r = av + v[v0_off + (i % D)]; } break;
+        case 20u: { uint D = p1_bits; r = sigmoidf(av) * softplusf(v[v0_off + (i % D)]); } break;
+        case 21u: { uint D = p1_bits; r = av + b[b_off + (i % D)] * (c[c_off + i] - av); } break;
         default: r = av; break;
     }
     o[o_off + i] = r;
