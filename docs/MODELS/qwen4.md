@@ -2,6 +2,18 @@
 
 Current-state reference for the `qwen4exp` backend. Round history and raw measurements: [M6_ROUNDS.md §2.86–2.116](../HISTORY/M6_ROUNDS.md), [QWEN4_ORACLE.md](../HISTORY/QWEN4_ORACLE.md), and the round 107–112 handoffs under [tools/ref/](../../tools/ref/round111_handoff.md).
 
+> **Other Qwen4 packs (e.g. `Qwen4-35B-A3B-UD-Q6_K_XL`)**: this page's optimized
+> GPU-decided path was built for the mixed IQ3_XXS recipe below. Packs whose
+> routed experts are **Q6_K** load but fail on the default GPU-MoE path
+> (`record_moe_gpu: layer 0 routed gate type Q6_K unsupported`). They run via
+> the host-decided fallback with `INF_QWEN4_HOST_MOE=1 INF_QWEN4_CACHE_SLOTS=32`
+> (ctx 131072 works through host QSA) at ~18–19 tok/s decode (ctx 4096) /
+> ~15 tok/s (ctx 131072) on the RX 6600M, vs ~20.5 tok/s for a forked llama.cpp
+> MTP setup; no GPU QSA/snapshots/MTP/batch prefill in that fallback. See
+> [qwen4_q6xl_replication.md](../../tools/ref/qwen4_q6xl_replication.md) for
+> measurements, caveats and the follow-up list (Q6_K GPU-MoE kernels, Qwen4 MTP,
+> host-MoE snapshots).
+
 ## At a glance
 
 | | |

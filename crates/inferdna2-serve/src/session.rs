@@ -714,6 +714,13 @@ fn snap_max_entries() -> usize {
     env_usize("INF_SNAP_MAX", 48).clamp(2, 1024)
 }
 
+/// Stateful engines whose `set_pos` cannot rewind recurrent state must replay
+/// the prompt from position 0 unless full-state snapshots are available.
+fn engine_requires_full_prefix_replay(arch: &str, supports_snapshot: bool) -> bool {
+    matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp" | "dory2")
+        && !supports_snapshot
+}
+
 /// Candidate snapshots for `prompt`, best first: longest matching token prefix,
 /// ties prefer End > Prefill > Boundary and newer use. Snapshots at
 /// `prompt.len()` must carry logits (prefill/end do; boundary ones do not).
@@ -1703,18 +1710,19 @@ impl Session {
         // prefill snapshot at `prompt.len()` also allows fully-reused identical
         // prompts (the snapshot carries the prefill logits).
         let lcp = common_prefix_len(&self.kv_tokens, prompt);
-        // Engines that cannot rewind their recurrent state on `set_pos` (the
-        // GPU femto forward: `inkling2_loop` with `supports_state_snapshot() ==
-        // false`; its per-slot K/V + short-conv state is only valid at the
-        // current position, and `set_pos(reuse != pos)` resets it) must not
-        // resume from a partial prefix: force full replay (`reset`, reuse=0,
-        // cached_tokens=0). Dory2 GPU follows the same rule when snapshots are
-        // unsupported; with full-state snapshots (KV + GDP state/conv history)
-        // it restores exact prefixes like qwen35, while the dory2 CPU reference
-        // stays full replay. CPU femto and the other engines are unchanged.
-        let no_rewind_state = (matches!(self.cfg.arch.as_str(), "inkling2_loop" | "inkling2")
-            && !self.runner.supports_state_snapshot())
-            || (self.cfg.arch == "dory2" && !self.runner.supports_state_snapshot());
+        // Engines that cannot rewind their recurrent state on `set_pos` must
+        // not resume from a partial prefix when snapshots are unavailable:
+        // force full replay (`reset`, reuse=0, cached_tokens=0). This covers
+        // the GPU femto forward (`inkling2_loop`), Dory2 GPU without
+        // snapshots, and Qwen4 host-MoE/host-QSA/CPU fallbacks (their `set_pos`
+        // is ignored; previously they were wrongly marked as cached and
+        // appended the suffix to stale GDN/QSA state, corrupting repeat and
+        // multi-turn requests). With full-state snapshots, qwen35/qwen4 GPU/
+        // dory2 GPU restore exact prefixes instead.
+        let no_rewind_state = engine_requires_full_prefix_replay(
+            self.cfg.arch.as_str(),
+            self.runner.supports_state_snapshot(),
+        );
         // Prompt-position logprobs need every prompt position's logits, which
         // batched prefill does not expose; force a full token-by-token replay
         // (no prefix reuse, no snapshot restore/save) for this request.
@@ -2849,8 +2857,9 @@ mod spec_tests {
 use super::{
     apply_logit_bias,
     decode_snapshot_file, encode_snapshot_file, pick_spread, prompt_lookup_draft, prune_snapshots,
-    log_softmax_topk, prompt_token_logprob, select_snapshot_points, snap_file_name,
-    snapshot_candidates, SnapKind, SpecMode, StateSnapshot, TokenLogprob,
+    engine_requires_full_prefix_replay, log_softmax_topk, prompt_token_logprob,
+    select_snapshot_points, snap_file_name, snapshot_candidates, SnapKind, SpecMode, StateSnapshot,
+    TokenLogprob,
 };
 
 fn snap_entry(pos: usize, tokens: &[u32], kind: SnapKind, last_used: u64, bytes: usize) -> StateSnapshot {
@@ -3133,5 +3142,21 @@ fn snap_entry(pos: usize, tokens: &[u32], kind: SnapKind, last_used: u64, bytes:
             .unwrap()
             .0;
         assert_eq!(best, 1);
+    }
+
+    #[test]
+    fn full_prefix_replay_gating_for_stateful_backends() {
+        // Without snapshots, engines whose set_pos cannot rewind GDN/QSA/KV
+        // state must replay the prompt from position 0 (never claim cached
+        // tokens); with snapshots they may restore exact prefixes.
+        for arch in ["inkling2_loop", "inkling2", "qwen4exp", "dory2"] {
+            assert!(engine_requires_full_prefix_replay(arch, false), "{arch}");
+            assert!(!engine_requires_full_prefix_replay(arch, true), "{arch}");
+        }
+        // Engines that rewind via set_pos / other state keep their old path.
+        for arch in ["qwen35", "qwen35moe", "qwen3", "muse-glimmer", "qwen4"] {
+            assert!(!engine_requires_full_prefix_replay(arch, false), "{arch}");
+            assert!(!engine_requires_full_prefix_replay(arch, true), "{arch}");
+        }
     }
 }
