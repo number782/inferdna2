@@ -117,6 +117,77 @@ pub struct MuseConfig {
     pub logit_softcap: f32,
 }
 
+/// Dory 2.0 4B (`dory2`) looped-depth dense hybrid parameters (round 138
+/// Dory-in-inf deliverable). 52 physical layers = `n_input` (14) + `n_recurrent`
+/// (24, run `n_loops`..=1 times) + `n_output` (14); virtual layers at L=4 = 124.
+/// `layer_pattern` has one char per physical layer: `M` GDP linear attention,
+/// `-` relu2 MLP, `*` NoPE full GQA. The GDP geometry below is the full
+/// architecture config for the new-arch port; see tools/ref/DELIVERABLES.md.
+#[derive(Debug, Clone)]
+pub struct Dory2Config {
+    pub n_input: u32,
+    pub n_recurrent: u32,
+    pub n_output: u32,
+    /// Default loop count (`dory2.num_loops`); runtime override in 1..=max_loops.
+    pub n_loops: u32,
+    pub max_loops: u32,
+    pub layer_pattern: String,
+    /// `per_loop` (GGUF default: distinct attention KV per loop pass) or
+    /// `last_loop` (recurrent full-attention layers share one KV slot).
+    pub kv_cache_mode: String,
+    pub cond_hidden: u32,
+    pub adapter_rank: u32,
+    pub input_mixing: bool,
+    pub ssm_conv: u32,
+    pub ssm_inner: u32,
+    pub ssm_state: u32,
+    pub ssm_dt_rank: u32,
+    pub ssm_groups: u32,
+    pub ssm_householder: u32,
+}
+
+impl Dory2Config {
+    /// Physical layer indices of the virtual schedule at `loops` passes.
+    pub fn physical_schedule(&self, loops: u32) -> Vec<u32> {
+        let mut v = Vec::with_capacity((self.n_input + self.n_recurrent * loops + self.n_output) as usize);
+        for i in 0..self.n_input {
+            v.push(i);
+        }
+        for _ in 0..loops {
+            for i in 0..self.n_recurrent {
+                v.push(self.n_input + i);
+            }
+        }
+        for i in 0..self.n_output {
+            v.push(self.n_input + self.n_recurrent + i);
+        }
+        v
+    }
+    pub fn virtual_layers(&self, loops: u32) -> u32 {
+        self.n_input + self.n_recurrent * loops + self.n_output
+    }
+    /// Number of attention KV slots: per-loop gives every virtual `*` layer a
+    /// slot; last_loop shares recurrent-full-attention slots across loops.
+    pub fn n_kv_slots(&self, loops: u32) -> u32 {
+        let mut n = 0u32;
+        for (p, c) in self.layer_pattern.bytes().enumerate() {
+            if c != b'*' {
+                continue;
+            }
+            let p = p as u32;
+            let in_recurrent = p >= self.n_input && p < self.n_input + self.n_recurrent;
+            n += if !in_recurrent {
+                1
+            } else if self.kv_cache_mode == "last_loop" {
+                1
+            } else {
+                loops
+            };
+        }
+        n
+    }
+}
+
 /// `prism.hadamard`: Hadamard-folded weights. A folded weight stores
 /// `W_f = W * D * H` (per-input-width +1/-1 signs `D`, normalized block
 /// Sylvester-Walsh-Hadamard `H`); the forward pass must read the transformed
@@ -268,6 +339,8 @@ pub struct ModelConfig {
     pub muse: Option<MuseConfig>,
     /// Inkling-2 / Inkling-2-Looped architecture parameters (None otherwise).
     pub inkling2: Option<Inkling2Config>,
+    /// Dory 2.0 4B architecture parameters (None for other architectures).
+    pub dory: Option<Dory2Config>,
     /// `prism.hadamard` folded-weight metadata, when the model uses it.
     pub prism: Option<PrismConfig>,
 }
@@ -686,6 +759,7 @@ fn parse_inkling2<M: Meta>(g: &M, arch: &str) -> Result<ModelConfig, String> {
         qwen4: None,
         muse: None,
         inkling2: Some(inkling2),
+        dory: None,
         prism,
     })
 }
@@ -710,12 +784,13 @@ impl ModelConfig {
         let is_qwen4 = arch == "qwen4exp";
         let is_muse = arch == "muse-glimmer" || arch == "muse_glimmer";
         let is_inkling2 = arch == "inkling2_loop" || arch == "inkling2";
+        let is_dory = arch == "dory2";
         if is_inkling2 {
             return parse_inkling2(g, &arch);
         }
-        if !arch.starts_with("qwen3") && !is_ernie && !is_qwen35 && !is_qwen4 && !is_muse {
+        if !arch.starts_with("qwen3") && !is_ernie && !is_qwen35 && !is_qwen4 && !is_muse && !is_dory {
             return Err(format!(
-                "unsupported architecture '{arch}' (this engine targets qwen3 / qwen3moe / qwen35 / qwen4exp / ernie4_5-moe / muse-glimmer / inkling2_loop)"
+                "unsupported architecture '{arch}' (this engine targets qwen3 / qwen3moe / qwen35 / qwen4exp / ernie4_5-moe / muse-glimmer / inkling2_loop / dory2)"
             ));
         }
         let key = |k: &str| format!("{arch}.{k}");
@@ -748,7 +823,7 @@ impl ModelConfig {
             .ok_or_else(|| format!("missing metadata key '{}'", key("feed_forward_length")))?;
         let rope_theta = g
             .get_f32(&key("rope.freq_base"))
-            .unwrap_or(1_000_000.0);
+            .unwrap_or(if is_dory { 0.0 } else { 1_000_000.0 });
         let rms_eps = g
             .get_f32(&key("attention.layer_norm_rms_epsilon"))
             .unwrap_or(1e-6);
@@ -771,7 +846,7 @@ impl ModelConfig {
             .get_u32(&key("interleave_moe_layer_step"))
             .unwrap_or(1)
             .max(1);
-        let has_qk_norm = !is_ernie;
+        let has_qk_norm = !is_ernie && !is_dory;
         let rope_norm_style = is_ernie;
 
         if head_dim % 32 != 0 {
@@ -900,6 +975,82 @@ impl ModelConfig {
             None
         };
 
+        // Dory 2.0 4B (`dory2`): looped-depth dense hybrid. Validate the
+        // metadata invariants the fork's loader checks (pattern length,
+        // positive loop counts, GDP Householder geometry, per_loop/last_loop).
+        let dory: Option<Dory2Config> = if is_dory {
+            let n_input = need_u32("input_layer_count")?;
+            let n_recurrent = need_u32("recurrent_layer_count")?;
+            let n_output = need_u32("output_layer_count")?;
+            let n_loops = need_u32("num_loops")?;
+            let max_loops = g.get_u32(&key("loop_conditioning.max_loops")).unwrap_or(n_loops);
+            let pattern = g
+                .get_str(&key("layer_pattern"))
+                .ok_or_else(|| format!("missing metadata key '{}'", key("layer_pattern")))?
+                .to_string();
+            let kv_cache_mode = g
+                .get_str(&key("recurrent_kv_cache_mode"))
+                .unwrap_or("last_loop")
+                .to_string();
+            if kv_cache_mode != "per_loop" && kv_cache_mode != "last_loop" {
+                return Err(format!(
+                    "dory2.recurrent_kv_cache_mode must be per_loop or last_loop (got '{kv_cache_mode}')"
+                ));
+            }
+            if n_recurrent == 0 || n_loops == 0 || max_loops == 0 {
+                return Err("dory2: recurrent_layer_count/num_loops/max_loops must be > 0".into());
+            }
+            if pattern.len() != n_layers as usize {
+                return Err(format!(
+                    "dory2.layer_pattern length {} != block_count {}",
+                    pattern.len(),
+                    n_layers
+                ));
+            }
+            if n_input + n_recurrent + n_output != n_layers {
+                return Err(format!(
+                    "dory2: input({n_input}) + recurrent({n_recurrent}) + output({n_output}) != block_count {n_layers}"
+                ));
+            }
+            if pattern.bytes().any(|c| c != b'M' && c != b'-' && c != b'*') {
+                return Err("dory2.layer_pattern may contain only 'M', '-', '*'".into());
+            }
+            let ssm_conv = need_u32("ssm.conv_kernel")?;
+            let ssm_inner = need_u32("ssm.inner_size")?;
+            let ssm_state = need_u32("ssm.state_size")?;
+            let ssm_dt_rank = need_u32("ssm.time_step_rank")?;
+            let ssm_groups = need_u32("ssm.group_count")?;
+            let ssm_householder = need_u32("ssm.householder_count")?;
+            if ssm_householder == 0 || ssm_householder > 16 || ssm_conv < 2
+                || ssm_dt_rank == 0 || ssm_groups == 0 || ssm_state == 0
+                || ssm_dt_rank % ssm_groups != 0
+            {
+                return Err(format!(
+                    "dory2: invalid GDP geometry (conv={ssm_conv} inner={ssm_inner} state={ssm_state} dt_rank={ssm_dt_rank} groups={ssm_groups} householder={ssm_householder})"
+                ));
+            }
+            Some(Dory2Config {
+                n_input,
+                n_recurrent,
+                n_output,
+                n_loops,
+                max_loops,
+                layer_pattern: pattern,
+                kv_cache_mode,
+                cond_hidden: need_u32("loop_conditioning.hidden_size")?,
+                adapter_rank: g.get_u32(&key("loop_adapter_rank")).unwrap_or(0),
+                input_mixing: g.get_bool(&key("loop_input_mixing")).unwrap_or(false),
+                ssm_conv,
+                ssm_inner,
+                ssm_state,
+                ssm_dt_rank,
+                ssm_groups,
+                ssm_householder,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             arch,
             n_layers,
@@ -926,6 +1077,7 @@ impl ModelConfig {
             qwen4,
             muse,
             inkling2: None,
+            dory,
             prism: None,
         })
     }
@@ -1039,6 +1191,136 @@ pub fn validate_dense(g: &Gguf, cfg: &ModelConfig) -> Result<(), String> {
         Err(format!(
             "model layout validation failed ({} problems): {}",
             missing.len(),
+            shown.join("; ")
+        ))
+    }
+}
+
+/// Validate the complete Dory 2.0 tensor map (774 tensors for the 4B model)
+/// against the parsed `dory2` metadata. Every shape is `[in, out]` (GGUF ne0,
+/// ne1) with trailing unit dims ignored; quant types are not restricted here
+/// (all GGUF quants present in the supported pack are accepted).
+pub fn validate_dory2(g: &Gguf, cfg: &ModelConfig) -> Result<(), String> {
+    let d = cfg
+        .dory
+        .as_ref()
+        .ok_or("validate_dory2: ModelConfig has no dory2 section")?;
+    let h = cfg.hidden as u64;
+    let ff = cfg.ffn as u64;
+    let vocab = cfg.vocab as u64;
+    let nh = cfg.n_heads as u64;
+    let nk = cfg.n_kv_heads as u64;
+    let hd = cfg.head_dim as u64;
+    let hv = d.ssm_dt_rank as u64;
+    let hk = d.ssm_groups as u64;
+    let m = d.ssm_householder as u64;
+    let sk = d.ssm_state as u64;
+    let kd = sk * hk;
+    let sv = d.ssm_inner as u64 / hv;
+    let vd = sv * hv;
+    let conv_ch = m * vd + (m + 1) * kd;
+    let cond = d.cond_hidden as u64;
+    let rank = d.adapter_rank as u64;
+    if d.n_input + d.n_recurrent + d.n_output != cfg.n_layers {
+        return Err("dory2: layer counts do not add up to block_count".into());
+    }
+    let mut bad: Vec<String> = Vec::new();
+    {
+        let check = |name: &str, want: &[u64], bad: &mut Vec<String>| match g.tensor(name) {
+            None => bad.push(format!("{name} (missing)")),
+            Some(t) => {
+                let mut dims = t.dims.clone();
+                while dims.len() > want.len() && dims.last() == Some(&1) {
+                    dims.pop();
+                }
+                if dims != want {
+                    bad.push(format!("{name}: dims {:?}, expected {:?}", t.dims, want));
+                }
+            }
+        };
+        check("token_embd.weight", &[h, vocab], &mut bad);
+        check("output_norm.weight", &[h], &mut bad);
+        if !cfg.tie_embeddings {
+            check("output.weight", &[h, vocab], &mut bad);
+        }
+        check("state_alpha.weight", &[h], &mut bad);
+        check("state_update.weight", &[h, h], &mut bad);
+        check("state_update.bias", &[h], &mut bad);
+        check("loop_cond_down.weight", &[cond, cond], &mut bad);
+        check("loop_cond_down.bias", &[cond], &mut bad);
+        check("loop_cond_up.weight", &[2 * cond, cond], &mut bad);
+        check("loop_cond_up.bias", &[cond], &mut bad);
+        check("loop_entry_norm.weight", &[h], &mut bad);
+        check("loop_entry_gamma.weight", &[cond, h], &mut bad);
+        check("loop_entry_gamma.bias", &[h], &mut bad);
+        check("loop_entry_beta.weight", &[cond, h], &mut bad);
+        check("loop_entry_beta.bias", &[h], &mut bad);
+        check("loop_exit_gate.weight", &[cond, h], &mut bad);
+        check("loop_exit_gate.bias", &[h], &mut bad);
+        if d.input_mixing {
+            check("loop_input_mix.weight", &[cond, h], &mut bad);
+            check("loop_input_mix.bias", &[h], &mut bad);
+        }
+        for (p, kind) in d.layer_pattern.bytes().enumerate() {
+            let pre = format!("blk.{p}.");
+            check(&format!("{pre}attn_norm.weight"), &[h], &mut bad);
+            match kind {
+                b'M' => {
+                    check(&format!("{pre}attn_q.weight"), &[h, kd], &mut bad);
+                    check(&format!("{pre}attn_k.weight"), &[h, m * kd], &mut bad);
+                    check(&format!("{pre}attn_v.weight"), &[h, m * vd], &mut bad);
+                    check(&format!("{pre}attn_gate.weight"), &[h, vd], &mut bad);
+                    check(&format!("{pre}ssm_alpha.weight"), &[h, hv], &mut bad);
+                    check(&format!("{pre}ssm_beta.weight"), &[h, m * hv], &mut bad);
+                    check(&format!("{pre}ssm_a"), &[hv], &mut bad);
+                    check(&format!("{pre}ssm_dt.bias"), &[hv], &mut bad);
+                    check(
+                        &format!("{pre}ssm_conv1d.weight"),
+                        &[d.ssm_conv as u64, conv_ch],
+                        &mut bad,
+                    );
+                    check(&format!("{pre}ssm_norm.weight"), &[vd], &mut bad);
+                    check(&format!("{pre}ssm_out.weight"), &[vd, h], &mut bad);
+                }
+                b'*' => {
+                    check(&format!("{pre}attn_q.weight"), &[h, nh * hd], &mut bad);
+                    check(&format!("{pre}attn_k.weight"), &[h, nk * hd], &mut bad);
+                    check(&format!("{pre}attn_v.weight"), &[h, nk * hd], &mut bad);
+                    check(&format!("{pre}attn_output.weight"), &[nh * hd, h], &mut bad);
+                }
+                b'-' => {
+                    check(&format!("{pre}ffn_up.weight"), &[h, ff], &mut bad);
+                    check(&format!("{pre}ffn_down.weight"), &[ff, h], &mut bad);
+                }
+                other => {
+                    bad.push(format!("blk.{p}: invalid pattern char '{}'", other as char));
+                }
+            }
+            if p as u32 >= d.n_input {
+                check(&format!("{pre}loop_adapter_down.weight"), &[h, rank], &mut bad);
+                check(&format!("{pre}loop_adapter_up.weight"), &[rank, h], &mut bad);
+                check(
+                    &format!("{pre}loop_adapter_gate.weight"),
+                    &[rank, rank],
+                    &mut bad,
+                );
+                check(&format!("{pre}loop_adapter_gate.bias"), &[rank], &mut bad);
+                for nm in ["loop_gamma", "loop_beta", "loop_gate"] {
+                    check(&format!("{pre}{nm}.weight"), &[cond, h], &mut bad);
+                    check(&format!("{pre}{nm}.bias"), &[h], &mut bad);
+                }
+            } else if g.tensor(&format!("{pre}loop_gate.weight")).is_some() {
+                bad.push(format!("blk.{p}: input layer must not carry loop conditioning"));
+            }
+        }
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        let shown: Vec<&str> = bad.iter().take(12).map(|s| s.as_str()).collect();
+        Err(format!(
+            "dory2 tensor map validation failed ({} problems): {}",
+            bad.len(),
             shown.join("; ")
         ))
     }
@@ -1393,5 +1675,36 @@ mod tests {
         };
         let err = parse_prism(&fake).unwrap_err();
         assert!(err.contains("version 2 requires tied_output"), "{err}");
+    }
+
+    /// Real Dory 2.0 GGUF metadata + tensor-map validation. Ignored by default;
+    /// run with `INF_DORY_GGUF=<path>` (or the default niruai path under
+    /// tools/ref/scan_work/dory_oracle) and `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn dory2_real_gguf_validates() {
+        let path = std::env::var("INF_DORY_GGUF").unwrap_or_else(|_| {
+            r"S:\work\inf\tools\ref\scan_work\dory_oracle\Dory2.0-4B-Q4_K_M.niruai.gguf".into()
+        });
+        let g = inferdna2_gguf::Gguf::open(&path).expect("open dory2 gguf");
+        let cfg = ModelConfig::from_gguf(&g).expect("parse dory2 ModelConfig");
+        assert_eq!(cfg.arch, "dory2");
+        let d = cfg.dory.as_ref().expect("dory config");
+        assert_eq!(
+            (d.n_input, d.n_recurrent, d.n_output, d.n_loops, d.max_loops),
+            (14, 24, 14, 4, 4)
+        );
+        assert_eq!((cfg.n_layers, cfg.hidden, cfg.ffn), (52, 3072, 12288));
+        assert_eq!((cfg.n_heads, cfg.n_kv_heads, cfg.head_dim), (24, 8, 128));
+        assert_eq!((cfg.vocab, d.kv_cache_mode.as_str()), (131072, "per_loop"));
+        assert_eq!(d.physical_schedule(4).len(), 124);
+        assert_eq!(d.n_kv_slots(4), 15);
+        validate_dory2(&g, &cfg).expect("dory2 tensor map");
+        eprintln!(
+            "dory2 OK: {} physical ({} virtual at L=4), {} KV slots, all tensor shapes validated",
+            cfg.n_layers,
+            d.virtual_layers(4),
+            d.n_kv_slots(4)
+        );
     }
 }

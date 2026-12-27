@@ -1,8 +1,9 @@
-//! Byte-level BPE tokenizer built from GGUF tokenizer metadata (Qwen2/Qwen3 style).
+//! Byte-level BPE tokenizer built from GGUF tokenizer metadata (Qwen2/Qwen3 style,
+//! plus Pixtral/Tekken for Dory 2.0).
 //!
 //! Verified against the reference `tokenizer.json` (see `inferdna2 tok` / tests). Special
 //! tokens (GGUF token_type 3 = control, 4 = user_defined) are matched directly in the
-//! input before BPE; normal text is regex-split with the Qwen2 pre-tokenizer pattern,
+//! input before BPE; normal text is regex-split with the model's pre-tokenizer pattern,
 //! byte-level mapped, then merged with the GGUF merge ranks.
 
 use fancy_regex::Regex;
@@ -28,6 +29,18 @@ pub const QWEN35_PRETOKENIZER: &str =
 /// and line breaks.
 pub const LLAMA4_PRETOKENIZER: &str =
     r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// Pixtral / Tekken pre-tokenizer for `tokenizer.ggml.pre = "pixtral"` (Dory 2.0).
+///
+/// llama.cpp maps `pixtral` to `LLAMA_VOCAB_PRE_TYPE_TEKKEN`; the pattern below
+/// is the fork reference's (`shan18/llama.cpp` `nemotron-academia`) adapted
+/// tokenizer.json regex. It splits letter runs at case boundaries (the
+/// `[^a-z]`/`[^A-Z]` lookahead trick is the collapsed-Unicode form of
+/// `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+`, etc.),
+/// numbers one digit at a time, punctuation runs (including trailing `/` and
+/// newlines), and whitespace. Unlike `llama4` there are no contraction rules.
+pub const PIXTRAL_PRETOKENIZER: &str =
+    r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 pub const TOKEN_TYPE_NORMAL: i32 = 1;
 pub const TOKEN_TYPE_CONTROL: i32 = 3;
@@ -117,12 +130,13 @@ impl Tokenizer {
             && pre != "qwen4"
             && pre != "llama4"
             && pre != "inkling2"
+            && pre != "pixtral"
         {
             return Err(format!(
-                "unsupported tokenizer.ggml.pre '{pre}' (expected qwen2, qwen3, qwen35, qwen4, llama4 or inkling2)"
+                "unsupported tokenizer.ggml.pre '{pre}' (expected qwen2, qwen3, qwen35, qwen4, llama4, inkling2 or pixtral)"
             ));
         }
-        let ignore_merges = pre == "inkling2";
+        let ignore_merges = pre == "inkling2" || pre == "pixtral";
 
         let tokens = g
             .get_string_array("tokenizer.ggml.tokens")
@@ -234,8 +248,16 @@ impl Tokenizer {
         if spm && bos_id.is_none() {
             bos_id = Some(tokens.iter().position(|s| s == "<s>").unwrap_or(1) as u32);
         }
-        let add_bos = if spm || ignore_merges {
+        let add_bos = if spm || (ignore_merges && pre != "pixtral") {
             false
+        } else if pre == "pixtral" {
+            // llama.cpp maps `pixtral` to TEKKEN, whose pre-type default is
+            // add_bos=true, then lets `tokenizer.ggml.add_bos_token` override it.
+            // Dory 2.0 writes add_bos_token=false, so no BOS is prepended.
+            g.metadata
+                .get("tokenizer.ggml.add_bos_token")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
         } else {
             g.metadata
                 .get("tokenizer.ggml.add_bos_token")
@@ -247,6 +269,8 @@ impl Tokenizer {
             QWEN35_PRETOKENIZER
         } else if pre == "llama4" || pre == "inkling2" {
             LLAMA4_PRETOKENIZER
+        } else if pre == "pixtral" {
+            PIXTRAL_PRETOKENIZER
         } else {
             QWEN2_PRETOKENIZER
         })
@@ -1879,5 +1903,510 @@ mod tests {
         let plain = render_chat_template("qwen4", Some(tmpl), &msgs, false, &[]).unwrap();
         assert!(plain.starts_with("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"), "{plain}");
         assert!(!plain.contains("# Tools"), "{plain}");
+    }
+
+    // ------------------------------------------------------------------
+    // Pixtral / Tekken pre-tokenizer (Dory 2.0)
+    // ------------------------------------------------------------------
+
+    fn regex_pieces_re(re: &Regex, text: &str) -> Vec<String> {
+        re.find_iter(text)
+            .map(|m| m.unwrap().as_str().to_string())
+            .collect()
+    }
+
+    fn regex_pieces(pattern: &str, text: &str) -> Vec<String> {
+        regex_pieces_re(&Regex::new(pattern).unwrap(), text)
+    }
+
+    fn pixtral_pieces(text: &str) -> Vec<String> {
+        regex_pieces(PIXTRAL_PRETOKENIZER, text)
+    }
+
+    /// Minimal byte-level BPE tokenizer using the pixtral pre-tokenizer and
+    /// `ignore_merges`: control `<s>` (0), `</s>` (1), the user-defined
+    /// think-open token (2), control `[INST]` (3); one normal token per
+    /// byte-encoder char; then `extra_words` (normal). `merges` are
+    /// `(left, right)` in rank order.
+    fn pixtral_test_tokenizer(
+        extra_words: &[&str],
+        merges: &[(&str, &str)],
+        add_bos: bool,
+    ) -> Tokenizer {
+        let byte_encoder = build_byte_encoder();
+        let mut byte_decoder = HashMap::new();
+        let mut tokens: Vec<String> = Vec::new();
+        let mut token_types: Vec<i32> = Vec::new();
+        let mut tok_to_id: HashMap<String, u32> = HashMap::new();
+        let mut specials: Vec<(String, u32)> = Vec::new();
+        for (s, ty) in [
+            ("<s>", TOKEN_TYPE_CONTROL),
+            ("</s>", TOKEN_TYPE_CONTROL),
+            ("\u{3c}think\u{3e}", TOKEN_TYPE_USER_DEFINED),
+            ("[INST]", TOKEN_TYPE_CONTROL),
+        ] {
+            let id = tokens.len() as u32;
+            tokens.push(s.to_string());
+            token_types.push(ty);
+            specials.push((s.to_string(), id));
+        }
+        for (b, &c) in byte_encoder.iter().enumerate() {
+            let s = c.to_string();
+            let id = tokens.len() as u32;
+            tok_to_id.insert(s.clone(), id);
+            tokens.push(s);
+            token_types.push(TOKEN_TYPE_NORMAL);
+            byte_decoder.insert(c, b as u8);
+        }
+        for w in extra_words {
+            let id = tokens.len() as u32;
+            tok_to_id.insert(w.to_string(), id);
+            tokens.push(w.to_string());
+            token_types.push(TOKEN_TYPE_NORMAL);
+        }
+        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.1.cmp(&b.1)));
+        let merges: HashMap<String, u32> = merges
+            .iter()
+            .enumerate()
+            .map(|(rank, (a, b))| (format!("{a} {b}"), rank as u32))
+            .collect();
+        let n_vocab = tokens.len();
+        Tokenizer {
+            tokens,
+            token_types,
+            n_vocab,
+            tok_to_id,
+            merges,
+            specials,
+            eos_id: 1,
+            eot_id: 1,
+            bos_id: Some(0),
+            add_bos,
+            pad_id: None,
+            pre: "pixtral".to_string(),
+            chat_template: None,
+            byte_encoder,
+            byte_decoder,
+            re: Regex::new(PIXTRAL_PRETOKENIZER).unwrap(),
+            spm: false,
+            ignore_merges: true,
+            spm_scores: Vec::new(),
+            byte_tokens: [0; 256],
+            spm_add_bos: false,
+            spm_add_space_prefix: false,
+        }
+    }
+
+    fn byte_id(t: &Tokenizer, b: u8) -> u32 {
+        t.token_to_id(&t.byte_encoder[b as usize].to_string()).unwrap()
+    }
+
+    #[test]
+    fn pixtral_pretokenizer_splits_like_reference() {
+        // Expected pieces were checked against llama.cpp @ c7a200958
+        // (`llama-tokenize --ids`) for Dory 2.0; see
+        // tools/ref/scan_work/dory_tok/dory_tok_report.md.
+        let cases: &[(&str, &[&str])] = &[
+            ("Hello", &["Hello"]),
+            (
+                "The capital of France is",
+                &["The", " capital", " of", " France", " is"],
+            ),
+            (
+                "Once upon a time, in a small village by the sea,",
+                &[
+                    "Once", " upon", " a", " time", ",", " in", " a", " small", " village", " by",
+                    " the", " sea", ",",
+                ],
+            ),
+            // No contraction rules in pixtral: "'t" is an optional punctuation
+            // prefix + a lowercase letter run.
+            ("don't", &["don", "'t"]),
+            (
+                "I'm we'll they've you'd I'll",
+                &[
+                    "I", "'m", " we", "'ll", " they", "'ve", " you", "'d", " I", "'ll",
+                ],
+            ),
+            // Digits are split one at a time.
+            ("1234567890", &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]),
+            ("A1B2c3", &["A", "1", "B", "2", "c", "3"]),
+            // Case-run splitting: uppercase run + lowercase run stays one word,
+            // lowercase -> uppercase starts a new piece.
+            (
+                "ABC def GHI jkl ABCdef abcDEF",
+                &["ABC", " def", " GHI", " jkl", " ABCdef", " abc", "DEF"],
+            ),
+            ("ALLCAPS", &["ALLCAPS"]),
+            ("x²+y³=z", &["x", "²", "+y", "³", "=z"]),
+            (
+                "http://example.com/a/b?q=1",
+                &[
+                    "http", "://", "example", ".com", "/a", "/b", "?q", "=", "1",
+                ],
+            ),
+            ("foo\r\nbar", &["foo", "\r\n", "bar"]),
+            (
+                "  leading and trailing  ",
+                &[" ", " leading", " and", " trailing", "  "],
+            ),
+            ("Hello\n\nWorld\r\n!", &["Hello", "\n\n", "World", "\r\n", "!"]),
+            ("   \t\n  ", &["   \t\n", "  "]),
+            ("a<b c>d e&f", &["a", "<b", " c", ">d", " e", "&f"]),
+            ("日本語テスト 한국어 Привет", &["日本語テスト", " 한국어", " Привет"]),
+            ("Café naïve résumé — 東京 😀", &["Café", " naïve", " résumé", " —", " 東京", " 😀"]),
+            ("", &[]),
+        ];
+        for (text, expected) in cases {
+            let got = pixtral_pieces(text);
+            let exp: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+            assert_eq!(got, exp, "text={text:?}");
+        }
+    }
+
+    #[test]
+    fn pixtral_ignore_merges_and_bpe_terms() {
+        let t = pixtral_test_tokenizer(
+            &["Hello", "Ġhello", "don", "'t", "he", "12"],
+            &[("h", "e"), ("1", "2")],
+            false,
+        );
+        // Whole pre-token present in vocab -> emitted directly (ignore_merges).
+        assert_eq!(t.encode("Hello"), vec![t.token_to_id("Hello").unwrap()]);
+        assert_eq!(t.encode(" hello"), vec![t.token_to_id("Ġhello").unwrap()]);
+        // Vocab lookup is case-sensitive after byte mapping: " Hello" -> "ĠHello".
+        assert_eq!(
+            t.encode(" Hello"),
+            vec![
+                byte_id(&t, b' '),
+                byte_id(&t, b'H'),
+                byte_id(&t, b'e'),
+                byte_id(&t, b'l'),
+                byte_id(&t, b'l'),
+                byte_id(&t, b'o'),
+            ]
+        );
+        // Each pre-token of "don't" is a whole vocab word.
+        assert_eq!(
+            t.encode("don't"),
+            vec![t.token_to_id("don").unwrap(), t.token_to_id("'t").unwrap()]
+        );
+        // Not a vocab word -> BPE merges h+e into "he", then byte fallback.
+        assert_eq!(
+            t.encode("hello"),
+            vec![
+                t.token_to_id("he").unwrap(),
+                byte_id(&t, b'l'),
+                byte_id(&t, b'l'),
+                byte_id(&t, b'o'),
+            ]
+        );
+        // Digits are one pre-token each, so the "12" merge must never fire.
+        assert_eq!(
+            t.encode("12"),
+            vec![byte_id(&t, b'1'), byte_id(&t, b'2')]
+        );
+        assert_eq!(
+            t.encode(" 12"),
+            vec![byte_id(&t, b' '), byte_id(&t, b'1'), byte_id(&t, b'2')]
+        );
+        // Case boundaries split into separate pre-tokens.
+        assert_eq!(
+            t.encode("A1B2c3"),
+            vec![
+                byte_id(&t, b'A'),
+                byte_id(&t, b'1'),
+                byte_id(&t, b'B'),
+                byte_id(&t, b'2'),
+                byte_id(&t, b'c'),
+                byte_id(&t, b'3'),
+            ]
+        );
+    }
+
+    #[test]
+    fn pixtral_specials_are_parsed_and_decode_roundtrips() {
+        let t = pixtral_test_tokenizer(&[], &[], false);
+        // Control (`<s>`, `[INST]`) and user-defined (think-open) tokens in text
+        // are emitted as their ids (llama.cpp `parse_special=true`, the default
+        // of `llama-tokenize`, and what `inferdna2 tok` does).
+        let text = "ab<s>cd[INST]efg";
+        let ids = t.encode(text);
+        assert_eq!(
+            ids,
+            vec![
+                byte_id(&t, b'a'),
+                byte_id(&t, b'b'),
+                0,
+                byte_id(&t, b'c'),
+                byte_id(&t, b'd'),
+                3,
+                byte_id(&t, b'e'),
+                byte_id(&t, b'f'),
+                byte_id(&t, b'g'),
+            ]
+        );
+        assert_eq!(t.decode(&ids), text);
+        let open = "\u{3c}think\u{3e}";
+        let text = format!("x{open}y{open}z");
+        let ids = t.encode(&text);
+        assert_eq!(
+            ids,
+            vec![
+                byte_id(&t, b'x'),
+                2,
+                byte_id(&t, b'y'),
+                2,
+                byte_id(&t, b'z'),
+            ]
+        );
+        assert_eq!(t.decode(&ids), text);
+        // Byte-level Unicode round-trip: accents, CJK, emoji, combining mark.
+        let uni = "Café 東京 😀 a\u{0301}b";
+        let ids = t.encode(uni);
+        assert_eq!(t.decode(&ids), uni);
+        // No BOS unless add_bos (5 bytes for "Hello"); with add_bos, BOS (id 0)
+        // is prepended once.
+        let plain = t.encode("Hello");
+        assert_eq!(plain.len(), 5);
+        assert!(plain.iter().all(|&id| id != 0));
+        let b = pixtral_test_tokenizer(&[], &[], true);
+        let with_bos = b.encode("Hello");
+        assert_eq!(with_bos.len(), 6);
+        assert_eq!(with_bos[0], 0);
+        assert_eq!(&with_bos[1..], &plain[..]);
+    }
+
+    /// llama.cpp collapses non-ASCII codepoints to one byte before running the
+    /// pre-tokenizer regex (`unicode_regex_split`): letters -> 0xD2, numbers ->
+    /// 0xD1, marks -> 0xD4, punctuation -> 0xD3, symbols -> 0xD5, whitespace ->
+    /// 0x0B, other -> 0xD0; ASCII is kept. The fork's pixtral pattern is written
+    /// against that collapsed text (e.g. `[^a-z]` cannot tell non-ASCII
+    /// lowercase from uppercase), so matching it on real Unicode must produce
+    /// the same piece boundaries as matching the collapsed regex on collapsed
+    /// text. Note this is intentionally *not* the same as tokenizer.json's
+    /// `[\p{Lu}...]*[\p{Ll}...]+` for non-ASCII case transitions (e.g. " éÉ"):
+    /// the llama.cpp fork (and Dory's GGUF tokenization) keeps " éÉ" together.
+    #[test]
+    fn pixtral_regex_matches_llama_cpp_collapsed_unicode_semantics() {
+        fn collapse(c: char) -> char {
+            if c.is_ascii() {
+                return c;
+            }
+            match c {
+                'é' | 'É' | 'ǅ' | 'ß' | '日' | '本' | '語' | 'テ' | 'ス' | 'ト' | '한' | '국'
+                | '어' | 'П' | 'р' | 'и' | 'в' | 'е' | 'т' | 'ﬁ' | 'İ' | 'ï' | 'ç' | '東' | '京' => {
+                    '\u{D2}'
+                }
+                '\u{0301}' | '\u{0307}' => '\u{D4}',
+                '²' | '³' | '¹' | '١' => '\u{D1}',
+                '—' => '\u{D3}',
+                '😀' => '\u{D5}',
+                '\u{00a0}' | '\u{2028}' => '\u{0b}',
+                '\u{200c}' | '\u{200d}' => '\u{D0}',
+                // Fail loudly if the fuzz alphabet or corpus grows a char whose
+                // llama.cpp unicode category is not modelled above.
+                other => panic!("collapse(): add {other:?} to the category table"),
+            }
+        }
+        // `\p{L}` -> [<L>A-Za-z], `\p{M}` -> [<M>], `\p{N}` -> [<N>0-9]
+        // (inside a class: just the collapsed byte followed by the ASCII map).
+        let l = '\u{D2}';
+        let m = '\u{D4}';
+        let n = '\u{D1}';
+        let collapsed_pattern = format!(
+            "[^\\r\\n{l}A-Za-z{n}0-9]?((?=[{l}{m}A-Za-z])([^a-z]))*((?=[{l}{m}A-Za-z])([^A-Z]))+|[^\\r\\n{l}A-Za-z{n}0-9]?((?=[{l}{m}A-Za-z])([^a-z]))+((?=[{l}{m}A-Za-z])([^A-Z]))*|[{n}0-9]| ?[^\\s{l}A-Za-z{n}0-9]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+        );
+        let real_re = Regex::new(PIXTRAL_PRETOKENIZER).unwrap();
+        let collapsed_re = Regex::new(&collapsed_pattern).unwrap();
+        let check = |text: &str| {
+            let real = regex_pieces_re(&real_re, text);
+            let collapsed: String = text.chars().map(collapse).collect();
+            let counts: Vec<usize> = collapsed_re
+                .find_iter(&collapsed)
+                .map(|p| p.unwrap().as_str().chars().count())
+                .collect();
+            let orig: Vec<char> = text.chars().collect();
+            let mut idx = 0usize;
+            let mapped: Vec<String> = counts
+                .iter()
+                .map(|&k| {
+                    let piece: String = orig[idx..idx + k].iter().collect();
+                    idx += k;
+                    piece
+                })
+                .collect();
+            assert_eq!(real, mapped, "text={text:?}");
+            assert_eq!(real.concat(), text, "unmatched gap for {text:?}");
+            assert_eq!(idx, orig.len());
+        };
+        let corpus = [
+            "Hello", "The capital of France is", "don't", "I'm we'll", "1234567890",
+            "A1B2c3", "ABCdef abcDEF", "ALLCAPS", "x²+y³=z", "http://example.com/a/b?q=1",
+            "foo\r\nbar", "  leading and trailing  ", "   \t\n  ", "a<b c>d e&f",
+            "日本語テスト 한국어 Привет", "Café naïve résumé — 東京 😀", "İstanbul i̇stanbul",
+            "ǅungla Éé éÉ", "a\u{0301}b", "ﬁle ß", "e\u{00a0}f", "g\u{2028}h",
+            "a\u{200d}b", "x\u{200c}y", "A\u{0301}B", "1\u{0301}2",
+        ];
+        for text in corpus {
+            check(text);
+        }
+        // Deterministic fuzz over every category that matters to the pattern.
+        let alphabet: Vec<char> = "abcXYZ  \t\n\r'.,!?/-_0123456789()[]<>&%"
+            .chars()
+            .chain("éÉǅß日한😀²١—ﬁİ\u{0301}\u{00a0}\u{2028}\u{200d}".chars())
+            .collect();
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..2000 {
+            let len = (next() % 28) as usize;
+            let s: String = (0..len)
+                .map(|_| alphabet[(next() as usize) % alphabet.len()])
+                .collect();
+            check(&s);
+        }
+    }
+
+    /// Real-GGUF check against llama.cpp `llama-tokenize --ids --no-escape` on
+    /// the Dory 2.0 GGUFs (maternion `dory_scout` + niruai `dory_oracle`).
+    /// Skips silently when the scratch oracle artifacts/model are absent.
+    #[test]
+    fn dory_pixtral_matches_llama_cpp_oracle() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let base = root.join("tools/ref/scan_work/dory_tok");
+        let prompts_path = base.join("prompts/prompts.json");
+        let oracle_path = base.join("oracle_ids.json");
+        let models = [
+            (
+                "maternion",
+                root.join("tools/ref/scan_work/dory_scout/NVIDIA-Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf"),
+            ),
+            (
+                "niruai",
+                root.join("tools/ref/scan_work/dory_oracle/Dory2.0-4B-Q4_K_M.niruai.gguf"),
+            ),
+        ];
+        if !prompts_path.exists() || !oracle_path.exists() {
+            eprintln!("skipping: Dory oracle prompt/id files absent ({})", base.display());
+            return;
+        }
+        let prompts: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&prompts_path).unwrap()).unwrap();
+        let oracle: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&oracle_path).unwrap()).unwrap();
+        let mut checked = 0usize;
+        for (model_key, model_path) in &models {
+            if !model_path.exists() {
+                eprintln!("skipping model {model_key}: {}", model_path.display());
+                continue;
+            }
+            let g = inferdna2_gguf::Gguf::open(model_path).expect("open Dory GGUF");
+            let tok = Tokenizer::from_gguf(&g).expect("pixtral tokenizer");
+            assert_eq!(tok.pre, "pixtral");
+            assert!(tok.ignore_merges);
+            assert!(!tok.add_bos, "Dory GGUF writes add_bos_token=false");
+            assert_eq!(tok.specials().len(), 1000);
+            assert_eq!(tok.n_vocab, 131072);
+            assert_eq!(tok.bos_id, Some(1));
+            assert_eq!(tok.eos_id, 11);
+            for (k, v) in &prompts {
+                let text = v.as_str().unwrap();
+                let expected: Vec<u32> = oracle[k][model_key]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.as_u64().unwrap() as u32)
+                    .collect();
+                let got = tok.encode(text);
+                assert_eq!(got, expected, "model={model_key} prompt={k} text={text:?}");
+                assert_eq!(tok.decode(&got), text, "decode roundtrip {model_key}/{k}");
+                checked += 1;
+            }
+        }
+        if checked == 0 {
+            eprintln!("skipping: no Dory GGUF model available");
+            return;
+        }
+        // Chat-template rendered prompts: the oracle rendered them with the
+        // fork's own Jinja engine (`common_chat_templates_apply`); inf's
+        // `render_chat` must produce the same bytes and encode to the same ids.
+        let chat_ids_path = base.join("oracle_chat_ids.json");
+        if chat_ids_path.exists() {
+            if let Some((model_key, model_path)) = models.iter().find(|(_, p)| p.exists()) {
+                let g = inferdna2_gguf::Gguf::open(model_path).unwrap();
+                let tok = Tokenizer::from_gguf(&g).unwrap();
+                let oracle_chat: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&chat_ids_path).unwrap()).unwrap();
+                for (name, entry) in oracle_chat.as_object().unwrap() {
+                    let think = entry["enable_thinking"].as_bool().unwrap();
+                    let user = entry["user"].as_str().unwrap();
+                    let mut msgs = Vec::new();
+                    if let Some(sys) = entry["system"].as_str() {
+                        msgs.push(ChatMessage {
+                            role: "system".into(),
+                            content: sys.into(),
+                            ..Default::default()
+                        });
+                    }
+                    msgs.push(ChatMessage {
+                        role: "user".into(),
+                        content: user.into(),
+                        ..Default::default()
+                    });
+                    let rendered = tok.render_chat(&msgs, think).unwrap();
+                    let saved = std::fs::read_to_string(
+                        base.join("prompts").join(format!("{name}.txt")),
+                    )
+                    .unwrap();
+                    assert_eq!(rendered, saved, "render_chat bytes != oracle prompt ({name})");
+                    let expected: Vec<u32> = entry["oracle"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.as_u64().unwrap() as u32)
+                        .collect();
+                    let got = tok.encode(&rendered);
+                    assert_eq!(got, expected, "chat prompt ids ({name}, {model_key})");
+                    assert_eq!(tok.decode(&got), rendered, "chat decode roundtrip ({name})");
+                    checked += 1;
+                }
+            }
+        }
+        // Extended Unicode / whitespace / special-token edge cases (niruai
+        // oracle; see tools/ref/scan_work/dory_tok/edge_compare.py).
+        let edge_prompts_path = base.join("edge_prompts/edge_prompts.json");
+        let edge_ids_path = base.join("edge_oracle_ids.json");
+        if edge_prompts_path.exists() && edge_ids_path.exists() {
+            if let Some((_model_key, model_path)) =
+                models.iter().find(|(k, p)| *k == "niruai" && p.exists())
+            {
+                let g = inferdna2_gguf::Gguf::open(model_path).unwrap();
+                let tok = Tokenizer::from_gguf(&g).unwrap();
+                let edge_prompts: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_str(&std::fs::read_to_string(&edge_prompts_path).unwrap())
+                        .unwrap();
+                let edge: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&edge_ids_path).unwrap()).unwrap();
+                for (k, v) in &edge_prompts {
+                    let text = v.as_str().unwrap();
+                    let expected: Vec<u32> = edge[k]["oracle"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.as_u64().unwrap() as u32)
+                        .collect();
+                    let got = tok.encode(text);
+                    assert_eq!(got, expected, "edge prompt {k} text={text:?}");
+                    assert_eq!(tok.decode(&got), text, "edge decode roundtrip {k}");
+                    checked += 1;
+                }
+            }
+        }
+        eprintln!("checked {checked} Dory prompt/model pairs against llama.cpp oracle");
     }
 }

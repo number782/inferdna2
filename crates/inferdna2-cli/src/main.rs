@@ -640,6 +640,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut mmproj: Option<String> = None;
     let mut image_paths: Vec<String> = Vec::new();
     let mut image_max_tokens: usize = 1024;
+    let mut dory_loops: u32 = 0;
     let mut i = 1;
     while i < args.len() {
         let a = args[i].as_str();
@@ -679,6 +680,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 // run/chat/serve; force the CPU reference.
                 std::env::set_var("INF_FEMTO_GPU", "0");
             },
+            "--loops" => {
+                // Dory 2.0 (`dory2`): loop count override (1..=max_loops);
+                // default uses the GGUF `dory2.num_loops` (4).
+                dory_loops = p_u32(val(args, &mut i, a)?, a)?;
+            }
             _ => {
                 if try_sampling_flag(&mut sampling, args, &mut i)? {
                     i += 1;
@@ -692,6 +698,28 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             }
         }
         i += 1;
+    }
+    // Round 138 Dory-in-inf: `dory2` runs through the CPU f32 reference first
+    // (the Vulkan engine is a later round); bypass Session/Vulkan setup.
+    {
+        let g = Gguf::open(model)?;
+        let cfg0 = inferdna2_model::ModelConfig::from_gguf(&g)?;
+        if cfg0.arch == "dory2" {
+            return cmd_dory2_cpu(
+                &g,
+                cfg0,
+                model,
+                prompt,
+                prompt_ids,
+                ids_file,
+                max_new,
+                raw,
+                think,
+                token_ids,
+                dump_logits,
+                dory_loops,
+            );
+        }
     }
     let mut sess = Session::open(model, &mf.to_opts())?;
     let cfg = sess.cfg.clone();
@@ -885,6 +913,140 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if let Some(st) = sess.runner.stats() {
         eprintln!("[moe] {}", st.summary());
     }
+    Ok(())
+}
+
+/// Dory 2.0 (`dory2`) CPU f32 reference run path (`inferdna2 run dory.gguf ...`).
+///
+/// Raw prompts match llama.cpp-fork raw completion (`--raw`); non-raw renders
+/// the GGUF `tokenizer.chat_template` (pixtral tokenizer). Greedy only for now
+/// (matching the oracle harness). Env: `INF_DORY_LOOPS` (1..=4),
+/// `INF_DORY_KV_MODE` (`per_loop`/`last_loop`), `INF_DORY_THREADS`.
+fn cmd_dory2_cpu(
+    g: &Gguf,
+    cfg: inferdna2_model::ModelConfig,
+    model: &str,
+    prompt: Option<String>,
+    prompt_ids: Option<Vec<u32>>,
+    ids_file: Option<String>,
+    max_new: usize,
+    raw: bool,
+    think: bool,
+    token_ids: bool,
+    dump_logits: bool,
+    loops_override: u32,
+) -> Result<(), String> {
+    let d = cfg
+        .dory
+        .as_ref()
+        .ok_or("dory2: ModelConfig has no dory2 section")?;
+    let tok = Tokenizer::from_gguf(g)?;
+    let pids = if let Some(ids) = prompt_ids {
+        ids
+    } else if let Some(path) = ids_file {
+        let s = std::fs::read_to_string(&path)
+            .map_err(|e| format!("read --ids-file {path}: {e}"))?;
+        s.split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|x| !x.is_empty())
+            .map(|x| x.parse::<u32>().map_err(|e| format!("bad id in {path}: {e}")))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        let text = prompt.unwrap_or_else(|| "Hello".to_string());
+        if raw {
+            tok.encode(&text)
+        } else {
+            let rendered = tok.render_chat(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: text,
+                    images: 0,
+                    ..Default::default()
+                }],
+                think,
+            )?;
+            tok.encode(&rendered)
+        }
+    };
+    if pids.is_empty() {
+        return Err("prompt produced zero tokens".into());
+    }
+    if pids.len() + max_new.max(1) > cfg.context_length as usize {
+        return Err(format!(
+            "prompt ({} tokens) + max_new {} exceeds dory2.context_length {}",
+            pids.len(),
+            max_new.max(1),
+            cfg.context_length
+        ));
+    }
+    let loops = if loops_override > 0 {
+        loops_override
+    } else {
+        std::env::var("INF_DORY_LOOPS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0)
+    };
+    let kv_mode = std::env::var("INF_DORY_KV_MODE").ok();
+    let mut eng = inferdna2_engine::Dory2Cpu::load_with(model, loops, kv_mode.as_deref())?;
+    eprintln!(
+        "[inferdna2] dory2 CPU f32 reference: {} physical layers ({} virtual at L={}), kv_mode={}, {} KV slots, {} per-virtual-layer GDP states, {} threads; prompt {} tokens",
+        cfg.n_layers,
+        eng.virtual_layers(),
+        eng.loop_count(),
+        eng.kv_cache_mode(),
+        eng.n_kv_slots(),
+        eng.n_gdp_states(),
+        eng.threads(),
+        pids.len()
+    );
+    let n_predict = max_new.max(1);
+    let res = eng.generate_greedy(&pids, n_predict, dump_logits)?;
+    if dump_logits {
+        let logits = &res.logits[..res.n_vocab.min(res.logits.len())];
+        let mut idx: Vec<usize> = (0..logits.len()).collect();
+        idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap_or(std::cmp::Ordering::Equal));
+        for &j in idx.iter().take(5) {
+            println!(
+                "logit {} {:.6} {:?}",
+                j,
+                logits[j],
+                tok.id_to_token(j as u32).unwrap_or("?")
+            );
+        }
+        if let Ok(path) = std::env::var("INF_LOGITS_OUT") {
+            let mut bytes = Vec::with_capacity(logits.len() * 4);
+            for v in logits {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(&path, &bytes)
+                .map_err(|e| format!("write --dump-logits output '{path}': {e}"))?;
+            eprintln!(
+                "[inferdna2] wrote {} logits (f32 LE) to {path}",
+                logits.len()
+            );
+        }
+    }
+    let text = tok.decode(&res.generated_ids);
+    print!("{text}");
+    println!();
+    if token_ids {
+        println!("generated ids: {:?}", res.generated_ids);
+    }
+    eprintln!(
+        "[inferdna2] prompt processed in {:.1} ms ({:.1} tok/s)",
+        res.prefill_seconds * 1000.0,
+        pids.len() as f64 / res.prefill_seconds.max(1e-9)
+    );
+    let steps = decode_steps(res.generated_ids.len(), 0);
+    let decode_ms = res.decode_seconds * 1000.0;
+    eprintln!(
+        "[inferdna2] generated {} tokens in {:.1} ms ({:.1} tok/s); decode_step avg {:.1} ms",
+        res.generated_ids.len(),
+        decode_ms,
+        steps as f64 / res.decode_seconds.max(1e-9),
+        decode_ms / steps as f64
+    );
+    let _ = d;
     Ok(())
 }
 
