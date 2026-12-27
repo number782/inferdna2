@@ -23,3 +23,4 @@ Model: `tools/ref/scan_work/dory_oracle/Dory2.0-4B-Q4_K_M.niruai.gguf` (2.69 GB;
 - Reference test: `cargo test --release -p inferdna2-engine --lib dory2_ref_validate -- --ignored --nocapture` (~145 s, 8 CPU threads; outputs to `tools\ref\scan_work\dory_ref/`).
 - Oracle rerun: `run_oracle_matrix.py` in `tools/ref/scan_work/dory_oracle/` (Fork binaries at `llama.cpp/build/bin/`). Fragile table + all ids in `oracle_report.md` §5 and `oracle_summary.json`.
 - Known hosts/scratch: delete accidental `crates/inferdna2-engine/tools/` if a test is run from the crate dir without absolute `INF_DORY_OUT`; keep `tools/ref/scan_work/` gitignored; user/prior untracked files `stock-dory-basalt-ada-handoff-eOnoes.md`, `tools/ref/pyroclast_research.md` stay untracked.
+

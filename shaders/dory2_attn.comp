@@ -1,0 +1,167 @@
+#version 460
+// Dory 2.0 NoPE full-GQA causal attention for one query token at position `pos`.
+//
+// Fixed Dory 2.0 4B geometry: 24 query heads / 8 kv heads / head_dim 128 -> GQA
+// ratio 3, q_dim 3072, kv_dim 1024, logit scale 1/sqrt(128).  No RoPE, no QK
+// norm (the fork calls build_attn(..., 1.0f/sqrtf(128), cache_layer[il])).
+//
+// Bindings (one slot; the root selects the slot via descriptor binding offsets):
+//   0 Q      float[3072]  ([hq * 128 + d]); head-major, no interleaving
+//   1 KVC_K  uint[]       packed f16 K cache (see dory2_kv_append.comp)
+//   2 KVC_V  uint[]       packed f16 V cache
+//   3 O      float[3072]  ([hq * 128 + d])
+// Push constants (8 bytes):
+//   0 pos     uint  current token position; attends positions 0..=pos (causal).
+//                   pos == 0 is valid: the token attends itself only.
+//   4 max_ctx uint  KV slot capacity in tokens.  Only used as a safety clamp
+//                   (last = min(pos, max_ctx - 1)); pass 0 to disable.  The
+//                   root must make sure pos < max_ctx for correct logits.
+// Grid: [24, 1, 1] -- one wave32 workgroup per query head; local_size_x = 32.
+// kv_head = hq / 3.  Lane handles head dims d = lane, lane+32, lane+64, lane+96.
+//
+// Numerics mirrored from dory2_cpu.rs `attn_forward`:
+//   * q is rounded to f16 (RNE) before the dot; K/V are already f16 in the cache;
+//   * score = dot_f32(q16, k16) * (1/sqrt(128)), softmax in f32 exp();
+//   * O = sum_p exp(score_p - max) * v16_p / sum_p exp(score_p - max).
+// The CPU ref accumulates the softmax denominator in f64 and normalizes each
+// probability before the V accumulation; here the denominator and the weighted
+// V sum are f32 and the division is done once at the end (error ~1e-6, far
+// below the 2e-4 rms check in `dory2_attn_gpu_check`).
+//
+// Two passes over p = 0..=pos: pass 1 computes the row max, pass 2 recomputes
+// each dot (no score buffer: up to 4096 positions x 24 heads would not fit in
+// LDS) and accumulates exp(score - max) * v16.  With 24 one-warp workgroups the
+// kernel is latency-bound, not throughput-bound; correctness-first design.
+//
+// K/V word addressing: word = (pos * 8 + kvh) * 64 + d / 2, low half = even d.
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer KVC_K { uint kc[]; };
+layout(set = 0, binding = 2) readonly buffer KVC_V { uint vc[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint pos;
+    uint max_ctx;
+};
+
+const float ATTN_SCALE = 0.0883883461356163; // f32(1/sqrt(128)) == 0x3db504f3
+const uint GQA_RATIO = 3u;
+const uint N_KV_HEADS = 8u;
+const uint HEAD_DIM = 128u;
+
+// Exact IEEE-754 round-to-nearest-even f32 -> f16 bit pattern.
+// Mirrors dory2_cpu.rs `f32_to_f16_rn` (sign, exponent, subnormals, inf, NaN).
+// packHalf2x16 is not guaranteed RNE (AMD v_cvt_pkrtz is round-toward-zero),
+// so the rounding is done explicitly to match the CPU ref's f16 q emulation.
+uint f16_rn_bits(float x) {
+    uint b = floatBitsToUint(x);
+    uint sign = (b >> 16u) & 0x8000u;
+    uint exp = (b >> 23u) & 0xffu;
+    uint frac = b & 0x007fffffu;
+    if (exp == 0xffu) {
+        if (frac != 0u) return sign | 0x7c00u | max(frac >> 13u, 1u);
+        return sign | 0x7c00u;
+    }
+    int e = int(exp) - 112; // exp - 127 + 15
+    if (e >= 31) return sign | 0x7c00u;
+    if (e <= 0) {
+        if (e < -10) return sign;
+        uint m = 0x00800000u | frac;
+        uint shift = uint(14 - e);
+        uint q = m >> shift;
+        uint guard = (m >> (shift - 1u)) & 1u;
+        uint sticky = (m & ((1u << (shift - 1u)) - 1u)) != 0u ? 1u : 0u;
+        if (guard == 1u && (sticky != 0u || (q & 1u) == 1u)) q += 1u;
+        if (q >= 0x400u) return sign | 0x0400u; // rounded up to smallest normal
+        return sign | q;
+    }
+    uint round = 0x0fffu + ((frac >> 13u) & 1u);
+    uint frac_r = frac + round;
+    uint mant = frac_r >> 13u;
+    if (mant >= 0x400u) {
+        if (e + 1 >= 31) return sign | 0x7c00u;
+        return sign | (uint(e + 1) << 10u);
+    }
+    return sign | (uint(e) << 10u) | mant;
+}
+
+// f16-rounded f32 value (round to nearest even, then widen back to f32).
+float f16_round(float x) {
+    return unpackHalf2x16(f16_rn_bits(x)).x;
+}
+
+// k16[p, kvh, d] (f16 -> f32) for d = lane + 32*k, k in 0..3.
+float k_at(uint base, uint lane, uint k) {
+    uint d = lane + (k << 5u);
+    vec2 h = unpackHalf2x16(kc[base + (d >> 1u)]);
+    return ((d & 1u) == 0u) ? h.x : h.y;
+}
+
+// v16[p, kvh, d] (f16 -> f32) for d = lane + 32*k, k in 0..3.
+float v_at(uint base, uint lane, uint k) {
+    uint d = lane + (k << 5u);
+    vec2 h = unpackHalf2x16(vc[base + (d >> 1u)]);
+    return ((d & 1u) == 0u) ? h.x : h.y;
+}
+
+// Q16 . K16 dot product for one position, reduced across the wave.
+float dot_qk(uint base, uint lane, float q0, float q1, float q2, float q3) {
+    float s = q0 * k_at(base, lane, 0u)
+            + q1 * k_at(base, lane, 1u)
+            + q2 * k_at(base, lane, 2u)
+            + q3 * k_at(base, lane, 3u);
+    return subgroupAdd(s) * ATTN_SCALE;
+}
+
+void main() {
+    uint hq = gl_WorkGroupID.x; // 0..23
+    uint lane = gl_SubgroupInvocationID;
+    uint kvh = hq / GQA_RATIO;
+    if (kvh >= N_KV_HEADS) return;   // grid is exactly 24; defensive
+    if (max_ctx == 0u) return;       // no capacity -> nothing valid to attend
+    // Causal upper bound.  `max_ctx` only clamps a mis-sized slot; with a valid
+    // call pos < max_ctx so last == pos.
+    uint last = min(pos, max_ctx - 1u);
+
+    // Round q to f16 once; head dims d = lane, lane+32, lane+64, lane+96.
+    uint qbase = hq * HEAD_DIM;
+    float q0 = f16_round(q[qbase + lane]);
+    float q1 = f16_round(q[qbase + lane + 32u]);
+    float q2 = f16_round(q[qbase + lane + 64u]);
+    float q3 = f16_round(q[qbase + lane + 96u]);
+
+    // Pass 1: running max of the causal scores over p = 0..=last.
+    float mx = uintBitsToFloat(0xff800000u); // -inf
+    for (uint p = 0u; p <= last; p++) {
+        uint base = (p * N_KV_HEADS + kvh) * 64u;
+        mx = max(mx, dot_qk(base, lane, q0, q1, q2, q3));
+    }
+
+    // Pass 2: recompute the scores, softmax weights and weighted V sum.
+    float sum = 0.0;
+    float a0 = 0.0;
+    float a1 = 0.0;
+    float a2 = 0.0;
+    float a3 = 0.0;
+    for (uint p = 0u; p <= last; p++) {
+        uint base = (p * N_KV_HEADS + kvh) * 64u;
+        float s = dot_qk(base, lane, q0, q1, q2, q3);
+        float w = exp(s - mx);
+        sum += w;
+        a0 += w * v_at(base, lane, 0u);
+        a1 += w * v_at(base, lane, 1u);
+        a2 += w * v_at(base, lane, 2u);
+        a3 += w * v_at(base, lane, 3u);
+    }
+
+    // sum >= 1 (the argmax position contributes exp(0) = 1), so no zero divide.
+    float inv = 1.0 / sum;
+    o[qbase + lane] = a0 * inv;
+    o[qbase + lane + 32u] = a1 * inv;
+    o[qbase + lane + 64u] = a2 * inv;
+    o[qbase + lane + 96u] = a3 * inv;
+}

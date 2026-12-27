@@ -1,0 +1,152 @@
+#version 460
+// Dory 2.0 GDP (Gated DeltaProduct) delta recurrence, one wave32 per value head.
+// Mirrors the recurrent scan in `gdp_forward` (dory2_cpu.rs) for a single token:
+//   q / k_j are L2-normalized over sk = 64 (eps 1e-6) once per key head
+//   (kh = h / 12, contiguous head map), then repeated across 12 value heads.
+//   g    = exp(softplus(alpha[h] + dt[h]) * ssm_a[h])   (decay, j = 0 only)
+//   beta_j = sigmoid(BRAW[j*96 + h])
+//   v_j  = CV[j*3072 + h*32 + jv]
+//   per j = 0,1,2 (S[sk][jv] is column jv of S, owned by lane jv):
+//     j == 0: s = S[sk][jv] * g;  j > 0: s = S[sk][jv]
+//     dot = sum_sk s * k_j[sk];  delta = (v_j - dot) * beta_j
+//     S[sk][jv] = s + k_j[sk] * delta
+//   OUT[h*32 + jv] = (sum_sk S[sk][jv] * q[sk]) * 0.125
+// State layout: STATE[(h*64 + sk)*32 + jv] == S_h[sk][jv] (transposed relative
+// to the CPU/llama.cpp `[hv][sv][sk]` state; see dory2_gdp_gpu.rs).
+// Grid [96, 1, 1], local_size 32, no push constants.
+// Bindings: 0 CV f32[11264] (silu conv output: [v 9216 | k 1536 | q 512]),
+//   1 ALPHA f32[96] (ssm_alpha projection out, WITHOUT dt bias),
+//   2 DT f32[96] (ssm_dt.bias), 3 SSMA f32[96] (raw ssm_a),
+//   4 BRAW f32[288] (ssm_beta projection out, [j*96 + h]),
+//   5 STATE f32[96*64*32] (in/out), 6 OUT f32[3072].
+layout(local_size_x = 32) in;
+const uint HV = 96u;
+const uint HK = 8u;
+const uint KP = 12u;   // value heads per key head = HV / HK
+const uint SK = 64u;
+const uint SV = 32u;
+const uint VD = 3072u;
+const uint KD = 512u;
+const uint MV = 9216u; // m * vd
+const uint QOFF = 10752u; // MV + m * kd (k occupies [9216, 10752))
+const uint SBASE = 2048u; // SK * SV
+layout(set = 0, binding = 0) readonly buffer CV { float cv[]; };
+layout(set = 0, binding = 1) readonly buffer ALPHA { float alpha[]; };
+layout(set = 0, binding = 2) readonly buffer DT { float dt[]; };
+layout(set = 0, binding = 3) readonly buffer SSMA { float ssma[]; };
+layout(set = 0, binding = 4) readonly buffer BRAW { float braw[]; };
+layout(set = 0, binding = 5) buffer STATE { float state[]; };
+layout(set = 0, binding = 6) writeonly buffer OUT { float outv[]; };
+shared float qn[64];
+shared float kn[192];
+shared float st[2048];
+shared float red[128];
+float softplus(float x) {
+    return x > 20.0 ? x : log(1.0 + exp(x));
+}
+float sigmoid(float x) {
+    return 1.0 / (1.0 + exp(-x));
+}
+void main() {
+    uint h = gl_WorkGroupID.x;
+    if (h >= HV) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint kh = h / KP;
+    uint qoff = QOFF + kh * SK;
+    uint k0off = MV + kh * SK;
+    uint k1off = MV + KD + kh * SK;
+    uint k2off = MV + 2u * KD + kh * SK;
+
+    // L2 norms of q and the three k_j over sk = 64: each lane sums two
+    // elements, then a shared tree reduction gives the 64-element sums.
+    float q0 = cv[qoff + lane];
+    float q1 = cv[qoff + lane + 32u];
+    float a00 = cv[k0off + lane];
+    float a01 = cv[k0off + lane + 32u];
+    float a10 = cv[k1off + lane];
+    float a11 = cv[k1off + lane + 32u];
+    float a20 = cv[k2off + lane];
+    float a21 = cv[k2off + lane + 32u];
+    red[lane] = q0 * q0 + q1 * q1;
+    red[32u + lane] = a00 * a00 + a01 * a01;
+    red[64u + lane] = a10 * a10 + a11 * a11;
+    red[96u + lane] = a20 * a20 + a21 * a21;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            red[lane] += red[lane + s];
+            red[32u + lane] += red[32u + lane + s];
+            red[64u + lane] += red[64u + lane + s];
+            red[96u + lane] += red[96u + lane + s];
+        }
+        barrier();
+    }
+    float rq = inversesqrt(red[0] + 1e-6);
+    float rk0 = inversesqrt(red[32] + 1e-6);
+    float rk1 = inversesqrt(red[64] + 1e-6);
+    float rk2 = inversesqrt(red[96] + 1e-6);
+    qn[lane] = q0 * rq;
+    qn[lane + 32u] = q1 * rq;
+    kn[lane] = a00 * rk0;
+    kn[lane + 32u] = a01 * rk0;
+    kn[64u + lane] = a10 * rk1;
+    kn[64u + lane + 32u] = a11 * rk1;
+    kn[128u + lane] = a20 * rk2;
+    kn[128u + lane + 32u] = a21 * rk2;
+    barrier();
+
+    // Load column `lane` of S; each lane only touches its own shared column,
+    // so no cross-lane synchronization is needed from here on.
+    uint sbase = h * SBASE;
+    for (uint sk = 0u; sk < SK; ++sk) {
+        st[sk * SV + lane] = state[sbase + sk * SV + lane];
+    }
+
+    float g = exp(softplus(alpha[h] + dt[h]) * ssma[h]);
+    float b0 = sigmoid(braw[h]);
+    float b1 = sigmoid(braw[HV + h]);
+    float b2 = sigmoid(braw[2u * HV + h]);
+    float v0 = cv[h * SV + lane];
+    float v1 = cv[VD + h * SV + lane];
+    float v2 = cv[2u * VD + h * SV + lane];
+
+    // j = 0: decay applies only to the first substep.
+    float dot = 0.0;
+    for (uint sk = 0u; sk < SK; ++sk) {
+        float sv = st[sk * SV + lane] * g;
+        st[sk * SV + lane] = sv;
+        dot += sv * kn[sk];
+    }
+    float delta = (v0 - dot) * b0;
+    for (uint sk = 0u; sk < SK; ++sk) {
+        st[sk * SV + lane] += kn[sk] * delta;
+    }
+    // j = 1 (decay 1.0).
+    dot = 0.0;
+    for (uint sk = 0u; sk < SK; ++sk) {
+        dot += st[sk * SV + lane] * kn[SK + sk];
+    }
+    delta = (v1 - dot) * b1;
+    for (uint sk = 0u; sk < SK; ++sk) {
+        st[sk * SV + lane] += kn[SK + sk] * delta;
+    }
+    // j = 2 (decay 1.0).
+    dot = 0.0;
+    for (uint sk = 0u; sk < SK; ++sk) {
+        dot += st[sk * SV + lane] * kn[2u * SK + sk];
+    }
+    delta = (v2 - dot) * b2;
+    for (uint sk = 0u; sk < SK; ++sk) {
+        st[sk * SV + lane] += kn[2u * SK + sk] * delta;
+    }
+
+    // Output from the state after the last substep: (S q) / sqrt(64).
+    float o = 0.0;
+    for (uint sk = 0u; sk < SK; ++sk) {
+        o += st[sk * SV + lane] * qn[sk];
+    }
+    outv[h * SV + lane] = o * 0.125;
+    for (uint sk = 0u; sk < SK; ++sk) {
+        state[sbase + sk * SV + lane] = st[sk * SV + lane];
+    }
+}

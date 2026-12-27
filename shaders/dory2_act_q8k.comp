@@ -1,0 +1,69 @@
+#version 460
+// Dory 2.0 Q8_K activation round-trip for quantized matmuls.
+//
+// The fork oracle on CPU (llama.cpp Q4_K/Q6_K x Q8_K kernels) quantizes each
+// activation row to Q8_K (`quantize_row_q8_K_ref`) before the dot. The CPU
+// reference in dory2_cpu.rs emulates that by rounding the activation row
+// through Q8_K and back to f32 (`q8k_quantize_rows`); this shader applies the
+// same rounding so the GPU GEMV kernels (f32 x) see the same effective
+// activations.
+//
+// Block 256: `iscale = -127 / max` where `max` is the signed value with the
+// largest |x| (first wins on ties); `q = min(127, nearest_int(iscale * x))`;
+// `d = 1 / iscale`; `x' = d * q`. Zero blocks stay zero.
+//
+// Bindings: 0 X f32[n] (source), 1 Q f32[n] (destination, may not alias X).
+// Push (4 bytes): n (multiple of 256).
+// Grid [n/256, 1, 1], local_size_x = 256 (one workgroup per block).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer Q { float qv[]; };
+layout(push_constant) uniform PC { uint n; };
+shared float s_abs[256];
+shared float s_val[256];
+shared float s_iscale;
+shared float s_d;
+shared uint s_zero;
+int nearest_int(float fval) {
+    float val = fval + 12582912.0;
+    int i = floatBitsToInt(val);
+    return (i & 0x007fffff) - 0x00400000;
+}
+void main() {
+    uint b = gl_WorkGroupID.x;
+    uint base = b * 256u;
+    if (base >= n) return;
+    uint t = gl_LocalInvocationID.x;
+    float v = x[base + t];
+    s_abs[t] = abs(v);
+    s_val[t] = v;
+    barrier();
+    if (t == 0u) {
+        float amax = 0.0;
+        float maxv = 0.0;
+        for (int j = 0; j < 256; j++) {
+            float a = s_abs[j];
+            if (a > amax) {
+                amax = a;
+                maxv = s_val[j];
+            }
+        }
+        if (amax == 0.0) {
+            s_zero = 1u;
+            s_iscale = 0.0;
+            s_d = 0.0;
+        } else {
+            s_zero = 0u;
+            s_iscale = -127.0 / maxv;
+            s_d = 1.0 / s_iscale;
+        }
+    }
+    barrier();
+    if (s_zero != 0u) {
+        qv[base + t] = 0.0;
+    } else {
+        int q = nearest_int(s_iscale * v);
+        if (q > 127) q = 127;
+        qv[base + t] = s_d * float(q);
+    }
+}

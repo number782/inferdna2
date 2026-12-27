@@ -77,7 +77,7 @@ fn print_help() {
     println!("  inferdna2 q4 <model.gguf>              qwen4exp inference plan: config, mHC/PLE/QSA/MoE roles, quant gaps");
     println!("  inferdna2 flow <model.gguf>            feature -> capability -> reusable module flow + gaps (alias: plan)");
     println!("  inferdna2 tok <model.gguf> <text...>   tokenizer round-trip / piece dump (--chat, --think)");
-    println!("  inferdna2 run <model.gguf> [opts]      generate (qwen3/qwen3moe/ernie4_5-moe/qwen35/qwen35moe/muse-glimmer/qwen4exp/inkling2_loop)");
+    println!("  inferdna2 run <model.gguf> [opts]      generate (qwen3/qwen3moe/ernie4_5-moe/qwen35/qwen35moe/muse-glimmer/qwen4exp/inkling2_loop/dory2)");
     println!("  inferdna2 chat <model.gguf> [opts]     interactive multi-turn chat (streams tokens; prompt cache)");
     println!("  inferdna2 bench <model.gguf> [opts]    prefill/decode benchmark table (alias: profile; reports spec stats)");
     println!("  inferdna2 calibrate <model.gguf>       collect MoE routing histogram -> <model>.profile.json");
@@ -98,6 +98,9 @@ fn print_help() {
     println!("      --femto-cpu                  force the CPU reference (same as INF_FEMTO_GPU=0; oracle/slow path);");
     println!("                                   GPU expert cache INF_FEMTO_GPU_EXPERT_MB (default auto); Vulkan/alloc failure falls back to CPU;");
     println!("                                   GPU snapshots unsupported (prefix reuse replays from 0));");
+    println!("      --dory-gpu / --dory-cpu      dory2: Vulkan engine (default) or CPU f32 reference (oracle/slow; INF_DORY_GPU=0);");
+    println!("                                   --loops <1..4> overrides dory2.num_loops; INF_DORY_KV_MODE=per_loop|last_loop;");
+    println!("                                   INF_DORY_CTX (default 4096), INF_DORY_GEMV_R4=0, INF_DORY_GPU_PURE=1 (diagnostics)");
     println!("      --yarn-factor <f>            force YaRN RoPE scaling with factor f (default: auto on when ctx > native)");
     println!("      --yarn-orig-max <n>          YaRN original max position (default 32768)");
     println!("      --yarn-beta-fast <f>         YaRN beta_fast (default 32)");
@@ -641,6 +644,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut image_paths: Vec<String> = Vec::new();
     let mut image_max_tokens: usize = 1024;
     let mut dory_loops: u32 = 0;
+    let mut dory_gpu: Option<bool> = None;
     let mut i = 1;
     while i < args.len() {
         let a = args[i].as_str();
@@ -685,6 +689,14 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 // default uses the GGUF `dory2.num_loops` (4).
                 dory_loops = p_u32(val(args, &mut i, a)?, a)?;
             }
+            "--dory-gpu" => {
+                // Dory 2.0: force the Vulkan engine (default; also INF_DORY_GPU=1).
+                dory_gpu = Some(true);
+            }
+            "--dory-cpu" => {
+                // Dory 2.0: force the CPU f32 reference (oracle/slow path).
+                dory_gpu = Some(false);
+            }
             _ => {
                 if try_sampling_flag(&mut sampling, args, &mut i)? {
                     i += 1;
@@ -718,6 +730,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 token_ids,
                 dump_logits,
                 dory_loops,
+                dory_gpu,
             );
         }
     }
@@ -916,12 +929,14 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Dory 2.0 (`dory2`) CPU f32 reference run path (`inferdna2 run dory.gguf ...`).
+/// Dory 2.0 (`dory2`) run path (`inferdna2 run dory.gguf ...`): Vulkan engine by
+/// default, CPU f32 reference with `--dory-cpu` / `INF_DORY_GPU=0`.
 ///
 /// Raw prompts match llama.cpp-fork raw completion (`--raw`); non-raw renders
 /// the GGUF `tokenizer.chat_template` (pixtral tokenizer). Greedy only for now
 /// (matching the oracle harness). Env: `INF_DORY_LOOPS` (1..=4),
-/// `INF_DORY_KV_MODE` (`per_loop`/`last_loop`), `INF_DORY_THREADS`.
+/// `INF_DORY_KV_MODE` (`per_loop`/`last_loop`), `INF_DORY_THREADS` (CPU ref),
+/// `INF_DORY_CTX` (GPU KV size, default 4096).
 fn cmd_dory2_cpu(
     g: &Gguf,
     cfg: inferdna2_model::ModelConfig,
@@ -935,6 +950,7 @@ fn cmd_dory2_cpu(
     token_ids: bool,
     dump_logits: bool,
     loops_override: u32,
+    gpu_flag: Option<bool>,
 ) -> Result<(), String> {
     let d = cfg
         .dory
@@ -987,20 +1003,46 @@ fn cmd_dory2_cpu(
             .unwrap_or(0)
     };
     let kv_mode = std::env::var("INF_DORY_KV_MODE").ok();
-    let mut eng = inferdna2_engine::Dory2Cpu::load_with(model, loops, kv_mode.as_deref())?;
-    eprintln!(
-        "[inferdna2] dory2 CPU f32 reference: {} physical layers ({} virtual at L={}), kv_mode={}, {} KV slots, {} per-virtual-layer GDP states, {} threads; prompt {} tokens",
-        cfg.n_layers,
-        eng.virtual_layers(),
-        eng.loop_count(),
-        eng.kv_cache_mode(),
-        eng.n_kv_slots(),
-        eng.n_gdp_states(),
-        eng.threads(),
-        pids.len()
-    );
+    let gpu = gpu_flag.unwrap_or_else(|| {
+        std::env::var("INF_DORY_GPU")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    });
     let n_predict = max_new.max(1);
-    let res = eng.generate_greedy(&pids, n_predict, dump_logits)?;
+    let res = if gpu {
+        let ctx = std::env::var("INF_DORY_CTX")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4096)
+            .max(pids.len() + n_predict + 4);
+        let mut eng = inferdna2_engine::Dory2Gpu::load(model, loops, kv_mode.as_deref(), ctx)?;
+        eprintln!(
+            "[inferdna2] dory2 Vulkan engine: {} physical layers ({} virtual at L={}), kv_mode={}, {} KV slots, {} per-virtual-layer GDP states, max_ctx {}; prompt {} tokens",
+            cfg.n_layers,
+            eng.virtual_layers(),
+            eng.loop_count(),
+            eng.kv_cache_mode(),
+            eng.n_kv_slots(),
+            eng.n_gdp_states(),
+            eng.max_ctx(),
+            pids.len()
+        );
+        eng.generate_greedy(&pids, n_predict, dump_logits)?
+    } else {
+        let mut eng = inferdna2_engine::Dory2Cpu::load_with(model, loops, kv_mode.as_deref())?;
+        eprintln!(
+            "[inferdna2] dory2 CPU f32 reference: {} physical layers ({} virtual at L={}), kv_mode={}, {} KV slots, {} per-virtual-layer GDP states, {} threads; prompt {} tokens",
+            cfg.n_layers,
+            eng.virtual_layers(),
+            eng.loop_count(),
+            eng.kv_cache_mode(),
+            eng.n_kv_slots(),
+            eng.n_gdp_states(),
+            eng.threads(),
+            pids.len()
+        );
+        eng.generate_greedy(&pids, n_predict, dump_logits)?
+    };
     if dump_logits {
         let logits = &res.logits[..res.n_vocab.min(res.logits.len())];
         let mut idx: Vec<usize> = (0..logits.len()).collect();

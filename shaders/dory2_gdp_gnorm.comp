@@ -1,0 +1,44 @@
+#version 460
+// Dory 2.0 GDP grouped gated RMSNorm: 8 groups of 384 (vd = 3072, hk = 8).
+// Mirrors the post-GDP tail of `gdp_forward` in dory2_cpu.rs:
+//   s[i]   = Y[i] * silu(Z[i])              (silu(x) = x / (1 + exp(-x)))
+//   rms    = 1 / sqrt(mean_group(s^2) + eps)  (eps = 1e-5, hard-coded)
+//   OUT[i] = s[i] * rms * NORM[i]
+// The group sum of squares is accumulated in f32 (the CPU reference uses an
+// f64 sum); the resulting relative difference is ~1e-6.
+// Grid [8, 1, 1] (one workgroup per group), local_size 128, no push constants.
+// Bindings: 0 Y f32[3072], 1 Z f32[3072], 2 NORM f32[3072], 3 OUT f32[3072].
+layout(local_size_x = 128) in;
+const uint GROUP = 384u;
+const uint NG = 8u;
+const float EPS = 1e-5;
+layout(set = 0, binding = 0) readonly buffer Y { float yv[]; };
+layout(set = 0, binding = 1) readonly buffer Z { float zv[]; };
+layout(set = 0, binding = 2) readonly buffer NORM { float normv[]; };
+layout(set = 0, binding = 3) writeonly buffer OUT { float outv[]; };
+shared float ss[128];
+void main() {
+    uint g = gl_WorkGroupID.x;
+    if (g >= NG) return;
+    uint t = gl_LocalInvocationID.x;
+    uint base = g * GROUP;
+    uint i0 = base + t;
+    uint i1 = base + t + 128u;
+    uint i2 = base + t + 256u;
+    float z0 = zv[i0];
+    float s0 = yv[i0] * (z0 / (1.0 + exp(-z0)));
+    float z1 = zv[i1];
+    float s1 = yv[i1] * (z1 / (1.0 + exp(-z1)));
+    float z2 = zv[i2];
+    float s2 = yv[i2] * (z2 / (1.0 + exp(-z2)));
+    ss[t] = s0 * s0 + s1 * s1 + s2 * s2;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (t < s) ss[t] += ss[t + s];
+        barrier();
+    }
+    float rms = inversesqrt(ss[0] / float(GROUP) + EPS);
+    outv[i0] = s0 * rms * normv[i0];
+    outv[i1] = s1 * rms * normv[i1];
+    outv[i2] = s2 * rms * normv[i2];
+}

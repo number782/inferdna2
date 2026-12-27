@@ -1,0 +1,71 @@
+#version 460
+// Dory 2.0 (`dory2`) generic elementwise ops for the Vulkan engine.
+// All activations live in one arena buffer (bindings A/B/C/O / offsets in
+// push); vectors (biases, FiLM params, alpha) live in the separate `vecs`
+// buffer (binding V). One dispatch handles one contiguous range of `n` floats.
+//
+// push (10 u32 = 40 B): op, n, a_off, b_off, c_off, o_off, v0_off, v1_off,
+//                       p0_bits(f32), p1_bits(f32)
+// ops:
+//   0  film_vec:    o = a*(v0+1) + v1
+//   1  mad_vec:     o = a + b*v0
+//   2  gate_vec:    o = a + b*(v0+1)
+//   3  relu2:       o = max(a,0)^2
+//   4  beta:        o = sigmoid(a)*softplus(v0)          (v0 = state_alpha)
+//   5  lerp:        o = a + b*(c-a)
+//   6  add_const:   o = a + p0
+//   7  mul_vec:     o = a*v0
+//   8  add:         o = a + b
+//   9  add_vec:     o = a + v0
+//  10  copy:        o = a
+//  11  mul:         o = a*b
+//  12  mad3:        o = a + b*c
+//  13  film_arena:  o = a*(b+1) + c
+//  14  silu:        o = a/(1+exp(-a))
+//  15  sub:         o = a - b
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(set = 0, binding = 2) readonly buffer C { float c[]; };
+layout(set = 0, binding = 3) readonly buffer V { float v[]; };
+layout(set = 0, binding = 4) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint op;
+    uint n;
+    uint a_off;
+    uint b_off;
+    uint c_off;
+    uint o_off;
+    uint v0_off;
+    uint v1_off;
+    uint p0_bits;
+    uint p1_bits;
+};
+float sigmoidf(float x) { return 1.0 / (1.0 + exp(-x)); }
+float softplusf(float x) { return x > 20.0 ? x : log(1.0 + exp(x)); }
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= n) return;
+    float av = a[a_off + i];
+    float r;
+    switch (op) {
+        case 0u: r = av * (v[v0_off + i] + 1.0) + v[v1_off + i]; break;
+        case 1u: r = av + b[b_off + i] * v[v0_off + i]; break;
+        case 2u: r = av + b[b_off + i] * (v[v0_off + i] + 1.0); break;
+        case 3u: { float t = max(av, 0.0); r = t * t; } break;
+        case 4u: r = sigmoidf(av) * softplusf(v[v0_off + i]); break;
+        case 5u: r = av + b[b_off + i] * (c[c_off + i] - av); break;
+        case 6u: r = av + uintBitsToFloat(p0_bits); break;
+        case 7u: r = av * v[v0_off + i]; break;
+        case 8u: r = av + b[b_off + i]; break;
+        case 9u: r = av + v[v0_off + i]; break;
+        case 10u: r = av; break;
+        case 11u: r = av * b[b_off + i]; break;
+        case 12u: r = av + b[b_off + i] * c[c_off + i]; break;
+        case 13u: r = av * (b[b_off + i] + 1.0) + c[c_off + i]; break;
+        case 14u: r = av / (1.0 + exp(-av)); break;
+        case 15u: r = av - b[b_off + i]; break;
+        default: r = av; break;
+    }
+    o[o_off + i] = r;
+}

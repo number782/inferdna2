@@ -20,6 +20,9 @@ mod capabilities;
 mod qwen35_cpu;
 /// Dory 2.0 4B (`dory2`) CPU f32 reference (round 138 Dory-in-inf port).
 mod dory2_cpu;
+mod dory2_gdp_gpu;
+mod dory2_attn_gpu;
+mod dory2_gpu;
 mod muse_cpu;
 mod muse_gpu;
 mod muse_dflash;
@@ -41,6 +44,7 @@ pub use capabilities::{
 };
 pub use qwen35_cpu::Qwen35Cpu;
 pub use dory2_cpu::Dory2Cpu;
+pub use dory2_gpu::Dory2Gpu;
 pub use muse_cpu::MuseCpu;
 pub use muse_vision::{
     decode_image_bytes, expand_image_placeholders, load_image_rgb, smart_resize, MuseVision,

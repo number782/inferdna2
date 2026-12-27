@@ -1,0 +1,89 @@
+#version 460
+// Dory 2.0 NoPE full-GQA: append one token's K and V rows into a packed f16 KV slot.
+//
+// Fixed Dory 2.0 4B geometry: 24 query heads / 8 kv heads / head_dim 128
+// (GQA ratio 3).  No RoPE, no QK norm; the query rounding and the softmax live
+// in dory2_attn.comp, this shader only stores the round-to-nearest-even f16
+// K/V cache exactly as the CPU reference does (dory2_cpu.rs `f16_round`).
+//
+// Bindings (one slot; the root selects the slot via descriptor binding offsets):
+//   0 KVC_K  uint[]  packed f16 K cache, slot base word 0
+//   1 KVC_V  uint[]  packed f16 V cache, slot base word 0
+//   2 K      float[1024] ([kv_head * 128 + d])
+//   3 V      float[1024] ([kv_head * 128 + d])
+// Push constants (4 bytes):
+//   0 pos    uint    token position to write (0 <= pos < max_ctx)
+// Grid: [8, 1, 1] -- one workgroup per kv head; local_size_x = 64.
+// Thread t (0..63) handles head dims d = 2t, 2t+1 of kv head gl_WorkGroupID.x.
+//
+// Slot layout (`[pos][kv_head][d/2]` words), identical for KVC_K and KVC_V:
+//   word index = ((pos * 8 + kv_head) * 128 + d) / 2
+//              = (pos * 8 + kv_head) * 64 + d / 2
+//   word = packHalf2x16(vec2(x[d], x[d+1]))  (low half = d, high half = d+1)
+//   words per slot = max_ctx * 8 * 64 = max_ctx * 512.
+// KVC_K and KVC_V are separate buffers with the same layout.  The root issues a
+// compute barrier between this append and attention for the same token.
+//
+// Rounding: GLSL only guarantees that packHalf2x16 rounds "to nearest" in an
+// implementation-defined way (AMD/RADV lowers it to v_cvt_pkrtz, round toward
+// zero), whereas the CPU reference / ggml `GGML_FP32_TO_FP16` (F16C vcvtps2ph)
+// uses round-to-nearest-even.  The RNE conversion below is a bit-exact GLSL
+// port of dory2_cpu.rs `f32_to_f16_rn`, so K/V words are bit-identical to the
+// CPU's f16 KV cache (verified bit-exact by the `dory2_attn_gpu_check` test).
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer KVC_K { uint kc[]; };
+layout(set = 0, binding = 1) buffer KVC_V { uint vc[]; };
+layout(set = 0, binding = 2) readonly buffer KS { float ksrc[]; };
+layout(set = 0, binding = 3) readonly buffer VS { float vsrc[]; };
+layout(push_constant) uniform PC {
+    uint pos;
+};
+
+// Exact IEEE-754 round-to-nearest-even f32 -> f16 bit pattern.
+// Mirrors dory2_cpu.rs `f32_to_f16_rn` (sign, exponent, subnormals, inf, NaN).
+uint f16_rn_bits(float x) {
+    uint b = floatBitsToUint(x);
+    uint sign = (b >> 16u) & 0x8000u;
+    uint exp = (b >> 23u) & 0xffu;
+    uint frac = b & 0x007fffffu;
+    if (exp == 0xffu) {
+        if (frac != 0u) return sign | 0x7c00u | max(frac >> 13u, 1u);
+        return sign | 0x7c00u;
+    }
+    int e = int(exp) - 112; // exp - 127 + 15
+    if (e >= 31) return sign | 0x7c00u;
+    if (e <= 0) {
+        if (e < -10) return sign;
+        uint m = 0x00800000u | frac;
+        uint shift = uint(14 - e);
+        uint q = m >> shift;
+        uint guard = (m >> (shift - 1u)) & 1u;
+        uint sticky = (m & ((1u << (shift - 1u)) - 1u)) != 0u ? 1u : 0u;
+        if (guard == 1u && (sticky != 0u || (q & 1u) == 1u)) q += 1u;
+        if (q >= 0x400u) return sign | 0x0400u; // rounded up to smallest normal
+        return sign | q;
+    }
+    uint round = 0x0fffu + ((frac >> 13u) & 1u);
+    uint frac_r = frac + round;
+    uint mant = frac_r >> 13u;
+    if (mant >= 0x400u) {
+        if (e + 1 >= 31) return sign | 0x7c00u;
+        return sign | (uint(e + 1) << 10u);
+    }
+    return sign | (uint(e) << 10u) | mant;
+}
+
+// Pack two f32 values as (lo -> low half, hi -> high half) f16 bits, RNE.
+uint pack_rne(float lo, float hi) {
+    return f16_rn_bits(lo) | (f16_rn_bits(hi) << 16u);
+}
+
+void main() {
+    uint kvh = gl_WorkGroupID.x;     // 0..7
+    uint t = gl_LocalInvocationID.x; // 0..63 -> d = 2t, 2t+1
+    uint si = kvh * 128u + (t << 1u);
+    uint wi = (pos * 8u + kvh) * 64u + t;
+    kc[wi] = pack_rne(ksrc[si], ksrc[si + 1u]);
+    vc[wi] = pack_rne(vsrc[si], vsrc[si + 1u]);
+}

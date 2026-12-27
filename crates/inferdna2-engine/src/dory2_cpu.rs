@@ -299,6 +299,12 @@ impl Dory2Cpu {
     pub fn threads(&self) -> usize {
         self.core.threads
     }
+    /// Per-loop conditioning vectors `c_k` (`k = 0..loops`), computed exactly as
+    /// the CPU reference does (f32 graph embedding + loop_cond_up/down with the
+    /// fork's Q8_K-emulated linear path). The GPU engine uploads these at load.
+    pub fn conditions(&self) -> &[Vec<f32>] {
+        &self.core.conds
+    }
     pub fn config(&self) -> &Dory2Config {
         &self.core.d
     }

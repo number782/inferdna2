@@ -1,0 +1,31 @@
+#version 460
+// Dory 2.0 GDP depthwise causal conv1d (d_conv = 4) + SiLU, with history shift.
+// Mirrors `gdp_forward` in dory2_cpu.rs:
+//   acc[c] = w[c*4+0]*h0[c] + w[c*4+1]*h1[c] + w[c*4+2]*h2[c] + w[c*4+3]*mix[c]
+//   OUT[c] = silu(acc[c]) = acc / (1 + exp(-acc))
+//   HIST = [3][11264], oldest first, shifted to [h1, h2, mix].
+// Grid [44, 1, 1] (one thread per channel), local_size 256, no push constants.
+// Bindings: 0 MIX f32[11264], 1 HIST f32[3*11264], 2 WCONV f32[4*11264]
+// (GGUF ssm_conv1d.weight order w[c*4+j]), 3 OUT f32[11264].
+layout(local_size_x = 256) in;
+const uint CD = 11264u;
+layout(set = 0, binding = 0) readonly buffer MIX { float mixv[]; };
+layout(set = 0, binding = 1) buffer HIST { float hist[]; };
+layout(set = 0, binding = 2) readonly buffer WCONV { float wconv[]; };
+layout(set = 0, binding = 3) writeonly buffer OUT { float outv[]; };
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= CD) return;
+    float h0 = hist[c];
+    float h1 = hist[CD + c];
+    float h2 = hist[2u * CD + c];
+    float m = mixv[c];
+    float acc = wconv[c * 4u] * h0
+        + wconv[c * 4u + 1u] * h1
+        + wconv[c * 4u + 2u] * h2
+        + wconv[c * 4u + 3u] * m;
+    outv[c] = acc / (1.0 + exp(-acc));
+    hist[c] = h1;
+    hist[CD + c] = h2;
+    hist[2u * CD + c] = m;
+}
