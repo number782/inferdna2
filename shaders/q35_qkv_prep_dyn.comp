@@ -1,0 +1,104 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Round 138: q35_qkv_prep.comp with the token position read from a device
+// dynamic-value buffer instead of push constants, so the whole decode command
+// buffer can be recorded once and replayed for every token (the cached command
+// buffer's only changing values are per-token positions). Arithmetic/order is
+// copied verbatim from q35_qkv_prep.comp; only base_pos/kbase sourcing changes.
+// Bindings 0..7 identical to q35_qkv_prep; binding 8 = DYN (dyn[0] = pos).
+// Push 40: qnorm_f32, knorm_f32, theta, eps, n_heads, n_kv, slot_base, kv_n, 0, 0.
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { float w[]; };
+layout(set = 0, binding = 1) readonly buffer QG { float qg[]; };
+layout(set = 0, binding = 2) writeonly buffer QN { float qn[]; };
+layout(set = 0, binding = 3) writeonly buffer GATE { float gate[]; };
+layout(set = 0, binding = 4) readonly buffer KRAW { float kraw[]; };
+layout(set = 0, binding = 5) buffer KCACHE { float kc[]; };
+layout(set = 0, binding = 6) readonly buffer VRAW { float vraw[]; };
+layout(set = 0, binding = 7) writeonly buffer VCACHE { float vc[]; };
+layout(set = 0, binding = 8) readonly buffer DYN { uint dyn[]; };
+layout(push_constant) uniform PC {
+    uint qnorm_f32;
+    uint knorm_f32;
+    float theta;
+    float eps;
+    uint n_heads;
+    uint n_kv;
+    uint slot_base;
+    uint kv_n;
+    uint pad0;
+    uint pad1;
+};
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint pos = dyn[0];
+    uint kbase = slot_base + pos * kv_n;
+    float base_pos = float(pos);
+    if (wg < n_heads) {
+        uint h = wg;
+        uint qgbase = h * 512u;
+        uint obase = h * 256u;
+        float v[8];
+        float s = 0.0;
+        for (uint k = 0u; k < 8u; k++) {
+            uint idx = lane + k * 32u;
+            v[k] = qg[qgbase + idx];
+            s += v[k] * v[k];
+        }
+        s = subgroupAdd(s);
+        float r = inversesqrt(s / 256.0 + eps);
+        for (uint k = 0u; k < 8u; k++) {
+            uint idx = lane + k * 32u;
+            v[k] = v[k] * r * w[qnorm_f32 + idx];
+        }
+        float inv = pow(theta, -2.0 * float(lane) / 64.0);
+        float ang = base_pos * inv;
+        float c = cos(ang);
+        float sn = sin(ang);
+        float a = v[0];
+        float b = v[1];
+        v[0] = a * c - b * sn;
+        v[1] = b * c + a * sn;
+        for (uint k = 0u; k < 8u; k++) {
+            uint idx = lane + k * 32u;
+            qn[obase + idx] = v[k];
+            gate[obase + idx] = 1.0 / (1.0 + exp(-qg[qgbase + 256u + idx]));
+        }
+        return;
+    }
+    if (wg < n_heads + n_kv) {
+        uint h = wg - n_heads;
+        uint krawbase = h * 256u;
+        uint kcbase = kbase + h * 256u;
+        float v[8];
+        float s = 0.0;
+        for (uint k = 0u; k < 8u; k++) {
+            uint idx = lane + k * 32u;
+            v[k] = kraw[krawbase + idx];
+            s += v[k] * v[k];
+        }
+        s = subgroupAdd(s);
+        float r = inversesqrt(s / 256.0 + eps);
+        for (uint k = 0u; k < 8u; k++) {
+            uint idx = lane + k * 32u;
+            v[k] = v[k] * r * w[knorm_f32 + idx];
+        }
+        float inv = pow(theta, -2.0 * float(lane) / 64.0);
+        float ang = base_pos * inv;
+        float c = cos(ang);
+        float sn = sin(ang);
+        float a = v[0];
+        float b = v[1];
+        v[0] = a * c - b * sn;
+        v[1] = b * c + a * sn;
+        for (uint k = 0u; k < 8u; k++) {
+            uint idx = lane + k * 32u;
+            kc[kcbase + idx] = v[k];
+        }
+        return;
+    }
+    uint i = (wg - n_heads - n_kv) * 32u + lane;
+    if (i < kv_n) vc[kbase + i] = vraw[i];
+}

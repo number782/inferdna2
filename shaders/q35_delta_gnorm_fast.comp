@@ -1,0 +1,110 @@
+﻿#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Round 137: fused GDN delta rule (single token) + gated RMSNorm, one wave per
+// V head. 32 lanes x 4 j-columns = 128 columns; each lane reads its 4 columns
+// of the 128x128 state with 128-bit coalesced accesses (state4[...*32 + lane]).
+// Pass 1 accumulates dot[j] in the same i order as q35_delta.comp, pass 2
+// recomputes r = S*decay + delta*k, writes it back and accumulates od[j]; both
+// are bitwise identical to q35_delta.comp (same expressions, same i order).
+// The gated RMSNorm is then done inside the same wave (shuffle reduction over
+// j) and written straight to `out`, so delta_out + q35_gnorm + its barrier and
+// the 8 MB/layer state traffic of the old path (read,read,write = 6 MB; now
+// 2x128-bit read + 128-bit write = same 6 MB but 4x fewer memory instructions
+// and no barrier/shared-memory reduction) collapse into one kernel.
+// INF_Q35_DELTA_FAST=0 restores q35_delta + q35_gnorm.
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { float w[]; };
+layout(set = 0, binding = 1) readonly buffer Y { float y[]; };
+layout(set = 0, binding = 2) readonly buffer ALPHA { float alpha[]; };
+layout(set = 0, binding = 3) readonly buffer BETA { float beta_raw[]; };
+layout(set = 0, binding = 4) buffer STATE { vec4 state4[]; };
+layout(set = 0, binding = 5) readonly buffer Z { float z[]; };
+layout(set = 0, binding = 6) writeonly buffer OUT { float outv[]; };
+layout(push_constant) uniform PC {
+    uint state_off;
+    uint dt_f32;
+    uint a_f32;
+    float eps;
+    uint n_k_heads;
+    uint n_v_heads;
+    uint norm_f32;
+    uint pad;
+};
+float softplus(float x) {
+    return x > 20.0 ? x : log(1.0 + exp(x));
+}
+void main() {
+    uint hv = gl_WorkGroupID.x;
+    if (hv >= n_v_heads) return;
+    uint lane = gl_LocalInvocationIndex;
+    uint hd = 128u;
+    uint hk = hv % n_k_heads;
+    uint qbase = hk * hd;
+    uint kbase = n_k_heads * hd + hk * hd;
+    uint vbase = 2u * n_k_heads * hd + hv * hd;
+    uint j0 = lane * 4u;
+    // L2 norms of q and k: same shell tree as q35_delta.comp's sq/sk shared
+    // reduction (masks 64,32,16,8,4,2,1 -> shuffle-xor 16,8,4,2,1 over the
+    // lane's 4 j-components, then (u0+u2)+(u1+u3)) -> bitwise identical.
+    vec4 qv4 = vec4(y[qbase + j0], y[qbase + j0 + 1u], y[qbase + j0 + 2u], y[qbase + j0 + 3u]);
+    vec4 kv4 = vec4(y[kbase + j0], y[kbase + j0 + 1u], y[kbase + j0 + 2u], y[kbase + j0 + 3u]);
+    vec4 tq = qv4 * qv4;
+    vec4 tk = kv4 * kv4;
+    tq += subgroupShuffleXor(tq, 16u);
+    tq += subgroupShuffleXor(tq, 8u);
+    tq += subgroupShuffleXor(tq, 4u);
+    tq += subgroupShuffleXor(tq, 2u);
+    tq += subgroupShuffleXor(tq, 1u);
+    tk += subgroupShuffleXor(tk, 16u);
+    tk += subgroupShuffleXor(tk, 8u);
+    tk += subgroupShuffleXor(tk, 4u);
+    tk += subgroupShuffleXor(tk, 2u);
+    tk += subgroupShuffleXor(tk, 1u);
+    float sq = (tq.x + tq.z) + (tq.y + tq.w);
+    float sk = (tk.x + tk.z) + (tk.y + tk.w);
+    float rq = inversesqrt(sq + eps);
+    float rk = inversesqrt(sk + eps);
+    float gate = softplus(alpha[hv] + w[dt_f32 + hv]) * w[a_f32 + hv];
+    float decay = exp(gate);
+    float beta = 1.0 / (1.0 + exp(-beta_raw[hv]));
+    uint sbase4 = (state_off >> 2u) + hv * (hd * hd / 4u);
+    vec4 dot4 = vec4(0.0);
+    for (uint i = 0u; i < hd; i++) {
+        vec4 s = state4[sbase4 + i * 32u + lane];
+        dot4 += (s * decay) * (y[kbase + i] * rk);
+    }
+    vec4 v4 = vec4(y[vbase + j0], y[vbase + j0 + 1u], y[vbase + j0 + 2u], y[vbase + j0 + 3u]);
+    vec4 del = (v4 - dot4) * beta;
+    vec4 od = vec4(0.0);
+    for (uint i = 0u; i < hd; i++) {
+        vec4 s = state4[sbase4 + i * 32u + lane];
+        vec4 r = s * decay + del * (y[kbase + i] * rk);
+        state4[sbase4 + i * 32u + lane] = r;
+        od += r * (y[qbase + i] * rq);
+    }
+    // ---- gnorm: rmsnorm(od * rsqrt(128)) * ssm_norm * silu(z) ----
+    vec4 vv = od * inversesqrt(128.0);
+    // Same pairwise reduction tree as q35_gnorm (shells j / j+s for s = 64, 32,
+    // 16, 8, 4, 2, 1): lanes own j = 4*lane + 0..3, so the cross-lane shells are
+    // shuffle-xor masks 16, 8, 4, 2, 1 and the last two shells are within the
+    // lane's 4 components: ss = (u0+u2) + (u1+u3). Bitwise identical result.
+    vec4 tt = vv * vv;
+    tt += subgroupShuffleXor(tt, 16u);
+    tt += subgroupShuffleXor(tt, 8u);
+    tt += subgroupShuffleXor(tt, 4u);
+    tt += subgroupShuffleXor(tt, 2u);
+    tt += subgroupShuffleXor(tt, 1u);
+    float ss = (tt.x + tt.z) + (tt.y + tt.w);
+    float rn = inversesqrt(ss / 128.0 + eps);
+    uint obase = hv * hd + j0;
+    vec4 zv = vec4(z[obase], z[obase + 1u], z[obase + 2u], z[obase + 3u]);
+    vec4 sil = zv / (1.0 + exp(-zv));
+    vec4 wv = vec4(w[norm_f32 + j0], w[norm_f32 + j0 + 1u], w[norm_f32 + j0 + 2u], w[norm_f32 + j0 + 3u]);
+    vec4 o = vv * rn * wv * sil;
+    outv[obase] = o.x;
+    outv[obase + 1u] = o.y;
+    outv[obase + 2u] = o.z;
+    outv[obase + 3u] = o.w;
+}

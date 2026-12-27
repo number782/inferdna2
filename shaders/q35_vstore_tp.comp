@@ -1,0 +1,19 @@
+#version 460
+// Copy count rows of n floats from src[t][i] to dst[dst_off + t*n + i].
+// Both sides are contiguous, so this is a flat copy over count*n elements
+// (grid = [ceil(count*n/256)]). Used to store V into the qwen35 f32 KV cache.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer SRC { float src[]; };
+layout(set = 0, binding = 1) writeonly buffer DST { float dst[]; };
+layout(push_constant) uniform PC {
+    uint dst_off;
+    uint n;
+    uint count;
+};
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint total = n * count;
+    if (i < total) {
+        dst[dst_off + i] = src[i];
+    }
+}

@@ -1,0 +1,52 @@
+#version 460
+// Qwen3.5 batch alpha/beta projection: O[m][N] = X[m][K] @ W[N][K]^T, all f32,
+// for the small GDN gate/beta matrices (N = 32, K = 2560). Dedicated kernel:
+// grid = [m] (one 256-thread WG = 8 warps per token), each warp computes 4
+// output rows; lane l handles k = l + 32*t (coalesced W and X loads across the
+// 32 lanes). Lane partials are reduced through shared memory in a fixed order
+// (no subgroup ops), so results are deterministic and independent of the
+// driver's subgroup size. Requires N <= 32 and N % 4 == 0.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer W { float w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_off_f32;
+    uint in_dim;
+    uint out_dim;
+    uint m_tokens;
+};
+// red[lane][warp*4 + j]: per-lane partial for output row warp*4+j; stride 33
+// words so both the per-lane stores and the per-row reads are bank-conflict free.
+shared float red[32 * 33];
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    if (tok >= m_tokens) return;
+    uint tid = gl_LocalInvocationIndex;
+    uint lane = tid & 31u;
+    uint warp = tid >> 5u;          // 0..7
+    uint r0 = warp * 4u;
+    uint K = in_dim;
+    uint xb = tok * K;
+    uint wb = w_off_f32 + r0 * K;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    for (uint i = lane; i < K; i += 32u) {
+        float xv = x[xb + i];
+        a0 = fma(w[wb + i], xv, a0);
+        a1 = fma(w[wb + K + i], xv, a1);
+        a2 = fma(w[wb + 2u * K + i], xv, a2);
+        a3 = fma(w[wb + 3u * K + i], xv, a3);
+    }
+    red[lane * 33u + r0] = a0;
+    red[lane * 33u + r0 + 1u] = a1;
+    red[lane * 33u + r0 + 2u] = a2;
+    red[lane * 33u + r0 + 3u] = a3;
+    barrier();
+    if (tid < out_dim) {
+        float acc = 0.0;
+        for (uint l = 0u; l < 32u; l++) {
+            acc += red[l * 33u + tid];
+        }
+        o[tok * out_dim + tid] = acc;
+    }
+}

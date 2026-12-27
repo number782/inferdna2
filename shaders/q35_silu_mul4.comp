@@ -1,0 +1,39 @@
+#version 460
+// Round 138: 4-elements-per-thread variant of silu_mul (dst = silu(gate)*up)
+// for the Qwen35 dense batch path. Each thread handles a 16-byte-aligned group
+// of 4 contiguous elements (4 scalar loads per buffer, 4 scalar computations,
+// 4 scalar stores; identical per-element expression and order as silu_mul, so
+// bitwise identical values). local_size 256 -> 1024 elements per workgroup;
+// grid = ceil(n / 1024). Push 4: n.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer G { float gate[]; };
+layout(set = 0, binding = 1) readonly buffer U { float upv[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float res[]; };
+layout(push_constant) uniform PC {
+    uint n;
+};
+void main() {
+    uint base = gl_GlobalInvocationID.x * 4u;
+    if (base + 3u < n) {
+        float g0 = gate[base];
+        float g1 = gate[base + 1u];
+        float g2 = gate[base + 2u];
+        float g3 = gate[base + 3u];
+        float u0 = upv[base];
+        float u1 = upv[base + 1u];
+        float u2 = upv[base + 2u];
+        float u3 = upv[base + 3u];
+        res[base] = (g0 / (1.0 + exp(-g0))) * u0;
+        res[base + 1u] = (g1 / (1.0 + exp(-g1))) * u1;
+        res[base + 2u] = (g2 / (1.0 + exp(-g2))) * u2;
+        res[base + 3u] = (g3 / (1.0 + exp(-g3))) * u3;
+    } else {
+        for (uint k = 0u; k < 4u; k++) {
+            uint i = base + k;
+            if (i < n) {
+                float g = gate[i];
+                res[i] = (g / (1.0 + exp(-g))) * upv[i];
+            }
+        }
+    }
+}

@@ -166,7 +166,8 @@ fn print_help() {
     println!("      (qwen35 dense CPU fallback); INF_Q35_BATCH (qwen35 dense prefill batch tokens, default 16,");
     println!("      0 = token-by-token); INF_Q35MOE_BATCH=0 (qwen35moe token-by-token prefill; default batch 16);");
     println!("      INF_SNAP_STRIDE (periodic prefix snapshot spacing in tokens,");
-    println!("      default 16; 0 = off) / INF_SNAP_KEEP (max prefix snapshots kept, default 8, 1..=16);");
+    println!("      default 16; 0 = off; run/bench default 0 because one-shot runs never reuse them)");
+    println!("      / INF_SNAP_KEEP (max prefix snapshots kept, default 8, 1..=16);");
     println!("      INF_SNAP_DEBUG=1 (hybrid snapshot timings); INF_SPEC_DEBUG=1");
     println!("      (per-step spec diagnostics); INF_CPU_SHARE_DEBUG=1 (CPU-share timings); INF_MOE_PROF=1 etc.");
     println!("      Muse DFlash2: INF_DFLASH_THREADS (default INF_MUSE_THREADS/avail, max 16), INF_DFLASH_PROGRESS=1,");
@@ -608,7 +609,19 @@ fn encode_muse_images(
     Ok(out)
 }
 
+/// One-shot `run`/`bench` prefill never reuses prefix snapshots, yet the
+/// default `INF_SNAP_STRIDE=16` would copy the KV/GDN state to host up to 8
+/// times during a single prefill (~150 ms at 64 tokens, ~490 ms at 512).
+/// Default snapshots off for these commands unless the caller asked for them.
+fn one_shot_no_snapshots() {
+    if std::env::var_os("INF_SNAP_STRIDE").is_none() {
+        // SAFETY: called at command entry before any threads are spawned.
+        unsafe { std::env::set_var("INF_SNAP_STRIDE", "0") };
+    }
+}
+
 fn cmd_run(args: &[String]) -> Result<(), String> {
+    one_shot_no_snapshots();
     let Some(model) = args.first() else {
         return Err("usage: inferdna2 run <model.gguf> [--prompt TEXT] [--max-new N] ...".into());
     };
@@ -1111,6 +1124,7 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
 // ------------------------------------------------------------------ bench / profile
 
 fn cmd_bench(args: &[String]) -> Result<(), String> {
+    one_shot_no_snapshots();
     let Some(model) = args.first() else {
         return Err("usage: inferdna2 bench <model.gguf> [--prompt TEXT]... [--max-new N] [--runs N] [--json]".into());
     };

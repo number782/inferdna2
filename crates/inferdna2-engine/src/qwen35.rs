@@ -112,7 +112,7 @@ fn mat_f32(g: &Gguf, name: &str) -> Result<MatRef, String> {
 /// 16 tokens x 128 rows per WG and shares weights across token blocks through
 /// L2); `INF_Q35_BATCH` can lower it (0 = token-by-token) and
 /// `INF_Q35_GEMM_FAST=0` restores the old 16x64 f32 tile kernels.
-const BATCH_MAX: usize = 64;
+const BATCH_MAX: usize = 512;
 
 /// Buffers + descriptor sets for the batched dense forward (`forward_batch`).
 /// All buffers are kept alive in `keep`; descriptor sets only hold Vulkan
@@ -133,6 +133,8 @@ struct Batch {
     set_rms_last: vk::DescriptorSet,
     set_add_proj: vk::DescriptorSet,
     set_add_down: vk::DescriptorSet,
+    set_addnorm_proj: vk::DescriptorSet,
+    set_addnorm_down: vk::DescriptorSet,
     set_silu: vk::DescriptorSet,
     set_qg: vk::DescriptorSet,
     set_kraw: vk::DescriptorSet,
@@ -204,6 +206,16 @@ impl Batch {
         let set_rms_last = mk_set(vk, &kernels.rmsnorm, &[(&bx, 0), (weights, 0), (xn, 0)]);
         let set_add_proj = mk_set(vk, &kernels.add, &[(&bx, 0), (&bproj, 0)]);
         let set_add_down = mk_set(vk, &kernels.add, &[(&bx, 0), (&bdown, 0)]);
+        let set_addnorm_proj = mk_set(
+            vk,
+            &kernels.q35_rmsnorm_add,
+            &[(&bx, 0), (&bproj, 0), (weights, 0), (&bxn, 0)],
+        );
+        let set_addnorm_down = mk_set(
+            vk,
+            &kernels.q35_rmsnorm_add,
+            &[(&bx, 0), (&bdown, 0), (weights, 0), (&bxn, 0)],
+        );
         let set_silu = mk_set(vk, &kernels.silu_mul, &[(&bffn_gate, 0), (&bffn_up, 0), (&bgu, 0)]);
         let g = |x: &Buffer, o: &Buffer| mk_set(vk, &kernels.gemv_q6k, &[(weights, 0), (x, 0), (o, 0)]);
         let set_qg = g(&bxn, &bqg);
@@ -218,23 +230,23 @@ impl Batch {
         let set_ffn_gate = g(&bxn, &bffn_gate);
         let set_ffn_up = g(&bxn, &bffn_up);
         let set_ffn_down = g(&bgu, &bdown);
-        let set_qprep = mk_set(vk, &kernels.q35_qprep, &[(weights, 0), (&bqg, 0), (&bqn, 0), (&bgate, 0)]);
-        let set_kprep = mk_set(vk, &kernels.q35_kprep, &[(weights, 0), (&bkraw, 0), (kcache, 0)]);
-        let set_vstore = mk_set(vk, &kernels.q35_vstore, &[(&bvraw, 0), (vcache, 0)]);
+        let set_qprep = mk_set(vk, &kernels.q35_qprep_tp, &[(weights, 0), (&bqg, 0), (&bqn, 0), (&bgate, 0)]);
+        let set_kprep = mk_set(vk, &kernels.q35_kprep_tp, &[(weights, 0), (&bkraw, 0), (kcache, 0)]);
+        let set_vstore = mk_set(vk, &kernels.q35_vstore_tp, &[(&bvraw, 0), (vcache, 0)]);
         let set_attn = mk_set(
             vk,
-            &kernels.q35_attn,
+            &kernels.q35_attn_tp,
             &[(&bqn, 0), (&bgate, 0), (kcache, 0), (vcache, 0), (&battn, 0)],
         );
-        let set_conv = mk_set(vk, &kernels.q35_conv, &[(weights, 0), (&bqkv, 0), (conv_state, 0), (&bconv, 0)]);
+        let set_conv = mk_set(vk, &kernels.q35_conv_tp, &[(weights, 0), (&bqkv, 0), (conv_state, 0), (&bconv, 0)]);
         let set_delta = mk_set(
             vk,
-            &kernels.q35_delta,
+            &kernels.q35_delta_reg,
             &[(weights, 0), (&bconv, 0), (&balpha, 0), (&bbeta, 0), (delta_state, 0), (&bdelta, 0)],
         );
         let set_gnorm = mk_set(
             vk,
-            &kernels.q35_gnorm,
+            &kernels.q35_gnorm_tp,
             &[(&bdelta, 0), (&bz, 0), (weights, 0), (&bgn, 0)],
         );
         let blogits = alloc_f32(vk, (BATCH_MAX * vocab) as u64, false)?;
@@ -260,6 +272,8 @@ impl Batch {
             set_rms_last,
             set_add_proj,
             set_add_down,
+            set_addnorm_proj,
+            set_addnorm_down,
             set_silu,
             set_qg,
             set_kraw,
@@ -592,6 +606,48 @@ pub struct Qwen35Engine {
     /// (`INF_Q35_ADDNORM=0` restores separate add_inplace + rmsnorm; results
     /// are bitwise identical).
     addnorm: bool,
+    /// Round 137: fused decode kernels (FFN gate+up+SiLU dual-row int8 GEMV,
+    /// GDN qkv+z dual-row int8 GEMV, head dual-row int8 GEMV, delta+gnorm).
+    /// `INF_Q35_DECODE_FUSE=0` restores the round-136 sequence; the GEMV
+    /// fusions are bitwise identical, delta+gnorm differs only in the RMSNorm
+    /// reduction order.
+    fuse_dec: bool,
+    /// Per-fusion switches (`INF_Q35_FUSE_FFN`, `INF_Q35_FUSE_QKVZ`,
+    /// `INF_Q35_FUSE_HEAD`; default on; `INF_Q35_DECODE_FUSE=0` turns all off).
+    fuse_ffn: bool,
+    fuse_qkvz: bool,
+    fuse_head: bool,
+    fuse_ab_conv: bool,
+    fuse_prep: bool,
+    /// Opt-in (`INF_Q35_DELTA_FAST=1`) fused delta+gnorm kernel. Default OFF:
+    /// it is NOT bitwise identical to q35_delta + q35_gnorm (FMA/reduction
+    /// rounding); measured P1-64 token 10 / P2-64 token 16 near-tie flips.
+    delta_fast: bool,
+    /// Round 138 exact fused delta+gnorm (`INF_Q35_DELTA_FUSE=1` opt-in):
+    /// q35_delta + q35_gnorm in one launch, bitwise identical to the 2-kernel
+    /// sequence (`INF_Q35_DELTA_FUSE=0` or `INF_Q35_DECODE_FUSE=0` restores it).
+    delta_fuse: bool,
+    /// Round 138 greedy fast path: `head` runs an on-device argmax epilogue
+    /// instead of copying the 1 MB logits to the host, and
+    /// `decode_token_argmax` returns the token id directly.
+    /// `INF_Q35_GREEDY_FAST=0` restores the full host logits path.
+    greedy_fast: bool,
+    /// Round 138 command-buffer cache for the greedy fast path: the whole
+    /// decode step is recorded once and replayed every token. Only positions
+    /// vary; the full-attention prep/attn kernels read them from `dyn_buf`
+    /// (updated by a tiny command submitted before the cached command buffer).
+    /// `INF_Q35_CMD_CACHE=0` disables (records every token as before).
+    cmd_cache: bool,
+    cache_cmd: Option<vk::CommandBuffer>,
+    cache_arming: bool,
+    cache_dyn: bool,
+    /// Diagnostic (`INF_Q35_DYN=deq|prep|attn|all`): use selected dyn-pos
+    /// kernels in the normal per-token recording path too (isolates dyn kernels
+    /// from the cache). Bitmask: 1 deq, 2 prep, 4 attn.
+    dyn_force: u32,
+    /// Cached `INF_Q35_INT8_MASK` bitmask (read once at construction instead of
+    /// per GEMV call; 1 Q5_K, 2 Q4_K, 4 Q6_K, 8 Q8_0; default 15).
+    i8_mask: u32,
     layers: Vec<Layer>,
     max_ctx: u32,
     pos: u32,
@@ -622,6 +678,9 @@ pub struct Qwen35Engine {
     logits: Buffer,
     logits_host: Buffer,
     logits_host_ptr: *mut u8,
+    /// Round 138: dynamic per-token position buffer for the cached decode
+    /// command buffer (dyn[0] = pos, u32; 16 B device-local).
+    dyn_buf: Buffer,
     // state
     kcache: Buffer,
     vcache: Buffer,
@@ -632,6 +691,8 @@ pub struct Qwen35Engine {
     // descriptor sets
     set_rms_xn: vk::DescriptorSet,
     set_deq: vk::DescriptorSet,
+    /// Round 138: deq Q6_K with token id from dyn_buf (cached decode path).
+    set_deq_dyn: vk::DescriptorSet,
     set_qg: vk::DescriptorSet,
     set_kraw: vk::DescriptorSet,
     set_vraw: vk::DescriptorSet,
@@ -654,9 +715,25 @@ pub struct Qwen35Engine {
     set_kprep: vk::DescriptorSet,
     set_vstore: vk::DescriptorSet,
     set_attn: vk::DescriptorSet,
+    /// Round 138 dynamic-pos attention + qkv-prep sets (cached decode path).
+    set_attn_dyn: vk::DescriptorSet,
     set_conv: vk::DescriptorSet,
     set_delta: vk::DescriptorSet,
     set_gnorm: vk::DescriptorSet,
+    /// Round 138 greedy argmax: (logits as vec4, logits as float, host out).
+    set_argmax: vk::DescriptorSet,
+    /// Round 137 fused sets: FFN gate+up+SiLU output (W, xn, gu); head dual
+    /// (W, xn, logits, logits); GDN qkv+z (W, xn, qkv, z); delta+gnorm
+    /// (W, conv_y, alpha, beta, delta_state, z, gn).
+    set_ffn_gu: vk::DescriptorSet,
+    set_lm_dual: vk::DescriptorSet,
+    set_qkvz: vk::DescriptorSet,
+    set_delta_gnorm: vk::DescriptorSet,
+    /// Round 138 exact delta+gnorm (same 7 buffers as set_delta_gnorm).
+    set_delta_gnorm_exact: vk::DescriptorSet,
+    set_ab_conv: vk::DescriptorSet,
+    set_qkv_prep: vk::DescriptorSet,
+    set_qkv_prep_dyn: vk::DescriptorSet,
     set_zero_conv: vk::DescriptorSet,
     set_zero_delta: vk::DescriptorSet,
     conv_bak: Buffer,
@@ -669,6 +746,24 @@ pub struct Qwen35Engine {
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
     snap_buf: Buffer,
+}
+
+/// Round 137: exact 2D grid for a 1D workgroup count: largest divisor of
+/// `total` <= 2048 (so no idle tail workgroups, e.g. head 15520 = 1940*8
+/// instead of 2048*8 with 864 redundant clamped rows), ceil fallback otherwise.
+fn grid_1d(total: u32) -> [u32; 3] {
+    let total = total.max(1);
+    if total <= 2048 {
+        return [total, 1, 1];
+    }
+    let mut gx = 2048u32;
+    while gx > 0 {
+        if total % gx == 0 {
+            return [gx, total / gx, 1];
+        }
+        gx -= 1;
+    }
+    [2048, total.div_ceil(2048), 1]
 }
 
 impl Qwen35Engine {
@@ -917,6 +1012,10 @@ impl Qwen35Engine {
         let logits = f(cfg.vocab as usize)?;
         let logits_host = alloc_f32(vk, cfg.vocab as u64, true)?;
         let logits_host_ptr = unsafe { vk.map_raw(&logits_host) };
+        // Round 138 dynamic per-token position for the cached decode command
+        // buffer (only dyn[0] is used; 16 B device-local, updated via
+        // vkCmdUpdateBuffer in a tiny command submitted with the cached one).
+        let dyn_buf = alloc_f32(vk, 4, false)?;
         let conv_elems = n_layer as u32 * conv_state_stride;
         let delta_elems = n_layer as u32 * delta_state_stride;
         let snap_cap = (conv_elems as u64 * 4)
@@ -949,6 +1048,11 @@ impl Qwen35Engine {
         let g = |x: &Buffer, o: &Buffer| mk_set(vk, &kernels.gemv_q6k, &[(&weights, 0), (x, 0), (o, 0)]);
         let set_rms_xn = mk_set(vk, &kernels.rmsnorm, &[(&x, 0), (&weights, 0), (&xn, 0)]);
         let set_deq = mk_set(vk, &kernels.deq_q6k, &[(&weights, 0), (&x, 0)]);
+        let set_deq_dyn = mk_set(
+            vk,
+            &kernels.deq_q6k_dyn,
+            &[(&weights, 0), (&x, 0), (&dyn_buf, 0)],
+        );
         let set_qg = g(&xn, &qg);
         let set_kraw = g(&xn, &kraw);
         let set_vraw = g(&xn, &vraw);
@@ -978,30 +1082,126 @@ impl Qwen35Engine {
         );
         let set_qprep = mk_set(
             vk,
-            &kernels.q35_qprep,
+            &kernels.q35_qprep_tp,
             &[(&weights, 0), (&qg, 0), (&qn, 0), (&gate, 0)],
         );
-        let set_kprep = mk_set(vk, &kernels.q35_kprep, &[(&weights, 0), (&kraw, 0), (&kcache, 0)]);
-        let set_vstore = mk_set(vk, &kernels.q35_vstore, &[(&vraw, 0), (&vcache, 0)]);
+        let set_kprep = mk_set(vk, &kernels.q35_kprep_tp, &[(&weights, 0), (&kraw, 0), (&kcache, 0)]);
+        let set_vstore = mk_set(vk, &kernels.q35_vstore_tp, &[(&vraw, 0), (&vcache, 0)]);
         let set_attn = mk_set(
             vk,
-            &kernels.q35_attn,
+            &kernels.q35_attn_tp,
             &[(&qn, 0), (&gate, 0), (&kcache, 0), (&vcache, 0), (&attn_out, 0)],
         );
         let set_conv = mk_set(
             vk,
-            &kernels.q35_conv,
+            &kernels.q35_conv_tp,
             &[(&weights, 0), (&qkv, 0), (&conv_state, 0), (&conv_y, 0)],
         );
         let set_delta = mk_set(
             vk,
-            &kernels.q35_delta,
+            &kernels.q35_delta_reg,
             &[(&weights, 0), (&conv_y, 0), (&alpha, 0), (&beta, 0), (&delta_state, 0), (&delta_out, 0)],
         );
         let set_gnorm = mk_set(
             vk,
-            &kernels.q35_gnorm,
+            &kernels.q35_gnorm_tp,
             &[(&delta_out, 0), (&z, 0), (&weights, 0), (&gn, 0)],
+        );
+        // Round 138 greedy argmax: logits bound both as vec4 (fast path) and
+        // scalar (generic tail); writes (token id, max bits) into logits_host.
+        let set_argmax = mk_set(
+            vk,
+            &kernels.q35_argmax,
+            &[(&logits, 0), (&logits, 0), (&logits_host, 0)],
+        );
+        // Round 137 fused decode sets.
+        let set_ffn_gu = mk_set(
+            vk,
+            &kernels.gemv_i8_ffn_q5k,
+            &[(&weights, 0), (&xn, 0), (&gu, 0)],
+        );
+        let set_lm_dual = mk_set(
+            vk,
+            &kernels.gemv_i8_dual_q6q6,
+            &[(&weights, 0), (&xn, 0), (&logits, 0), (&logits, 0)],
+        );
+        let set_qkvz = mk_set(
+            vk,
+            &kernels.gemv_i8_dual_q6q6,
+            &[(&weights, 0), (&xn, 0), (&qkv, 0), (&z, 0)],
+        );
+        let set_delta_gnorm = mk_set(
+            vk,
+            &kernels.q35_delta_gnorm_fast,
+            &[
+                (&weights, 0),
+                (&conv_y, 0),
+                (&alpha, 0),
+                (&beta, 0),
+                (&delta_state, 0),
+                (&z, 0),
+                (&gn, 0),
+            ],
+        );
+        let set_delta_gnorm_exact = mk_set(
+            vk,
+            &kernels.q35_delta_gnorm,
+            &[
+                (&weights, 0),
+                (&conv_y, 0),
+                (&alpha, 0),
+                (&beta, 0),
+                (&delta_state, 0),
+                (&z, 0),
+                (&gn, 0),
+            ],
+        );
+        let set_ab_conv = mk_set(
+            vk,
+            &kernels.q35_ab_conv,
+            &[
+                (&weights, 0),
+                (&xn, 0),
+                (&alpha, 0),
+                (&beta, 0),
+                (&qkv, 0),
+                (&conv_state, 0),
+                (&conv_y, 0),
+            ],
+        );
+        let set_qkv_prep = mk_set(
+            vk,
+            &kernels.q35_qkv_prep,
+            &[
+                (&weights, 0),
+                (&qg, 0),
+                (&qn, 0),
+                (&gate, 0),
+                (&kraw, 0),
+                (&kcache, 0),
+                (&vraw, 0),
+                (&vcache, 0),
+            ],
+        );
+        let set_qkv_prep_dyn = mk_set(
+            vk,
+            &kernels.q35_qkv_prep_dyn,
+            &[
+                (&weights, 0),
+                (&qg, 0),
+                (&qn, 0),
+                (&gate, 0),
+                (&kraw, 0),
+                (&kcache, 0),
+                (&vraw, 0),
+                (&vcache, 0),
+                (&dyn_buf, 0),
+            ],
+        );
+        let set_attn_dyn = mk_set(
+            vk,
+            &kernels.q35_attn_dyn,
+            &[(&qn, 0), (&gate, 0), (&kcache, 0), (&vcache, 0), (&attn_out, 0), (&dyn_buf, 0)],
         );
         let set_zero_conv = mk_set(vk, &kernels.zero_f32, &[(&conv_state, 0)]);
         let set_zero_delta = mk_set(vk, &kernels.zero_f32, &[(&delta_state, 0)]);
@@ -1023,6 +1223,42 @@ impl Qwen35Engine {
             mtp_active: false,
             i8_gemv: std::env::var("INF_Q35_INT8").map(|v| v != "0").unwrap_or(true),
             addnorm: std::env::var("INF_Q35_ADDNORM").map(|v| v != "0").unwrap_or(true),
+            fuse_dec: std::env::var("INF_Q35_DECODE_FUSE").map(|v| v != "0").unwrap_or(true),
+            fuse_ffn: std::env::var("INF_Q35_FUSE_FFN").map(|v| v != "0").unwrap_or(true),
+            fuse_qkvz: std::env::var("INF_Q35_FUSE_QKVZ").map(|v| v != "0").unwrap_or(true),
+            fuse_head: std::env::var("INF_Q35_FUSE_HEAD").map(|v| v != "0").unwrap_or(true),
+            // Default OFF: fused alpha+beta+conv is bitwise identical but was
+            // neutral-to-slower vs 3 launches in both clean-ish A/B windows
+            // (base 18.35 / cand 18.55 / no-ab_conv 18.20 at tg64). Opt in.
+            fuse_ab_conv: std::env::var("INF_Q35_FUSE_AB_CONV").map(|v| v == "1").unwrap_or(false),
+            fuse_prep: std::env::var("INF_Q35_FUSE_PREP").map(|v| v != "0").unwrap_or(true),
+            delta_fast: std::env::var("INF_Q35_DELTA_FAST").map(|v| v == "1").unwrap_or(false),
+    // Round 138 merge: default OFF so decode runs the same register-resident
+    // q35_delta + q35_gnorm as prefill (P1 token-4 near tie stays 32, matching
+    // r137/base; measured tg64 17.1 ms vs 17.3 fused). INF_Q35_DELTA_FUSE=1
+    // enables the old-exact fused kernel; INF_Q35_EXACT_PREFILL=1 implies it
+    // so the full r136/base-bitwise fallback is one env flag (plus GEMM2R=0 /
+    // GEMM_SMALL=0 for the prefill GEMM tile selection); INF_Q35_DECODE_FUSE=0
+    // disables all decode fusions.
+    delta_fuse: std::env::var("INF_Q35_DELTA_FUSE")
+        .map(|v| v == "1")
+        .unwrap_or_else(|_| std::env::var("INF_Q35_EXACT_PREFILL").is_ok()),
+            greedy_fast: std::env::var("INF_Q35_GREEDY_FAST").map(|v| v != "0").unwrap_or(true),
+            cmd_cache: std::env::var("INF_Q35_CMD_CACHE").map(|v| v != "0").unwrap_or(true),
+            cache_cmd: None,
+            cache_arming: false,
+            cache_dyn: false,
+            dyn_force: match std::env::var("INF_Q35_DYN").unwrap_or_default().as_str() {
+                "1" | "deq" => 1,
+                "2" | "prep" => 2,
+                "4" | "attn" => 4,
+                "7" | "all" => 7,
+                _ => 0,
+            },
+            i8_mask: std::env::var("INF_Q35_INT8_MASK")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(15),
             layers,
             max_ctx: max_ctx.max(1),
             pos: 0,
@@ -1052,6 +1288,7 @@ impl Qwen35Engine {
             logits,
             logits_host,
             logits_host_ptr,
+            dyn_buf,
             kcache,
             vcache,
             conv_state,
@@ -1060,6 +1297,7 @@ impl Qwen35Engine {
             delta_state_stride,
             set_rms_xn,
             set_deq,
+            set_deq_dyn,
             set_qg,
             set_kraw,
             set_vraw,
@@ -1082,9 +1320,19 @@ impl Qwen35Engine {
             set_kprep,
             set_vstore,
             set_attn,
+            set_attn_dyn,
             set_conv,
             set_delta,
             set_gnorm,
+            set_argmax,
+            set_ffn_gu,
+            set_lm_dual,
+            set_qkvz,
+            set_delta_gnorm,
+            set_delta_gnorm_exact,
+            set_ab_conv,
+            set_qkv_prep,
+            set_qkv_prep_dyn,
             set_zero_conv,
             set_zero_delta,
             conv_bak,
@@ -1721,11 +1969,8 @@ impl Qwen35Engine {
     fn gemv(&self, cmd: vk::CommandBuffer, set: vk::DescriptorSet, m: &MatRef) -> Result<(), String> {
         if self.i8_gemv && m.in_dim % 512 == 0 && m.out_dim % 16 == 0 {
             // Debug/ablation: INF_Q35_INT8_MASK bitmask (1 Q5_K, 2 Q4_K, 4 Q6_K,
-            // 8 Q8_0; default 15 = all).
-            let mask: u32 = std::env::var("INF_Q35_INT8_MASK")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(15);
+            // 8 Q8_0; default 15 = all), cached at construction.
+            let mask = self.i8_mask;
             let k = match m.ty {
                 GgmlType::Q5_K if mask & 1 != 0 => Some(&self.kernels.gemv_i8_q5k),
                 GgmlType::Q4_K if mask & 2 != 0 => Some(&self.kernels.gemv_i8_q4k),
@@ -1736,19 +1981,94 @@ impl Qwen35Engine {
             if let Some(k) = k {
                 // 16 rows per 128-thread workgroup.
                 let total = m.out_dim / 16;
-                let gx = total.min(2048).max(1);
-                let gy = total.div_ceil(gx);
                 k.dispatch(
                     self.vk,
                     cmd,
                     set,
                     &push_u32s(&[m.off, m.in_dim, m.out_dim]),
-                    [gx, gy, 1],
+                    grid_1d(total),
                 );
                 return Ok(());
             }
         }
         dispatch_gemv(self.vk, &self.kernels, cmd, set, m, 0)
+    }
+
+    /// Round 137: fused FFN gate+up+SiLU int8 GEMV. Both matrices must share
+    /// type/K/out and fit the int8 kernels; writes `gu[row] = silu(gate)*up`,
+    /// bitwise identical to gate GEMV + up GEMV + silu_mul (same per-row
+    /// arithmetic/reduction order, same SiLU expression).
+    fn can_fuse_ffn(&self, gate: &MatRef, up: &MatRef) -> bool {
+        self.fuse_dec
+            && self.fuse_ffn
+            && self.i8_gemv
+            && gate.ty == up.ty
+            && gate.in_dim == up.in_dim
+            && gate.out_dim == up.out_dim
+            && gate.in_dim % 512 == 0
+            && gate.out_dim % 16 == 0
+            && matches!(gate.ty, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K)
+    }
+
+    fn gemv_ffn(&self, cmd: vk::CommandBuffer, gate: &MatRef, up: &MatRef) -> Result<(), String> {
+        let k = match gate.ty {
+            GgmlType::Q5_K => Some(&self.kernels.gemv_i8_ffn_q5k),
+            GgmlType::Q4_K => Some(&self.kernels.gemv_i8_ffn_q4k),
+            GgmlType::Q6_K => Some(&self.kernels.gemv_i8_ffn_q6k),
+            _ => None,
+        };
+        if let Some(k) = k {
+            let total = gate.out_dim / 16;
+            k.dispatch(
+                self.vk,
+                cmd,
+                self.set_ffn_gu,
+                &push_u32s(&[
+                    gate.off,
+                    up.off,
+                    gate.in_dim,
+                    gate.out_dim,
+                    gate.out_dim,
+                    0,
+                ]),
+                grid_1d(total),
+            );
+            return Ok(());
+        }
+        self.gemv(cmd, self.set_ffn_gate, gate)?;
+        self.gemv(cmd, self.set_ffn_up, up)
+    }
+
+    /// Round 137: fused GDN qkv+z int8 GEMV when both are Q6_K (same K, both
+    /// outputs written in one pass; bitwise identical to two GEMVs). Other
+    /// type combinations fall back to `gemv` + `gemv`.
+    fn can_fuse_qkvz(&self, qkv: &MatRef, z: &MatRef) -> bool {
+        self.fuse_dec
+            && self.fuse_qkvz
+            && self.i8_gemv
+            && qkv.ty == GgmlType::Q6_K
+            && z.ty == GgmlType::Q6_K
+            && qkv.in_dim == z.in_dim
+            && qkv.in_dim % 512 == 0
+            && qkv.out_dim % 16 == 0
+            && z.out_dim % 16 == 0
+            && qkv.out_dim >= z.out_dim
+    }
+
+    fn gemv_qkvz(&self, cmd: vk::CommandBuffer, qkv: &MatRef, z: &MatRef) -> Result<(), String> {
+        if self.can_fuse_qkvz(qkv, z) {
+            let total = qkv.out_dim / 16;
+            self.kernels.gemv_i8_dual_q6q6.dispatch(
+                self.vk,
+                cmd,
+                self.set_qkvz,
+                &push_u32s(&[qkv.off, z.off, qkv.in_dim, qkv.out_dim, z.out_dim, 0]),
+                grid_1d(total),
+            );
+            return Ok(());
+        }
+        self.gemv(cmd, self.set_qkv, qkv)?;
+        self.gemv(cmd, self.set_z, z)
     }
 
     /// Round 136: fused residual add + RMSNorm: `x += residual` (in place) and
@@ -1794,7 +2114,7 @@ impl Qwen35Engine {
         Ok(())
     }
 
-    fn head(&self, cmd: vk::CommandBuffer, out_w: &MatRef) -> Result<(), String> {
+    fn head(&self, cmd: vk::CommandBuffer, out_w: &MatRef, argmax: bool) -> Result<(), String> {
         if self.addnorm {
             // fused with the last layer's pending ffn_down residual add.
             self.rmsnorm_add(
@@ -1807,8 +2127,41 @@ impl Qwen35Engine {
             );
         }
         barrier(self.vk, cmd);
-        self.gemv(cmd, self.set_lm, out_w)?;
+        // Round 137: dual-row head GEMV (rows r and r+out/2 in one lane) when
+        // the LM head is Q6_K; halves the X quant/LDS loads per row and uses an
+        // exact grid (no idle clamped rows). Bitwise identical to the single
+        // kernel. Falls back to `gemv`.
+        if self.fuse_dec
+            && self.fuse_head
+            && self.i8_gemv
+            && out_w.ty == GgmlType::Q6_K
+            && out_w.in_dim % 512 == 0
+            && out_w.out_dim % 32 == 0
+        {
+            let half = out_w.out_dim / 2;
+            self.kernels.gemv_i8_dual_q6q6.dispatch(
+                self.vk,
+                cmd,
+                self.set_lm_dual,
+                &push_u32s(&[out_w.off, out_w.off, out_w.in_dim, half, out_w.out_dim, half]),
+                grid_1d(half / 16),
+            );
+        } else {
+            self.gemv(cmd, self.set_lm, out_w)?;
+        }
         barrier(self.vk, cmd);
+        if argmax {
+            // Round 138: greedy fast path — reduce the 248k logits on device
+            // and write only (token id, max bits) to the host buffer.
+            self.kernels.q35_argmax.dispatch(
+                self.vk,
+                cmd,
+                self.set_argmax,
+                &push_u32s(&[self.cfg.vocab, 0]),
+                [1, 1, 1],
+            );
+            return Ok(());
+        }
         let mb = vk::MemoryBarrier {
             src_access_mask: vk::AccessFlags::SHADER_WRITE,
             dst_access_mask: vk::AccessFlags::TRANSFER_READ,
@@ -1832,7 +2185,7 @@ impl Qwen35Engine {
         Ok(())
     }
 
-    fn forward_token(&mut self, token: u32, want_logits: bool) -> Result<(), String> {
+    fn forward_token(&mut self, token: u32, want_logits: bool, greedy_argmax: bool) -> Result<(), String> {
         let p = self.p;
         if self.pos >= self.max_ctx {
             return Err(format!("context limit {} reached; raise --ctx", self.max_ctx));
@@ -1841,13 +2194,57 @@ impl Qwen35Engine {
             return Err(format!("token id {token} >= vocab {}", self.cfg.vocab));
         }
         let pos = self.pos;
-        let cmd = self.cmd;
+        // Round 138: when arming the decode command cache, record into the
+        // dedicated cached command buffer and return without submitting or
+        // advancing the position. `cache_dyn` selects the dyn-pos kernels.
+        let record_only = self.cache_arming;
+        self.cache_arming = false;
+        let cmd = if record_only {
+            self.cache_cmd.ok_or("decode command cache not allocated")?
+        } else {
+            self.cmd
+        };
         // Ablation timing (INF_Q35_ABLATE=head,ffn,attn): skips stages to
         // measure their true cost end-to-end (outputs are garbage; timing only).
         let ablate = std::env::var("INF_Q35_ABLATE").unwrap_or_default();
         let ab = |k: &str| ablate.split(',').any(|s| s.trim() == k);
-        self.vk.reset_cmd(cmd);
-        self.vk.begin_cmd(cmd);
+        // Host-side timing diagnostic (INF_Q35_HOSTPROF=1): command-buffer
+        // recording time vs submit+GPU wait per token.
+        let hp_on = !record_only
+            && std::env::var("INF_Q35_HOSTPROF").map(|v| v != "0").unwrap_or(false);
+        let t_rec0 = std::time::Instant::now();
+        if record_only {
+            self.vk.begin_cmd(cmd);
+        } else {
+            self.vk.reset_cmd(cmd);
+            self.vk.begin_cmd(cmd);
+            if self.dyn_force != 0 {
+                // Diagnostic: feed pos/token through dyn_buf in the normal path.
+                let mut data = [0u8; 8];
+                data[..4].copy_from_slice(&pos.to_le_bytes());
+                data[4..].copy_from_slice(&token.to_le_bytes());
+                unsafe {
+                    self.vk.device.cmd_update_buffer(cmd, self.dyn_buf.buffer, 0, &data);
+                    let mb = vk::MemoryBarrier {
+                        src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                        dst_access_mask: vk::AccessFlags::SHADER_READ,
+                        ..Default::default()
+                    };
+                    self.vk.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[mb],
+                        &[],
+                        &[],
+                    );
+                }
+            }
+        }
+        let use_deq = self.cache_dyn || (self.dyn_force & 1 != 0);
+        let use_prep = self.cache_dyn || (self.dyn_force & 2 != 0);
+        let use_attn = self.cache_dyn || (self.dyn_force & 4 != 0);
         // Temporary profiling (INF_Q35_PROF=1): Vulkan timestamp marks per stage.
         let prof_on = std::env::var("INF_Q35_PROF").map(|v| v != "0").unwrap_or(false);
         let qpool = if prof_on {
@@ -1896,7 +2293,18 @@ impl Qwen35Engine {
         let ff = p.ffn as u32;
         // Embedding row -> x.
         let rb = row_bytes(self.tok_embd.ty, self.tok_embd.in_dim)?;
-        self.deq_row(cmd, self.tok_embd.ty, self.tok_embd.off + token * rb, 0, h)?;
+        if use_deq && self.tok_embd.ty == GgmlType::Q6_K {
+            // Round 138 cached decode path: token id comes from dyn_buf[1].
+            self.kernels.deq_q6k_dyn.dispatch(
+                self.vk,
+                cmd,
+                self.set_deq_dyn,
+                &push_u32s(&[self.tok_embd.off, 0, h, 0]),
+                [h.div_ceil(256), 1, 1],
+            );
+        } else {
+            self.deq_row(cmd, self.tok_embd.ty, self.tok_embd.off + token * rb, 0, h)?;
+        }
         barrier(self.vk, cmd);
         pmark!("embed");
         let out_w = MatRef {
@@ -1934,30 +2342,67 @@ impl Qwen35Engine {
                 let slot = l as u32 / p.full_interval as u32;
                 let slot_base = slot * self.max_ctx * p.n_kv as u32 * p.hd as u32;
                 let kbase = slot_base + pos * p.n_kv as u32 * p.hd as u32;
-                self.kernels.q35_qprep.dispatch(
-                    self.vk, cmd, self.set_qprep,
-                    &push_u32s(&[lw.q_norm_f32, (pos as f32).to_bits(), p.theta.to_bits(), p.eps.to_bits(), p.n_head as u32, 1]),
-                    [p.n_head as u32, 1, 1],
-                );
-                self.kernels.q35_kprep.dispatch(
-                    self.vk, cmd, self.set_kprep,
-                    &push_u32s(&[lw.k_norm_f32, kbase, (pos as f32).to_bits(), p.theta.to_bits(), p.eps.to_bits(), p.n_kv as u32, 1]),
-                    [p.n_kv as u32, 1, 1],
-                );
                 let kv_n = (p.n_kv * p.hd) as u32;
-                self.kernels.q35_vstore.dispatch(
-                    self.vk, cmd, self.set_vstore,
-                    &push_u32s(&[kbase, kv_n, 1]),
-                    [kv_n.div_ceil(64), 1, 1],
-                );
+                if self.fuse_dec && self.fuse_prep && use_prep {
+                    // Round 138 cached decode path: position comes from dyn_buf.
+                    self.kernels.q35_qkv_prep_dyn.dispatch(
+                        self.vk, cmd, self.set_qkv_prep_dyn,
+                        &push_u32s(&[
+                            lw.q_norm_f32, lw.k_norm_f32, p.theta.to_bits(),
+                            p.eps.to_bits(), p.n_head as u32, p.n_kv as u32,
+                            slot_base, kv_n, 0, 0,
+                        ]),
+                        [p.n_head as u32 + p.n_kv as u32 + kv_n.div_ceil(32), 1, 1],
+                    );
+                } else if self.fuse_dec && self.fuse_prep {
+                    // Round 137: qprep + kprep + vstore in one launch.
+                    self.kernels.q35_qkv_prep.dispatch(
+                        self.vk, cmd, self.set_qkv_prep,
+                        &push_u32s(&[
+                            lw.q_norm_f32, lw.k_norm_f32, (pos as f32).to_bits(),
+                            p.theta.to_bits(), p.eps.to_bits(), p.n_head as u32,
+                            p.n_kv as u32, kbase, kv_n, 0,
+                        ]),
+                        [p.n_head as u32 + p.n_kv as u32 + kv_n.div_ceil(32), 1, 1],
+                    );
+                } else {
+                    self.kernels.q35_qprep_tp.dispatch(
+                        self.vk, cmd, self.set_qprep,
+                        &push_u32s(&[lw.q_norm_f32, (pos as f32).to_bits(), p.theta.to_bits(), p.eps.to_bits(), p.n_head as u32, 1]),
+                        [p.n_head as u32, 1, 1],
+                    );
+                    self.kernels.q35_kprep_tp.dispatch(
+                        self.vk, cmd, self.set_kprep,
+                        &push_u32s(&[lw.k_norm_f32, kbase, (pos as f32).to_bits(), p.theta.to_bits(), p.eps.to_bits(), p.n_kv as u32, 1]),
+                        [p.n_kv as u32, 1, 1],
+                    );
+                    self.kernels.q35_vstore_tp.dispatch(
+                        self.vk, cmd, self.set_vstore,
+                        &push_u32s(&[kbase, kv_n, 1]),
+                        [kv_n.div_ceil(256).max(1), 1, 1],
+                    );
+                }
                 barrier(self.vk, cmd);
                 pmark!("attn");
                 let scale = 1.0 / (p.hd as f32).sqrt();
-                self.kernels.q35_attn.dispatch(
-                    self.vk, cmd, self.set_attn,
-                    &push_u32s(&[p.n_head as u32, p.n_kv as u32, p.hd as u32, pos, slot_base, scale.to_bits(), 1]),
-                    [p.n_head as u32, 1, 1],
-                );
+                if !ab("attnfull") {
+                    if use_attn {
+                        self.kernels.q35_attn_dyn.dispatch(
+                            self.vk, cmd, self.set_attn_dyn,
+                            &push_u32s(&[
+                                p.n_head as u32, p.n_kv as u32, p.hd as u32,
+                                slot_base, kv_n, scale.to_bits(), 1,
+                            ]),
+                            [p.n_head as u32, 1, 1],
+                        );
+                    } else {
+                        self.kernels.q35_attn_tp.dispatch(
+                            self.vk, cmd, self.set_attn,
+                            &push_u32s(&[p.n_head as u32, p.n_kv as u32, p.hd as u32, pos, slot_base, scale.to_bits(), 1]),
+                            [p.n_head as u32, 1, 1],
+                        );
+                    }
+                }
                 barrier(self.vk, cmd);
                 pmark!("o");
                 if !ab("o") {
@@ -1971,58 +2416,137 @@ impl Qwen35Engine {
                     barrier(self.vk, cmd);
                 }
             } else {
+                let qkvz_fused = !ab("qkv") && !ab("z") && self.can_fuse_qkvz(&lw.wqkv, &lw.wz);
                 if !ab("qkv") {
-                    self.gemv(cmd, self.set_qkv, &lw.wqkv)?;
+                    if qkvz_fused {
+                        self.gemv_qkvz(cmd, &lw.wqkv, &lw.wz)?;
+                    } else {
+                        self.gemv(cmd, self.set_qkv, &lw.wqkv)?;
+                    }
                 }
                 pmark!("gqkv");
-                self.gemv(cmd, self.set_z, &lw.wz)?;
+                if !qkvz_fused && !ab("z") {
+                    self.gemv(cmd, self.set_z, &lw.wz)?;
+                }
                 pmark!("gz");
-                self.kernels.gemv_f32.dispatch(
-                    self.vk, cmd, self.set_alpha,
-                    &push_u32s(&[lw.walpha.off, lw.walpha.in_dim, lw.walpha.out_dim]),
-                    [lw.walpha.out_dim, 1, 1],
-                );
-                pmark!("ga");
-                self.kernels.gemv_f32.dispatch(
-                    self.vk, cmd, self.set_beta,
-                    &push_u32s(&[lw.wbeta.off, lw.wbeta.in_dim, lw.wbeta.out_dim]),
-                    [lw.wbeta.out_dim, 1, 1],
-                );
-                pmark!("gb");
-                barrier(self.vk, cmd);
-                pmark!("gab");
                 let conv_off = l as u32 * self.conv_state_stride;
-                if !ab("conv") {
-                    self.kernels.q35_conv.dispatch(
-                        self.vk, cmd, self.set_conv,
-                        &push_u32s(&[lw.ssm_conv_f32, conv_off, p.conv_ch as u32, p.ssm_conv as u32, 1]),
-                        [(p.conv_ch as u32).div_ceil(256), 1, 1],
+                if self.fuse_dec && self.fuse_ab_conv && !ab("alpha") && !ab("beta") && !ab("conv") {
+                    // Round 137: alpha + beta + conv1d in one launch (barrier before
+                    // it covers the qkv/z GEMV writes that conv reads).
+                    barrier(self.vk, cmd);
+                    pmark!("gab");
+                    self.kernels.q35_ab_conv.dispatch(
+                        self.vk, cmd, self.set_ab_conv,
+                        &push_u32s(&[
+                            lw.walpha.off, lw.wbeta.off, lw.walpha.in_dim,
+                            lw.walpha.out_dim, lw.ssm_conv_f32, conv_off,
+                            p.conv_ch as u32, p.ssm_conv as u32, 0, 0,
+                        ]),
+                        [lw.walpha.out_dim + (p.conv_ch as u32).div_ceil(256), 1, 1],
                     );
+                    pmark!("ga");
+                    pmark!("gb");
+                } else {
+                    if !ab("alpha") {
+                        self.kernels.gemv_f32.dispatch(
+                            self.vk, cmd, self.set_alpha,
+                            &push_u32s(&[lw.walpha.off, lw.walpha.in_dim, lw.walpha.out_dim]),
+                            [lw.walpha.out_dim, 1, 1],
+                        );
+                    }
+                    pmark!("ga");
+                    if !ab("beta") {
+                        self.kernels.gemv_f32.dispatch(
+                            self.vk, cmd, self.set_beta,
+                            &push_u32s(&[lw.wbeta.off, lw.wbeta.in_dim, lw.wbeta.out_dim]),
+                            [lw.wbeta.out_dim, 1, 1],
+                        );
+                    }
+                    pmark!("gb");
+                    barrier(self.vk, cmd);
+                    pmark!("gab");
+                    if !ab("conv") {
+                        let oldk = std::env::var("INF_Q35_OLDK").unwrap_or_default();
+                        let exact_p = std::env::var("INF_Q35_EXACT_PREFILL").is_ok();
+                        if exact_p || oldk.split(',').any(|x| x.trim() == "conv") {
+                            self.kernels.q35_conv_r136.dispatch(
+                                self.vk, cmd, self.set_conv,
+                                &push_u32s(&[lw.ssm_conv_f32, conv_off, p.conv_ch as u32, p.ssm_conv as u32, 1]),
+                                [(p.conv_ch as u32).div_ceil(256), 1, 1],
+                            );
+                        } else {
+                            // Round 138: two-phase token-parallel conv (count = 1 here).
+                            let ch3 = (p.conv_ch as u32).div_ceil(256).max(1);
+                            let kk = p.ssm_conv as u32;
+                            let k1 = kk.saturating_sub(1);
+                            self.kernels.q35_conv_tp.dispatch(
+                                self.vk, cmd, self.set_conv,
+                                &push_u32s(&[lw.ssm_conv_f32, conv_off, p.conv_ch as u32, kk, 1, 0]),
+                                [ch3, 1, 1],
+                            );
+                            barrier(self.vk, cmd);
+                            self.kernels.q35_conv_tp.dispatch(
+                                self.vk, cmd, self.set_conv,
+                                &push_u32s(&[lw.ssm_conv_f32, conv_off, p.conv_ch as u32, kk, 1, k1]),
+                                [ch3, 1, 1],
+                            );
+                        }
+                    }
                 }
                 barrier(self.vk, cmd);
                 pmark!("conv");
                 let delta_off = l as u32 * self.delta_state_stride;
-                if !ab("delta") {
-                    self.kernels.q35_delta.dispatch(
-                        self.vk, cmd, self.set_delta,
+                if self.fuse_dec && self.delta_fast && !ab("delta") && !ab("gnorm") {
+                    // Round 137: one wave per V head; delta + gnorm fused.
+                    self.kernels.q35_delta_gnorm_fast.dispatch(
+                        self.vk, cmd, self.set_delta_gnorm,
                         &push_u32s(&[
                             delta_off, lw.ssm_dt_f32, lw.ssm_a_f32, p.eps.to_bits(),
-                            p.ssm_groups as u32, p.ssm_rank as u32, p.ssm_state as u32, 1,
+                            p.ssm_groups as u32, p.ssm_rank as u32, lw.ssm_norm_f32, 0,
                         ]),
                         [p.ssm_rank as u32, 1, 1],
                     );
-                }
-                barrier(self.vk, cmd);
-                pmark!("delta");
-                if !ab("gnorm") {
-                    self.kernels.q35_gnorm.dispatch(
-                        self.vk, cmd, self.set_gnorm,
-                        &push_u32s(&[lw.ssm_norm_f32, p.eps.to_bits(), p.ssm_rank as u32, p.ssm_head as u32, 1]),
+                    barrier(self.vk, cmd);
+                    pmark!("delta");
+                    pmark!("gnorm");
+                } else if self.fuse_dec && self.delta_fuse && !ab("delta") && !ab("gnorm") {
+                    // Round 138 exact fused delta + gnorm: same arithmetic and
+                    // reduction order as q35_delta + q35_gnorm (bitwise
+                    // identical); 1 launch + 1 barrier, no delta_out round-trip.
+                    self.kernels.q35_delta_gnorm.dispatch(
+                        self.vk, cmd, self.set_delta_gnorm_exact,
+                        &push_u32s(&[
+                            delta_off, lw.ssm_dt_f32, lw.ssm_a_f32, p.eps.to_bits(),
+                            p.ssm_groups as u32, p.ssm_rank as u32, lw.ssm_norm_f32, 0,
+                        ]),
                         [p.ssm_rank as u32, 1, 1],
                     );
+                    barrier(self.vk, cmd);
+                    pmark!("delta");
+                    pmark!("gnorm");
+                } else {
+                    if !ab("delta") {
+                        self.kernels.q35_delta_reg.dispatch(
+                            self.vk, cmd, self.set_delta,
+                            &push_u32s(&[
+                                delta_off, lw.ssm_dt_f32, lw.ssm_a_f32, p.eps.to_bits(),
+                                p.ssm_groups as u32, p.ssm_rank as u32, p.ssm_state as u32, 1,
+                            ]),
+                            [p.ssm_rank as u32, 1, 1],
+                        );
+                    }
+                    barrier(self.vk, cmd);
+                    pmark!("delta");
+                    if !ab("gnorm") {
+                        self.kernels.q35_gnorm_tp.dispatch(
+                            self.vk, cmd, self.set_gnorm,
+                            &push_u32s(&[lw.ssm_norm_f32, p.eps.to_bits(), p.ssm_rank as u32, p.ssm_head as u32, 1]),
+                            [p.ssm_rank as u32, 1, 1],
+                        );
+                    }
+                    barrier(self.vk, cmd);
+                    pmark!("gnorm");
                 }
-                barrier(self.vk, cmd);
-                pmark!("gnorm");
                 if !ab("ssm") {
                     self.gemv(cmd, self.set_ssm_out, &lw.ssm_out)?;
                 }
@@ -2049,17 +2573,24 @@ impl Qwen35Engine {
             }
             barrier(self.vk, cmd);
             pmark!("norm2");
+            let ffn_fused = !ab("gateup") && self.can_fuse_ffn(&lw.ffn_gate, &lw.ffn_up);
             if !ab("gateup") {
-                self.gemv(cmd, self.set_ffn_gate, &lw.ffn_gate)?;
+                if ffn_fused {
+                    self.gemv_ffn(cmd, &lw.ffn_gate, &lw.ffn_up)?;
+                } else {
+                    self.gemv(cmd, self.set_ffn_gate, &lw.ffn_gate)?;
+                }
             }
             pmark!("fgate");
-            if !ab("gateup") {
+            if !ab("gateup") && !ffn_fused {
                 self.gemv(cmd, self.set_ffn_up, &lw.ffn_up)?;
             }
             pmark!("fup");
             barrier(self.vk, cmd);
-            dispatch_silu(self.vk, &self.kernels.silu_mul, cmd, self.set_silu, ff);
-            barrier(self.vk, cmd);
+            if !ffn_fused {
+                dispatch_silu(self.vk, &self.kernels.silu_mul, cmd, self.set_silu, ff);
+                barrier(self.vk, cmd);
+            }
             pmark!("silu");
             if !ab("down") {
                 self.gemv(cmd, self.set_ffn_down, &lw.ffn_down)?;
@@ -2073,7 +2604,7 @@ impl Qwen35Engine {
             }
         }
         if want_logits && !ab("head") {
-            self.head(cmd, &out_w)?;
+            self.head(cmd, &out_w, greedy_argmax)?;
             pmark!("head");
         }
         if self.mtp_active {
@@ -2098,7 +2629,20 @@ impl Qwen35Engine {
             }
         }
         self.vk.end_cmd(cmd);
+        if record_only {
+            // Template recorded; the caller applies the dirty position and
+            // submits it (no submit / no pos advance here).
+            return Ok(());
+        }
+        let t_rec = t_rec0.elapsed().as_secs_f64() * 1000.0;
         self.vk.submit_wait(self.vk.compute.handle, cmd, self.fence);
+        if hp_on {
+            let t_done = t_rec0.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "[q35host] pos={pos} record={t_rec:.3}ms wait={:.3}ms total={t_done:.3}ms",
+                t_done - t_rec
+            );
+        }
         if prof_on {
             let n = prof_idx;
             let mut data = vec![0u64; n as usize];
@@ -2164,22 +2708,60 @@ impl Qwen35Engine {
         let ff = p.ffn as u32;
         let base_pos = self.pos;
         let m_u = m as u32;
+        // Round 138 ablation: INF_Q35_SKIP=attn,qprep,... skips stages (timing only).
+        let sk = std::env::var("INF_Q35_SKIP").unwrap_or_default();
+        let skip = |k: &str| sk.split(',').any(|x| x.trim() == k);
+        // Bitwise r136 fallback kernels: INF_Q35_OLDK=delta,conv (comma list).
+        let oldk = std::env::var("INF_Q35_OLDK").unwrap_or_default();
+        // INF_Q35_EXACT_PREFILL=1: r136 delta + gemm_f32 alpha/beta (bitwise base path).
+        let exact_prefill = std::env::var("INF_Q35_EXACT_PREFILL").is_ok();
+        let old = |k: &str| exact_prefill || oldk.split(',').any(|x| x.trim() == k);
         let cmd = self.cmd;
         self.vk.reset_cmd(cmd);
         self.vk.begin_cmd(cmd);
+        // Round 138 profiling (INF_Q35_BPROF=1): Vulkan timestamp marks per
+        // prefill stage, aggregated per label and printed after submit_wait.
+        let prof_on = std::env::var("INF_Q35_BPROF").map(|v| v != "0").unwrap_or(false);
+        let qpool = if prof_on {
+            unsafe {
+                self.vk.device.create_query_pool(
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(1024), None)
+                    .map_err(|e| format!("bprof query pool: {e}"))?
+            }
+        } else { vk::QueryPool::null() };
+        let mut prof_labels: Vec<&'static str> = Vec::new();
+        let mut prof_idx = 0u32;
+        macro_rules! pmark {
+            ($l:expr) => {
+                if prof_on {
+                    unsafe {
+                        self.vk.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, qpool, prof_idx);
+                    }
+                    prof_labels.push($l);
+                    prof_idx += 1;
+                }
+            };
+        }
+        if prof_on { unsafe { self.vk.device.cmd_reset_query_pool(cmd, qpool, 0, 1024); } }
+        pmark!("start");
         // Token embeddings -> bx [m][hidden].
         let rb = row_bytes(self.tok_embd.ty, self.tok_embd.in_dim)?;
-        for (i, &t) in tokens.iter().enumerate() {
-            self.deq_row_to(
-                cmd,
-                self.tok_embd.ty,
-                self.tok_embd.off + t * rb,
-                (i as u32) * h,
-                h,
-                self.batch.set_deq,
-            )?;
+        if !skip("embed") {
+            for (i, &t) in tokens.iter().enumerate() {
+                self.deq_row_to(
+                    cmd,
+                    self.tok_embd.ty,
+                    self.tok_embd.off + t * rb,
+                    (i as u32) * h,
+                    h,
+                    self.batch.set_deq,
+                )?;
+            }
         }
         barrier(self.vk, cmd);
+        pmark!("embed");
         let out_w = MatRef {
             off: self.tok_embd.off,
             ty: self.tok_embd.ty,
@@ -2188,71 +2770,131 @@ impl Qwen35Engine {
         };
         for l in 0..p.n_layer {
             let lw = &self.layers[l];
-            dispatch_rmsnorm(
-                self.vk, &self.kernels.rmsnorm, cmd, self.batch.set_rms_b,
-                h, m_u, h, 0, lw.attn_norm.off_f32, 0, p.eps,
-            );
+            if !skip("norm") {
+                dispatch_rmsnorm(
+                    self.vk, &self.kernels.rmsnorm, cmd, self.batch.set_rms_b,
+                    h, m_u, h, 0, lw.attn_norm.off_f32, 0, p.eps,
+                );
+            }
             barrier(self.vk, cmd);
+            pmark!("norm1");
             if lw.full {
                 dispatch_gemm(self.vk, &self.kernels, cmd, self.batch.set_qg, &lw.wq, m_u, 0)?;
                 dispatch_gemm(self.vk, &self.kernels, cmd, self.batch.set_kraw, &lw.wk, m_u, 0)?;
                 dispatch_gemm(self.vk, &self.kernels, cmd, self.batch.set_vraw, &lw.wv, m_u, 0)?;
                 barrier(self.vk, cmd);
+                pmark!("g_qgkv");
                 let slot = l as u32 / p.full_interval as u32;
                 let slot_base = slot * self.max_ctx * p.n_kv as u32 * p.hd as u32;
                 let kv_n = (p.n_kv * p.hd) as u32;
                 let kbase = slot_base + base_pos * kv_n;
                 let pos_bits = (base_pos as f32).to_bits();
-                self.kernels.q35_qprep.dispatch(
-                    self.vk, cmd, self.batch.set_qprep,
-                    &push_u32s(&[
-                        lw.q_norm_f32, pos_bits, p.theta.to_bits(), p.eps.to_bits(),
-                        p.n_head as u32, m_u,
-                    ]),
-                    [p.n_head as u32, 1, 1],
-                );
-                self.kernels.q35_kprep.dispatch(
-                    self.vk, cmd, self.batch.set_kprep,
-                    &push_u32s(&[
-                        lw.k_norm_f32, kbase, pos_bits, p.theta.to_bits(), p.eps.to_bits(),
-                        p.n_kv as u32, m_u,
-                    ]),
-                    [p.n_kv as u32, 1, 1],
-                );
-                self.kernels.q35_vstore.dispatch(
-                    self.vk, cmd, self.batch.set_vstore,
-                    &push_u32s(&[kbase, kv_n, m_u]),
-                    [kv_n.div_ceil(64), 1, 1],
-                );
+                if !skip("qprep") {
+                    self.kernels.q35_qprep_tp.dispatch(
+                        self.vk, cmd, self.batch.set_qprep,
+                        &push_u32s(&[
+                            lw.q_norm_f32, pos_bits, p.theta.to_bits(), p.eps.to_bits(),
+                            p.n_head as u32, m_u,
+                        ]),
+                        [p.n_head as u32, m_u, 1],
+                    );
+                }
+                pmark!("qprep");
+                if !skip("kprep") {
+                    self.kernels.q35_kprep_tp.dispatch(
+                        self.vk, cmd, self.batch.set_kprep,
+                        &push_u32s(&[
+                            lw.k_norm_f32, kbase, pos_bits, p.theta.to_bits(), p.eps.to_bits(),
+                            p.n_kv as u32, m_u,
+                        ]),
+                        [p.n_kv as u32, m_u, 1],
+                    );
+                }
+                pmark!("kprep");
+                if !skip("vstore") {
+                    self.kernels.q35_vstore_tp.dispatch(
+                        self.vk, cmd, self.batch.set_vstore,
+                        &push_u32s(&[kbase, kv_n, m_u]),
+                        [(kv_n * m_u).div_ceil(256).max(1), 1, 1],
+                    );
+                }
                 barrier(self.vk, cmd);
+                pmark!("vstore");
                 let scale = 1.0 / (p.hd as f32).sqrt();
-                self.kernels.q35_attn.dispatch(
-                    self.vk, cmd, self.batch.set_attn,
-                    &push_u32s(&[
-                        p.n_head as u32, p.n_kv as u32, p.hd as u32, base_pos,
-                        slot_base, scale.to_bits(), m_u,
-                    ]),
-                    [p.n_head as u32, 1, 1],
-                );
+                if !skip("attn") {
+                    self.kernels.q35_attn_tp.dispatch(
+                        self.vk, cmd, self.batch.set_attn,
+                        &push_u32s(&[
+                            p.n_head as u32, p.n_kv as u32, p.hd as u32, base_pos,
+                            slot_base, scale.to_bits(), m_u,
+                        ]),
+                        // Round 138: one warp per (head, token); same grid shape
+                        // as decode's count=1 calls.
+                        [p.n_head as u32, m_u, 1],
+                    );
+                }
                 barrier(self.vk, cmd);
+                pmark!("attn");
                 dispatch_gemm(self.vk, &self.kernels, cmd, self.batch.set_o, &lw.wo, m_u, 0)?;
                 barrier(self.vk, cmd);
-                dispatch_add(self.vk, &self.kernels.add, cmd, self.batch.set_add_proj, m_u * h);
-                barrier(self.vk, cmd);
+                pmark!("g_o");
             } else {
                 dispatch_gemm(self.vk, &self.kernels, cmd, self.batch.set_qkv, &lw.wqkv, m_u, 0)?;
                 dispatch_gemm(self.vk, &self.kernels, cmd, self.batch.set_z, &lw.wz, m_u, 0)?;
-                self.kernels.gemm_f32.dispatch(
-                    self.vk, cmd, self.batch.set_alpha,
-                    &push_u32s(&[lw.walpha.off, lw.walpha.in_dim, lw.walpha.out_dim, m_u]),
-                    [lw.walpha.out_dim.div_ceil(16), m_u.div_ceil(16), 1],
-                );
-                self.kernels.gemm_f32.dispatch(
-                    self.vk, cmd, self.batch.set_beta,
-                    &push_u32s(&[lw.wbeta.off, lw.wbeta.in_dim, lw.wbeta.out_dim, m_u]),
-                    [lw.wbeta.out_dim.div_ceil(16), m_u.div_ceil(16), 1],
-                );
+                pmark!("g_qkvz");
+                // alpha/beta projection (f32 [2560,32]): default = q35_abgemm
+                // (dedicated 1-WG-per-token kernel, fixed-order shared reduction;
+                // <=2.4e-5 vs gemm_f32, logits drift rms ~0.069). Fallbacks:
+                // INF_Q35_AB_OLD=1 -> r136 gemm_f32 (bitwise, slower);
+                // INF_Q35_AB_SEQ=1 -> q35_abgemm_seq (bitwise, slower still: strided W).
+                let ab_old = exact_prefill || std::env::var("INF_Q35_AB_OLD").is_ok();
+                let ab_seq = std::env::var("INF_Q35_AB_SEQ").is_ok();
+                let ab_small = |m: &MatRef| m.out_dim <= 32 && m.out_dim % 4 == 0 && m.in_dim % 32 == 0;
+                if !skip("ab") {
+                    if ab_old || !ab_small(&lw.walpha) {
+                        self.kernels.gemm_f32.dispatch(
+                            self.vk, cmd, self.batch.set_alpha,
+                            &push_u32s(&[lw.walpha.off, lw.walpha.in_dim, lw.walpha.out_dim, m_u]),
+                            [lw.walpha.out_dim.div_ceil(16), m_u.div_ceil(16), 1],
+                        );
+                    } else if ab_seq {
+                        self.kernels.q35_abgemm_seq.dispatch(
+                            self.vk, cmd, self.batch.set_alpha,
+                            &push_u32s(&[lw.walpha.off, lw.walpha.in_dim, lw.walpha.out_dim, m_u]),
+                            [(m_u * lw.walpha.out_dim).div_ceil(256).max(1), 1, 1],
+                        );
+                    } else {
+                        self.kernels.q35_abgemm.dispatch(
+                            self.vk, cmd, self.batch.set_alpha,
+                            &push_u32s(&[lw.walpha.off, lw.walpha.in_dim, lw.walpha.out_dim, m_u]),
+                            [m_u, 1, 1],
+                        );
+                    }
+                }
+                pmark!("g_alpha");
+                if !skip("ab") {
+                    if ab_old || !ab_small(&lw.wbeta) {
+                        self.kernels.gemm_f32.dispatch(
+                            self.vk, cmd, self.batch.set_beta,
+                            &push_u32s(&[lw.wbeta.off, lw.wbeta.in_dim, lw.wbeta.out_dim, m_u]),
+                            [lw.wbeta.out_dim.div_ceil(16), m_u.div_ceil(16), 1],
+                        );
+                    } else if ab_seq {
+                        self.kernels.q35_abgemm_seq.dispatch(
+                            self.vk, cmd, self.batch.set_beta,
+                            &push_u32s(&[lw.wbeta.off, lw.wbeta.in_dim, lw.wbeta.out_dim, m_u]),
+                            [(m_u * lw.wbeta.out_dim).div_ceil(256).max(1), 1, 1],
+                        );
+                    } else {
+                        self.kernels.q35_abgemm.dispatch(
+                            self.vk, cmd, self.batch.set_beta,
+                            &push_u32s(&[lw.wbeta.off, lw.wbeta.in_dim, lw.wbeta.out_dim, m_u]),
+                            [m_u, 1, 1],
+                        );
+                    }
+                }
                 barrier(self.vk, cmd);
+                pmark!("g_beta");
                 let conv_off = l as u32 * self.conv_state_stride;
                 let delta_off = l as u32 * self.delta_state_stride;
                 if use_ckpt {
@@ -2283,52 +2925,116 @@ impl Qwen35Engine {
                     );
                     barrier(self.vk, cmd);
                 } else {
-                    self.kernels.q35_conv.dispatch(
-                        self.vk, cmd, self.batch.set_conv,
-                        &push_u32s(&[
-                            lw.ssm_conv_f32, conv_off, p.conv_ch as u32, p.ssm_conv as u32, m_u,
-                        ]),
-                        [(p.conv_ch as u32).div_ceil(256), 1, 1],
-                    );
+                    if !skip("conv") {
+                        if old("conv") {
+                            self.kernels.q35_conv_r136.dispatch(
+                                self.vk, cmd, self.batch.set_conv,
+                                &push_u32s(&[
+                                    lw.ssm_conv_f32, conv_off, p.conv_ch as u32, p.ssm_conv as u32, m_u,
+                                ]),
+                                [(p.conv_ch as u32).div_ceil(256), 1, 1],
+                            );
+                        } else {
+                            // Phase A: first k-1 tokens use the initial conv state.
+                            // Phase B: remaining tokens are independent (from qkv) and
+                            // also write the final state; a barrier orders A's state
+                            // reads before B's state update.
+                            let ch3 = (p.conv_ch as u32).div_ceil(256).max(1);
+                            let kk = p.ssm_conv as u32;
+                            let k1 = kk.saturating_sub(1);
+                            self.kernels.q35_conv_tp.dispatch(
+                                self.vk, cmd, self.batch.set_conv,
+                                &push_u32s(&[
+                                    lw.ssm_conv_f32, conv_off, p.conv_ch as u32, kk, m_u, 0,
+                                ]),
+                                [ch3, 1, 1],
+                            );
+                            barrier(self.vk, cmd);
+                            self.kernels.q35_conv_tp.dispatch(
+                                self.vk, cmd, self.batch.set_conv,
+                                &push_u32s(&[
+                                    lw.ssm_conv_f32, conv_off, p.conv_ch as u32, kk, m_u, k1,
+                                ]),
+                                [ch3, m_u.saturating_sub(k1).max(1), 1],
+                            );
+                        }
+                    }
                     barrier(self.vk, cmd);
-                    self.kernels.q35_delta.dispatch(
-                        self.vk, cmd, self.batch.set_delta,
-                        &push_u32s(&[
-                            delta_off, lw.ssm_dt_f32, lw.ssm_a_f32, p.eps.to_bits(),
-                            p.ssm_groups as u32, p.ssm_rank as u32, p.ssm_state as u32, m_u,
-                        ]),
-                        [p.ssm_rank as u32, 1, 1],
-                    );
+                    pmark!("conv");
+                    if !skip("delta") {
+                        let dk = if old("delta") { &self.kernels.q35_delta_r136 } else { &self.kernels.q35_delta_reg };
+                        dk.dispatch(
+                            self.vk, cmd, self.batch.set_delta,
+                            &push_u32s(&[
+                                delta_off, lw.ssm_dt_f32, lw.ssm_a_f32, p.eps.to_bits(),
+                                p.ssm_groups as u32, p.ssm_rank as u32, p.ssm_state as u32, m_u,
+                            ]),
+                            [p.ssm_rank as u32, 1, 1],
+                        );
+                    }
                     barrier(self.vk, cmd);
+                    pmark!("delta");
                 }
-                self.kernels.q35_gnorm.dispatch(
-                    self.vk, cmd, self.batch.set_gnorm,
-                    &push_u32s(&[
-                        lw.ssm_norm_f32, p.eps.to_bits(), p.ssm_rank as u32, p.ssm_head as u32, m_u,
-                    ]),
-                    [p.ssm_rank as u32, 1, 1],
-                );
+                if !skip("gnorm") {
+                    self.kernels.q35_gnorm_tp.dispatch(
+                        self.vk, cmd, self.batch.set_gnorm,
+                        &push_u32s(&[
+                            lw.ssm_norm_f32, p.eps.to_bits(), p.ssm_rank as u32, p.ssm_head as u32, m_u,
+                        ]),
+                        [p.ssm_rank as u32, m_u, 1],
+                    );
+                }
                 barrier(self.vk, cmd);
+                pmark!("gnorm");
                 dispatch_gemm(self.vk, &self.kernels, cmd, self.batch.set_ssm_out, &lw.ssm_out, m_u, 0)?;
                 barrier(self.vk, cmd);
-                dispatch_add(self.vk, &self.kernels.add, cmd, self.batch.set_add_proj, m_u * h);
-                barrier(self.vk, cmd);
+                pmark!("g_ssmout");
             }
-            // post-attention RMSNorm -> FFN -> residual
-            dispatch_rmsnorm(
-                self.vk, &self.kernels.rmsnorm, cmd, self.batch.set_rms_b,
-                h, m_u, h, 0, lw.post_norm.off_f32, 0, p.eps,
-            );
+            // Post-attention residual add + RMSNorm -> FFN -> residual.
+            // Round 138: fused into one kernel (bitwise identical to add + rmsnorm);
+            // INF_Q35_SKIP=adds or norm falls back to the unfused pair.
+            if !skip("norm") && !skip("adds") {
+                self.kernels.q35_rmsnorm_add.dispatch(
+                    self.vk, cmd, self.batch.set_addnorm_proj,
+                    &push_u32s(&[h, lw.post_norm.off_f32, p.eps.to_bits(), 0]),
+                    [m_u, 1, 1],
+                );
+            } else {
+                if !skip("adds") {
+                    dispatch_add(self.vk, &self.kernels.add, cmd, self.batch.set_add_proj, m_u * h);
+                }
+                barrier(self.vk, cmd);
+                if !skip("norm") {
+                    dispatch_rmsnorm(
+                        self.vk, &self.kernels.rmsnorm, cmd, self.batch.set_rms_b,
+                        h, m_u, h, 0, lw.post_norm.off_f32, 0, p.eps,
+                    );
+                }
+            }
             barrier(self.vk, cmd);
+            pmark!("norm2");
             dispatch_gemm(self.vk, &self.kernels, cmd, self.batch.set_ffn_gate, &lw.ffn_gate, m_u, 0)?;
             dispatch_gemm(self.vk, &self.kernels, cmd, self.batch.set_ffn_up, &lw.ffn_up, m_u, 0)?;
             barrier(self.vk, cmd);
-            dispatch_silu(self.vk, &self.kernels.silu_mul, cmd, self.batch.set_silu, m_u * ff);
+            pmark!("g_ffn_gu");
+            if !skip("silu") {
+                // 4 elements per thread, bitwise identical to silu_mul
+                self.kernels.q35_silu_mul4.dispatch(
+                    self.vk, cmd, self.batch.set_silu,
+                    &push_u32s(&[m_u * ff]),
+                    [(m_u * ff).div_ceil(1024).max(1), 1, 1],
+                );
+            }
             barrier(self.vk, cmd);
+            pmark!("silu");
             dispatch_gemm(self.vk, &self.kernels, cmd, self.batch.set_ffn_down, &lw.ffn_down, m_u, 0)?;
             barrier(self.vk, cmd);
-            dispatch_add(self.vk, &self.kernels.add, cmd, self.batch.set_add_down, m_u * h);
+            pmark!("g_ffn_dn");
+            if !skip("adds") {
+                dispatch_add(self.vk, &self.kernels.add, cmd, self.batch.set_add_down, m_u * h);
+            }
             barrier(self.vk, cmd);
+            pmark!("add_ffn");
         }
         if self.mtp_active {
             // MTP catch-up: pair each batch token with the target hidden of the
@@ -2409,8 +3115,10 @@ impl Qwen35Engine {
                 h, m_u, h, 0, self.out_norm.off_f32, 0, p.eps,
             );
             barrier(self.vk, cmd);
+            pmark!("head_norm");
             dispatch_gemm(self.vk, &self.kernels, cmd, self.batch.set_lm_b, &out_w, m_u, 0)?;
             barrier(self.vk, cmd);
+            pmark!("g_head");
             let mb = vk::MemoryBarrier {
                 src_access_mask: vk::AccessFlags::SHADER_WRITE,
                 dst_access_mask: vk::AccessFlags::TRANSFER_READ,
@@ -2436,8 +3144,31 @@ impl Qwen35Engine {
                 );
             }
         }
+        pmark!("end");
         self.vk.end_cmd(cmd);
+        let t_wall = std::time::Instant::now();
         self.vk.submit_wait(self.vk.compute.handle, cmd, self.fence);
+        let wall_ms = t_wall.elapsed().as_secs_f64() * 1e3;
+        if prof_on {
+            let n = prof_idx;
+            let mut data = vec![0u64; n as usize];
+            unsafe {
+                self.vk.device.get_query_pool_results(qpool, 0, &mut data, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).ok();
+                self.vk.device.destroy_query_pool(qpool, None);
+            }
+            let period = self.vk.props.limits.timestamp_period as f64;
+            let mut agg: Vec<(&'static str, f64, u32)> = Vec::new();
+            let mut total = 0.0f64;
+            for i in 1..n as usize {
+                let dt = (data[i].saturating_sub(data[i - 1])) as f64 * period / 1e6;
+                total += dt;
+                let lab = prof_labels[i];
+                if let Some(e) = agg.iter_mut().find(|e| e.0 == lab) { e.1 += dt; e.2 += 1; } else { agg.push((lab, dt, 1)); }
+            }
+            let mut s = format!("[bprof] m={m} wall={wall_ms:.2}ms gpu_total={total:.2}ms:");
+            for (k, v, c) in &agg { s.push_str(&format!(" {k}={v:.2}({c})")); }
+            eprintln!("{s}");
+        }
         self.pos += m_u;
         if logits_mode == 2 {
             let vocab = self.cfg.vocab as usize;
@@ -2505,7 +3236,7 @@ impl Qwen35Engine {
         if batch_max == 0 {
             for (i, &t) in prompt.iter().enumerate() {
                 let processed = i + 1;
-                self.forward_token(t, processed == n)?;
+                self.forward_token(t, processed == n, false)?;
                 if processed < n && snap_after.contains(&processed) {
                     let data = self.snapshot_state()?;
                     out.push((self.pos, data));
@@ -2542,7 +3273,139 @@ impl Qwen35Engine {
     }
 
     pub fn decode_token(&mut self, token: u32) -> Result<(), String> {
-        self.forward_token(token, true)
+        self.forward_token(token, true, false)
+    }
+
+    /// Round 138 greedy fast path: forward `token`, compute the argmax logit
+    /// index on device (head epilogue) and return it without copying the full
+    /// logits vector to the host. Returns `Ok(None)` when disabled
+    /// (`INF_Q35_GREEDY_FAST=0`), in which case nothing was advanced.
+    /// The returned id is bitwise identical to the host greedy scan of the
+    /// same f32 logits (first maximum, NaN ignored, all -inf -> 0).
+    pub fn decode_token_argmax(&mut self, token: u32) -> Result<Option<u32>, String> {
+        if !self.greedy_fast {
+            return Ok(None);
+        }
+        if self.pos >= self.max_ctx {
+            return Err(format!("context limit {} reached; raise --ctx", self.max_ctx));
+        }
+        if token >= self.cfg.vocab {
+            return Err(format!("token id {token} >= vocab {}", self.cfg.vocab));
+        }
+        // Round 138 command-buffer cache: record the decode step once and
+        // replay it every token, updating only the dynamic position in a tiny
+        // command submitted just before it. Disabled for diagnostics/ablations,
+        // MTP, or when the fused qkv-prep path is off.
+        let ablate_set = std::env::var("INF_Q35_ABLATE").map(|v| !v.trim().is_empty()).unwrap_or(false);
+        let prof_on = std::env::var("INF_Q35_PROF").map(|v| v != "0").unwrap_or(false);
+        let hp_on = std::env::var("INF_Q35_HOSTPROF").map(|v| v != "0").unwrap_or(false);
+        let can_cache = self.cmd_cache
+            && self.fuse_dec
+            && self.fuse_prep
+            && self.tok_embd.ty == GgmlType::Q6_K
+            && !self.mtp_active
+            && !ablate_set
+            && !prof_on
+            && !hp_on;
+        if can_cache {
+            if self.cache_cmd.is_none() {
+                let c = self.vk.allocate_command_buffers(self.cmd_pool, 1)[0];
+                self.cache_cmd = Some(c);
+                self.cache_dyn = true;
+                self.cache_arming = true;
+                let r = self.forward_token(token, true, true);
+                self.cache_dyn = false;
+                self.cache_arming = false;
+                if let Err(e) = r {
+                    self.cache_cmd = None;
+                    return Err(e);
+                }
+            }
+            self.submit_cached_argmax_step(token)?;
+            // argmax wrote u32 token id at offset 0 of logits_host (coherent).
+            let id = unsafe { std::ptr::read_volatile(self.logits_host_ptr as *const u32) };
+            self.pos += 1;
+            return Ok(Some(id));
+        }
+        self.forward_token(token, true, true)?;
+        // argmax wrote u32 token id at offset 0 of logits_host (coherent).
+        let id = unsafe { std::ptr::read_volatile(self.logits_host_ptr as *const u32) };
+        Ok(Some(id))
+    }
+
+    /// Round 138: write the current position into `dyn_buf` (tiny transfer
+    /// command) and submit it followed by the pre-recorded decode command
+    /// buffer in one queue submission; waits for completion. Does not advance
+    /// `self.pos` (caller does after reading the argmax).
+    fn submit_cached_argmax_step(&mut self, token: u32) -> Result<(), String> {
+        let pos = self.pos;
+        let cmd = self.cmd;
+        let mut data = [0u8; 8];
+        data[..4].copy_from_slice(&pos.to_le_bytes());
+        data[4..].copy_from_slice(&token.to_le_bytes());
+        self.vk.reset_cmd(cmd);
+        self.vk.begin_cmd(cmd);
+        unsafe {
+            self.vk.device.cmd_update_buffer(cmd, self.dyn_buf.buffer, 0, &data);
+            let mb = vk::MemoryBarrier {
+                src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                dst_access_mask: vk::AccessFlags::SHADER_READ,
+                ..Default::default()
+            };
+            self.vk.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[mb],
+                &[],
+                &[],
+            );
+        }
+        self.vk.end_cmd(cmd);
+        let cached = self.cache_cmd.ok_or("decode command cache missing")?;
+        self.vk.submit_wait_cmds(self.vk.compute.handle, &[cmd, cached], self.fence);
+        Ok(())
+    }
+
+
+    /// Round 138: after greedy fast-path steps the host logits buffer holds
+    /// only the argmax pair while `self.logits` keeps the full last-step
+    /// logits; copy them to the host (used before storing an end snapshot so
+    /// restored logits stay exact).
+    pub fn refresh_logits_host(&mut self) -> Result<(), String> {
+        let bytes = self.cfg.vocab as u64 * 4;
+        let cmd = self.cmd;
+        self.vk.reset_cmd(cmd);
+        self.vk.begin_cmd(cmd);
+        let mb = vk::MemoryBarrier {
+            src_access_mask: vk::AccessFlags::SHADER_WRITE,
+            dst_access_mask: vk::AccessFlags::TRANSFER_READ,
+            ..Default::default()
+        };
+        unsafe {
+            self.vk.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[mb],
+                &[],
+                &[],
+            );
+            self.vk.device.cmd_copy_buffer(
+                cmd,
+                self.logits.buffer,
+                self.logits_host.buffer,
+                &[vk::BufferCopy {
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: bytes,
+                }],
+            );
+        }
+        self.vk.end_cmd(cmd);
+        self.vk.submit_wait(self.vk.compute.handle, cmd, self.fence);
+        Ok(())
     }
 }
-

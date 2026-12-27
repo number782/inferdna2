@@ -1887,44 +1887,67 @@ impl Session {
             } else {
                 None
             };
+        // Round 138 greedy fast path: when the request is plain greedy sampling
+        // (no bias, penalties, logprobs or JSON constraints) and no draft model
+        // is attached, decode steps can use the engine's on-device argmax and
+        // skip the full logits readback. Falls back transparently if the engine
+        // reports the fast path unavailable.
+        let mut greedy_fast = !spec_active
+            && greedy_sampling
+            && params.logit_bias.is_empty()
+            && !params.logprobs
+            && !params.prompt_logprobs
+            && json_constraint.is_none()
+            && self.draft.is_none()
+            && self.muse_draft.is_none();
+        let mut greedy_pending: Option<u32> = None;
+        let mut logits_stale = false;
 
         if !spec_active {
             // ---- baseline loop (non-spec / non-greedy) ----
             for _ in 0..params.max_new {
-                if !params.logit_bias.is_empty() {
-                    apply_logit_bias(&mut logits, &params.logit_bias);
-                }
-                let mut constrained: Option<Vec<f32>> = None;
-                if let Some(c) = json_constraint.as_mut() {
-                    let ids = c.current_allowed();
-                    if ids.is_empty() {
-                        self.reset_state();
-                        return Err(if params.json_schema.is_some() {
-                            "response_format json_schema: no token satisfies the JSON schema grammar"
-                                .into()
-                        } else {
-                            "response_format json_object: no token satisfies the JSON grammar"
-                                .into()
-                        });
-                    }
-                    let mut l = vec![f32::NEG_INFINITY; logits.len()];
-                    for &id in ids {
-                        if let Some(&v) = logits.get(id as usize) {
-                            l[id as usize] = v;
-                        }
-                    }
-                    constrained = Some(l);
-                }
-                let lp = if params.logprobs {
-                    Some(log_softmax_topk(&logits, params.top_logprobs))
+                // Greedy fast path: the token may already have been computed on
+                // device by the previous step's argmax epilogue.
+                let precomputed = greedy_pending.take();
+                let mut lp: Option<(f64, Vec<(u32, f32)>)> = None;
+                let tok = if let Some(t) = precomputed {
+                    t
                 } else {
-                    None
+                    if !params.logit_bias.is_empty() {
+                        apply_logit_bias(&mut logits, &params.logit_bias);
+                    }
+                    let mut constrained: Option<Vec<f32>> = None;
+                    if let Some(c) = json_constraint.as_mut() {
+                        let ids = c.current_allowed();
+                        if ids.is_empty() {
+                            self.reset_state();
+                            return Err(if params.json_schema.is_some() {
+                                "response_format json_schema: no token satisfies the JSON schema grammar"
+                                    .into()
+                            } else {
+                                "response_format json_object: no token satisfies the JSON grammar"
+                                    .into()
+                            });
+                        }
+                        let mut l = vec![f32::NEG_INFINITY; logits.len()];
+                        for &id in ids {
+                            if let Some(&v) = logits.get(id as usize) {
+                                l[id as usize] = v;
+                            }
+                        }
+                        constrained = Some(l);
+                    }
+                    lp = if params.logprobs {
+                        Some(log_softmax_topk(&logits, params.top_logprobs))
+                    } else {
+                        None
+                    };
+                    sampler.sample(
+                        constrained.as_deref().unwrap_or(&logits),
+                        &history,
+                        &params.sampling,
+                    )
                 };
-                let tok = sampler.sample(
-                    constrained.as_deref().unwrap_or(&logits),
-                    &history,
-                    &params.sampling,
-                );
                 // Build the logprob entry before emitting so the streaming
                 // callback can carry it with this token's visible text; it is
                 // only recorded when the token is actually emitted.
@@ -1973,18 +1996,39 @@ impl Session {
                 if generated.len() >= params.max_new {
                     break;
                 }
-                if let Err(e) = self.runner.decode_token(tok) {
-                    self.reset_state();
-                    return Err(e);
-                }
-                kv_tokens.push(tok);
-                if let Some(d) = self.draft.as_mut() {
-                    if let Err(e) = d.decode_token(tok) {
-                        self.reset_state();
-                        return Err(format!("draft decode: {e}"));
+                let mut decoded_fast = false;
+                if greedy_fast {
+                    match self.runner.decode_token_argmax(tok) {
+                        Ok(Some(next)) => {
+                            greedy_pending = Some(next);
+                            decoded_fast = true;
+                            logits_stale = true;
+                        }
+                        Ok(None) => greedy_fast = false,
+                        Err(e) => {
+                            self.reset_state();
+                            return Err(e);
+                        }
                     }
                 }
-                logits = self.runner.logits();
+                kv_tokens.push(tok);
+                if decoded_fast {
+                    // argmax token already queued in `greedy_pending`; no host
+                    // logits readback for this step.
+                } else {
+                    if let Err(e) = self.runner.decode_token(tok) {
+                        self.reset_state();
+                        return Err(e);
+                    }
+                    if let Some(d) = self.draft.as_mut() {
+                        if let Err(e) = d.decode_token(tok) {
+                            self.reset_state();
+                            return Err(format!("draft decode: {e}"));
+                        }
+                    }
+                    logits = self.runner.logits();
+                    logits_stale = false;
+                }
             }
         } else {
             // ---- speculative loop: greedy path is argmax-exact; the draft-model
@@ -2541,6 +2585,14 @@ impl Session {
                 kv_tokens.push(next);
                 logits = self.runner.logits();
             }
+        }
+        // Round 138: after greedy fast-path steps the host logits buffer holds
+        // only the argmax pair; copy the full last-step logits back so an
+        // end-of-generation snapshot (and restored logits) stays exact. This
+        // is counted in decode_ms, mirroring the per-step readback it replaces.
+        if logits_stale && !params.prompt_logprobs && self.runner.supports_state_snapshot() {
+            self.runner.refresh_logits()?;
+            logits = self.runner.logits();
         }
         let decode_ms = t1.elapsed().as_secs_f64() * 1000.0;
         // KV content after generation: prompt + every token fed through decode /

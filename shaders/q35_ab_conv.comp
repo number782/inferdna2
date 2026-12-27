@@ -1,0 +1,67 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Round 137: fused GDN alpha/beta F32 GEMV + causal conv1d + SiLU (decode, 1 token).
+// WGs 0..out_dim-1: wave 0 computes alpha[r] = dot(Wa[r], x) and beta[r] = dot(Wb[r], x)
+//   with the same lane-strided accumulation + subgroupAdd as gemv_f32 (bitwise identical).
+// WGs out_dim..: conv channel chunks (256 channels/WG), same arithmetic as q35_conv
+//   (count = 1).
+// Replaces 3 launches (alpha, beta, conv) + 2 barriers per GDN layer with 1 launch.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer W { float w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer OA { float oa[]; };
+layout(set = 0, binding = 3) writeonly buffer OB { float ob[]; };
+layout(set = 0, binding = 4) readonly buffer QKV { float qkv[]; };
+layout(set = 0, binding = 5) buffer STATE { float state[]; };
+layout(set = 0, binding = 6) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+    uint w_off_a;
+    uint w_off_b;
+    uint in_dim;
+    uint out_dim;
+    uint conv_w_f32;
+    uint state_off;
+    uint conv_ch;
+    uint k;
+    uint pad0;
+    uint pad1;
+};
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationIndex;
+    if (wg < out_dim) {
+        if (tid >= 32u) return;
+        uint row = wg;
+        uint lane = gl_SubgroupInvocationID;
+        uint base_a = w_off_a + row * in_dim;
+        uint base_b = w_off_b + row * in_dim;
+        float aa = 0.0;
+        float ab = 0.0;
+        for (uint i = lane; i < in_dim; i += 32u) {
+            float xv = x[i];
+            aa += w[base_a + i] * xv;
+            ab += w[base_b + i] * xv;
+        }
+        aa = subgroupAdd(aa);
+        ab = subgroupAdd(ab);
+        if (lane == 0u) {
+            oa[row] = aa;
+            ob[row] = ab;
+        }
+        return;
+    }
+    uint c = (wg - out_dim) * 256u + tid;
+    if (c >= conv_ch) return;
+    uint hist = state_off + c * (k - 1u);
+    float acc = 0.0;
+    for (uint kk = 0u; kk < k; kk++) {
+        float xv = (kk + 1u == k) ? qkv[c] : state[hist + kk];
+        acc += w[conv_w_f32 + c * k + kk] * xv;
+    }
+    for (uint kk = 0u; kk + 1u < k; kk++) {
+        float nxt = (kk + 2u == k) ? qkv[c] : state[hist + kk + 1u];
+        state[hist + kk] = nxt;
+    }
+    y[c] = acc / (1.0 + exp(-acc));
+}

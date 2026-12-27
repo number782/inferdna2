@@ -1,0 +1,65 @@
+#version 460
+// Round 138: greedy argmax over the full vocab logits, replacing the host
+// 248k-way scan (and allowing the 1 MB D2H logits copy to be skipped).
+// Exact host rule (SamplingParams::is_greedy / build_dist):
+//   best = (-inf, 0); for i in 0..n: if v > best || (v == best && i < best_idx)
+//   -> update.  NaN never updates; ties keep the smallest index; an all -inf /
+//   NaN vocab yields index 0 (matches the host initialisation).
+// One workgroup of 256 threads; each thread scans strided vec4 chunks in
+// increasing index order, then a shared-memory tree reduction with the same
+// "better" rule yields the global (value, index). Writes outv[0] = token id and
+// outv[1] = float bits of the max value.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer L4 { vec4 l4[]; };
+layout(set = 0, binding = 1) readonly buffer L1 { float l1[]; };
+layout(set = 0, binding = 2) writeonly buffer OUT { uint outv[]; };
+layout(push_constant) uniform PC {
+    uint n;
+    uint pad;
+};
+shared float sv[256];
+shared uint si[256];
+void upd(inout float best, inout uint bi, float v, uint i) {
+    if (v > best || (v == best && i < bi)) {
+        best = v;
+        bi = i;
+    }
+}
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    float best = -1.0 / 0.0;
+    uint bi = 0u;
+    uint n4 = n >> 2u;
+    if ((n & 3u) == 0u) {
+        for (uint g = tid; g < n4; g += 256u) {
+            vec4 v = l4[g];
+            uint i = g * 4u;
+            upd(best, bi, v.x, i);
+            upd(best, bi, v.y, i + 1u);
+            upd(best, bi, v.z, i + 2u);
+            upd(best, bi, v.w, i + 3u);
+        }
+    } else {
+        for (uint i = tid; i < n; i += 256u) {
+            upd(best, bi, l1[i], i);
+        }
+    }
+    sv[tid] = best;
+    si[tid] = bi;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = sv[tid + s];
+            uint oi = si[tid + s];
+            if (ov > sv[tid] || (ov == sv[tid] && oi < si[tid])) {
+                sv[tid] = ov;
+                si[tid] = oi;
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        outv[0] = si[0];
+        outv[1] = floatBitsToUint(sv[0]);
+    }
+}

@@ -93,9 +93,23 @@ pub struct FwdKernels {
     pub gemv_i8_q4k: Kernel,
     pub gemv_i8_q6k: Kernel,
     pub gemv_i8_q8k0: Kernel,
+    /// Round 137 fused FFN gate+up+SiLU int8 GEMV (Q5_K/Q6_K/Q4_K): bindings
+    /// W/X/O(=gu), push 24 (gate_off, up_off, in_dim, out_dim, out_dim, 0);
+    /// 16 gate rows + the same 16 up rows per 128-thread WG, shared X chunks,
+    /// epilogue writes `silu(gate)*up` directly.
+    pub gemv_i8_ffn_q5k: Kernel,
+    pub gemv_i8_ffn_q6k: Kernel,
+    pub gemv_i8_ffn_q4k: Kernel,
+    /// Round 137 dual-row int8 GEMV (both matrices Q6_K): bindings W/X/OA/OB,
+    /// push 24 (a_off, b_off, in_dim, out_a, out_b, row_b_off); 16 A rows and
+    /// 16 B rows per WG share the X quant/LDS chunks (head 2-row and GDN qkv+z).
+    pub gemv_i8_dual_q6q6: Kernel,
     /// bindings: weights, out; local 32; push 12 (w_byte_off, out_off, n)
     pub deq_q4k: Kernel,
     pub deq_q6k: Kernel,
+    /// Round 138: Q6_K row dequant with token id from a dynamic buffer
+    /// (cached decode command buffer): W, O, DYN; push 16.
+    pub deq_q6k_dyn: Kernel,
     /// Q5_K row dequant (embedding lookup): push 16 (w_byte_off, out_off, n, tab)
     pub deq_q5k: Kernel,
     /// IQ2_S / IQ3_XXS / IQ3_S row dequant: push 20 (..., ty, tab)
@@ -132,6 +146,24 @@ pub struct FwdKernels {
     pub gemm_i8_q6k: Kernel,
     pub gemm_i8_q4k: Kernel,
     pub gemm_i8_q8k0: Kernel,
+    /// Round 138 R=2 int8-dot GEMMs (Qwen35 dense prefill): 16 tokens x 256
+    /// rows per 128-thread WG; thread = 2 rows (r, r+128), 32 f32 accumulators;
+    /// each xq4/xsx/xsum LDS load is shared by both rows. Per-row arithmetic is
+    /// identical to the R=1 kernels (bitwise same output). Bindings
+    /// weights/X/out, push 16 (w_byte_off, in_dim, out_dim, m).
+    pub gemm_i8_r2_q5k: Kernel,
+    pub gemm_i8_r2_q6k: Kernel,
+    pub gemm_i8_r2_q4k: Kernel,
+    pub gemm_i8_r2_q8k0: Kernel,
+    /// Round 138 small-m int8-dot GEMMs (Qwen35 dense prefill m_tokens < 16):
+    /// R=1 16x128 tile with each token's dot/fma block guarded by the uniform
+    /// condition (tokbase + t < m_tokens), skipping inactive token lanes.
+    /// Per-row arithmetic identical to the R=1 kernels (bitwise same output).
+    /// Bindings weights/X/out, push 16 (w_byte_off, in_dim, out_dim, m).
+    pub gemm_i8_sm_q5k: Kernel,
+    pub gemm_i8_sm_q6k: Kernel,
+    pub gemm_i8_sm_q4k: Kernel,
+    pub gemm_i8_sm_q8k0: Kernel,
     /// bindings: src, kv, block_table; local 32; push 24
     pub kv_store_f16: Kernel,
     pub kv_store_q8: Kernel,
@@ -214,6 +246,10 @@ pub struct FwdKernels {
     pub q35_vstore: Kernel,
     /// qwen35 full attention decode: QN, GATE, KCACHE, VCACHE, OUT; local 32, wave32; push 28
     pub q35_attn: Kernel,
+    /// Round 138 dynamic-pos attention for the cached decode command buffer:
+    /// QN, GATE, KCACHE, VCACHE, OUT, DYN(pos); local 32; push 28
+    /// (n_head, n_kv, hd, slot_base, kv_n, scale, count).
+    pub q35_attn_dyn: Kernel,
     /// qwen35 Gated DeltaNet conv1d: W, QKV, STATE, Y; local 256; push 20
     pub q35_conv: Kernel,
     /// q35_conv + per-token state checkpoint: W, QKV, STATE, Y, CKPT; push 28
@@ -226,9 +262,63 @@ pub struct FwdKernels {
     pub q35_delta_restore: Kernel,
     /// qwen35 Gated DeltaNet gated RMSNorm: IN, Z, W, OUT; local 128; push 20
     pub q35_gnorm: Kernel,
+    /// Round 138 Qwen35-only token-parallel variants (grid y = token index)
+    /// and register-resident delta. The base q35_* kernels above keep their
+    /// original serial-count contracts for Qwen35MoE / Qwen4 GDN consumers.
+    /// q35_qprep_tp: W, QG, QN, GATE; local 32; push 24; grid [n_head, count]
+    pub q35_qprep_tp: Kernel,
+    /// q35_kprep_tp: W, KRAW, KCACHE; local 32; push 28; grid [n_kv, count]
+    pub q35_kprep_tp: Kernel,
+    /// q35_vstore_tp: SRC, DST; flat copy; local 256; push 12; grid [ceil(n*count/256)]
+    pub q35_vstore_tp: Kernel,
+    /// q35_attn_tp: QN, GATE, KCACHE, VCACHE, OUT; local 32; push 28; grid [n_head, count]
+    pub q35_attn_tp: Kernel,
+    /// q35_conv_tp: two-phase token-parallel conv; W, QKV, STATE, Y; local 256; push 24
+    pub q35_conv_tp: Kernel,
+    /// q35_delta_reg: register-resident state delta; W, Y, ALPHA, BETA, STATE, OUT; push 32
+    pub q35_delta_reg: Kernel,
+    /// q35_gnorm_tp: IN, Z, W, OUT; local 128; push 20; grid [n_v_heads, count]
+    pub q35_gnorm_tp: Kernel,
+    /// Round 138 greedy argmax over full logits: bindings L4(vec4 logits),
+    /// L1(float logits, same buffer), OUT(token id, max bits); local 256; push 8
+    pub q35_argmax: Kernel,
+    /// Round 138 small f32 alpha/beta projection: W, X, O; local 256 (8 warps x
+    /// 4 output rows), wave32; grid [m]; push 16 (w_off_f32, in_dim, out_dim, m)
+    pub q35_abgemm: Kernel,
+    /// Round 138 bitwise-exact small f32 alpha/beta projection (one thread per
+    /// (token, out row), sequential k like gemm_f32): W, X, O; local 256; push 16
+    pub q35_abgemm_seq: Kernel,
+    /// Round 138 dense-batch 4-elem-per-thread silu_mul (bitwise): G, U, O; local 256; push 4
+    pub q35_silu_mul4: Kernel,
+    /// r136 serial-token delta (bitwise fallback; INF_Q35_OLDK=delta), push 32
+    pub q35_delta_r136: Kernel,
+    /// r136 serial-token conv (bitwise fallback; INF_Q35_OLDK=conv), push 20
+    pub q35_conv_r136: Kernel,
     /// Round 136 fused residual add + RMSNorm: X += P (in place), O = rmsnorm(X)*W.
     /// Bindings x, p, weights, out; push 16 (n, w_off, eps, pad); 1 WG of 256.
     pub q35_rmsnorm_add: Kernel,
+    /// Round 137 fused GDN delta + gated RMSNorm (single-token decode):
+    /// bindings W (weights: dt/a/norm), Y, ALPHA, BETA, STATE, Z, OUT; local 32
+    /// (one wave per V head); push 32 (state_off, dt_f32, a_f32, eps, n_k_heads,
+    /// n_v_heads, norm_f32, pad).
+    pub q35_delta_gnorm_fast: Kernel,
+    /// Round 138 exact fused GDN delta + gated RMSNorm (single-token decode):
+    /// q35_delta.comp followed by q35_gnorm.comp verbatim (128 threads/V head);
+    /// same 7 bindings and push layout as q35_delta_gnorm_fast.
+    pub q35_delta_gnorm: Kernel,
+    /// Round 137 fused GDN alpha/beta F32 GEMV + conv1d + SiLU (decode):
+    /// bindings W, X(xn), OA(alpha), OB(beta), QKV, STATE(conv), Y(conv_y);
+    /// local 256; push 40 (w_off_a, w_off_b, in_dim, out_dim, conv_w_f32,
+    /// conv_state_off, conv_ch, k, 0, 0).
+    pub q35_ab_conv: Kernel,
+    /// Round 137 fused full-attention qprep + kprep + vstore (decode):
+    /// bindings W, QG, QN, GATE, KRAW, KCACHE, VRAW, VCACHE; local 32; push 40
+    /// (qnorm_f32, knorm_f32, base_pos, theta, eps, n_heads, n_kv, kbase, kv_n, 0).
+    pub q35_qkv_prep: Kernel,
+    /// Round 138 dynamic-pos qkv prep for the cached decode command buffer:
+    /// q35_qkv_prep bindings + DYN(pos) as binding 8; push 40
+    /// (qnorm_f32, knorm_f32, theta, eps, n_heads, n_kv, slot_base, kv_n, 0, 0).
+    pub q35_qkv_prep_dyn: Kernel,
     /// qwen35moe shared-expert gated residual add: W(f32), XN, FFN, X; local 256; push 8
     pub q35_shexp_add: Kernel,
     /// BF16 GEMV: W(bf16 bytes), X(f32), O; wave32 per row; push 12
@@ -323,8 +413,13 @@ impl FwdKernels {
             gemv_i8_q4k: vk.create_kernel(shaders::GEMV_I8_Q4K, Some(32), 3, 12)?,
             gemv_i8_q6k: vk.create_kernel(shaders::GEMV_I8_Q6K, Some(32), 3, 12)?,
             gemv_i8_q8k0: vk.create_kernel(shaders::GEMV_I8_Q8_0, Some(32), 3, 12)?,
+            gemv_i8_ffn_q5k: vk.create_kernel(shaders::GEMV_I8_FFN_Q5K, Some(32), 3, 24)?,
+            gemv_i8_ffn_q6k: vk.create_kernel(shaders::GEMV_I8_FFN_Q6K, Some(32), 3, 24)?,
+            gemv_i8_ffn_q4k: vk.create_kernel(shaders::GEMV_I8_FFN_Q4K, Some(32), 3, 24)?,
+            gemv_i8_dual_q6q6: vk.create_kernel(shaders::GEMV_I8_DUAL_Q6Q6, Some(32), 4, 24)?,
             deq_q4k: vk.create_kernel(shaders::DEQUANT_ROW_Q4K, None, 2, 12)?,
             deq_q6k: vk.create_kernel(shaders::DEQUANT_ROW_Q6K, None, 2, 12)?,
+            deq_q6k_dyn: vk.create_kernel(shaders::DEQUANT_ROW_Q6K_DYN, None, 3, 16)?,
             deq_q5k: vk.create_kernel(shaders::DEQUANT_ROW_Q5K, None, 2, 16)?,
             deq_iq: vk.create_kernel(shaders::DEQUANT_ROW_IQ, None, 2, 20)?,
             gemm_q4k: vk.create_kernel(shaders::GEMM_Q4_K, None, 3, 16)?,
@@ -345,6 +440,14 @@ impl FwdKernels {
             gemm_i8_q6k: vk.create_kernel(shaders::GEMM_I8_Q6K, None, 3, 16)?,
             gemm_i8_q4k: vk.create_kernel(shaders::GEMM_I8_Q4K, None, 3, 16)?,
             gemm_i8_q8k0: vk.create_kernel(shaders::GEMM_I8_Q8_0, None, 3, 16)?,
+            gemm_i8_r2_q5k: vk.create_kernel(shaders::GEMM_I8_R2_Q5K, None, 3, 16)?,
+            gemm_i8_r2_q6k: vk.create_kernel(shaders::GEMM_I8_R2_Q6K, None, 3, 16)?,
+            gemm_i8_r2_q4k: vk.create_kernel(shaders::GEMM_I8_R2_Q4K, None, 3, 16)?,
+            gemm_i8_r2_q8k0: vk.create_kernel(shaders::GEMM_I8_R2_Q8_0, None, 3, 16)?,
+            gemm_i8_sm_q5k: vk.create_kernel(shaders::GEMM_I8_SM_Q5K, None, 3, 16)?,
+            gemm_i8_sm_q6k: vk.create_kernel(shaders::GEMM_I8_SM_Q6K, None, 3, 16)?,
+            gemm_i8_sm_q4k: vk.create_kernel(shaders::GEMM_I8_SM_Q4K, None, 3, 16)?,
+            gemm_i8_sm_q8k0: vk.create_kernel(shaders::GEMM_I8_SM_Q8_0, None, 3, 16)?,
             kv_store_f16: vk.create_kernel(shaders::KV_STORE_F16, None, 3, 24)?,
             kv_store_q8: vk.create_kernel(shaders::KV_STORE_Q8, None, 3, 24)?,
             kv_store_q4: vk.create_kernel(shaders::KV_STORE_Q4, None, 3, 24)?,
@@ -393,13 +496,32 @@ impl FwdKernels {
             q35_kprep: vk.create_kernel(shaders::Q35_KPREP, Some(32), 3, 28)?,
             q35_vstore: vk.create_kernel(shaders::Q35_VSTORE, None, 2, 12)?,
             q35_attn: vk.create_kernel(shaders::Q35_ATTN, Some(32), 5, 28)?,
+            q35_attn_dyn: vk.create_kernel(shaders::Q35_ATTN_DYN, Some(32), 6, 28)?,
             q35_conv: vk.create_kernel(shaders::Q35_CONV, None, 4, 20)?,
             q35_conv_ck: vk.create_kernel(shaders::Q35_CONV_CK, None, 5, 28)?,
             q35_delta: vk.create_kernel(shaders::Q35_DELTA, None, 6, 32)?,
             q35_delta_ck: vk.create_kernel(shaders::Q35_DELTA_CK, None, 7, 40)?,
             q35_delta_restore: vk.create_kernel(shaders::Q35_DELTA_RESTORE, None, 2, 16)?,
     q35_gnorm: vk.create_kernel(shaders::Q35_GNORM, None, 4, 20)?,
+            q35_qprep_tp: vk.create_kernel(shaders::Q35_QPREP_TP, Some(32), 4, 24)?,
+            q35_kprep_tp: vk.create_kernel(shaders::Q35_KPREP_TP, Some(32), 3, 28)?,
+            q35_vstore_tp: vk.create_kernel(shaders::Q35_VSTORE_TP, None, 2, 12)?,
+            q35_attn_tp: vk.create_kernel(shaders::Q35_ATTN_TP, Some(32), 5, 28)?,
+            q35_conv_tp: vk.create_kernel(shaders::Q35_CONV_TP, None, 4, 24)?,
+            q35_delta_reg: vk.create_kernel(shaders::Q35_DELTA_REG, None, 6, 32)?,
+            q35_gnorm_tp: vk.create_kernel(shaders::Q35_GNORM_TP, None, 4, 20)?,
+    q35_argmax: vk.create_kernel(shaders::Q35_ARGMAX, None, 3, 8)?,
+            q35_abgemm: vk.create_kernel(shaders::Q35_ABGEMM, None, 3, 16)?,
+            q35_abgemm_seq: vk.create_kernel(shaders::Q35_ABGEMM_SEQ, None, 3, 16)?,
+            q35_silu_mul4: vk.create_kernel(shaders::Q35_SILU_MUL4, None, 3, 4)?,
+            q35_delta_r136: vk.create_kernel(shaders::Q35_DELTA_R136, None, 6, 32)?,
+            q35_conv_r136: vk.create_kernel(shaders::Q35_CONV_R136, None, 4, 20)?,
     q35_rmsnorm_add: vk.create_kernel(shaders::Q35_RMSNORM_ADD, None, 4, 16)?,
+    q35_delta_gnorm_fast: vk.create_kernel(shaders::Q35_DELTA_GNORM_FAST, Some(32), 7, 32)?,
+    q35_delta_gnorm: vk.create_kernel(shaders::Q35_DELTA_GNORM, None, 7, 32)?,
+    q35_ab_conv: vk.create_kernel(shaders::Q35_AB_CONV, Some(32), 7, 40)?,
+    q35_qkv_prep: vk.create_kernel(shaders::Q35_QKV_PREP, Some(32), 8, 40)?,
+    q35_qkv_prep_dyn: vk.create_kernel(shaders::Q35_QKV_PREP_DYN, Some(32), 9, 40)?,
             q35_shexp_add: vk.create_kernel(shaders::Q35_SHEXP_ADD, None, 4, 8)?,
             gemv_bf16: vk.create_kernel(shaders::GEMV_BF16, Some(32), 3, 12)?,
             deq_bf16: vk.create_kernel(shaders::DEQUANT_ROW_BF16, None, 2, 12)?,

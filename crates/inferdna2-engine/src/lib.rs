@@ -1131,6 +1131,10 @@ fn dispatch_gemm(
     m_tokens: u32,
     tab_word: u32,
 ) -> Result<(), String> {
+    // Round 138 ablation: skip batched GEMMs (timing only).
+    if m_tokens > 1 && std::env::var("INF_Q35_ABLATE_GEMM").is_ok() {
+        return Ok(());
+    }
     if let Some(code) = iq_ty_code(m.ty) {
         // Round 23: 16x64 tile + word-load IQ decode (INF_IQ_GEMM64=0 -> 16x32).
         let n64 = (code == 4 || code == 5)
@@ -1168,6 +1172,71 @@ fn dispatch_gemm(
     // int8 path to the listed quant types (default: all four).
     let only = std::env::var("INF_Q35_GEMM_ONLY").unwrap_or_default();
     let pick = |tag: &str| i8_on && (only.is_empty() || only.split(',').any(|x| x == tag));
+    // Round 138: 2-rows-per-thread int8 GEMM (16 tokens x 256 rows per 128-thread
+    // WG; thread computes rows r and r+128, sharing every xq4/xsx/xsum LDS load
+    // across the two rows; per-row decode/dot/fma order is identical to the R=1
+    // kernels, so results are bitwise identical). Default ON (round-138
+    // benchmark: pp512 613.2 -> 549.0 ms, -10.5%; bitwise identical):
+    // INF_Q35_GEMM2R=0 disables. R=2 needs
+    // in_dim % 256 == 0 (any out_dim; out-of-range rows are clamped/skipped);
+    // INF_Q35_GEMM2R_MIN_M (default 128) keeps the R=1 kernels for smaller m.
+    let r2_on = i8_on
+        && std::env::var("INF_Q35_GEMM2R").map(|v| v != "0").unwrap_or(true)
+        && m_tokens
+            >= std::env::var("INF_Q35_GEMM2R_MIN_M")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(128);
+    // Round 138 small-m int8 GEMMs for m_tokens < 16 (pp5/pp8): the R=1 16x128
+    // tile with each token block guarded by (tokbase + t < m_tokens), so the
+    // inactive token lanes are skipped (bitwise identical to R=1 on active
+    // tokens). Default ON (pp5 42.2 -> 38.9 ms, -7.8%; bitwise identical):
+    // INF_Q35_GEMM_SMALL=0 disables.
+    let sm_on = i8_on
+        && std::env::var("INF_Q35_GEMM_SMALL").map(|v| v != "0").unwrap_or(true)
+        && m_tokens < 16;
+    if m.in_dim % 256 == 0 && sm_on {
+        let k = match m.ty {
+            GgmlType::Q5_K if pick("q5k") => Some(&kernels.gemm_i8_sm_q5k),
+            GgmlType::Q6_K if pick("q6k") => Some(&kernels.gemm_i8_sm_q6k),
+            GgmlType::Q4_K if pick("q4k") => Some(&kernels.gemm_i8_sm_q4k),
+            GgmlType::Q8_0 if pick("q8") => Some(&kernels.gemm_i8_sm_q8k0),
+            _ => None,
+        };
+        if let Some(k) = k {
+            let gx = m_tokens.div_ceil(16).max(1);
+            let gy = m.out_dim.div_ceil(128).max(1);
+            k.dispatch(
+                vk,
+                cmd,
+                set,
+                &push_u32s(&[m.off, m.in_dim, m.out_dim, m_tokens]),
+                [gx, gy, 1],
+            );
+            return Ok(());
+        }
+    }
+    if m.in_dim % 256 == 0 && r2_on {
+        let k = match m.ty {
+            GgmlType::Q5_K if pick("q5k") => Some(&kernels.gemm_i8_r2_q5k),
+            GgmlType::Q6_K if pick("q6k") => Some(&kernels.gemm_i8_r2_q6k),
+            GgmlType::Q4_K if pick("q4k") => Some(&kernels.gemm_i8_r2_q4k),
+            GgmlType::Q8_0 if pick("q8") => Some(&kernels.gemm_i8_r2_q8k0),
+            _ => None,
+        };
+        if let Some(k) = k {
+            let gx = m_tokens.div_ceil(16).max(1);
+            let gy = m.out_dim.div_ceil(256).max(1);
+            k.dispatch(
+                vk,
+                cmd,
+                set,
+                &push_u32s(&[m.off, m.in_dim, m.out_dim, m_tokens]),
+                [gx, gy, 1],
+            );
+            return Ok(());
+        }
+    }
     if m.in_dim % 256 == 0 && m.out_dim % 128 == 0 {
         let k = match m.ty {
             GgmlType::Q5_K if pick("q5k") => Some(&kernels.gemm_i8_q5k),

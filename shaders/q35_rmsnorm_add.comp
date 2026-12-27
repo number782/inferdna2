@@ -1,16 +1,17 @@
 #version 460
-// Round 136: fused residual add + RMSNorm for the Qwen35 dense decode path.
+// Round 136/138: fused residual add + RMSNorm for the Qwen35 dense path.
 //   s = x + p   (in place: x[i] = s)
 //   out = s * rsqrt(mean(s^2) + eps) * w[w_off + i]
+// Grid = [count] (one 256-thread workgroup per row of length n): decode uses
+// [1,1,1]; the prefill batch path uses [m,1,1] to fuse the post-attention
+// residual add with post-attention RMSNorm in one dispatch per layer.
 // Same f32 operation order as add_inplace followed by rmsnorm: one f32 add per
 // element, sum of squares accumulated per thread over idx = tid + k*256 then
 // tree-reduced in shared memory exactly like rmsnorm.comp, and the same
 // `reg[k] * scale * w[...]` output expression. Results are therefore bitwise
-// identical to the two-kernel sequence (verified: P1 8/64/128 + P2 16/32 exact
-// ids, same as the unfused path).
+// identical to the two-kernel sequence.
 // Bindings: X residual (inout), P projection residual, W norm weights, O norm
-// output. Push 16: n, w_off, eps, pad. One workgroup (256 threads) covers
-// n <= 4096.
+// output. Push 16: n, w_off, eps, pad. One workgroup covers n <= 4096.
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) buffer X { float x[]; };
 layout(set = 0, binding = 1) readonly buffer P { float pv[]; };
@@ -25,13 +26,14 @@ layout(push_constant) uniform PC {
 shared float sdata[256];
 void main() {
     uint tid = gl_LocalInvocationIndex;
+    uint base = gl_WorkGroupID.x * n;
     float reg[16];
     float sum = 0.0;
     for (uint k = 0; k < 16u; k++) {
         uint idx = tid + k * 256u;
         if (idx < n) {
-            float v = x[idx] + pv[idx];
-            x[idx] = v;
+            float v = x[base + idx] + pv[base + idx];
+            x[base + idx] = v;
             reg[k] = v;
             sum += v * v;
         } else {
@@ -48,7 +50,7 @@ void main() {
     for (uint k = 0; k < 16u; k++) {
         uint idx = tid + k * 256u;
         if (idx < n) {
-            o[idx] = reg[k] * scale * w[w_off + idx];
+            o[base + idx] = reg[k] * scale * w[w_off + idx];
         }
     }
 }

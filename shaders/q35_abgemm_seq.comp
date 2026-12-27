@@ -1,0 +1,32 @@
+#version 460
+// Qwen3.5 batch alpha/beta projection: O[m][N] = X[m][K] @ W[N][K]^T, all f32,
+// for the small GDN gate/beta matrices (N = 32, K = 2560). One thread per
+// (token, output row); each output accumulates strictly sequentially over
+// k = 0..K-1 with `acc += w * x`, matching the old gemm_f32 accumulation order
+// exactly (one output per thread, sequential k) so results are bitwise
+// identical to gemm_f32 while avoiding its 16x16 tile / shared staging.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer W { float w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint w_off_f32;
+    uint in_dim;
+    uint out_dim;
+    uint m_tokens;
+};
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = m_tokens * out_dim;
+    if (idx >= total) return;
+    uint tok = idx / out_dim;
+    uint row = idx - tok * out_dim;
+    uint K = in_dim;
+    uint wb = w_off_f32 + row * K;
+    uint xb = tok * K;
+    float acc = 0.0;
+    for (uint k = 0u; k < K; k++) {
+        acc += w[wb + k] * x[xb + k];
+    }
+    o[idx] = acc;
+}

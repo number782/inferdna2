@@ -153,6 +153,25 @@ impl Runner<'_> {
             Runner::FemtoCpu(e) => e.decode_token(t),
         }
     }
+    /// Round 138 greedy fast path: forward `t` and return the argmax token
+    /// computed on device (skips the full logits readback). `Ok(None)` means
+    /// this backend/engine cannot do it; nothing was advanced, so the caller
+    /// falls back to `decode_token` + `logits`.
+    pub fn decode_token_argmax(&mut self, t: u32) -> Result<Option<u32>, String> {
+        match self {
+            Runner::Qwen35(e) => e.decode_token_argmax(t),
+            _ => Ok(None),
+        }
+    }
+    /// Round 138: re-copy the last full logits vector to the host buffer after
+    /// greedy fast-path steps (the head wrote only the argmax pair there).
+    /// No-op for backends whose `logits` is always current.
+    pub fn refresh_logits(&mut self) -> Result<(), String> {
+        match self {
+            Runner::Qwen35(e) => e.refresh_logits_host(),
+            _ => Ok(()),
+        }
+    }
     /// Speculative verification: run `drafts` as one batch and return target
     /// logits after each drafted token. Caller must roll back `set_pos` past any
     /// rejected suffix.

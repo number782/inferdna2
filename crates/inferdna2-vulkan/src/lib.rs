@@ -737,6 +737,27 @@ impl Vulkan {
         }
     }
 
+    /// Submit several command buffers in one queue submission (executed in
+    /// order) and block on `fence`. Used by the round-138 decode command-cache
+    /// fast path: a tiny dynamic-value update command followed by the
+    /// pre-recorded decode command buffer.
+    pub fn submit_wait_cmds(&self, queue: vk::Queue, cmds: &[vk::CommandBuffer], fence: vk::Fence) {
+        unsafe {
+            let si = vk::SubmitInfo {
+                command_buffer_count: cmds.len() as u32,
+                p_command_buffers: cmds.as_ptr(),
+                ..Default::default()
+            };
+            self.device
+                .queue_submit(queue, &[si], fence)
+                .expect("vkQueueSubmit (multi) failed");
+            self.device
+                .wait_for_fences(&[fence], true, u64::MAX)
+                .expect("vkWaitForFences failed");
+            self.device.reset_fences(&[fence]).expect("vkResetFences failed");
+        }
+    }
+
     /// Submit one command buffer to `queue` without waiting; the caller must
     /// `wait_fence(fence)` before reusing `cmd` or resetting the fence (and
     /// before overwriting buffers the command reads).

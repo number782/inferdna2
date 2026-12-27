@@ -1,0 +1,721 @@
+#version 460
+// Qwen3.5 Gated DeltaNet per-token delta rule, register-resident state.
+// One workgroup per V head (grid = [n_v_heads]), 128 threads: thread j owns
+// state row j (128 f32) in registers across all `count` batch tokens. State is
+// read from STATE once and written back once (instead of 2 reads + 1 write =
+// 6 MB/head/token). Per-token math and order are unchanged from the
+// serial-token version: shared sq/sk tree reduction, same pass1 dot and
+// pass2 update expressions -> bitwise identical outputs.
+// Y is [count][conv_ch]; ALPHA/BETA [count][n_v_heads]; OUT [count][value_dim].
+// State layout [layer][v_head][i][j] = transposed 128x128 (thread j owns row j,
+// i is the contiguous index).
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer W { float w[]; };
+layout(set = 0, binding = 1) readonly buffer Y { float y[]; };
+layout(set = 0, binding = 2) readonly buffer ALPHA { float alpha[]; };
+layout(set = 0, binding = 3) readonly buffer BETA { float beta_raw[]; };
+layout(set = 0, binding = 4) buffer STATE { float state[]; };
+layout(set = 0, binding = 5) writeonly buffer OUT { float outv[]; };
+layout(push_constant) uniform PC {
+    uint state_off;
+    uint dt_f32;
+    uint a_f32;
+    float eps;
+    uint n_k_heads;
+    uint n_v_heads;
+    uint hd;
+    uint count;
+};
+shared float sq[128];
+shared float sk[128];
+shared float kn[128];
+shared float qn[128];
+float softplus(float x) {
+    return x > 20.0 ? x : log(1.0 + exp(x));
+}
+void main() {
+    uint hv = gl_WorkGroupID.x;
+    if (hv >= n_v_heads) return;
+    uint j = gl_LocalInvocationID.x;
+    uint hd = 128u;
+    uint hk = hv % n_k_heads;
+    uint qbase = hk * hd;
+    uint kbase = n_k_heads * hd + hk * hd;
+    uint vbase = 2u * n_k_heads * hd + hv * hd;
+    uint y_stride = (2u * n_k_heads + n_v_heads) * hd;
+    uint out_stride = n_v_heads * hd;
+    uint sbase = state_off + hv * hd * hd;
+    // Load state row j into registers (once per batch).
+    float s0 = state[sbase + j + 0u * hd];
+    float s1 = state[sbase + j + 1u * hd];
+    float s2 = state[sbase + j + 2u * hd];
+    float s3 = state[sbase + j + 3u * hd];
+    float s4 = state[sbase + j + 4u * hd];
+    float s5 = state[sbase + j + 5u * hd];
+    float s6 = state[sbase + j + 6u * hd];
+    float s7 = state[sbase + j + 7u * hd];
+    float s8 = state[sbase + j + 8u * hd];
+    float s9 = state[sbase + j + 9u * hd];
+    float s10 = state[sbase + j + 10u * hd];
+    float s11 = state[sbase + j + 11u * hd];
+    float s12 = state[sbase + j + 12u * hd];
+    float s13 = state[sbase + j + 13u * hd];
+    float s14 = state[sbase + j + 14u * hd];
+    float s15 = state[sbase + j + 15u * hd];
+    float s16 = state[sbase + j + 16u * hd];
+    float s17 = state[sbase + j + 17u * hd];
+    float s18 = state[sbase + j + 18u * hd];
+    float s19 = state[sbase + j + 19u * hd];
+    float s20 = state[sbase + j + 20u * hd];
+    float s21 = state[sbase + j + 21u * hd];
+    float s22 = state[sbase + j + 22u * hd];
+    float s23 = state[sbase + j + 23u * hd];
+    float s24 = state[sbase + j + 24u * hd];
+    float s25 = state[sbase + j + 25u * hd];
+    float s26 = state[sbase + j + 26u * hd];
+    float s27 = state[sbase + j + 27u * hd];
+    float s28 = state[sbase + j + 28u * hd];
+    float s29 = state[sbase + j + 29u * hd];
+    float s30 = state[sbase + j + 30u * hd];
+    float s31 = state[sbase + j + 31u * hd];
+    float s32 = state[sbase + j + 32u * hd];
+    float s33 = state[sbase + j + 33u * hd];
+    float s34 = state[sbase + j + 34u * hd];
+    float s35 = state[sbase + j + 35u * hd];
+    float s36 = state[sbase + j + 36u * hd];
+    float s37 = state[sbase + j + 37u * hd];
+    float s38 = state[sbase + j + 38u * hd];
+    float s39 = state[sbase + j + 39u * hd];
+    float s40 = state[sbase + j + 40u * hd];
+    float s41 = state[sbase + j + 41u * hd];
+    float s42 = state[sbase + j + 42u * hd];
+    float s43 = state[sbase + j + 43u * hd];
+    float s44 = state[sbase + j + 44u * hd];
+    float s45 = state[sbase + j + 45u * hd];
+    float s46 = state[sbase + j + 46u * hd];
+    float s47 = state[sbase + j + 47u * hd];
+    float s48 = state[sbase + j + 48u * hd];
+    float s49 = state[sbase + j + 49u * hd];
+    float s50 = state[sbase + j + 50u * hd];
+    float s51 = state[sbase + j + 51u * hd];
+    float s52 = state[sbase + j + 52u * hd];
+    float s53 = state[sbase + j + 53u * hd];
+    float s54 = state[sbase + j + 54u * hd];
+    float s55 = state[sbase + j + 55u * hd];
+    float s56 = state[sbase + j + 56u * hd];
+    float s57 = state[sbase + j + 57u * hd];
+    float s58 = state[sbase + j + 58u * hd];
+    float s59 = state[sbase + j + 59u * hd];
+    float s60 = state[sbase + j + 60u * hd];
+    float s61 = state[sbase + j + 61u * hd];
+    float s62 = state[sbase + j + 62u * hd];
+    float s63 = state[sbase + j + 63u * hd];
+    float s64 = state[sbase + j + 64u * hd];
+    float s65 = state[sbase + j + 65u * hd];
+    float s66 = state[sbase + j + 66u * hd];
+    float s67 = state[sbase + j + 67u * hd];
+    float s68 = state[sbase + j + 68u * hd];
+    float s69 = state[sbase + j + 69u * hd];
+    float s70 = state[sbase + j + 70u * hd];
+    float s71 = state[sbase + j + 71u * hd];
+    float s72 = state[sbase + j + 72u * hd];
+    float s73 = state[sbase + j + 73u * hd];
+    float s74 = state[sbase + j + 74u * hd];
+    float s75 = state[sbase + j + 75u * hd];
+    float s76 = state[sbase + j + 76u * hd];
+    float s77 = state[sbase + j + 77u * hd];
+    float s78 = state[sbase + j + 78u * hd];
+    float s79 = state[sbase + j + 79u * hd];
+    float s80 = state[sbase + j + 80u * hd];
+    float s81 = state[sbase + j + 81u * hd];
+    float s82 = state[sbase + j + 82u * hd];
+    float s83 = state[sbase + j + 83u * hd];
+    float s84 = state[sbase + j + 84u * hd];
+    float s85 = state[sbase + j + 85u * hd];
+    float s86 = state[sbase + j + 86u * hd];
+    float s87 = state[sbase + j + 87u * hd];
+    float s88 = state[sbase + j + 88u * hd];
+    float s89 = state[sbase + j + 89u * hd];
+    float s90 = state[sbase + j + 90u * hd];
+    float s91 = state[sbase + j + 91u * hd];
+    float s92 = state[sbase + j + 92u * hd];
+    float s93 = state[sbase + j + 93u * hd];
+    float s94 = state[sbase + j + 94u * hd];
+    float s95 = state[sbase + j + 95u * hd];
+    float s96 = state[sbase + j + 96u * hd];
+    float s97 = state[sbase + j + 97u * hd];
+    float s98 = state[sbase + j + 98u * hd];
+    float s99 = state[sbase + j + 99u * hd];
+    float s100 = state[sbase + j + 100u * hd];
+    float s101 = state[sbase + j + 101u * hd];
+    float s102 = state[sbase + j + 102u * hd];
+    float s103 = state[sbase + j + 103u * hd];
+    float s104 = state[sbase + j + 104u * hd];
+    float s105 = state[sbase + j + 105u * hd];
+    float s106 = state[sbase + j + 106u * hd];
+    float s107 = state[sbase + j + 107u * hd];
+    float s108 = state[sbase + j + 108u * hd];
+    float s109 = state[sbase + j + 109u * hd];
+    float s110 = state[sbase + j + 110u * hd];
+    float s111 = state[sbase + j + 111u * hd];
+    float s112 = state[sbase + j + 112u * hd];
+    float s113 = state[sbase + j + 113u * hd];
+    float s114 = state[sbase + j + 114u * hd];
+    float s115 = state[sbase + j + 115u * hd];
+    float s116 = state[sbase + j + 116u * hd];
+    float s117 = state[sbase + j + 117u * hd];
+    float s118 = state[sbase + j + 118u * hd];
+    float s119 = state[sbase + j + 119u * hd];
+    float s120 = state[sbase + j + 120u * hd];
+    float s121 = state[sbase + j + 121u * hd];
+    float s122 = state[sbase + j + 122u * hd];
+    float s123 = state[sbase + j + 123u * hd];
+    float s124 = state[sbase + j + 124u * hd];
+    float s125 = state[sbase + j + 125u * hd];
+    float s126 = state[sbase + j + 126u * hd];
+    float s127 = state[sbase + j + 127u * hd];
+    for (uint t = 0u; t < count; t++) {
+        uint yt = t * y_stride;
+        float qj = y[yt + qbase + j];
+        float kj = y[yt + kbase + j];
+        sq[j] = qj * qj;
+        sk[j] = kj * kj;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (j < s) {
+                sq[j] += sq[j + s];
+                sk[j] += sk[j + s];
+            }
+            barrier();
+        }
+        float rq = inversesqrt(sq[0] + eps);
+        float rk = inversesqrt(sk[0] + eps);
+        float gate = softplus(alpha[t * n_v_heads + hv] + w[dt_f32 + hv]) * w[a_f32 + hv];
+        float decay = exp(gate);
+        float beta = 1.0 / (1.0 + exp(-beta_raw[t * n_v_heads + hv]));
+        float vj = y[yt + vbase + j];
+        kn[j] = y[yt + kbase + j] * rk;
+        qn[j] = y[yt + qbase + j] * rq;
+        barrier();
+        float dot = 0.0;
+        // pass 1: dot = sum_i (state[i] * decay) * (k[i] * rk)
+        { float r = s0 * decay; dot += r * kn[0u]; }
+        { float r = s1 * decay; dot += r * kn[1u]; }
+        { float r = s2 * decay; dot += r * kn[2u]; }
+        { float r = s3 * decay; dot += r * kn[3u]; }
+        { float r = s4 * decay; dot += r * kn[4u]; }
+        { float r = s5 * decay; dot += r * kn[5u]; }
+        { float r = s6 * decay; dot += r * kn[6u]; }
+        { float r = s7 * decay; dot += r * kn[7u]; }
+        { float r = s8 * decay; dot += r * kn[8u]; }
+        { float r = s9 * decay; dot += r * kn[9u]; }
+        { float r = s10 * decay; dot += r * kn[10u]; }
+        { float r = s11 * decay; dot += r * kn[11u]; }
+        { float r = s12 * decay; dot += r * kn[12u]; }
+        { float r = s13 * decay; dot += r * kn[13u]; }
+        { float r = s14 * decay; dot += r * kn[14u]; }
+        { float r = s15 * decay; dot += r * kn[15u]; }
+        { float r = s16 * decay; dot += r * kn[16u]; }
+        { float r = s17 * decay; dot += r * kn[17u]; }
+        { float r = s18 * decay; dot += r * kn[18u]; }
+        { float r = s19 * decay; dot += r * kn[19u]; }
+        { float r = s20 * decay; dot += r * kn[20u]; }
+        { float r = s21 * decay; dot += r * kn[21u]; }
+        { float r = s22 * decay; dot += r * kn[22u]; }
+        { float r = s23 * decay; dot += r * kn[23u]; }
+        { float r = s24 * decay; dot += r * kn[24u]; }
+        { float r = s25 * decay; dot += r * kn[25u]; }
+        { float r = s26 * decay; dot += r * kn[26u]; }
+        { float r = s27 * decay; dot += r * kn[27u]; }
+        { float r = s28 * decay; dot += r * kn[28u]; }
+        { float r = s29 * decay; dot += r * kn[29u]; }
+        { float r = s30 * decay; dot += r * kn[30u]; }
+        { float r = s31 * decay; dot += r * kn[31u]; }
+        { float r = s32 * decay; dot += r * kn[32u]; }
+        { float r = s33 * decay; dot += r * kn[33u]; }
+        { float r = s34 * decay; dot += r * kn[34u]; }
+        { float r = s35 * decay; dot += r * kn[35u]; }
+        { float r = s36 * decay; dot += r * kn[36u]; }
+        { float r = s37 * decay; dot += r * kn[37u]; }
+        { float r = s38 * decay; dot += r * kn[38u]; }
+        { float r = s39 * decay; dot += r * kn[39u]; }
+        { float r = s40 * decay; dot += r * kn[40u]; }
+        { float r = s41 * decay; dot += r * kn[41u]; }
+        { float r = s42 * decay; dot += r * kn[42u]; }
+        { float r = s43 * decay; dot += r * kn[43u]; }
+        { float r = s44 * decay; dot += r * kn[44u]; }
+        { float r = s45 * decay; dot += r * kn[45u]; }
+        { float r = s46 * decay; dot += r * kn[46u]; }
+        { float r = s47 * decay; dot += r * kn[47u]; }
+        { float r = s48 * decay; dot += r * kn[48u]; }
+        { float r = s49 * decay; dot += r * kn[49u]; }
+        { float r = s50 * decay; dot += r * kn[50u]; }
+        { float r = s51 * decay; dot += r * kn[51u]; }
+        { float r = s52 * decay; dot += r * kn[52u]; }
+        { float r = s53 * decay; dot += r * kn[53u]; }
+        { float r = s54 * decay; dot += r * kn[54u]; }
+        { float r = s55 * decay; dot += r * kn[55u]; }
+        { float r = s56 * decay; dot += r * kn[56u]; }
+        { float r = s57 * decay; dot += r * kn[57u]; }
+        { float r = s58 * decay; dot += r * kn[58u]; }
+        { float r = s59 * decay; dot += r * kn[59u]; }
+        { float r = s60 * decay; dot += r * kn[60u]; }
+        { float r = s61 * decay; dot += r * kn[61u]; }
+        { float r = s62 * decay; dot += r * kn[62u]; }
+        { float r = s63 * decay; dot += r * kn[63u]; }
+        { float r = s64 * decay; dot += r * kn[64u]; }
+        { float r = s65 * decay; dot += r * kn[65u]; }
+        { float r = s66 * decay; dot += r * kn[66u]; }
+        { float r = s67 * decay; dot += r * kn[67u]; }
+        { float r = s68 * decay; dot += r * kn[68u]; }
+        { float r = s69 * decay; dot += r * kn[69u]; }
+        { float r = s70 * decay; dot += r * kn[70u]; }
+        { float r = s71 * decay; dot += r * kn[71u]; }
+        { float r = s72 * decay; dot += r * kn[72u]; }
+        { float r = s73 * decay; dot += r * kn[73u]; }
+        { float r = s74 * decay; dot += r * kn[74u]; }
+        { float r = s75 * decay; dot += r * kn[75u]; }
+        { float r = s76 * decay; dot += r * kn[76u]; }
+        { float r = s77 * decay; dot += r * kn[77u]; }
+        { float r = s78 * decay; dot += r * kn[78u]; }
+        { float r = s79 * decay; dot += r * kn[79u]; }
+        { float r = s80 * decay; dot += r * kn[80u]; }
+        { float r = s81 * decay; dot += r * kn[81u]; }
+        { float r = s82 * decay; dot += r * kn[82u]; }
+        { float r = s83 * decay; dot += r * kn[83u]; }
+        { float r = s84 * decay; dot += r * kn[84u]; }
+        { float r = s85 * decay; dot += r * kn[85u]; }
+        { float r = s86 * decay; dot += r * kn[86u]; }
+        { float r = s87 * decay; dot += r * kn[87u]; }
+        { float r = s88 * decay; dot += r * kn[88u]; }
+        { float r = s89 * decay; dot += r * kn[89u]; }
+        { float r = s90 * decay; dot += r * kn[90u]; }
+        { float r = s91 * decay; dot += r * kn[91u]; }
+        { float r = s92 * decay; dot += r * kn[92u]; }
+        { float r = s93 * decay; dot += r * kn[93u]; }
+        { float r = s94 * decay; dot += r * kn[94u]; }
+        { float r = s95 * decay; dot += r * kn[95u]; }
+        { float r = s96 * decay; dot += r * kn[96u]; }
+        { float r = s97 * decay; dot += r * kn[97u]; }
+        { float r = s98 * decay; dot += r * kn[98u]; }
+        { float r = s99 * decay; dot += r * kn[99u]; }
+        { float r = s100 * decay; dot += r * kn[100u]; }
+        { float r = s101 * decay; dot += r * kn[101u]; }
+        { float r = s102 * decay; dot += r * kn[102u]; }
+        { float r = s103 * decay; dot += r * kn[103u]; }
+        { float r = s104 * decay; dot += r * kn[104u]; }
+        { float r = s105 * decay; dot += r * kn[105u]; }
+        { float r = s106 * decay; dot += r * kn[106u]; }
+        { float r = s107 * decay; dot += r * kn[107u]; }
+        { float r = s108 * decay; dot += r * kn[108u]; }
+        { float r = s109 * decay; dot += r * kn[109u]; }
+        { float r = s110 * decay; dot += r * kn[110u]; }
+        { float r = s111 * decay; dot += r * kn[111u]; }
+        { float r = s112 * decay; dot += r * kn[112u]; }
+        { float r = s113 * decay; dot += r * kn[113u]; }
+        { float r = s114 * decay; dot += r * kn[114u]; }
+        { float r = s115 * decay; dot += r * kn[115u]; }
+        { float r = s116 * decay; dot += r * kn[116u]; }
+        { float r = s117 * decay; dot += r * kn[117u]; }
+        { float r = s118 * decay; dot += r * kn[118u]; }
+        { float r = s119 * decay; dot += r * kn[119u]; }
+        { float r = s120 * decay; dot += r * kn[120u]; }
+        { float r = s121 * decay; dot += r * kn[121u]; }
+        { float r = s122 * decay; dot += r * kn[122u]; }
+        { float r = s123 * decay; dot += r * kn[123u]; }
+        { float r = s124 * decay; dot += r * kn[124u]; }
+        { float r = s125 * decay; dot += r * kn[125u]; }
+        { float r = s126 * decay; dot += r * kn[126u]; }
+        { float r = s127 * decay; dot += r * kn[127u]; }
+        float delta = (vj - dot) * beta;
+        float od = 0.0;
+        // pass 2: state[i] = state[i]*decay + delta*(k[i]*rk); od += state[i]*(q[i]*rq)
+        { s0 = s0 * decay + delta * kn[0u]; }
+        { s1 = s1 * decay + delta * kn[1u]; }
+        { s2 = s2 * decay + delta * kn[2u]; }
+        { s3 = s3 * decay + delta * kn[3u]; }
+        { s4 = s4 * decay + delta * kn[4u]; }
+        { s5 = s5 * decay + delta * kn[5u]; }
+        { s6 = s6 * decay + delta * kn[6u]; }
+        { s7 = s7 * decay + delta * kn[7u]; }
+        { s8 = s8 * decay + delta * kn[8u]; }
+        { s9 = s9 * decay + delta * kn[9u]; }
+        { s10 = s10 * decay + delta * kn[10u]; }
+        { s11 = s11 * decay + delta * kn[11u]; }
+        { s12 = s12 * decay + delta * kn[12u]; }
+        { s13 = s13 * decay + delta * kn[13u]; }
+        { s14 = s14 * decay + delta * kn[14u]; }
+        { s15 = s15 * decay + delta * kn[15u]; }
+        { s16 = s16 * decay + delta * kn[16u]; }
+        { s17 = s17 * decay + delta * kn[17u]; }
+        { s18 = s18 * decay + delta * kn[18u]; }
+        { s19 = s19 * decay + delta * kn[19u]; }
+        { s20 = s20 * decay + delta * kn[20u]; }
+        { s21 = s21 * decay + delta * kn[21u]; }
+        { s22 = s22 * decay + delta * kn[22u]; }
+        { s23 = s23 * decay + delta * kn[23u]; }
+        { s24 = s24 * decay + delta * kn[24u]; }
+        { s25 = s25 * decay + delta * kn[25u]; }
+        { s26 = s26 * decay + delta * kn[26u]; }
+        { s27 = s27 * decay + delta * kn[27u]; }
+        { s28 = s28 * decay + delta * kn[28u]; }
+        { s29 = s29 * decay + delta * kn[29u]; }
+        { s30 = s30 * decay + delta * kn[30u]; }
+        { s31 = s31 * decay + delta * kn[31u]; }
+        { s32 = s32 * decay + delta * kn[32u]; }
+        { s33 = s33 * decay + delta * kn[33u]; }
+        { s34 = s34 * decay + delta * kn[34u]; }
+        { s35 = s35 * decay + delta * kn[35u]; }
+        { s36 = s36 * decay + delta * kn[36u]; }
+        { s37 = s37 * decay + delta * kn[37u]; }
+        { s38 = s38 * decay + delta * kn[38u]; }
+        { s39 = s39 * decay + delta * kn[39u]; }
+        { s40 = s40 * decay + delta * kn[40u]; }
+        { s41 = s41 * decay + delta * kn[41u]; }
+        { s42 = s42 * decay + delta * kn[42u]; }
+        { s43 = s43 * decay + delta * kn[43u]; }
+        { s44 = s44 * decay + delta * kn[44u]; }
+        { s45 = s45 * decay + delta * kn[45u]; }
+        { s46 = s46 * decay + delta * kn[46u]; }
+        { s47 = s47 * decay + delta * kn[47u]; }
+        { s48 = s48 * decay + delta * kn[48u]; }
+        { s49 = s49 * decay + delta * kn[49u]; }
+        { s50 = s50 * decay + delta * kn[50u]; }
+        { s51 = s51 * decay + delta * kn[51u]; }
+        { s52 = s52 * decay + delta * kn[52u]; }
+        { s53 = s53 * decay + delta * kn[53u]; }
+        { s54 = s54 * decay + delta * kn[54u]; }
+        { s55 = s55 * decay + delta * kn[55u]; }
+        { s56 = s56 * decay + delta * kn[56u]; }
+        { s57 = s57 * decay + delta * kn[57u]; }
+        { s58 = s58 * decay + delta * kn[58u]; }
+        { s59 = s59 * decay + delta * kn[59u]; }
+        { s60 = s60 * decay + delta * kn[60u]; }
+        { s61 = s61 * decay + delta * kn[61u]; }
+        { s62 = s62 * decay + delta * kn[62u]; }
+        { s63 = s63 * decay + delta * kn[63u]; }
+        { s64 = s64 * decay + delta * kn[64u]; }
+        { s65 = s65 * decay + delta * kn[65u]; }
+        { s66 = s66 * decay + delta * kn[66u]; }
+        { s67 = s67 * decay + delta * kn[67u]; }
+        { s68 = s68 * decay + delta * kn[68u]; }
+        { s69 = s69 * decay + delta * kn[69u]; }
+        { s70 = s70 * decay + delta * kn[70u]; }
+        { s71 = s71 * decay + delta * kn[71u]; }
+        { s72 = s72 * decay + delta * kn[72u]; }
+        { s73 = s73 * decay + delta * kn[73u]; }
+        { s74 = s74 * decay + delta * kn[74u]; }
+        { s75 = s75 * decay + delta * kn[75u]; }
+        { s76 = s76 * decay + delta * kn[76u]; }
+        { s77 = s77 * decay + delta * kn[77u]; }
+        { s78 = s78 * decay + delta * kn[78u]; }
+        { s79 = s79 * decay + delta * kn[79u]; }
+        { s80 = s80 * decay + delta * kn[80u]; }
+        { s81 = s81 * decay + delta * kn[81u]; }
+        { s82 = s82 * decay + delta * kn[82u]; }
+        { s83 = s83 * decay + delta * kn[83u]; }
+        { s84 = s84 * decay + delta * kn[84u]; }
+        { s85 = s85 * decay + delta * kn[85u]; }
+        { s86 = s86 * decay + delta * kn[86u]; }
+        { s87 = s87 * decay + delta * kn[87u]; }
+        { s88 = s88 * decay + delta * kn[88u]; }
+        { s89 = s89 * decay + delta * kn[89u]; }
+        { s90 = s90 * decay + delta * kn[90u]; }
+        { s91 = s91 * decay + delta * kn[91u]; }
+        { s92 = s92 * decay + delta * kn[92u]; }
+        { s93 = s93 * decay + delta * kn[93u]; }
+        { s94 = s94 * decay + delta * kn[94u]; }
+        { s95 = s95 * decay + delta * kn[95u]; }
+        { s96 = s96 * decay + delta * kn[96u]; }
+        { s97 = s97 * decay + delta * kn[97u]; }
+        { s98 = s98 * decay + delta * kn[98u]; }
+        { s99 = s99 * decay + delta * kn[99u]; }
+        { s100 = s100 * decay + delta * kn[100u]; }
+        { s101 = s101 * decay + delta * kn[101u]; }
+        { s102 = s102 * decay + delta * kn[102u]; }
+        { s103 = s103 * decay + delta * kn[103u]; }
+        { s104 = s104 * decay + delta * kn[104u]; }
+        { s105 = s105 * decay + delta * kn[105u]; }
+        { s106 = s106 * decay + delta * kn[106u]; }
+        { s107 = s107 * decay + delta * kn[107u]; }
+        { s108 = s108 * decay + delta * kn[108u]; }
+        { s109 = s109 * decay + delta * kn[109u]; }
+        { s110 = s110 * decay + delta * kn[110u]; }
+        { s111 = s111 * decay + delta * kn[111u]; }
+        { s112 = s112 * decay + delta * kn[112u]; }
+        { s113 = s113 * decay + delta * kn[113u]; }
+        { s114 = s114 * decay + delta * kn[114u]; }
+        { s115 = s115 * decay + delta * kn[115u]; }
+        { s116 = s116 * decay + delta * kn[116u]; }
+        { s117 = s117 * decay + delta * kn[117u]; }
+        { s118 = s118 * decay + delta * kn[118u]; }
+        { s119 = s119 * decay + delta * kn[119u]; }
+        { s120 = s120 * decay + delta * kn[120u]; }
+        { s121 = s121 * decay + delta * kn[121u]; }
+        { s122 = s122 * decay + delta * kn[122u]; }
+        { s123 = s123 * decay + delta * kn[123u]; }
+        { s124 = s124 * decay + delta * kn[124u]; }
+        { s125 = s125 * decay + delta * kn[125u]; }
+        { s126 = s126 * decay + delta * kn[126u]; }
+        { s127 = s127 * decay + delta * kn[127u]; }
+        { od += s0 * qn[0u]; }
+        { od += s1 * qn[1u]; }
+        { od += s2 * qn[2u]; }
+        { od += s3 * qn[3u]; }
+        { od += s4 * qn[4u]; }
+        { od += s5 * qn[5u]; }
+        { od += s6 * qn[6u]; }
+        { od += s7 * qn[7u]; }
+        { od += s8 * qn[8u]; }
+        { od += s9 * qn[9u]; }
+        { od += s10 * qn[10u]; }
+        { od += s11 * qn[11u]; }
+        { od += s12 * qn[12u]; }
+        { od += s13 * qn[13u]; }
+        { od += s14 * qn[14u]; }
+        { od += s15 * qn[15u]; }
+        { od += s16 * qn[16u]; }
+        { od += s17 * qn[17u]; }
+        { od += s18 * qn[18u]; }
+        { od += s19 * qn[19u]; }
+        { od += s20 * qn[20u]; }
+        { od += s21 * qn[21u]; }
+        { od += s22 * qn[22u]; }
+        { od += s23 * qn[23u]; }
+        { od += s24 * qn[24u]; }
+        { od += s25 * qn[25u]; }
+        { od += s26 * qn[26u]; }
+        { od += s27 * qn[27u]; }
+        { od += s28 * qn[28u]; }
+        { od += s29 * qn[29u]; }
+        { od += s30 * qn[30u]; }
+        { od += s31 * qn[31u]; }
+        { od += s32 * qn[32u]; }
+        { od += s33 * qn[33u]; }
+        { od += s34 * qn[34u]; }
+        { od += s35 * qn[35u]; }
+        { od += s36 * qn[36u]; }
+        { od += s37 * qn[37u]; }
+        { od += s38 * qn[38u]; }
+        { od += s39 * qn[39u]; }
+        { od += s40 * qn[40u]; }
+        { od += s41 * qn[41u]; }
+        { od += s42 * qn[42u]; }
+        { od += s43 * qn[43u]; }
+        { od += s44 * qn[44u]; }
+        { od += s45 * qn[45u]; }
+        { od += s46 * qn[46u]; }
+        { od += s47 * qn[47u]; }
+        { od += s48 * qn[48u]; }
+        { od += s49 * qn[49u]; }
+        { od += s50 * qn[50u]; }
+        { od += s51 * qn[51u]; }
+        { od += s52 * qn[52u]; }
+        { od += s53 * qn[53u]; }
+        { od += s54 * qn[54u]; }
+        { od += s55 * qn[55u]; }
+        { od += s56 * qn[56u]; }
+        { od += s57 * qn[57u]; }
+        { od += s58 * qn[58u]; }
+        { od += s59 * qn[59u]; }
+        { od += s60 * qn[60u]; }
+        { od += s61 * qn[61u]; }
+        { od += s62 * qn[62u]; }
+        { od += s63 * qn[63u]; }
+        { od += s64 * qn[64u]; }
+        { od += s65 * qn[65u]; }
+        { od += s66 * qn[66u]; }
+        { od += s67 * qn[67u]; }
+        { od += s68 * qn[68u]; }
+        { od += s69 * qn[69u]; }
+        { od += s70 * qn[70u]; }
+        { od += s71 * qn[71u]; }
+        { od += s72 * qn[72u]; }
+        { od += s73 * qn[73u]; }
+        { od += s74 * qn[74u]; }
+        { od += s75 * qn[75u]; }
+        { od += s76 * qn[76u]; }
+        { od += s77 * qn[77u]; }
+        { od += s78 * qn[78u]; }
+        { od += s79 * qn[79u]; }
+        { od += s80 * qn[80u]; }
+        { od += s81 * qn[81u]; }
+        { od += s82 * qn[82u]; }
+        { od += s83 * qn[83u]; }
+        { od += s84 * qn[84u]; }
+        { od += s85 * qn[85u]; }
+        { od += s86 * qn[86u]; }
+        { od += s87 * qn[87u]; }
+        { od += s88 * qn[88u]; }
+        { od += s89 * qn[89u]; }
+        { od += s90 * qn[90u]; }
+        { od += s91 * qn[91u]; }
+        { od += s92 * qn[92u]; }
+        { od += s93 * qn[93u]; }
+        { od += s94 * qn[94u]; }
+        { od += s95 * qn[95u]; }
+        { od += s96 * qn[96u]; }
+        { od += s97 * qn[97u]; }
+        { od += s98 * qn[98u]; }
+        { od += s99 * qn[99u]; }
+        { od += s100 * qn[100u]; }
+        { od += s101 * qn[101u]; }
+        { od += s102 * qn[102u]; }
+        { od += s103 * qn[103u]; }
+        { od += s104 * qn[104u]; }
+        { od += s105 * qn[105u]; }
+        { od += s106 * qn[106u]; }
+        { od += s107 * qn[107u]; }
+        { od += s108 * qn[108u]; }
+        { od += s109 * qn[109u]; }
+        { od += s110 * qn[110u]; }
+        { od += s111 * qn[111u]; }
+        { od += s112 * qn[112u]; }
+        { od += s113 * qn[113u]; }
+        { od += s114 * qn[114u]; }
+        { od += s115 * qn[115u]; }
+        { od += s116 * qn[116u]; }
+        { od += s117 * qn[117u]; }
+        { od += s118 * qn[118u]; }
+        { od += s119 * qn[119u]; }
+        { od += s120 * qn[120u]; }
+        { od += s121 * qn[121u]; }
+        { od += s122 * qn[122u]; }
+        { od += s123 * qn[123u]; }
+        { od += s124 * qn[124u]; }
+        { od += s125 * qn[125u]; }
+        { od += s126 * qn[126u]; }
+        { od += s127 * qn[127u]; }
+        outv[t * out_stride + hv * hd + j] = od * inversesqrt(float(hd));
+        barrier();
+    }
+    // Store the final state row back (once per batch).
+    state[sbase + j + 0u * hd] = s0;
+    state[sbase + j + 1u * hd] = s1;
+    state[sbase + j + 2u * hd] = s2;
+    state[sbase + j + 3u * hd] = s3;
+    state[sbase + j + 4u * hd] = s4;
+    state[sbase + j + 5u * hd] = s5;
+    state[sbase + j + 6u * hd] = s6;
+    state[sbase + j + 7u * hd] = s7;
+    state[sbase + j + 8u * hd] = s8;
+    state[sbase + j + 9u * hd] = s9;
+    state[sbase + j + 10u * hd] = s10;
+    state[sbase + j + 11u * hd] = s11;
+    state[sbase + j + 12u * hd] = s12;
+    state[sbase + j + 13u * hd] = s13;
+    state[sbase + j + 14u * hd] = s14;
+    state[sbase + j + 15u * hd] = s15;
+    state[sbase + j + 16u * hd] = s16;
+    state[sbase + j + 17u * hd] = s17;
+    state[sbase + j + 18u * hd] = s18;
+    state[sbase + j + 19u * hd] = s19;
+    state[sbase + j + 20u * hd] = s20;
+    state[sbase + j + 21u * hd] = s21;
+    state[sbase + j + 22u * hd] = s22;
+    state[sbase + j + 23u * hd] = s23;
+    state[sbase + j + 24u * hd] = s24;
+    state[sbase + j + 25u * hd] = s25;
+    state[sbase + j + 26u * hd] = s26;
+    state[sbase + j + 27u * hd] = s27;
+    state[sbase + j + 28u * hd] = s28;
+    state[sbase + j + 29u * hd] = s29;
+    state[sbase + j + 30u * hd] = s30;
+    state[sbase + j + 31u * hd] = s31;
+    state[sbase + j + 32u * hd] = s32;
+    state[sbase + j + 33u * hd] = s33;
+    state[sbase + j + 34u * hd] = s34;
+    state[sbase + j + 35u * hd] = s35;
+    state[sbase + j + 36u * hd] = s36;
+    state[sbase + j + 37u * hd] = s37;
+    state[sbase + j + 38u * hd] = s38;
+    state[sbase + j + 39u * hd] = s39;
+    state[sbase + j + 40u * hd] = s40;
+    state[sbase + j + 41u * hd] = s41;
+    state[sbase + j + 42u * hd] = s42;
+    state[sbase + j + 43u * hd] = s43;
+    state[sbase + j + 44u * hd] = s44;
+    state[sbase + j + 45u * hd] = s45;
+    state[sbase + j + 46u * hd] = s46;
+    state[sbase + j + 47u * hd] = s47;
+    state[sbase + j + 48u * hd] = s48;
+    state[sbase + j + 49u * hd] = s49;
+    state[sbase + j + 50u * hd] = s50;
+    state[sbase + j + 51u * hd] = s51;
+    state[sbase + j + 52u * hd] = s52;
+    state[sbase + j + 53u * hd] = s53;
+    state[sbase + j + 54u * hd] = s54;
+    state[sbase + j + 55u * hd] = s55;
+    state[sbase + j + 56u * hd] = s56;
+    state[sbase + j + 57u * hd] = s57;
+    state[sbase + j + 58u * hd] = s58;
+    state[sbase + j + 59u * hd] = s59;
+    state[sbase + j + 60u * hd] = s60;
+    state[sbase + j + 61u * hd] = s61;
+    state[sbase + j + 62u * hd] = s62;
+    state[sbase + j + 63u * hd] = s63;
+    state[sbase + j + 64u * hd] = s64;
+    state[sbase + j + 65u * hd] = s65;
+    state[sbase + j + 66u * hd] = s66;
+    state[sbase + j + 67u * hd] = s67;
+    state[sbase + j + 68u * hd] = s68;
+    state[sbase + j + 69u * hd] = s69;
+    state[sbase + j + 70u * hd] = s70;
+    state[sbase + j + 71u * hd] = s71;
+    state[sbase + j + 72u * hd] = s72;
+    state[sbase + j + 73u * hd] = s73;
+    state[sbase + j + 74u * hd] = s74;
+    state[sbase + j + 75u * hd] = s75;
+    state[sbase + j + 76u * hd] = s76;
+    state[sbase + j + 77u * hd] = s77;
+    state[sbase + j + 78u * hd] = s78;
+    state[sbase + j + 79u * hd] = s79;
+    state[sbase + j + 80u * hd] = s80;
+    state[sbase + j + 81u * hd] = s81;
+    state[sbase + j + 82u * hd] = s82;
+    state[sbase + j + 83u * hd] = s83;
+    state[sbase + j + 84u * hd] = s84;
+    state[sbase + j + 85u * hd] = s85;
+    state[sbase + j + 86u * hd] = s86;
+    state[sbase + j + 87u * hd] = s87;
+    state[sbase + j + 88u * hd] = s88;
+    state[sbase + j + 89u * hd] = s89;
+    state[sbase + j + 90u * hd] = s90;
+    state[sbase + j + 91u * hd] = s91;
+    state[sbase + j + 92u * hd] = s92;
+    state[sbase + j + 93u * hd] = s93;
+    state[sbase + j + 94u * hd] = s94;
+    state[sbase + j + 95u * hd] = s95;
+    state[sbase + j + 96u * hd] = s96;
+    state[sbase + j + 97u * hd] = s97;
+    state[sbase + j + 98u * hd] = s98;
+    state[sbase + j + 99u * hd] = s99;
+    state[sbase + j + 100u * hd] = s100;
+    state[sbase + j + 101u * hd] = s101;
+    state[sbase + j + 102u * hd] = s102;
+    state[sbase + j + 103u * hd] = s103;
+    state[sbase + j + 104u * hd] = s104;
+    state[sbase + j + 105u * hd] = s105;
+    state[sbase + j + 106u * hd] = s106;
+    state[sbase + j + 107u * hd] = s107;
+    state[sbase + j + 108u * hd] = s108;
+    state[sbase + j + 109u * hd] = s109;
+    state[sbase + j + 110u * hd] = s110;
+    state[sbase + j + 111u * hd] = s111;
+    state[sbase + j + 112u * hd] = s112;
+    state[sbase + j + 113u * hd] = s113;
+    state[sbase + j + 114u * hd] = s114;
+    state[sbase + j + 115u * hd] = s115;
+    state[sbase + j + 116u * hd] = s116;
+    state[sbase + j + 117u * hd] = s117;
+    state[sbase + j + 118u * hd] = s118;
+    state[sbase + j + 119u * hd] = s119;
+    state[sbase + j + 120u * hd] = s120;
+    state[sbase + j + 121u * hd] = s121;
+    state[sbase + j + 122u * hd] = s122;
+    state[sbase + j + 123u * hd] = s123;
+    state[sbase + j + 124u * hd] = s124;
+    state[sbase + j + 125u * hd] = s125;
+    state[sbase + j + 126u * hd] = s126;
+    state[sbase + j + 127u * hd] = s127;
+}

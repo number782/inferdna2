@@ -1,0 +1,66 @@
+#version 460
+// Qwen3.5 Gated DeltaNet causal conv1d (kernel k, k=4) over qkv channels + SiLU.
+// Weight ssm_conv1d is f32 [k, conv_ch] (channel-major c*k + kk in the flat
+// buffer); state is [layer][channel][k-1]; the current input is the last tap.
+// Batched, token-parallel: output y[t] depends only on inputs x[t-k+1..t]
+// (x[j] = qkv[j] for j >= 0, else the initial conv state), so each token is
+// independent. Two dispatches keep the state dependency race-free:
+//   start_t == 0 : tokens 0..min(k-1,count)-1 using the initial state;
+//                  grid = [ceil(conv_ch/256), 1]
+//   start_t == k-1: tokens k-1..count-1 from qkv only; plus the final state
+//                  update (state[q] = x[count-(k-1)+q]) by gid.y == 0;
+//                  grid = [ceil(conv_ch/256), max(1, count-(k-1))]
+// The caller puts a pipeline barrier between the two dispatches (all reads of
+// the old state complete before the update). Same per-output accumulation
+// order and SiLU expression as the serial-token version (bitwise identical).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer W { float w[]; };
+layout(set = 0, binding = 1) readonly buffer QKV { float qkv[]; };
+layout(set = 0, binding = 2) buffer STATE { float state[]; };
+layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+    uint w_f32;
+    uint state_off;
+    uint conv_ch;
+    uint k;
+    uint count;
+    uint start_t;
+};
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= conv_ch) return;
+    uint hist = state_off + c * (k - 1u);
+    float acc = 0.0;
+    if (start_t == 0u) {
+        uint nt = min(k - 1u, count);
+        for (uint t = 0u; t < nt; t++) {
+            acc = 0.0;
+            for (uint kk = 0u; kk < k; kk++) {
+                uint jt = t + kk + 1u;
+                float xv = (jt >= k) ? qkv[(jt - k) * conv_ch + c] : state[hist + (jt - 1u)];
+                acc += w[w_f32 + c * k + kk] * xv;
+            }
+            y[t * conv_ch + c] = acc / (1.0 + exp(-acc));
+        }
+    } else {
+        uint t = start_t + gl_WorkGroupID.y;
+        if (t < count) {
+            float acc2 = 0.0;
+            for (uint kk = 0u; kk < k; kk++) {
+                float xv = qkv[(t + kk + 1u - k) * conv_ch + c];
+                acc2 += w[w_f32 + c * k + kk] * xv;
+            }
+            y[t * conv_ch + c] = acc2 / (1.0 + exp(-acc2));
+        }
+        if (gl_WorkGroupID.y == 0u) {
+            // After `count` tokens the state holds x[count-(k-1) .. count-1]
+            // where x[j<0] is the initial state. The old state is only read
+            // here when count < k-1, after the first dispatch finished.
+            for (uint q = 0u; q < k - 1u; q++) {
+                uint jt = count + q + 1u;
+                float xv2 = (jt >= k) ? qkv[(jt - k) * conv_ch + c] : state[hist + (jt - 1u)];
+                state[hist + q] = xv2;
+            }
+        }
+    }
+}

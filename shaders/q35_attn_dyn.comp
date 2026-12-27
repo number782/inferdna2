@@ -1,0 +1,83 @@
+#version 460
+// Round 138: q35_attn.comp with the base position read from a device dynamic
+// value buffer (dyn[0] = pos) instead of push constants, so the decode command
+// buffer can be pre-recorded once and replayed for every token. Decode uses
+// count = 1; kbase = slot_base + base_pos * kv_n. Arithmetic/order verbatim
+// from q35_attn.comp (bitwise identical).
+layout(local_size_x = 32) in;
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(set = 0, binding = 0) readonly buffer QN { float qn[]; };
+layout(set = 0, binding = 1) readonly buffer GATE { float gate[]; };
+layout(set = 0, binding = 2) readonly buffer KCACHE { float kc[]; };
+layout(set = 0, binding = 3) readonly buffer VCACHE { float vc[]; };
+layout(set = 0, binding = 4) writeonly buffer OUT { float outv[]; };
+layout(set = 0, binding = 5) readonly buffer DYN { uint dyn[]; };
+layout(push_constant) uniform PC {
+    uint n_head;
+    uint n_kv;
+    uint hd;
+    uint slot_base;
+    uint kv_n;
+    float scale;
+    uint count;
+};
+// Round 138: pass-1 attention scores d_j are cached in shared memory so pass 2
+// does not recompute the K dot product (same f32 values -> bitwise identical
+// max/exp/V accumulation order). max_ctx <= 4096; one token per call here.
+shared float sd[4096];
+void main() {
+    uint h = gl_WorkGroupID.x;
+    if (h >= n_head) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint kh = h / (n_head / n_kv);
+    uint kv_stride = n_kv * hd;
+    uint hoff = kh * hd;
+    uint row_stride = n_head * hd;
+    uint base_pos = dyn[0];
+    // `slot_base` is the per-layer KV slot base: the slot stores token j at
+    // slot_base + j * n_kv * hd (q35_kprep / q35_qkv_prep write position pos at
+    // slot_base + pos * kv_n); attention scans j = 0..pos from the slot base.
+    uint kbase = slot_base;
+    for (uint t = 0u; t < count; t++) {
+        uint pos = base_pos + t;
+        uint qbase = t * row_stride + h * hd;
+        uint gbase = t * row_stride + h * hd;
+        uint obase = t * row_stride + h * hd;
+        float q[8];
+        for (uint k = 0; k < 8u; k++) {
+            q[k] = qn[qbase + lane + k * 32u];
+        }
+        uint ntok = pos + 1u;
+        float mx = -1e30;
+        for (uint j = 0; j < ntok; j++) {
+            uint kb = kbase + j * kv_stride + hoff;
+            float d = 0.0;
+            for (uint k = 0; k < 8u; k++) {
+                d += q[k] * kc[kb + lane + k * 32u];
+            }
+            d = subgroupAdd(d) * scale;
+            if (lane == 0u) sd[j] = d;
+            mx = max(mx, d);
+        }
+        barrier();
+        float se = 0.0;
+        float acc[8];
+        for (uint k = 0; k < 8u; k++) acc[k] = 0.0;
+        for (uint j = 0; j < ntok; j++) {
+            uint kb = kbase + j * kv_stride + hoff;
+            float d = sd[j];
+            float p = exp(d - mx);
+            se += p;
+            for (uint k = 0; k < 8u; k++) {
+                acc[k] += p * vc[kb + lane + k * 32u];
+            }
+        }
+        float inv = 1.0 / se;
+        for (uint k = 0; k < 8u; k++) {
+            uint idx = lane + k * 32u;
+            outv[obase + idx] = acc[k] * inv * gate[gbase + idx];
+        }
+        barrier();
+    }
+}
