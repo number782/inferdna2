@@ -532,8 +532,16 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
    rejected (RMS worse). A Q8_0-activation Q6_K kernel (per-32 scales) is the
    principled next step for fast-mode parity. Host-QSA snapshots are done
    (p61 repeat exact); cache-hit/miss path mixing can still vary near-ties.
-2. **MTP**: GPU draft engine + real batched target verify + `--spec mtp`
-   (validated acceptance 65–93 %; llama +40 % over no-MTP here).
+2. **MTP (round-8 measured: deferred, not a speed win)**: native `blk.40`
+   acceptance is validated 65–93 %, but the host `Qwen4Mtp` draft measures
+   **116.5 ms/draft = 466.1 ms/round** vs a **246.3 ms/round** target baseline
+   at `draft-k=3` (78.1 % acceptance, 4.12 emitted/round), leaving a
+   **−219.8 ms/round verify budget** — even a free batched verifier cannot
+   pay for the draft. A production `--spec mtp` requires a GPU draft engine
+   (30 Q8_0 tensors / 464.24 MiB), a batched target verify with stateful
+   GDN/QSA/PLE/mHC rollback, and ~0.5 GiB extra VRAM headroom on an 8 GB
+   card; the grouped verifier primitive is ready but `--spec mtp` is not
+   wired. See [qwen4_mtp_feasibility_round8.md](qwen4_mtp_feasibility_round8.md).
 3. **Cold prefill**: grouped multi-row CPU MoE inside the batch is now
    implemented (`ExpertQ6KQ8Rows`, `INF_QWEN4_BATCH_CPU_MOE=1|auto`) but
    **does not reach the 8–10 s target**: p257 is ~14.8 s with the mmap read
@@ -649,6 +657,8 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   Round-19: `long33k_q8.log` (33,556-token e2e: 2,005 s, both passcodes),
   `long33k_f16.log` (f16 QSA state alloc failed at 36 slots -> host QSA),
   `long33k_prompt.txt` / `make_long_prompt.py`.
+  Round-8 MTP cost model: `tools/ref/qwen4_mtp_feasibility_round8.md`
+  (host draft 116.5 ms/draft, 466.1 ms/round vs 246.3 ms/round baseline).
 - Correctness: `q4_qsa_*`, `q4_qsahost_report.md`.
 - Bench/reports: `q4_bench_report.md`, `q4_cpufast_report.md`,
   `q4_hostmoe_report.md`, `q4_mtp_report.md`, `q4_qsahost_report.md`.
