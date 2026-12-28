@@ -2184,6 +2184,19 @@ impl Session {
             // ---- speculative loop: greedy path is argmax-exact; the draft-model
             // path with non-greedy sampling uses rejection sampling ----
             while generated.len() < params.max_new {
+                // Qwen4's stateful GDN/QSA engine has no partial `set_pos`
+                // rollback: capture the full snapshot before verify, then
+                // restore it and decode only the accepted prefix (O(snapshot),
+                // no full prefix replay).
+                #[cfg(feature = "qwen4-mtp")]
+                let q4_snap: Option<Vec<u8>> =
+                    if matches!(self.spec_mode, SpecMode::Mtp)
+                        && matches!(self.runner, Runner::Qwen4(_))
+                    {
+                        Some(self.runner.qwen4_snapshot()?)
+                    } else {
+                        None
+                    };
                 if dflash {
                     // ---- Muse DFlash2 greedy step ----
                     // State: target KV holds positions 0..base-1; `logits`
@@ -2685,21 +2698,20 @@ impl Session {
                 // accepted drafts when max_new cut the block short).
                 let keep_drafts = emitted.min(r);
                 let new_pos = base + keep_drafts as u32;
-                // Qwen4's stateful GDN/QSA/PLE/mHC engine has no partial
-                // snapshot rollback: `set_pos` is a no-op away from the current
-                // position. Replay the committed prefix after a rejected suffix
-                // so the recurrent state matches `kv_tokens` exactly.
+                // Qwen4 MTP rollback: restore the pre-verify snapshot and feed
+                // only the accepted drafts (no rejected-suffix contamination,
+                // no full prefix replay).
                 #[cfg(feature = "qwen4-mtp")]
-                if matches!(self.spec_mode, SpecMode::Mtp)
-                    && matches!(self.runner, Runner::Qwen4(_))
-                    && new_pos < self.runner.pos()
-                {
-                    let mut replay = kv_tokens[..base as usize].to_vec();
-                    replay.extend_from_slice(&drafts[..keep_drafts]);
-                    self.runner.reset();
-                    if let Err(e) = self.runner.prefill(&replay) {
+                if let Some(snap) = q4_snap {
+                    if let Err(e) = self.runner.qwen4_restore(&snap) {
                         self.reset_state();
-                        return Err(format!("Qwen4 MTP rollback replay: {e}"));
+                        return Err(format!("Qwen4 MTP rollback restore: {e}"));
+                    }
+                    for &t in &drafts[..keep_drafts] {
+                        if let Err(e) = self.runner.decode_token(t) {
+                            self.reset_state();
+                            return Err(format!("Qwen4 MTP rollback decode: {e}"));
+                        }
                     }
                 }
                 self.runner.set_pos(new_pos);

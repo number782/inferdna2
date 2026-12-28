@@ -415,6 +415,22 @@ impl Runner<'_> {
             Runner::Dory2(e) => e.set_pos(pos),
         }
     }
+    /// Qwen4 MTP rollback: capture/restore full stateful GDN/QSA/PLE/mHC
+    /// snapshots around speculative verify (O(snapshot), no prefix replay).
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn qwen4_snapshot(&mut self) -> Result<Vec<u8>, String> {
+        match self {
+            Runner::Qwen4(e) => e.snapshot_state(),
+            _ => Err("qwen4_snapshot requires the qwen4exp backend".into()),
+        }
+    }
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn qwen4_restore(&mut self, snap: &[u8]) -> Result<(), String> {
+        match self {
+            Runner::Qwen4(e) => e.restore_state(snap),
+            _ => Err("qwen4_restore requires the qwen4exp backend".into()),
+        }
+    }
     pub fn start_calibration(&mut self) {
         if let Runner::Moe(e) = self {
             e.start_calibration();

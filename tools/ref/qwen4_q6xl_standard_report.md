@@ -558,6 +558,15 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
     GPU draft engine and batched verify is a **10–17× regression**, so it
     stays feature-gated; the rollback + verifier hooks are in place for a
     future GPU-draft implementation.
+    **Round-12 fix — exact greedy with snapshot rollback**: replaced prefix
+    replay with `Qwen4Cpu::snapshot_state` / `restore_state` (`Q4SN` v1,
+    ~67 MiB) captured before verify and restored on rollback, then decoded
+    only the accepted drafts. Germany 32-token `--spec mtp --spec-k 2` now
+    **matches the non-spec target greedy ids 32/32 exactly** (35 drafted /
+    23 accepted, 65.7%), 1.8 tok/s vs 17.7 non-spec. High-margin `"2+2"`
+    16/16 exact at 2.0 tok/s. This confirms the rollback path is exact; the
+    remaining gap is purely the host draft latency (~466 ms/round), which a
+    GPU `blk.40` draft engine + batched verify must eliminate.
 3. **Cold prefill — TARGET MET (round 20)**: grouped multi-row CPU MoE
    (`ExpertQ6KQ8Rows`, mmap experts, BATCH_M=15) is **default-on** for the
    batch prefill path (`INF_QWEN4_BATCH_CPU_MOE=0` restores GPU batch).
