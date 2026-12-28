@@ -83,7 +83,8 @@ $env:INF_QWEN4_CACHE_SLOTS='37'; .\target\release\inferdna2.exe serve $q6 --ctx 
 $env:INF_QWEN4_HOST_MOE='1'; $env:INF_QWEN4_CPU_SHARE='1'; $env:INF_QWEN4_CACHE_SLOTS='37'; $env:INF_QWEN4_QSA_HOST_Q8='0'; .\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080  # fast f32 QSA + Q4HS snapshots (~21 cold/~26 repeat; admit=4 decode, 12 prompt >=128 tok; 128-gen 22.9; head int8 default)
 $env:INF_QWEN4_DENSE_I8='0'; ...   # restore f32-x Q8_0 head (int8 head is default; int8 GDN was dropped: near-tie flip)
 $env:INF_QWEN4_HOST_MOE='1'; $env:INF_QWEN4_CPU_SHARE='1'; $env:INF_QWEN4_CACHE_SLOTS='37'; $env:INF_QWEN4_QSA_HOST_Q8='1'; .\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080  # opt-in q8-emulated host QSA (France=llama; 18.1)
-$env:INF_QWEN4_CACHE_SLOTS='24'; .\target\release\inferdna2.exe serve $q6 --ctx 32768 --port 8080  # GPU QSA 400 MiB
+$env:INF_QWEN4_CACHE_SLOTS='24'; .\target\release\inferdna2.exe serve $q6 --ctx 32768 --port 8080  # GPU QSA 400 MiB (24-32 slots)
+$env:INF_QWEN4_CACHE_SLOTS='24'; .\target\release\inferdna2.exe serve $q6 --ctx 65536 --port 8080  # GPU QSA 800 MiB (24 slots; 32 fails QSA alloc)
 $env:INF_QWEN4_QSA_KV='f16'; .\target\release\inferdna2.exe run $q6 --prompt "The capital of Germany is" --raw --max-new 8 --ctx 4096  # near-lossless QSA; +50 MiB -> 36 slots
 $env:INF_QWEN4_HOST_MOE='1'; .\target\release\inferdna2.exe run $q6 --prompt "…" --raw --max-new 32 --ctx 4096   # f32 host QSA/host MoE baseline 18.4 t/s @36 (no CPU-share)
 $env:INF_QWEN4_HOST_MOE='1'; $env:INF_QWEN4_HOST_MOE_GPU_QSA='1'; $env:INF_QWEN4_CPU_SHARE='1'; .\target\release\inferdna2.exe run $q6 --prompt "…" --raw --max-new 32 --ctx 4096   # experimental host MoE + GPU QSA (17.2 t/s @36 short; snapshots allowed)
@@ -103,7 +104,7 @@ $env:INF_QWEN4_HOST_QSA='1'; .\target\release\inferdna2.exe run <qwen4-iq3> --pr
 ### Common model flags
 
 - `--ctx <n>` — KV/context length (default 16384 MoE/Qwen4, 4096 dense/Muse;
-  Qwen4 GPU QSA supports up to 32768, above → host QSA fallback).
+Qwen4 GPU QSA supports up to 65536 (800 MiB state at 65k → 24 slots), above → host QSA fallback).
 - `--kv <q8|f16|q4>` — KV format (default q8; q4 for 128K Qwen3 path).
 - `--chunk <n>` / `--moe-chunk <n>` — dense / grouped MoE prefill chunk sizes
   (defaults 128 / 512; 0 = token-by-token for MoE).
