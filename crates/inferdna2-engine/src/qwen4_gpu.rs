@@ -649,6 +649,9 @@ pub struct Qwen4Gpu {
     mhc_router_set: vk::DescriptorSet,
     mhc_router_dev_set: vk::DescriptorSet,
     router_n: usize,
+    /// Routed experts used per token (`cfg.n_experts_used`); batch CPU MoE
+    /// picks the same top-k as the token path.
+    n_used: usize,
     /// Shared-expert gate vectors for all layers (f32, device) and the MoE
     /// reduce dispatch set: O(down slots), X(mixed dev), GV, OUT(moe_out_dev).
     shexp_gate_gpu: Buffer,
@@ -793,6 +796,7 @@ impl Qwen4Gpu {
         hidden: usize,
         ff: usize,
         n_experts: usize,
+        n_used: usize,
         vocab: usize,
         recurrent: &[bool],
         hc: usize,
@@ -2009,6 +2013,7 @@ impl Qwen4Gpu {
             mhc_router_set,
             mhc_router_dev_set,
             router_n: n_experts,
+            n_used,
             shexp_gate_gpu,
             moe_reduce_set,
             moe_silu_set,
@@ -6010,6 +6015,22 @@ impl Qwen4Gpu {
         self.record_batch_proj(cmd, WKind::Dense, &gm[2], rows)?;
         barrier(&self.vk, cmd);
 
+        if self.batch_cpu_moe_on() {
+            // CPU batch MoE: pre-MoE per row -> host top-k + AVX2 experts ->
+            // post-MoE per row (shared expert on GPU).
+            let combine = vec![self.mhc_combine_gdn_set; rows];
+            self.batch_cpu_moe_pre(cmd, l, rows, ffn_mats, &combine, true)?;
+            self.ring_submit(ridx);
+            self.vk.wait_fence(self.ring_fences[ridx]);
+            self.ring_pending[ridx].set(false);
+            self.batch_cpu_moe_compute(l, rows, ff)?;
+            let (ridx2, cmd2) = self.ring_acquire();
+            self.batch_cpu_moe_post(cmd2, l, rows, ff, head_last, ffn_mats, &combine, true)?;
+            self.ring_submit(ridx2);
+            self.calls.set(self.calls.get() + (rows * 18) as u64);
+            return Ok(());
+        }
+
         // Phase B2 (per row): combine GDN block, FFN mHC read + router + MoE,
         // combine MoE, write the row residual back.
         for r in 0..rows {
@@ -6064,6 +6085,355 @@ impl Qwen4Gpu {
         }
         self.ring_submit(ridx);
         self.calls.set(self.calls.get() + (rows * 12) as u64);
+        Ok(())
+    }
+
+    /// Batch CPU MoE: compute all routed experts for every batch row on the
+    /// CPU pool (Q6_K x Q8_K AVX2) instead of the GPU expert cache fill +
+    /// 8-expert GEMV per row. This removes the prefill PCIe expert DMA
+    /// (8.07 s of the 13.24 s p257 prefill) and reuses each expert's weights
+    /// across rows through L3 by scheduling tasks grouped by expert id.
+    fn batch_cpu_moe_on(&self) -> bool {
+        match std::env::var("INF_QWEN4_BATCH_CPU_MOE") {
+            Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
+            // Low-VRAM regime: the GPU expert cache is tiny (<=12 slots), so
+            // GPU prefill DMA explodes; CPU MoE is independent of cache size
+            // (p61 prompt at 8 slots: 3.8 s vs 8.6 s GPU).
+            Ok(v) if v.eq_ignore_ascii_case("auto") => self.cache_slots <= 12,
+            _ => false,
+        }
+    }
+
+    /// Read this layer's per-row FFN mixed inputs + router logits from the
+    /// host-visible batch buffer, select top-k on the host (same `topk_softmax`
+    /// as the token path), run all routed experts on the CPU pool, and write
+    /// each row's weighted expert sum back to `batch_x_host` (row stride
+    /// `BATCH_X_CAP`) for the post-MoE command.
+    fn batch_cpu_moe_compute(&self, l: usize, rows: usize, ff: usize) -> Result<(), String> {
+        let t_all = Instant::now();
+        let hidden = self.gdn_hidden;
+        let n_used = self.n_used.clamp(1, 8);
+        let e = &self.exp[l];
+        if e.gate_ty != GgmlType::Q6_K || e.up_ty != GgmlType::Q6_K || e.down_ty != GgmlType::Q6_K
+        {
+            return Err(format!(
+                "batch_cpu_moe: layer {l} needs Q6_K routed experts (got {:?}/{:?}/{:?})",
+                e.gate_ty, e.up_ty, e.down_ty
+            ));
+        }
+        let mut mixes: Vec<Vec<f32>> = Vec::with_capacity(rows);
+        let mut logits: Vec<Vec<f32>> = Vec::with_capacity(rows);
+        unsafe {
+            let p = self.vk.map_raw(&self.batch_x_host) as *const f32;
+            for r in 0..rows {
+                let base = r * BATCH_X_CAP;
+                mixes.push(std::slice::from_raw_parts(p.add(base), hidden).to_vec());
+                logits.push(
+                    std::slice::from_raw_parts(p.add(base + hidden), self.router_n).to_vec(),
+                );
+            }
+            self.vk.unmap(&self.batch_x_host);
+        }
+        let mut ids_all: Vec<Vec<usize>> = Vec::with_capacity(rows);
+        let mut ws_all: Vec<Vec<f32>> = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let (ids, ws) = crate::qwen4_cpu::topk_softmax_dld(&logits[r], n_used);
+            ids_all.push(ids);
+            ws_all.push(ws);
+        }
+        let blocks = hidden / 256;
+        let mut xq_flat: Vec<crate::cpu_share::Q8KBlock> = Vec::with_capacity(rows * blocks);
+        for m in &mixes {
+            xq_flat.extend_from_slice(crate::cpu_share::Q8KAct::quantize(m).blocks());
+        }
+        let total = rows * n_used;
+        let mut mact = vec![0f32; total * ff];
+        let mut mout = vec![0f32; total * hidden];
+        let mut actq_all = vec![crate::cpu_share::Q8KBlock::ZERO; total * (ff / 256)];
+        let mut slot_row = vec![0u32; total];
+        let mut slot_k = vec![0u32; total];
+        let mut by_ex: std::collections::BTreeMap<usize, Vec<u32>> =
+            std::collections::BTreeMap::new();
+        for r in 0..rows {
+            for k in 0..n_used {
+                let m = r * n_used + k;
+                slot_row[m] = r as u32;
+                slot_k[m] = k as u32;
+                by_ex.entry(ids_all[r][k]).or_default().push(m as u32);
+            }
+        }
+        let mut ex_list: Vec<usize> = Vec::with_capacity(by_ex.len());
+        let mut slot_lists: Vec<Vec<u32>> = Vec::with_capacity(by_ex.len());
+        for (ex, sl) in by_ex {
+            ex_list.push(ex);
+            slot_lists.push(sl);
+        }
+        let gate_base = self.arena_ptrs[self.arena_idx[l][0]] as *const u8;
+        let up_base = self.arena_ptrs[self.arena_idx[l][1]] as *const u8;
+        let down_base = self.arena_ptrs[self.arena_idx[l][2]] as *const u8;
+        let mut tasks = Vec::with_capacity(ex_list.len());
+        for (ti, &ex) in ex_list.iter().enumerate() {
+            let sl = &slot_lists[ti];
+            let gptr = unsafe { gate_base.add(ex * e.gate_b as usize) };
+            let uptr = unsafe { up_base.add(ex * e.up_b as usize) };
+            let dptr = unsafe { down_base.add(ex * e.down_b as usize) };
+            tasks.push(crate::cpu_share::CpuTask::ExpertQ6KQ8Rows {
+                gate: gptr,
+                up: uptr,
+                down: dptr,
+                h: hidden as u32,
+                ff: ff as u32,
+                xq: xq_flat.as_ptr(),
+                xq_stride: blocks as u32,
+                act: mact.as_mut_ptr(),
+                out: mout.as_mut_ptr(),
+                actq: actq_all.as_mut_ptr(),
+                slots: sl.as_ptr(),
+                row_of_m: slot_row.as_ptr(),
+                nrows: sl.len() as u32,
+                n_slots: total as u32,
+            });
+        }
+        let t_build = t_all.elapsed().as_secs_f64() * 1000.0;
+        {
+            let mut cp = self.cpu_pool.borrow_mut();
+            if cp.is_none() {
+                let t = std::env::var("INF_QWEN4_BATCH_CPU_MOE_THREADS")
+                    .or_else(|_| std::env::var("INF_QWEN4_CPU_SHARE_THREADS"))
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or_else(|| {
+                        std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(8)
+                            .min(8)
+                    })
+                    .clamp(1, 16);
+                *cp = Some(crate::cpu_share::CpuPool::new(t)?);
+            }
+        }
+        {
+            let mut cp = self.cpu_pool.borrow_mut();
+            let pool = cp.as_mut().ok_or("batch_cpu_moe: CPU pool missing")?;
+            let n = pool.submit(tasks);
+            pool.wait(n);
+        }
+        let t_pool = t_all.elapsed().as_secs_f64() * 1000.0;
+        if std::env::var_os("INF_QWEN4_BATCH_CPU_MOE_TRACE").is_some() {
+            let thr = self
+                .cpu_pool
+                .borrow()
+                .as_ref()
+                .map(|p| p.threads())
+                .unwrap_or(0);
+            eprintln!(
+                "[batch-cpu-moe] l={l} rows={rows} thr={thr} tasks={} maxrows={} slots={} build={:.2} pool={:.2} total={:.2}",
+                ex_list.len(),
+                slot_lists.iter().map(|v| v.len()).max().unwrap_or(0),
+                total,
+                t_build,
+                t_pool,
+                t_all.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        unsafe {
+            let p = self.vk.map_raw(&self.batch_x_host) as *mut f32;
+            for r in 0..rows {
+                let base = r * BATCH_X_CAP;
+                for i in 0..hidden {
+                    *p.add(base + i) = 0.0;
+                }
+            }
+            for m in 0..total {
+                let r = slot_row[m] as usize;
+                let k = slot_k[m] as usize;
+                let w = ws_all[r][k];
+                let base = r * BATCH_X_CAP;
+                let src = &mout[m * hidden..(m + 1) * hidden];
+                for i in 0..hidden {
+                    *p.add(base + i) += w * src[i];
+                }
+            }
+            self.vk.unmap(&self.batch_x_host);
+        }
+        Ok(())
+    }
+
+    /// Record the per-row pre-MoE part of a batch layer into `cmd`: residual +
+    /// block combine (`combine[r]`, with `gdn_blk` selecting the GDN block
+    /// copy), FFN mHC read, router into `router_out`, then copy the mixed
+    /// vector and router logits into the host-visible `batch_x_host` rows.
+    fn batch_cpu_moe_pre(
+        &self,
+        cmd: vk::CommandBuffer,
+        l: usize,
+        rows: usize,
+        ffn_mats: (MatRef, MatRef),
+        combine: &[vk::DescriptorSet],
+        gdn_blk: bool,
+    ) -> Result<(), String> {
+        let hidden = self.gdn_hidden;
+        let hc = self.mhc_hc;
+        let roff = *self
+            .router_off
+            .get(l)
+            .ok_or_else(|| format!("batch_cpu_moe_pre: layer {l} out of range"))?;
+        for r in 0..rows {
+            self.batch_pre_transfer(cmd);
+            self.batch_copy_slice(cmd, &self.batch_res[r], 0, &self.mhc_res, 0, hc * hidden);
+            if gdn_blk {
+                self.batch_copy_slice(
+                    cmd,
+                    &self.batch_o,
+                    r * hidden,
+                    &self.gdn_blk_dev,
+                    0,
+                    hidden,
+                );
+            }
+            self.batch_copy_slice(cmd, &self.batch_inj, r * hc, &self.mhc_inj, 0, hc);
+            self.batch_post_transfer(cmd);
+            self.dispatch_combine(cmd, combine[r]);
+            barrier(&self.vk, cmd);
+            self.mhc_stage(cmd, ffn_mats, self.mhc_norm_sets[l][1], true)?;
+            barrier(&self.vk, cmd);
+            self.kernels.gemv_f32.dispatch(
+                &self.vk,
+                cmd,
+                self.mhc_router_dev_set,
+                &push_u32s(&[roff, hidden as u32, self.router_n as u32]),
+                [self.router_n as u32, 1, 1],
+            );
+            barrier(&self.vk, cmd);
+            self.batch_pre_transfer(cmd);
+            self.batch_copy_slice(
+                cmd,
+                &self.mhc_mix_dev,
+                0,
+                &self.batch_x_host,
+                r * BATCH_X_CAP,
+                hidden,
+            );
+            self.batch_copy_slice(
+                cmd,
+                &self.router_out,
+                0,
+                &self.batch_x_host,
+                r * BATCH_X_CAP + hidden,
+                self.router_n,
+            );
+        }
+        Ok(())
+    }
+
+    /// Record the per-row post-MoE part into `cmd`: residual + block combine,
+    /// FFN mHC read, CPU routed output upload (O slot 0), shared expert on GPU
+    /// (Q8_0 gate/up -> silu -> down in O slot 8), reduce (routed weight 1 +
+    /// shared gate), then combine MoE and copy the row back.
+    fn batch_cpu_moe_post(
+        &self,
+        cmd: vk::CommandBuffer,
+        l: usize,
+        rows: usize,
+        ff: usize,
+        head_last: bool,
+        ffn_mats: (MatRef, MatRef),
+        combine: &[vk::DescriptorSet],
+        gdn_blk: bool,
+    ) -> Result<(), String> {
+        let hidden = self.gdn_hidden;
+        let hc = self.mhc_hc;
+        let sg = self.shared_mats[l][0];
+        let su = self.shared_mats[l][1];
+        let sd = self.shared_mats[l][2];
+        let ff_u = ff as u32;
+        for r in 0..rows {
+            self.batch_pre_transfer(cmd);
+            self.batch_copy_slice(cmd, &self.batch_res[r], 0, &self.mhc_res, 0, hc * hidden);
+            if gdn_blk {
+                self.batch_copy_slice(
+                    cmd,
+                    &self.batch_o,
+                    r * hidden,
+                    &self.gdn_blk_dev,
+                    0,
+                    hidden,
+                );
+            }
+            self.batch_copy_slice(cmd, &self.batch_inj, r * hc, &self.mhc_inj, 0, hc);
+            self.batch_post_transfer(cmd);
+            self.dispatch_combine(cmd, combine[r]);
+            barrier(&self.vk, cmd);
+            self.mhc_stage(cmd, ffn_mats, self.mhc_norm_sets[l][1], true)?;
+            barrier(&self.vk, cmd);
+            // CPU routed result -> O slot 0 (the reduce uses ws[0]=1, n_used=1).
+            self.batch_pre_transfer(cmd);
+            self.batch_copy_slice(
+                cmd,
+                &self.batch_x_host,
+                r * BATCH_X_CAP,
+                &self.o_buf,
+                0,
+                hidden,
+            );
+            self.batch_post_transfer(cmd);
+            // Shared expert on GPU: gate/up read mhc_mix_dev, silu writes X
+            // slot 8, down reads X slot 8 and writes O slot 8.
+            self.moe_gate_dispatch(cmd, WKind::Shared, &sg, 16)?;
+            self.moe_gate_dispatch(cmd, WKind::Shared, &su, 17)?;
+            barrier(&self.vk, cmd);
+            self.kernels.silu_mul_multi.dispatch(
+                &self.vk,
+                cmd,
+                self.moe_silu_set,
+                &push_u32s(&[ff_u]),
+                [ff_u.div_ceil(64), 9, 1],
+            );
+            barrier(&self.vk, cmd);
+            {
+                let mut mat = sd;
+                mat.in_dim = ff as u32;
+                mat.out_dim = hidden as u32;
+                let set = self.batch_set(WKind::Shared, mat.ty, 8, 8)?;
+                if let Some(code) = iq_extra_ty_code(mat.ty) {
+                    dispatch_gemv_extra(&self.vk, &self.kernels, cmd, set, &mat, code, 0)?;
+                } else {
+                    dispatch_gemv(
+                        &self.vk,
+                        &self.kernels,
+                        cmd,
+                        set,
+                        &mat,
+                        self.shared.tab_word,
+                    )?;
+                }
+            }
+            barrier(&self.vk, cmd);
+            let mut pc: Vec<u32> = Vec::with_capacity(11);
+            pc.push(hidden as u32);
+            pc.push(1);
+            pc.push((l * hidden) as u32);
+            pc.push(1.0f32.to_bits());
+            for _ in 0..7 {
+                pc.push(0);
+            }
+            self.kernels.moe_reduce_mix.dispatch(
+                &self.vk,
+                cmd,
+                self.moe_reduce_set,
+                &push_u32s(&pc),
+                [(hidden as u32).div_ceil(256), 1, 1],
+            );
+            barrier(&self.vk, cmd);
+            if head_last && r + 1 == rows {
+                // Leave mhc_res (pre-MoE residual) + moe_out_dev/mhc_inj for
+                // finish_head's combine.
+                continue;
+            }
+            self.dispatch_combine(cmd, self.mhc_combine_moe_set);
+            barrier(&self.vk, cmd);
+            self.batch_copy_out(cmd, r);
+        }
         Ok(())
     }
 
@@ -6186,6 +6556,21 @@ impl Qwen4Gpu {
         self.record_batch_proj_xn(cmd, WKind::Dense, &wo, rows)?;
         barrier(&self.vk, cmd);
 
+        if self.batch_cpu_moe_on() {
+            let combine: Vec<vk::DescriptorSet> =
+                self.mhc_combine_wo_row_sets[..rows].to_vec();
+            self.batch_cpu_moe_pre(cmd, l, rows, ffn_mats, &combine, false)?;
+            self.ring_submit(ridx);
+            self.vk.wait_fence(self.ring_fences[ridx]);
+            self.ring_pending[ridx].set(false);
+            self.batch_cpu_moe_compute(l, rows, ff)?;
+            let (ridx2, cmd2) = self.ring_acquire();
+            self.batch_cpu_moe_post(cmd2, l, rows, ff, head_last, ffn_mats, &combine, false)?;
+            self.ring_submit(ridx2);
+            self.calls.set(self.calls.get() + (rows * 22) as u64);
+            return Ok(());
+        }
+
         // Phase C (per row): combine(wo row from batch_o), FFN mHC, router,
         // MoE; head_last leaves the last row's pre-MoE state for finish_head.
         for r in 0..rows {
@@ -6266,6 +6651,19 @@ impl Qwen4Gpu {
                 )?;
             }
             barrier(&self.vk, cmd);
+            if self.batch_cpu_moe_on() {
+                self.batch_pre_transfer(cmd);
+                self.batch_copy_slice(
+                    cmd,
+                    &self.wo_out,
+                    0,
+                    &self.batch_o,
+                    r * self.gdn_hidden,
+                    self.gdn_hidden,
+                );
+                self.batch_post_transfer(cmd);
+                continue;
+            }
             self.dispatch_combine(cmd, self.mhc_combine_wo_set);
             barrier(&self.vk, cmd);
             self.mhc_stage(cmd, ffn_mats, self.mhc_norm_sets[l][1], true)?;
@@ -6286,6 +6684,20 @@ impl Qwen4Gpu {
             self.dispatch_combine(cmd, self.mhc_combine_moe_set);
             barrier(&self.vk, cmd);
             self.batch_copy_out(cmd, r);
+        }
+        if self.batch_cpu_moe_on() {
+            let combine: Vec<vk::DescriptorSet> =
+                self.mhc_combine_wo_row_sets[..rows].to_vec();
+            self.batch_cpu_moe_pre(cmd, l, rows, ffn_mats, &combine, false)?;
+            self.ring_submit(ridx);
+            self.vk.wait_fence(self.ring_fences[ridx]);
+            self.ring_pending[ridx].set(false);
+            self.batch_cpu_moe_compute(l, rows, ff)?;
+            let (ridx2, cmd2) = self.ring_acquire();
+            self.batch_cpu_moe_post(cmd2, l, rows, ff, head_last, ffn_mats, &combine, false)?;
+            self.ring_submit(ridx2);
+            self.calls.set(self.calls.get() + (rows * 22) as u64);
+            return Ok(());
         }
         self.ring_submit(ridx);
         self.calls.set(self.calls.get() + (rows * 14) as u64);

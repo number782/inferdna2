@@ -382,6 +382,28 @@ Dev/chat, 36 slots, **57.0 ms/step**:
     path is already bandwidth-bound; experiment reverted. `ctx131072` compact
     serve (20 slots) validated snapshots: p61_repeat 0 ms cached=61, short
     repeat 0 ms cached=5; decode 13.8–14.2 t/s.
+  - **Round-13 batch CPU MoE (follow-up, opt-in)**: implemented grouped
+    multi-row Q6_K×Q8_K experts for batch prefill (`ExpertQ6KQ8Rows`: one
+    task per unique expert, L1-tiled weight-row reuse across the rows that
+    selected it; `INF_QWEN4_BATCH_CPU_MOE=1|auto`; `auto` enables when cache
+    slots ≤ 12). Shared expert stays on GPU, routed output is reduced through
+    `moe_reduce_mix` with `n_used=1`. Measured:
+    * 36 slots, p257: **14.77 s** (MoE pool 11.8 s) vs GPU batch 13.24 s;
+      p61 3.29 s vs ~3.1 s → **slower than GPU**; target 8–10 s **not met**.
+    * 8 slots (VRAM-constrained), p61: prompt **3.80 s** vs GPU 8.58 s
+      (**2.26× faster**); greedy ids match GPU for 15/16 tokens (last token
+      near-tie flip 1521 vs 11 — CPU Q6_K×Q8_K vs GPU f32 activations).
+    * Why: expert selections are highly correlated (16-row chunk: only
+      38–56 unique experts, top expert in 13–16 rows), and the imported
+      host arena delivers only ~5–9 GB/s for random 2.5 MB expert blocks;
+      heap microbenchmarks reach 26–35 GB/s. BATCH_M=64 gave unique
+      ~100–120 experts/chunk and p257 15.9 s (no gain). Pool parallelism is
+      not the limit (8 workers active; 50 distinct heap experts 129 MB in
+      4.87 ms); the arena random-read path is.
+    * Kept **opt-in** (`=auto` helps low-VRAM serving); default batch path
+      unchanged (BATCH_M back to 16). Next unlock for 8–10 s: hybrid
+      GPU-cache hits + CPU misses in the batch, or a faster mmap/arena read
+      path; MTP verifier can reuse this grouped kernel once prefill is fast.
   - **Fast vs chat prefill crossover**: p257 fast 13.93 s vs chat batch
     13.24 s; p617 fast 37.7 s vs chat 30.6 s. Fast wins decode/short prompts
     (26.3 repeat, 21.9 cold short); **use `-Mode chat` for prompts >~150
@@ -393,6 +415,10 @@ Dev/chat, 36 slots, **57.0 ms/step**:
   issue as decode). Cold p617 30.6 s vs llama 3.73 s is therefore mostly
   expert-cache DMA, not dense compute; a batched MoE (grouped expert GEMM or
   CPU-share inside the batch) is the unlock for prefill and MTP verify.
+  Round 13 implemented it (grouped multi-row, opt-in/`auto`): 36-slot p257
+  14.77 s (slower than GPU 13.24 s; arena random-read ~5–9 GB/s), but at
+  8 slots p61 prompt 3.80 s vs 8.58 s GPU — useful under VRAM pressure, not
+  yet the 8–10 s target.
 - **Round-3 default/analysis changes**: launcher `-Mode auto` (default) picks
   fast for ctx ≤ 8192 and chat above; host-QSA q8 emulation is now opt-in
   (`INF_QWEN4_QSA_HOST_Q8=1` / `-FastQsa q8`), not auto-on with CPU-share;
@@ -423,16 +449,19 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
    (p61 repeat exact); cache-hit/miss path mixing can still vary near-ties.
 2. **MTP**: GPU draft engine + real batched target verify + `--spec mtp`
    (validated acceptance 65–93 %; llama +40 % over no-MTP here).
-3. **Cold prefill**: **expert-grouped CPU-share MoE inside the batch** is the
-   unlock (p257 DMA 8.07 s of 13.24 s; p617 30.6 s vs llama 3.73 s). Two
-   per-row host-MoE prototypes (direct flush; staged rows + per-row
-   `batch_moe` outputs) both cut only ~3 %; per-row `moe()` submit/host sync is
-   the residual cost. One would need to accumulate rows per expert, compute
-   each expert once per chunk on CPU (llama `--cpu-moe`-style) and group GPU
-   hits too, then verify MTP drafts with the same primitive. Fast mode now
-   uses prompt-phase admit=12/16 (p257 13.93 s, p617 37.7 s) but still trails
-   chat batch for long prompts (p617 37.7 s vs 30.6 s): route prompts >~150 tokens to
-   `-Mode chat`, or give fast mode a batched prefill path.
+3. **Cold prefill**: grouped multi-row CPU MoE inside the batch is now
+   implemented (`ExpertQ6KQ8Rows`, `INF_QWEN4_BATCH_CPU_MOE=1|auto`) but
+   **does not reach the 8–10 s target**: at 36 slots p257 is 14.77 s
+   (MoE 11.8 s) vs GPU batch 13.24 s, because the imported host arena gives
+   only ~5–9 GB/s on random 2.5 MB expert blocks and 16-row chunks share
+   only 38–56 unique experts (top expert selected by 13–16 rows). It **does**
+   win when the GPU cache is small: at 8 slots p61 prefill 3.80 s vs 8.58 s
+   GPU (`=auto` enables CPU MoE when slots ≤ 12), greedy ids match for
+   15/16 tokens (last token near-tie flip). Remaining unlock for 8–10 s:
+   hybrid GPU-cache hits + CPU misses in the batch and/or a faster
+   mmap/arena read path; then reuse the grouped primitive as the MTP
+   verifier. Fast mode still uses prompt-phase admit=12/16 (p257 13.93 s,
+   p617 37.7 s): route prompts >~150 tokens to `-Mode chat`.
 4. **Decode non-MoE 23 ms**: QSA/GDN/dense kernel efficiency, head 3 ms,
    host sync overhead; long-context host QSA slows. Fast-mode admission=4 now
    captures the hot set (25.8–26.3 t/s warm/repeat); prompt-phase admit=12.
@@ -482,6 +511,11 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   bench prints `keys_vs_cpu` / `set_diff` (round 11).
   `q6_ctx131k.json` + `q4_bench/logs/q6_ctx131k.json` (ctx 131k compact serve);
   `q6fast_shpromo_*` (shader-promotion A/B).
+  Batch CPU MoE: `q4_bench/logs/bcm_t64.*` (36 slots, B=64, trace),
+  `cmp_cpumoe_{0,1}.log` (8 slots GPU vs CPU ids), `auto_cpumoe_8.log`
+  (`=auto` at 8 slots, p61 3.80 s), `bcm_run257.log` / `bcm_cpu_run.log`
+  (direct run trace), `rows_helper.log` (grouped-task microbench: 50 distinct
+  heap experts 129 MB in 4.87 ms).
 - Correctness: `q4_qsa_*`, `q4_qsahost_report.md`.
 - Bench/reports: `q4_bench_report.md`, `q4_cpufast_report.md`,
   `q4_hostmoe_report.md`, `q4_mtp_report.md`, `q4_qsahost_report.md`.
@@ -506,4 +540,7 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   near-tie not kernel bug; bench asserts keys <5e-3 and reports set_diff);
   round-12 follow-up = this commit (shader-promotion A/B neutral → reverted;
   ctx131072 compact serve validated Q4HS snapshots: p61 0 ms cached=61,
-  short repeat 0 ms cached=5, decode 13.8–14.2 t/s).
+  short repeat 0 ms cached=5, decode 13.8–14.2 t/s); round-13 follow-up = this
+  commit (grouped multi-row batch CPU MoE opt-in/`auto`: 36-slot p257 14.77 s
+  vs GPU 13.24 s, but 8-slot p61 prompt 3.80 s vs 8.58 s GPU; arena random
+  read ~5–9 GB/s is the limit; 15/16 ids match GPU).

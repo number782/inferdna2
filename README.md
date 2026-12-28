@@ -74,7 +74,12 @@ options, env vars, troubleshooting). Highlights:
   per-row combine reading `batch_o`; old loop fallback. Clean A/B: 2058
   45.04→41.54 s / 45.18→41.63 s (**−7.8 %**, identical `The capital`), 4096
   96.95→86.90 s (**−10.3 %**, `is Paris`), 32 ids `[11751,13]` same; snapshots
-  PASS (cached 62/62 etc). Not implemented/closed: cache slots >90 blocked by
+  PASS (cached 62/62 etc). **Batch CPU MoE (follow-up, opt-in)**:
+  `INF_QWEN4_BATCH_CPU_MOE=1|auto` runs routed Q6_K experts on the CPU pool
+  (grouped per unique expert, weight-row reuse; shared stays GPU); `auto` is
+  on when cache slots ≤ 12. 36 slots p257 14.77 s vs GPU 13.24 s (slower;
+  arena random read ~5–9 GB/s), but 8 slots p61 prompt 3.80 s vs 8.58 s GPU
+  (2.26×), 15/16 greedy ids match (last near-tie). Not implemented/closed: cache slots >90 blocked by
   hard u32 4 GiB−1 MiB offset cap (clamp 90; needs u64/segmented offsets);
   grouped/async MoE per-row (≈660k dispatches at 2058; needs multi-row router/
   union cache plan/grouped GEMMs); mHC multi-row down kernel; Qwen4 MTP/DFlash2

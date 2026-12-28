@@ -161,6 +161,11 @@ unimplemented-architecture assessments.
    score cutoff from f32 indexer accumulation (1.4e-4) — near-tie, not a kernel
    bug; e2e long positions not exercised; ctx131072 compact serve (20 slots):
    short_cold 14.2 t/s, p61 repeat 0 ms cached=61, gen 13.0–14.2 t/s;
+   **batch CPU MoE** opt-in (`INF_QWEN4_BATCH_CPU_MOE=1|auto`; `auto` at
+   slots ≤12): 36-slot p257 14.77 s vs GPU 13.24 s (arena random read
+   ~5–9 GB/s; 8–10 s target not met), but 8-slot p61 prompt 3.80 s vs 8.58 s
+   GPU, 15/16 greedy ids match (last near-tie); grouped per-expert
+   Q6_K×Q8_K with weight-row reuse;
    MTP (`blk.40`) and prompt batching are
    assessed but not implemented; MoE cache-miss copy ~6–8 ms/token remains;
    long-context GQA-shared attention is slower here (env opt-in only).

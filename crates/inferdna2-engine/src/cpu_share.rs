@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread::JoinHandle;
 
+
 #[inline]
 fn f16_to_f32(h: u16) -> f32 {
     let s = ((h >> 15) & 1) as u32;
@@ -345,7 +346,7 @@ pub struct Q8KBlock {
 }
 
 impl Q8KBlock {
-    const ZERO: Q8KBlock = Q8KBlock {
+    pub const ZERO: Q8KBlock = Q8KBlock {
         d: 0.0,
         qs: [0; 256],
         bsums: [0; 16],
@@ -377,13 +378,25 @@ impl Q8KAct {
     /// (same max selection, scale, nearest-int rounding and group sums).
     /// `x.len()` must be a multiple of 256.
     pub fn quantize(x: &[f32]) -> Self {
+        let mut blocks = vec![Q8KBlock::ZERO; x.len() / 256];
+        Self::quantize_into(x, &mut blocks);
+        Self {
+            blocks,
+            dim: x.len(),
+        }
+    }
+
+    /// Allocating-free variant of [`quantize`]: writes into a caller-owned
+    /// `blocks` slice (`x.len() / 256` entries). Used by the batch multi-row
+    /// worker so its hot path does no heap allocation under the heap lock.
+    pub fn quantize_into(x: &[f32], blocks: &mut [Q8KBlock]) {
         assert!(
             x.len() % 256 == 0,
             "Q8_K activation dim {} is not a multiple of 256",
             x.len()
         );
         let nb = x.len() / 256;
-        let mut blocks = Vec::with_capacity(nb);
+        assert_eq!(blocks.len(), nb, "quantize_into: blocks len mismatch");
         for b in 0..nb {
             let xb = &x[b * 256..(b + 1) * 256];
             let mut blk = Q8KBlock::ZERO;
@@ -411,11 +424,7 @@ impl Q8KAct {
                     blk.bsums[g] = s as i16;
                 }
             }
-            blocks.push(blk);
-        }
-        Self {
-            blocks,
-            dim: x.len(),
+            blocks[b] = blk;
         }
     }
 
@@ -691,6 +700,135 @@ unsafe fn down_q6k_q8k_rows_scalar(
     }
 }
 
+/// Multi-row Q6_K expert FFN with weight rows loaded once and reused across
+/// all rows that selected this expert (batch prefill). `slots[i]` is the
+/// global output slot for group row i, `row_of_m[slot]` the source row.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn expert_q6k_q8k_rows_avx2(
+    gate: *const u8,
+    up: *const u8,
+    down: *const u8,
+    h: usize,
+    ff: usize,
+    xq: *const Q8KBlock,
+    xq_stride: usize,
+    act: *mut f32,
+    out: *mut f32,
+    actq: *mut Q8KBlock,
+    slots: *const u32,
+    row_of_m: *const u32,
+    nrows: usize,
+) {
+    let rb_g = row_bytes(GgmlType::Q6_K, h as u32);
+    let rb_d = row_bytes(GgmlType::Q6_K, ff as u32);
+    let blocks = h / 256;
+    let mut xqr: [*const Q8KBlock; 64] = [std::ptr::null(); 64];
+    let mut aptr: [*mut f32; 64] = [std::ptr::null_mut(); 64];
+    let mut optr: [*mut f32; 64] = [std::ptr::null_mut(); 64];
+    for i in 0..nrows {
+        let m = *slots.add(i) as usize;
+        let r = *row_of_m.add(m) as usize;
+        xqr[i] = xq.add(r * xq_stride);
+        aptr[i] = act.add(m * ff);
+        optr[i] = out.add(m * h);
+    }
+    // Tile rows so the Q8_K activations (and actq) stay L1-resident while a
+    // weight row is applied to several rows. The expert weights are re-read
+    // per tile but stay hot in the shared L3.
+    const TILE: usize = 64;
+    let mut t0 = 0usize;
+    while t0 < nrows {
+        let t1 = (t0 + TILE).min(nrows);
+        for j in 0..ff {
+            let grow = std::slice::from_raw_parts(gate.add(j * rb_g), rb_g);
+            let urow = std::slice::from_raw_parts(up.add(j * rb_g), rb_g);
+            for i in t0..t1 {
+                let x = std::slice::from_raw_parts(xqr[i], blocks);
+                let g = q6k_q8k_dot_avx2(grow, x);
+                let u = q6k_q8k_dot_avx2(urow, x);
+                *aptr[i].add(j) = silu(g) * u;
+            }
+        }
+        let qblocks = ff / 256;
+        for i in t0..t1 {
+            let m = *slots.add(i) as usize;
+            Q8KAct::quantize_into(
+                std::slice::from_raw_parts(aptr[i], ff),
+                std::slice::from_raw_parts_mut(actq.add(m * qblocks), qblocks),
+            );
+        }
+        for j in 0..h {
+            let drow = std::slice::from_raw_parts(down.add(j * rb_d), rb_d);
+            for i in t0..t1 {
+                let m = *slots.add(i) as usize;
+                let aq = std::slice::from_raw_parts(actq.add(m * qblocks), qblocks);
+                let v = q6k_q8k_dot_avx2(drow, aq);
+                *optr[i].add(j) = v;
+            }
+        }
+        t0 = t1;
+    }
+}
+
+/// Scalar fallback for [`expert_q6k_q8k_rows_avx2`].
+unsafe fn expert_q6k_q8k_rows_scalar(
+    gate: *const u8,
+    up: *const u8,
+    down: *const u8,
+    h: usize,
+    ff: usize,
+    xq: *const Q8KBlock,
+    xq_stride: usize,
+    act: *mut f32,
+    out: *mut f32,
+    actq: *mut Q8KBlock,
+    slots: *const u32,
+    row_of_m: *const u32,
+    nrows: usize,
+) {
+    let rb_g = row_bytes(GgmlType::Q6_K, h as u32);
+    let rb_d = row_bytes(GgmlType::Q6_K, ff as u32);
+    let blocks = h / 256;
+    let mut xqr: [*const Q8KBlock; 64] = [std::ptr::null(); 64];
+    let mut aptr: [*mut f32; 64] = [std::ptr::null_mut(); 64];
+    let mut optr: [*mut f32; 64] = [std::ptr::null_mut(); 64];
+    for i in 0..nrows {
+        let m = *slots.add(i) as usize;
+        let r = *row_of_m.add(m) as usize;
+        xqr[i] = xq.add(r * xq_stride);
+        aptr[i] = act.add(m * ff);
+        optr[i] = out.add(m * h);
+    }
+    for j in 0..ff {
+        let grow = std::slice::from_raw_parts(gate.add(j * rb_g), rb_g);
+        let urow = std::slice::from_raw_parts(up.add(j * rb_g), rb_g);
+        for i in 0..nrows {
+            let x = std::slice::from_raw_parts(xqr[i], blocks);
+            let g = q6k_q8k_dot_scalar(grow, x);
+            let u = q6k_q8k_dot_scalar(urow, x);
+            *aptr[i].add(j) = silu(g) * u;
+        }
+    }
+    let qblocks = ff / 256;
+    for i in 0..nrows {
+        let m = *slots.add(i) as usize;
+        Q8KAct::quantize_into(
+            std::slice::from_raw_parts(aptr[i], ff),
+            std::slice::from_raw_parts_mut(actq.add(m * qblocks), qblocks),
+        );
+    }
+    for j in 0..h {
+        let drow = std::slice::from_raw_parts(down.add(j * rb_d), rb_d);
+        for i in 0..nrows {
+            let m = *slots.add(i) as usize;
+            let aq = std::slice::from_raw_parts(actq.add(m * qblocks), qblocks);
+            let v = q6k_q8k_dot_scalar(drow, aq);
+            *optr[i].add(j) = v;
+        }
+    }
+}
+
 #[inline]
 fn sgn(mask: u32, bit: u32) -> f32 {
     if (mask >> bit) & 1 != 0 {
@@ -943,6 +1081,31 @@ pub enum CpuTask {
         barrier: *const AtomicUsize,
         chunks: u32,
     },
+    /// Multi-row Q6_K expert FFN for batch prefill: one task per **unique**
+    /// expert, reusing each weight row across all rows that selected it.
+    /// `slots[i]` is the global output slot for row i, `row_of_m[slot]` the
+    /// source row; `xq` is flat `[rows][h/256]` Q8_K blocks and `act`/`out`
+    /// are flat `[n_slots][ff]` / `[n_slots][hidden]`. All rows of one expert
+    /// are processed with the weight row loaded once, so DRAM traffic scales
+    /// with unique experts rather than selections.
+    ExpertQ6KQ8Rows {
+        gate: *const u8,
+        up: *const u8,
+        down: *const u8,
+        h: u32,
+        ff: u32,
+        xq: *const Q8KBlock,
+        xq_stride: u32,
+        act: *mut f32,
+        out: *mut f32,
+        /// Per-slot Q8_K-quantized `act` scratch (`[n_slots][ff/256]`),
+        /// caller-owned; avoids per-row heap allocation in the worker.
+        actq: *mut Q8KBlock,
+        slots: *const u32,
+        row_of_m: *const u32,
+        nrows: u32,
+        n_slots: u32,
+    },
 }
 unsafe impl Send for CpuTask {}
 
@@ -1138,6 +1301,52 @@ unsafe fn run_task(t: &CpuTask) {
                 unsafe {
                     down_q6k_q8k_rows_scalar(*down, ff, aq.blocks(), *out, d0, d1);
                 }
+            }
+        }
+        CpuTask::ExpertQ6KQ8Rows {
+            gate,
+            up,
+            down,
+            h,
+            ff,
+            xq,
+            xq_stride,
+            act,
+            out,
+            actq,
+            slots,
+            row_of_m,
+            nrows,
+            n_slots,
+        } => {
+            let hidden = *h as usize;
+            let ff = *ff as usize;
+            let nrows = *nrows as usize;
+            let stride = *xq_stride as usize;
+            #[cfg(target_arch = "x86_64")]
+            {
+            if q6k_q8k_avx2_available() {
+                unsafe {
+                    expert_q6k_q8k_rows_avx2(
+            *gate, *up, *down, hidden, ff, *xq, stride, *act, *out, *actq, *slots, *row_of_m,
+            nrows,
+                    );
+                }
+            } else {
+                unsafe {
+                    expert_q6k_q8k_rows_scalar(
+            *gate, *up, *down, hidden, ff, *xq, stride, *act, *out, *actq, *slots, *row_of_m,
+            nrows,
+                    );
+                }
+            }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            unsafe {
+                expert_q6k_q8k_rows_scalar(
+            *gate, *up, *down, hidden, ff, *xq, stride, *act, *out, *actq, *slots, *row_of_m,
+            nrows,
+                );
             }
         }
     }
@@ -2597,6 +2806,7 @@ mod tests {
     /// Env: INF_CPU_SHARE_THREADS, INF_CPU_SHARE_BENCH_GAP_US (default 1000),
     /// INF_CPU_SHARE_SPIN_US (pool idle spin window in µs).
     /// `cargo test --release -p inferdna2-engine bench_q6k_small_batch -- --ignored --nocapture`
+
     #[test]
     #[ignore]
     fn bench_q6k_small_batch() {

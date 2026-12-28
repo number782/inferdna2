@@ -217,7 +217,7 @@ pub(crate) fn mhc_head_mix_par(
     mixed
 }
 
-fn topk_softmax(logits: &[f32], k: usize) -> (Vec<usize>, Vec<f32>) {
+pub(crate) fn topk_softmax(logits: &[f32], k: usize) -> (Vec<usize>, Vec<f32>) {
     let mut order: Vec<usize> = (0..logits.len()).collect();
     order.sort_by(|&a, &b| {
         logits[b]
@@ -246,7 +246,7 @@ pub(crate) fn dld_k() -> Option<usize> {
     })
 }
 
-fn topk_softmax_dld(logits: &[f32], k: usize) -> (Vec<usize>, Vec<f32>) {
+pub(crate) fn topk_softmax_dld(logits: &[f32], k: usize) -> (Vec<usize>, Vec<f32>) {
     let (mut ids, mut ws) = topk_softmax(logits, k);
     if let Some(d) = dld_k() {
         let d = d.min(ids.len());
@@ -410,6 +410,7 @@ impl Qwen4Cpu {
                 hidden,
                 cfg.moe_ffn as usize,
                 cfg.n_experts as usize,
+                cfg.n_experts_used as usize,
                 cfg.vocab as usize,
                 &q4.recurrent_layers,
                 hc,
