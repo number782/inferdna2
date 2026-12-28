@@ -81,6 +81,7 @@ $q6 = 'c:\llm\Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf'
 .\tools\ref\qwen4_serve.ps1 -Mode fast -FastQsa q8 -Ctx 4096         # host QSA q8-emulated: France matches llama/GPU q8; 17.8-18.7 t/s (CPU-Q8K noise)
 .\tools\ref\qwen4_serve.ps1 -Mode chat -Hybrid -HeadQ6 -Ctx 4096    # chat + row-split hybrid GDN MoE + Q6_K int8 head (-117.5 MiB; 38 slots at ~6.2 GiB free, ids identical); -BatchCpuMoe forces all-CPU batch MoE
 .\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080      # auto 32-slot cache; repeat prompts cached (snapshots); 16.8 t/s
+$env:INF_SERVE_LOG_STDERR='1'; ...   # restore stderr logging for serve (default: [serve] status + model line to stdout; engine init diagnostics stay stderr)
 $env:INF_QWEN4_CACHE_SLOTS='41'; .\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080   # quiet desktop: 18.1 t/s (6.31 GiB; needs ~7.0 GiB free)
 $env:INF_QWEN4_CACHE_SLOTS='38'; $env:INF_QWEN4_HEAD_Q6='1'; .\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080   # Q6_K int8 head: 38 slots at ~6.2 GiB free, 17.4 t/s; ids identical to Q8 int8 head
 $env:INF_QWEN4_CACHE_SLOTS='36'; .\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080   # 36 slots (17.7 t/s) if less free VRAM; launcher auto-picks 41/38/36

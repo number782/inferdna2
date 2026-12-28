@@ -31,6 +31,19 @@ use crate::history::{
     TokenHistory, derive_content_ids, env_cap, think_history_answer, think_template_compatible,
 };
 
+/// `serve` writes its log lines to stdout by default (the listening URL,
+/// model config, and request stats); `INF_SERVE_LOG_STDERR=1` restores stderr.
+macro_rules! srv_log {
+    ($($arg:tt)*) => {{
+        if std::env::var_os("INF_SERVE_LOG_STDERR").is_some() {
+            eprintln!($($arg)*);
+        } else {
+            println!($($arg)*);
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
+    }};
+}
+
 #[derive(Clone, Debug)]
 pub struct ServerOpts {
     pub host: String,
@@ -250,12 +263,12 @@ pub fn run_server(opts: ServerOpts) -> Result<(), String> {
                 return Err("serve --mmproj is supported only for the muse-glimmer architecture".into());
             }
             let v = MuseVision::open(p)?;
-            eprintln!("[serve] vision mmproj {} ({})", p, v.config_summary());
+            srv_log!("[serve] vision mmproj {} ({})", p, v.config_summary());
             Some(Arc::new(v))
         }
         None => None,
     };
-    eprintln!(
+    srv_log!(
         "[serve] model {} ({} layers, hidden {}, heads {}/{}, vocab {}{})",
         opts.model,
         cfg.n_layers,
@@ -272,7 +285,7 @@ pub fn run_server(opts: ServerOpts) -> Result<(), String> {
             String::new()
         }
     );
-    eprintln!(
+    srv_log!(
         "[serve] kv={} ctx={} yarn={} chat_template={}",
         sess.kv.name(),
         sess.ctx,
@@ -371,7 +384,7 @@ pub fn run_server(opts: ServerOpts) -> Result<(), String> {
     let addr = format!("{}:{}", opts.host, opts.port);
     let listener =
         TcpListener::bind(&addr).map_err(|e| format!("bind {addr}: {e}"))?;
-    eprintln!("[serve] listening on http://{addr}  (OpenAI-compatible)");
+    srv_log!("[serve] listening on http://{addr}  (OpenAI-compatible)");
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
@@ -380,11 +393,11 @@ pub fn run_server(opts: ServerOpts) -> Result<(), String> {
                     .name("inferdna2-http".into())
                     .spawn(move || {
                         if let Err(e) = handle_conn(stream, &sh) {
-                            eprintln!("[serve] connection error: {e}");
+                            srv_log!("[serve] connection error: {e}");
                         }
                     });
             }
-            Err(e) => eprintln!("[serve] accept error: {e}"),
+            Err(e) => srv_log!("[serve] accept error: {e}"),
         }
     }
     Ok(())
@@ -1236,14 +1249,14 @@ fn image_from_url(sh: &Shared, url: &str) -> Result<Arc<VisionEmbeddings>, Strin
         .map_err(|_| "image cache poisoned".to_string())?
         .get(&key)
     {
-        eprintln!("[serve] image cache hit ({} chars)", url.len());
+        srv_log!("[serve] image cache hit ({} chars)", url.len());
         return Ok(hit.clone());
     }
     let bytes = image_url_bytes(url)?;
     let (rgb, w, h) = decode_image_bytes(&bytes)?;
     let t0 = Instant::now();
     let emb = Arc::new(vision.encode_rgb(&rgb, w, h, sh.image_max_tokens)?);
-    eprintln!(
+    srv_log!(
         "[serve] image {}x{} -> {} emb (6656 dims) in {:.1} s",
         w,
         h,
@@ -1575,7 +1588,7 @@ fn run_enforced_tool_choice(
         let parsed = parse_tool_response(&r.text);
         if let Err(reason) = check_tool_choice(choice, tools, parsed.as_ref()) {
             if !sh.quiet {
-                eprintln!(
+                srv_log!(
                     "[serve] tool_choice enforcement: attempt {}/{} failed ({}); retrying",
                     attempt + 1,
                     prompts.len(),
@@ -1597,7 +1610,7 @@ fn run_enforced_tool_choice(
                     "the streaming parser emitted calls {streamed:?} but the response parse found {parsed_names:?}"
                 );
                 if !sh.quiet {
-                    eprintln!(
+                    srv_log!(
                         "[serve] tool_choice enforcement: attempt {}/{} stream parse mismatch ({}); retrying",
                         attempt + 1,
                         prompts.len(),
@@ -2082,7 +2095,7 @@ fn record_plain_history(sh: &Shared, r: &GenResult, history_dbg: bool) {
     if let Some(ids) = derive_content_ids(&sh.tok, &r.tokens, &r.text, &r.finish_reason) {
         if history_dbg {
             let re = sh.tok.encode(&r.text);
-            eprintln!(
+            srv_log!(
                 "[history] record: ids={} reencode={} equal={} content={:?}",
                 ids.len(),
                 re.len(),
@@ -2129,7 +2142,7 @@ fn maybe_record_tool_history(
     };
     let key = parsed_tool_history_key(&p);
     if std::env::var_os("INF_TOKEN_HISTORY_DEBUG").is_some() {
-        eprintln!(
+        srv_log!(
             "[history] record tool: ids={} key={} content={:?} calls={}",
             ids.len(),
             key,
@@ -2177,7 +2190,7 @@ fn maybe_record_think_history(sh: &Shared, r: &GenResult, eligible: bool, histor
     }
     if history_dbg {
         let re = sh.tok.encode(&r.text);
-        eprintln!(
+        srv_log!(
             "[history] record think: ids={} reencode={} equal={} content={:?}",
             ids.len(),
             re.len(),
@@ -3597,7 +3610,7 @@ fn emit_chat_tool_choice_stream(
         } else {
             String::new()
         };
-        eprintln!(
+        srv_log!(
             "[serve] chat {} (stream, tools): {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s){}{}",
             id,
             r.prompt_tokens,
@@ -3658,7 +3671,7 @@ fn emit_chat_tool_events_buffered(
         } else {
             format!(" [tool_calls={}]", names.len())
         };
-        eprintln!(
+        srv_log!(
             "[serve] chat {} (stream, tools, enforced): {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s){}{}",
             id,
             r.prompt_tokens,
@@ -3921,20 +3934,20 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
         }
     }
     if history_dbg {
-        eprintln!(
+        srv_log!(
             "[history] sanitize: enabled={} overrides={}",
             sh.history.is_enabled(),
             overrides.len()
         );
         if sh.tool_history.is_enabled() {
-            eprintln!(
+            srv_log!(
                 "[history] tool sanitize: enabled={} total_overrides={}",
                 sh.tool_history.is_enabled(),
                 overrides.len()
             );
         }
         if think && !tools_on && sh.think_history.is_enabled() {
-            eprintln!(
+            srv_log!(
                 "[history] think sanitize: enabled={} total_overrides={}",
                 sh.think_history.is_enabled(),
                 overrides.len()
@@ -4098,7 +4111,7 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
                 None => String::new(),
             };
             if !sh.quiet {
-                eprintln!(
+                srv_log!(
                     "[serve] chat {}: {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s){}{}{}",
                     id,
                     r.prompt_tokens,
@@ -4222,7 +4235,7 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
             }
             maybe_record_think_history(sh, &r, think_history_ok, history_dbg);
             if !sh.quiet {
-                eprintln!(
+                srv_log!(
                     "[serve] chat {} (stream): {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s)",
                     id,
                     r.prompt_tokens,
@@ -4399,7 +4412,7 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
             break 'choices;
         };
         if !sh.quiet {
-            eprintln!(
+            srv_log!(
                 "[serve] chat {} (stream): {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s){}",
                 id,
                 r.prompt_tokens,
@@ -6881,7 +6894,7 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
         let mut choices = Vec::with_capacity(nonstream_results.len());
         for (i, r) in nonstream_results.into_iter().enumerate() {
             if !sh.quiet {
-                eprintln!(
+                srv_log!(
                     "[serve] completion {}: {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s){}",
                     id,
                     r.prompt_tokens,
@@ -7066,7 +7079,7 @@ fn handle_completions(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Resul
             break;
         };
         if !sh.quiet && n > 1 {
-            eprintln!(
+            srv_log!(
                 "[serve] completion {} (stream): {} prompt tok ({} cached, {} new), {} gen tok, {:.0} ms prompt, {:.0} ms gen ({:.1} tok/s) [n={n}]",
                 id,
                 r.prompt_tokens,

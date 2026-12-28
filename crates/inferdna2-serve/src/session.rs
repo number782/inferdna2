@@ -3,6 +3,19 @@
 //! chat template, applies YaRN/context/KV options and an optional calibrated expert
 //! profile, and generates tokens with sampling and stop handling.
 
+/// `serve` log lines go to stdout by default (matching `server.rs::srv_log!`);
+/// `INF_SERVE_LOG_STDERR=1` restores stderr.
+macro_rules! srv_log {
+    ($($arg:tt)*) => {{
+        if std::env::var_os("INF_SERVE_LOG_STDERR").is_some() {
+            eprintln!($($arg)*);
+        } else {
+            println!($($arg)*);
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
+    }};
+}
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -546,7 +559,7 @@ fn snap_dir_from_env() -> Option<PathBuf> {
     }
     let dir = PathBuf::from(raw);
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        eprintln!("[snap] INF_SNAP_DIR {dir:?}: {e}");
+        srv_log!("[snap] INF_SNAP_DIR {dir:?}: {e}");
         return None;
     }
     Some(dir)
@@ -869,7 +882,7 @@ impl Session {
         let ctx = o.ctx.unwrap_or(16384).max(1).min(native_ctx);
         let mut eng = Qwen4Cpu::open_with_ctx(model, ctx as usize)?;
         eng.set_max_ctx(ctx as usize);
-        eprintln!(
+        srv_log!(
             "[inferdna2] qwen4exp {} backend; ctx={} (stateful GDN/QSA; prefix snapshots when GPU MoE+QSA active, else full replay)",
             if eng.gpu_enabled() {
                 "GPU dense+MoE+head"
@@ -929,12 +942,12 @@ impl Session {
         let eng = FemtoCpu::open_default_gpu(g, ctx as usize)?;
         let nthreads = eng.nthreads();
         if eng.gpu_enabled() {
-            eprintln!(
+            srv_log!(
                 "[inferdna2] inkling2_loop GPU forward (f32 glue; 48 cache slots; {} threads); ctx={} (SWA 1024); snapshots disabled (replay); sample 200006 is EOS",
                 nthreads, ctx
             );
         } else {
-            eprintln!(
+            srv_log!(
                 "[inferdna2] inkling2_loop CPU reference (f32; 48 cache slots; {} threads); ctx={} (SWA 1024); sample 200006 is EOS",
                 nthreads, ctx
             );
@@ -1003,7 +1016,7 @@ impl Session {
         });
         let runner = if gpu {
             let eng = Dory2Gpu::load(model, loops, kv_mode.as_deref(), ctx as usize)?;
-            eprintln!(
+            srv_log!(
                 "[inferdna2] dory2 Vulkan engine: {} physical layers ({} virtual at L={}), kv_mode={}, {} KV slots, {} GDP states, max_ctx {}; chat/serve session (f16 KV; replay, no snapshots/spec)",
                 eng.config().n_layers,
                 eng.virtual_layers(),
@@ -1017,7 +1030,7 @@ impl Session {
         } else {
             let mut eng = Dory2Cpu::load_with(model, loops, kv_mode.as_deref())?;
             eng.reserve_ctx(ctx as usize);
-            eprintln!(
+            srv_log!(
                 "[inferdna2] dory2 CPU f32 reference: {} loops, kv_mode={}, ctx {}; slow oracle path",
                 eng.loop_count(),
                 eng.kv_cache_mode(),
@@ -1164,7 +1177,7 @@ impl Session {
                     ));
                 }
                 let md = MuseDraft::open(path)?;
-                eprintln!(
+                srv_log!(
                     "[spec] Muse DFlash2 draft '{}' loaded ({} layers, block 16, max {} drafts, mask {}); mode=draft-dflash2 greedy-only spec_k={}",
                     path,
                     md.target_layers().len(),
@@ -1209,7 +1222,7 @@ impl Session {
                     },
                 )
                 .map_err(|e| format!("draft model '{path}': {e}"))?;
-                eprintln!(
+                srv_log!(
                     "[spec] draft model '{}' loaded ({} layers, hidden {}, vocab {}); mode=draft target_k={}",
                     path, dcfg.n_layers, dcfg.hidden, dcfg.vocab, o.spec_k
                 );
@@ -1225,7 +1238,7 @@ impl Session {
             (SpecMode::Mtp, _) => SpecMode::Mtp,
         };
         if matches!(spec_mode, SpecMode::Prompt) {
-            eprintln!(
+            srv_log!(
                 "[spec] prompt-lookup mode (ngram={}, k={}); greedy generation only",
                 o.spec_ngram.max(1),
                 o.spec_k.max(1)
@@ -1309,7 +1322,7 @@ impl Session {
                 Ok(prof) => {
                     if runner.apply_profile(&prof)? {
                         let bytes = runner.preload_profile()?;
-                        eprintln!(
+                        srv_log!(
                             "[profile] loaded {} ({} layers x {} experts); preloaded {:.0} MiB of hot experts into slots (one-time load)",
                             path,
                             prof.n_layers,
@@ -1323,7 +1336,7 @@ impl Session {
                     if o.profile.is_some() {
                         return Err(format!("profile '{path}': {e}"));
                     }
-                    eprintln!("[profile] ignoring auto profile '{path}': {e}");
+                    srv_log!("[profile] ignoring auto profile '{path}': {e}");
                 }
             }
         }
@@ -1332,7 +1345,7 @@ impl Session {
                 return Err("--spec mtp requires the qwen35/qwen35moe Vulkan engine".into());
             }
             runner.enable_mtp()?;
-            eprintln!(
+            srv_log!(
                 "[spec] native MTP mode (blk.{} MTP head; greedy only; snapshots disabled)",
                 cfg0.n_layers
             );
@@ -1476,7 +1489,7 @@ impl Session {
                 );
                 match std::fs::write(&path, &bytes) {
                     Ok(()) => snap.file = Some(path),
-                    Err(e) => eprintln!("[snap] write {} failed: {e}", path.display()),
+                    Err(e) => srv_log!("[snap] write {} failed: {e}", path.display()),
                 }
             }
         }
@@ -1501,7 +1514,7 @@ impl Session {
         }
         if std::env::var("INF_SNAP_DEBUG").is_ok() {
             let bytes: usize = self.snapshots.iter().map(|s| s.data.len()).sum();
-            eprintln!(
+            srv_log!(
                 "[snap] cache entries={} bytes={} (max {} / {} MiB)",
                 self.snapshots.len(),
                 bytes,
@@ -1571,7 +1584,7 @@ impl Session {
         }
         if loaded > 0 {
             let bytes: usize = self.snapshots.iter().map(|s| s.data.len()).sum();
-            eprintln!(
+            srv_log!(
                 "[snap] loaded {} persisted snapshots ({} bytes) from {} ({} retained)",
                 loaded,
                 bytes,
@@ -1763,7 +1776,7 @@ impl Session {
                 let ts = Instant::now();
                 if self.runner.restore_state(&c.data).is_ok() {
                     if std::env::var("INF_SNAP_DEBUG").is_ok() {
-                        eprintln!(
+                        srv_log!(
                             "[snap] restore pos={} {:.1} ms ({} bytes; {} tracked)",
                             c.pos,
                             ts.elapsed().as_secs_f64() * 1000.0,
@@ -1935,7 +1948,7 @@ impl Session {
                 match self.runner.snapshot_state() {
                     Ok(data) => {
                         if std::env::var("INF_SNAP_DEBUG").is_ok() {
-                            eprintln!(
+                            srv_log!(
                                 "[snap] prefill save pos={} {:.1} ms ({} bytes)",
                                 self.runner.pos(),
                                 ts.elapsed().as_secs_f64() * 1000.0,
@@ -1952,7 +1965,7 @@ impl Session {
                             file: None,
                         });
                     }
-                    Err(e) => eprintln!("[snapshot] prefill save failed: {e}"),
+                    Err(e) => srv_log!("[snapshot] prefill save failed: {e}"),
                 }
             }
         }
@@ -2224,7 +2237,7 @@ impl Session {
                         }
                         logits = self.runner.logits();
                         if dbg {
-                            eprintln!(
+                            srv_log!(
                                 "[spec-debug] dflash single base={base} anchor={anchor} step_ms={:.1}",
                                 t_step.elapsed().as_secs_f64() * 1000.0
                             );
@@ -2344,7 +2357,7 @@ impl Session {
                         return Err(format!("dflash encode: {e}"));
                     }
                     if dbg {
-                        eprintln!(
+                        srv_log!(
                             "[spec-debug] dflash base={base} anchor={anchor} drafts={:?} r={r}/{kk} next={next} keep={keep} emitted_next={emitted_next} draft_ms={:.1} verify_ms={:.1}",
                             drafts, draft_ms, verify_ms
                         );
@@ -2375,7 +2388,7 @@ impl Session {
                     }
                     logits = self.runner.logits();
                     if dbg {
-                        eprintln!(
+                        srv_log!(
                             "[spec-debug] dflash step total={:.1} ms",
                             t_step.elapsed().as_secs_f64() * 1000.0
                         );
@@ -2586,7 +2599,7 @@ impl Session {
                     } else {
                         Vec::new()
                     };
-                    eprintln!(
+                    srv_log!(
                         "[spec-debug] base={} drafts={:?} lds_argmax={:?} r={} next={} genlen={} k_next={} draft_ms={:.1} verify_ms={:.1}",
                         base,
                         drafts,
@@ -2682,7 +2695,7 @@ impl Session {
                 }
                 let t_feed_end = t_step.elapsed().as_secs_f64() * 1000.0;
                 if dbg {
-                    eprintln!(
+                    srv_log!(
                         "[spec-debug] step_total_ms={:.1} (draft {:.1} + verify {:.1} + rest {:.1})",
                         t_feed_end,
                         draft_ms,
@@ -2722,7 +2735,7 @@ impl Session {
             match self.runner.snapshot_state() {
                 Ok(data) => {
                     if std::env::var("INF_SNAP_DEBUG").is_ok() {
-                        eprintln!(
+                        srv_log!(
                             "[snap] end save pos={} {:.1} ms ({} bytes)",
                             self.runner.pos(),
                             ts.elapsed().as_secs_f64() * 1000.0,
@@ -2747,7 +2760,7 @@ impl Session {
                         file: None,
                     });
                 }
-                Err(e) => eprintln!("[snapshot] save failed: {e}"),
+                Err(e) => srv_log!("[snapshot] save failed: {e}"),
             }
         }
         let text_final = if finish_reason == "stop" {
