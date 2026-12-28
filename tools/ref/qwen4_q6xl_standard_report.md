@@ -10,16 +10,17 @@ milliseconds actually go, what is validated, and the remaining gaps.
 - **Two validated modes, same Q6_K_XL pack; launcher default `-Mode auto` =
   fast for ctx ≤ 8192, chat above**:
   - **Fast (default for short/medium ctx)** (`-Mode fast`): host QSA +
-    **CPU-share MoE** (AVX2 Q6_K×Q8_K
-    pool, fill-only cache; `INF_QWEN4_HOST_MOE=1 INF_QWEN4_CPU_SHARE=1`) at
-    **37 slots: 21.6–22.9 tok/s short decode with snapshots ON**
-    (`short_cold` 21.6, `short_repeat` 22.9 cached=5, `p61_repeat` 0 ms
-    cached=61; gen 18.6–19.3 after p61; raw 32-gen 20.6). Host-QSA snapshots
+    **CPU-share MoE** (AVX2 Q6_K×Q8_K pool, **admit=4 hot-set promotion**;
+    `INF_QWEN4_HOST_MOE=1 INF_QWEN4_CPU_SHARE=1`) at **37 slots with
+    snapshots ON**: **20.8 tok/s cold short, 25.7 tok/s repeat, 25.9 warm
+    64-gen, 22.6 at 128-gen** (`short_cold` 20.8, `short_repeat` 25.7
+    cached=5, `short_warm_64` 25.9; `p61_cold` 2846 ms, `p61_repeat` 0 ms
+    cached=61 gen 20.2; raw 32-gen 20.5). Host-QSA snapshots
     use the Q4HS format. Default is **f32 host QSA**: Germany→"Berlin. That's
     correct!…" (matches q8/llama); France completes "Paris. The capital of
     Spain is Madrid. …" (coherent; q8/llama instead continues "France is not
     London"); both branches are factually coherent. `-FastQsa q8` emulates q8
-    K/V (17.8–18.7 tok/s; France matches llama, Germany's first token flips
+    K/V (17.8–18.7 tok/s, 18.1 at 32-gen; France matches llama, Germany's first token flips
     to a multiple-choice branch because CPU-share Q8K activation noise shifts
     logits RMS 0.166 vs dev q8; host f32 MoE + q8 emu matches dev q8 to
     2.6e-4). Repeat outputs can vary at near-ties because Q8K CPU misses vs
@@ -40,6 +41,14 @@ milliseconds actually go, what is validated, and the remaining gaps.
     → MoE compute ≈ 1.76 s (13 %), batched non-MoE ≈ 3.41 s (26 %, 13.3
     ms/token). Batch dense/GDN/QSA is already efficient; **batched MoE (or
     CPU-share inside batch) is the prefill and MTP-verify unlock**.
+  - **Admission threshold (round-4 win)**: with fill-only (`admit=999`) the
+    37-slot cache keeps the first-seen experts while the hot set drifts; on
+    128-gen that gave 18.5 tok/s. `admit=4` promotes once an expert is reused
+    (DMA pays back over several hits): **128-gen 22.5–22.6, 64-gen 21.8,
+    32-gen 20.5, 16-gen 20.0** (vs 18.5 / 20.2 / 19.8 / 19.8); serve repeat
+    **25.7 vs 22.9** and warm64 **25.9 vs 21.1**. Sweep at 128-gen: 2=21.5,
+    3=21.7, 4=22.5, 5=22.4, 6=21.7, 8=21.8, 10=21.1, 12=20.5, 16=20.9,
+    24=20.3, 32=19.7, 48=19.5, 999=18.5; 4 is the default.
   - **The first device Q6_K kernels were not the bottleneck**: rewriting them
     to the generic 1×weight-window mapping (~4.5× fewer weight loads) measured
     neutral (17.5→17.6 tok/s). The fix was removing the PCIe cache fill:
@@ -55,8 +64,9 @@ milliseconds actually go, what is validated, and the remaining gaps.
   `/health` ok. Auto-fit cap 32 remains safe default.
 - **llama.cpp**: no-MTP 16.4–17.3 tok/s; MTP greedy steady 20.8–24.5; cold
   prefill 61/262/617 tok 2.16/2.91/3.73 s vs dev ~3.15/13.1/30.6 s. Fast mode
-  now **matches llama MTP 32-gen (20.8)** on short decode; MTP + batched verify
-  and batched MoE prefill remain the next gaps.
+  **now beats llama MTP on warm/repeat (25.7–25.9 vs 20.8–24.5)** and matches
+  cold short (~20.8); MTP + batched verify and batched MoE prefill remain the
+  next gaps.
 
 ## 1. Engine changes
 
@@ -69,10 +79,11 @@ milliseconds actually go, what is validated, and the remaining gaps.
 - **Q8_0 PLE** (`init_ple` + `quant_q8_0_weights`, `gemv_q8_0`): PLE key/value
   f32 84 MiB → Q8_0 22 MiB; PLE kernel 0.05 ms.
 - **CPU-share fast path**: `moe_cpu_share` (host-decided MoE) with AVX2
-  Q6_K×Q8_K kernels + fused in-task expert task; defaults now **admit=999**
-  (fill empty cache slots only; no PCIe promotions/evictions) and **6 CPU
-  workers** (4=19.4, 5=19.2, 6=19.9–20.3, 8=19.6, 10=19.1, 12=16?/18.7, 16=18.7
-  tok/s at 36 slots) → **20.2–20.3 tok/s @37**. `INF_QWEN4_CPU_SHARE=1` is
+  Q6_K×Q8_K kernels + fused in-task expert task; defaults now **admit=4**
+  (promote an expert into the 37-slot VRAM cache after 4 selections; the hot
+  set drifts during long generations, so fill-only 999 lost ground: 128-gen
+  18.5 vs 22.5 tok/s) and **6 CPU workers** (4=19.4, 5=19.2, 6=19.9–20.3,
+  8=19.6, 10=19.1, 12=18.7, 16=18.7 tok/s at 36 slots). `INF_QWEN4_CPU_SHARE=1` is
   still opt-in for host mode; it is disabled on the pure dev path.
 - **CPU-share without DMA**: on host mode, with admit=999 the CPU computes
   misses from the host arena (no PCIe), GPU computes hits/shared and runs
@@ -173,11 +184,13 @@ Q6_K_XL, ctx 4096, greedy, first-token logits for `"The capital of Germany is"`:
 
 | mode/config | tokens | time | tok/s | ms/step | notes |
 |---|---|---|---|---|---|
-| **fast host 37** (CPU-share, admit999, 6t, f32 QSA) | 32 | 1506 ms | **20.6** | 48.6 | raw run; France "Paris…Spain…" (coherent) |
-| **fast + snapshots**, short_cold / short_repeat (f32 QSA) | 32 | 1482 / 1398 ms | **21.6 / 22.9** | 46.3 / 43.7 | cached=5; p61 repeat 0 ms cached=61 (gen 18.7) |
-| fast + snapshots, q8-emulated host QSA (`-FastQsa q8`) | 32 | 1803 / 1712 ms | 17.8 / 18.7 | 56.3 / 53.5 | France matches llama; Germany multiple-choice (CPU Q8K) |
+| **fast host 37**, admit=4, f32 QSA (`-Mode fast` default) | 32 | 1510 ms | **20.5** | 48.7 | raw run; 16-gen 20.0, 64-gen 21.8, 128-gen **22.6** (44.3 ms) |
+| **fast + snapshots**, admit=4: short_cold / short_repeat | 32 | 1538 / 1246 ms | **20.8 / 25.7** | 48.1 / 38.9 | cached=5; short_warm_64 **25.9** |
+| fast + snapshots, p61_cold / p61_repeat (admit=4) | 61 | 2846 / 0 ms | gen 17.7 / 20.2 | — | cached=61; gen 905 / 793 ms |
+| fast + snapshots, admit=999 (previous default) | 32 | 1482 / 1398 ms | 21.6 / 22.9 | 46.3 / 43.7 | short_warm_64 21.1; long 128-gen only 18.5 |
+| fast + snapshots, q8-emulated host QSA (`-FastQsa q8`, admit=4) | 32 | 1712 ms | 18.1 | 55.2 | France matches llama; Germany multiple-choice (CPU Q8K) |
 | fast host 37, f32 CPU MoE (`CPU_SHARE_Q8K=0`) | 32 | 3045 ms | 10.2 | 98.2 | accurate (France/ Germany match q8) but CPU f32 too slow |
-| fast host 36 | 32 | 1610 ms | 19.3 | 51.9 | 36 slots 16-gen 19.9 |
+| fast host 36 (admit=999) | 32 | 1610 ms | 19.3 | 51.9 | 36 slots 16-gen 19.9 |
 | host baseline 36 (no CPU-share) | 16 | 816 ms | 18.4 | 54.4 | PEI DMA bound |
 | chat/dev 37 (Q8 PLE) | 32 | 1728 ms | 17.9 | 55.7 | opportunistic; fits if free ≥ 7.1 GiB |
 | **chat/dev 36** (Q8 PLE) | 32 | 1767 ms | **17.5** | 57.0 | quiet standard; snapshots |
@@ -191,11 +204,14 @@ Q6_K_XL, ctx 4096, greedy, first-token logits for `"The capital of Germany is"`:
 | fast host 38 | 16 | 37726 ms | 0.4 | 2515 | cache alloc fail → CPU |
 
 - Thread sweep (fast, 36 slots, admit999, 16-gen): 4=19.4, 5=19.2, **6=19.9**,
-  8=19.6, 10=19.1, 12=18.7, 16=18.7. Admit sweep (8 threads, 36): 8=19.0,
-  16=18.3, 32=19.4, 64=19.5, 128=19.5, 999=19.6. 37 slots + 6 threads: 20.2.
+  8=19.6, 10=19.1, 12=18.7, 16=18.7. 37 slots + 6 threads: 20.2.
+- Admit sweep at 37 slots / 6 threads / f32 QSA: **128-gen** 2=21.5, 3=21.7,
+  **4=22.5–22.6**, 5=22.4, 6=21.7, 8=21.8, 10=21.1, 12=20.5, 16=20.9, 24=20.3,
+  32=19.7, 48=19.5, 999=18.5; **32-gen** 4=20.5, 3=21.3, 5=20.7, 8=20.0,
+  16=20.4, 999=19.8; **64-gen** 4=21.8 vs 999=20.2; **16-gen** 4=20.0 vs 999=19.8.
 - Prefill: dev p61 3.15 s / p257 13.08 s / p617 30.62 s; repeat p61 0 ms
-  cached=61. Fast host p61 cold 3024 ms (cached=5) / 2954 ms (f32 serve run),
-  repeat **0 ms cached=61** (Q4HS host-QSA snapshot), gen 18.2–19.3.
+  cached=61. Fast host p61 cold **2846 ms** (admit=4, cached=5), repeat
+  **0 ms cached=61** (Q4HS host-QSA snapshot), gen 17.7–20.2.
 - ctx32768 dev: 24 slots, QSA GPU 400 MiB, 13.8 tok/s (8-gen earlier).
 
 ### 4.2 Where the ms go (corrected)
@@ -226,6 +242,15 @@ Dev/chat, 36 slots, **57.0 ms/step**:
   logits to max|Δ| 0.00026; adding CPU-share Q8K shifts them RMS 0.166 /
   max 0.95 (Germany near-tie `Ġ__` vs `ĠBerlin` flips). f32 CPU MoE removes
   the shift but is 2× slower (10.2 tok/s).
+- **Round-4 admit=4 win + rejected experiments**: host cache promotions at a
+  low admission threshold pay off on long runs (see sweep above). Tried and
+  reverted: BATCH_M 32 (p257 13.16 vs 13.24 s, noise), fused-vs-two-stage
+  per-miss threshold (fused all still best: 64-gen 20.4–20.5 vs 19.6 for
+  two-stage), and a hybrid batch prefill with host/CPU-share MoE per row
+  (`INF_QWEN4_BATCH_CPU_MOE` prototype, ~550 lines): p257 12.87 s vs 13.24 s
+  (+3 % only — per-row ring flush/host-sync overhead ate the DMA saving);
+  reverted, no code kept. This confirms prefill needs *expert-grouped* CPU
+  batched MoE, not per-row host calls.
 - **Prefill breakdown (p257, batch M=16, ctx4096, 36 slots)**:
   normal **13.24 s**; `NODMA` 5.17 s; `SKIP_MOE` 3.41 s → MoE cache-fill
   DMA **8.07 s (61 %)**, MoE compute 1.76 s (13 %), batched non-MoE 3.41 s
@@ -263,11 +288,14 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
    (p61 repeat exact); cache-hit/miss path mixing can still vary near-ties.
 2. **MTP**: GPU draft engine + real batched target verify + `--spec mtp`
    (validated acceptance 65–93 %; llama +40 % over no-MTP here).
-3. **Cold prefill**: batched MoE / grouped expert GEMM for prompt rows (p257:
-   DMA 8.07 s of 13.24 s; p617 30.6 s vs llama 3.73 s; batch path only helps
-   dense). Same batched-MoE primitive unlocks MTP verify.
+3. **Cold prefill**: **expert-grouped CPU-share MoE inside the batch** is the
+   unlock (p257 DMA 8.07 s of 13.24 s; p617 30.6 s vs llama 3.73 s). A
+   per-row host-MoE prototype cut only 3 % (sync overhead); one would need to
+   accumulate rows per expert and compute each expert once per chunk (llama
+   `--cpu-moe`-style), then verify MTP drafts with the same primitive.
 4. **Decode non-MoE 23 ms**: QSA/GDN/dense kernel efficiency, head 3 ms,
-   host sync overhead; long-context host QSA slows.
+   host sync overhead; long-context host QSA slows. Fast-mode admission=4 now
+   captures the hot set (25.7–25.9 t/s warm/repeat).
 5. **GPU QSA cost at short ctx** (~0.7 ms/layer vs host QSA over few cells):
    could add a host-QSA fast path for dev MoE (no snapshots) or optimize QSA
    select/attend for small n_cells.
@@ -290,11 +318,14 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   `q6dev_s36_q8ple_fr.log`, `q6dev_s32_q8ple_fr.log`, `q6_layer_agg.py`,
   `launcher_test.*`, `launcher_fast_test.*`, `q6_fast_snap*.json`,
   `q6prefill_{normal,nodma,skip}.log`, `q6fast_f32_{fr,de}_text.log`,
-  `q6fast_clip*`, `q6fast_tune_*`, `q6fast_spin*`, `q6fast_q8_*`.
+  `q6fast_clip*`, `q6fast_tune_*`, `q6fast_spin*`, `q6fast_q8_*`,
+  `q6fast_long_a*.log`, `q6fast_short*_a*.log`, `q6fast_fmax*`,
+  `q6_fast_admit4.json`, `q6prefill_{normal,nodma,skip,hybrid}*`.
 - Correctness: `q4_qsa_*`, `q4_qsahost_report.md`.
 - Bench/reports: `q4_bench_report.md`, `q4_cpufast_report.md`,
   `q4_hostmoe_report.md`, `q4_mtp_report.md`, `q4_qsahost_report.md`.
 - Commits: `e23c9d9`, MTP `3d1fca2`, docs `c9c5e57`, fast-mode/attribution
   `d42ce5f`, host-QSA snapshots `69675f4`; round-4 follow-up = this commit
-  (launcher default auto: fast ≤8192 / chat above; q8 emulation opt-in; near-tie
-  framing corrected; prefill breakdown showing MoE DMA 61 %).
+  (launcher default auto: fast ≤8192 / chat above; q8 emulation opt-in;
+  fast admit=4: 22.6 tok/s 128-gen, 25.7 repeat; prefill breakdown showing
+  MoE DMA 61 %; hybrid batch prototype reverted).

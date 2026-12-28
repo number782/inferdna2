@@ -6799,10 +6799,10 @@ impl Qwen4Gpu {
         // CPU-share hybrid for Q6_K/Q4_K routed experts (opt-in,
         // `INF_QWEN4_CPU_SHARE=1`): missed experts are computed by the
         // persistent AVX2 CPU pool from the host arena (no PCIe weight DMA);
-        // the VRAM cache fills empty slots and (with the default admit=999)
-        // does not promote/evict once full. On the host-decided Q6_K path this
-        // removes the ~28 ms/token PCIe cache-fill bottleneck (17.4 -> 20.2
-        // tok/s at 37 slots).
+        // the VRAM cache fills empty slots and promotes a hot expert after
+        // admit=4 selections. On the host-decided Q6_K path this removes the
+        // ~28 ms/token PCIe cache-fill bottleneck (17.4 -> 20-22.5 tok/s at
+        // 37 slots; admit=4: 22.5 t/s at 128 gen, 25.7 t/s repeat serve).
         let cpu_share_on = ids.len() <= 8
             && crate::cpu_share::expert_supported(e.gate_ty, e.up_ty, e.down_ty)
             && std::env::var("INF_QWEN4_CPU_SHARE")
@@ -6811,11 +6811,14 @@ impl Qwen4Gpu {
         let admit_thr: u32 = std::env::var("INF_QWEN4_CPU_SHARE_ADMIT")
             .ok()
             .and_then(|v| v.parse().ok())
-            // Fill the cache's empty slots, then never promote/evict: on this
-            // pack promotions cost ~0.4 ms/PCIe-copy each and measured slower
-            // than computing the miss on the AVX2 pool (admit 3 -> 17.4 t/s,
-            // admit 999 -> 20.2 t/s at 37 slots).
-            .unwrap_or(999)
+            // Promote an expert into the VRAM cache once it has been selected
+            // this many times. fill-only (`admit=999`) looked best on 16-64
+            // token runs, but on longer generations the hot set drifts: at
+            // 128-gen 37 slots, admit=4 gives 22.5 t/s vs 18.5 (999), 64-gen
+            // 21.8 vs 20.2, 32-gen 20.5 vs 19.8, 16-gen 20.0 vs 19.8; repeat
+            // serve 25.7 vs 22.9 tok/s. Promotions cost ~0.4 ms/copy but pay
+            // back once an expert is reused a handful of times.
+            .unwrap_or(4)
             .max(1);
         // ---- expert cache lookup (LRU slots/layer) + DMA promotions from the
         //      imported host arena into cache slots.
