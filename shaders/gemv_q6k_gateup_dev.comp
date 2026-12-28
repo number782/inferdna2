@@ -5,6 +5,10 @@
 // the x slice, applies SiLU(gate)*up, and writes X slot e row r directly.
 // Device-decided: per-layer meta offsets (bindings W, X, O, M); 256-thread WG
 // = 8 rows/WG; grid x = ceil(out_dim/8), z = 8 experts.
+// Lane mapping follows gemv_q6_k.comp (4 sub-lanes x 8 blocks = 32 lanes per
+// row, each lane loads one super-block's weight window once) instead of the
+// first device version's 16 tasks/block walk, which re-loaded every weight
+// window 4x and was L1/instruction bound.
 //
 // Q6_K per-(row, superblock, sub, call) math is the same as gemv_q6_k: the 16
 // tasks per 256-value block (4 sub * 4 calls) are distributed over the 32
@@ -99,42 +103,35 @@ void main() {
     uint wbase = meta[meta_off + eidx];
     uint base_g = wbase + r * row_bytes;
     uint base_u = wbase + gate_b + r * row_bytes;
+    uint sub = lane & 3u;
+    uint b0 = lane >> 2u;
+    uint n = sub >> 1u;
+    uint hi = sub & 1u;
+    uint l_start = hi * 16u;
+    uint isv = hi;
     float acc_g = 0.0;
     float acc_u = 0.0;
-    uint total = nblocks * 16u;
-    for (uint t = lane; t < total; t += 32u) {
-        uint b = t >> 4u;
-        uint rem = t & 15u;
-        uint sub = rem >> 2u;
-        uint call = rem & 3u;
-        uint n = sub >> 1u;
-        uint hi = sub & 1u;
-        uint l_start = hi * 16u;
-        uint isv = hi;
+    for (uint b = b0; b < nblocks; b += 8u) {
         uint boff = base_g + b * 210u;
         uint uboff = base_u + b * 210u;
         float dg = wh(boff + 208u);
         float du = wh(uboff + 208u);
-        uint ql = boff + n * 64u + l_start + call * 4u;
-        uint qh = boff + 128u + n * 32u + l_start + call * 4u;
+        uint ql = boff + n * 64u + l_start;
+        uint qh = boff + 128u + n * 32u + l_start;
         uint scn = boff + 192u + n * 8u + isv;
         float s1 = float(s8(scn + 0u));
         float s2 = float(s8(scn + 2u));
         float s3 = float(s8(scn + 4u));
         float s4 = float(s8(scn + 6u));
-        uint uql = uboff + n * 64u + l_start + call * 4u;
-        uint uqh = uboff + 128u + n * 32u + l_start + call * 4u;
+        uint uql = uboff + n * 64u + l_start;
+        uint uqh = uboff + 128u + n * 32u + l_start;
         uint uscn = uboff + 192u + n * 8u + isv;
         float us1 = float(s8(uscn + 0u));
         float us2 = float(s8(uscn + 2u));
         float us3 = float(s8(uscn + 4u));
         float us4 = float(s8(uscn + 6u));
-        uint eb = b * 256u + n * 128u + l_start + call * 4u;
+        uint eb = b * 256u + n * 128u + l_start;
         uint e4 = eb >> 2u;
-        vec4 a0 = xv[e4 + 0u];
-        vec4 b0v = xv[e4 + 8u];
-        vec4 c0 = xv[e4 + 16u];
-        vec4 e0 = xv[e4 + 24u];
         uint sh = (ql & 3u) << 3u;
         uint wl0 = ql >> 2u;
         uint wl1 = (ql + 32u) >> 2u;
@@ -143,7 +140,8 @@ void main() {
         uint m0 = w[wl1 + 0u], m1 = w[wl1 + 1u], m2 = w[wl1 + 2u], m3 = w[wl1 + 3u], m4 = w[wl1 + 4u];
         uint h0 = w[whb + 0u], h1 = w[whb + 1u], h2 = w[whb + 2u], h3 = w[whb + 3u], h4 = w[whb + 4u];
         q6_dot4(pack4(l0, l1, sh), pack4(m0, m1, sh), pack4(h0, h1, sh),
-                a0, b0v, c0, e0, dg, s1, s2, s3, s4, acc_g);
+                xv[e4 + 0u], xv[e4 + 8u], xv[e4 + 16u], xv[e4 + 24u],
+                dg, s1, s2, s3, s4, acc_g);
         uint ush = (uql & 3u) << 3u;
         uint uwl0 = uql >> 2u;
         uint uwl1 = (uql + 32u) >> 2u;
@@ -152,7 +150,26 @@ void main() {
         uint um0 = w[uwl1 + 0u], um1 = w[uwl1 + 1u], um2 = w[uwl1 + 2u], um3 = w[uwl1 + 3u], um4 = w[uwl1 + 4u];
         uint uh0 = w[uwhb + 0u], uh1 = w[uwhb + 1u], uh2 = w[uwhb + 2u], uh3 = w[uwhb + 3u], uh4 = w[uwhb + 4u];
         q6_dot4(pack4(ul0, ul1, ush), pack4(um0, um1, ush), pack4(uh0, uh1, ush),
-                a0, b0v, c0, e0, du, us1, us2, us3, us4, acc_u);
+                xv[e4 + 0u], xv[e4 + 8u], xv[e4 + 16u], xv[e4 + 24u],
+                du, us1, us2, us3, us4, acc_u);
+        q6_dot4(pack4(l1, l2, sh), pack4(m1, m2, sh), pack4(h1, h2, sh),
+                xv[e4 + 1u], xv[e4 + 9u], xv[e4 + 17u], xv[e4 + 25u],
+                dg, s1, s2, s3, s4, acc_g);
+        q6_dot4(pack4(ul1, ul2, ush), pack4(um1, um2, ush), pack4(uh1, uh2, ush),
+                xv[e4 + 1u], xv[e4 + 9u], xv[e4 + 17u], xv[e4 + 25u],
+                du, us1, us2, us3, us4, acc_u);
+        q6_dot4(pack4(l2, l3, sh), pack4(m2, m3, sh), pack4(h2, h3, sh),
+                xv[e4 + 2u], xv[e4 + 10u], xv[e4 + 18u], xv[e4 + 26u],
+                dg, s1, s2, s3, s4, acc_g);
+        q6_dot4(pack4(ul2, ul3, ush), pack4(um2, um3, ush), pack4(uh2, uh3, ush),
+                xv[e4 + 2u], xv[e4 + 10u], xv[e4 + 18u], xv[e4 + 26u],
+                du, us1, us2, us3, us4, acc_u);
+        q6_dot4(pack4(l3, l4, sh), pack4(m3, m4, sh), pack4(h3, h4, sh),
+                xv[e4 + 3u], xv[e4 +11u], xv[e4 + 19u], xv[e4 + 27u],
+                dg, s1, s2, s3, s4, acc_g);
+        q6_dot4(pack4(ul3, ul4, ush), pack4(um3, um4, ush), pack4(uh3, uh4, ush),
+                xv[e4 + 3u], xv[e4 + 11u], xv[e4 + 19u], xv[e4 + 27u],
+                du, us1, us2, us3, us4, acc_u);
     }
     acc_g = subgroupAdd(acc_g);
     acc_u = subgroupAdd(acc_u);

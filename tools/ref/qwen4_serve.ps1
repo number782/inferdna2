@@ -26,6 +26,7 @@ param(
     [string]$Binary = "S:\work\inf\target\release\inferdna2.exe",
     [int]$Ctx = 4096,
     [int]$Port = 8080,
+    [ValidateSet("chat", "fast")][string]$Mode = "chat",   # chat: GPU QSA+snapshots; fast: host QSA + CPU-share, no snapshots
     [string]$Slots = "auto",           # auto | 24 | 32 | 36 | 37
     [ValidateSet("q8_0", "f16")][string]$QsaKv = "q8_0",
     [string]$HostAddr = "127.0.0.1",
@@ -49,7 +50,7 @@ function Get-FreeVramMb {
 #   24 slots ~5.2 GiB, 32 slots ~5.55 GiB, 36 slots ~5.9 GiB, 37 slots ~6.0 GiB.
 #   37 slots fits only on a quiet desktop (free >= ~6.6 GiB before load); 38
 #   fails (CPU fallback) even on a quiet desktop. ctx 32768 adds ~350 MiB QSA.
-function Pick-Candidates([string]$req, [int]$ctx, [int]$freeMb) {
+function Pick-Candidates([string]$req, [int]$ctx, [int]$freeMb, [string]$mode) {
     if ($req -ne "auto") {
         $n = [int]$req
         $list = @($n)
@@ -75,6 +76,14 @@ function Pick-Candidates([string]$req, [int]$ctx, [int]$freeMb) {
         return @(24, 32)
     }
     if ($freeMb -eq $null) { return @(32, 24) }
+    if ($mode -eq "fast") {
+        # host QSA: no 50 MiB QSA state, so 37 fits at a lower free threshold
+        if ($freeMb -ge 6800) { return @(37, 36, 32, 24) }
+        if ($freeMb -ge 6300) { return @(36, 32, 24) }
+        if ($freeMb -ge 5900) { return @(32, 24) }
+        if ($freeMb -ge 5200) { return @(24) }
+        return @(24)
+    }
     if ($freeMb -ge 7100) { return @(37, 36, 32, 24) }
     if ($freeMb -ge 6400) { return @(36, 32, 24) }
     if ($freeMb -ge 5900) { return @(32, 24) }
@@ -86,19 +95,27 @@ if (-not (Test-Path $Binary)) { Write-Error "[qwen4] binary not found: $Binary";
 if (-not (Test-Path $Model)) { Write-Error "[qwen4] model not found: $Model"; exit 1 }
 
 $vram = Get-FreeVramMb
-$candidates = Pick-Candidates $Slots $Ctx $vram.Free
+$candidates = Pick-Candidates $Slots $Ctx $vram.Free $Mode
 if ($candidates.Count -eq 0) { $candidates = @(24) }
 
-$env:INF_QWEN4_HOST_MOE = $null       # standard = GPU-decided Q6_K MoE + GPU QSA
+$env:INF_QWEN4_HOST_MOE = $null
 $env:INF_QWEN4_HOST_QSA = $null
-$env:INF_QWEN4_CPU_SHARE = $null      # opt-in research only
+$env:INF_QWEN4_HOST_MOE_GPU_QSA = $null
+$env:INF_QWEN4_CPU_SHARE = $null
+if ($Mode -eq "fast") {
+    $env:INF_QWEN4_HOST_MOE = "1"
+    $env:INF_QWEN4_CPU_SHARE = "1"
+} else {
+    # chat/default: GPU-decided Q6_K MoE + GPU QSA + snapshots
+    $env:INF_QWEN4_CACHE_SLOTS = $null
+}
 if ($QsaKv -eq "f16") { $env:INF_QWEN4_QSA_KV = "f16" }
 else { $env:INF_QWEN4_QSA_KV = $null }
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
 Write-Host ("[qwen4] binary : {0}" -f $Binary)
 Write-Host ("[qwen4] model  : {0}" -f $Model)
-Write-Host ("[qwen4] config : ctx={0} qsa_kv={1} slot_candidates=[{2}] free_vram={3} MB" -f $Ctx, $QsaKv, ($candidates -join ","), $vram.Free)
+Write-Host ("[qwen4] config : mode={0} ctx={1} qsa_kv={2} slot_candidates=[{3}] free_vram={4} MB" -f $Mode, $Ctx, $QsaKv, ($candidates -join ","), $vram.Free)
 if ($Ctx -gt 32768) {
     Write-Host "[qwen4] note: ctx > 32768 has no GPU QSA; using f32 host QSA (valid reference, slower at long positions, no snapshots)."
 }
@@ -127,8 +144,8 @@ foreach ($slots in $candidates) {
         if ($txt -match 'ready in ([0-9.]+)s') { $loadS = [double]$Matches[1] }
         if ($txt -match 'QSA GPU attention: ctx=\d+, \d+ MiB') { $qsaAllocOk = $true }
         if ($txt -match 'QSA GPU attention: state alloc failed') { $qsaHost = $true }
-        if ($Ctx -le 32768 -and $qsaHost -and -not $AllowHostQsa) { $bad = "GPU QSA state alloc failed -> host f32 QSA fallback"; break }
-        if ($qsaAllocOk -or $Ctx -gt 32768 -or ($AllowHostQsa -and $qsaHost)) {
+        if ($Mode -ne "fast" -and $Ctx -le 32768 -and $qsaHost -and -not $AllowHostQsa) { $bad = "GPU QSA state alloc failed -> host f32 QSA fallback"; break }
+        if ($Mode -eq "fast" -or $qsaAllocOk -or $Ctx -gt 32768 -or ($AllowHostQsa -and $qsaHost)) {
             try {
                 $h = Invoke-RestMethod -Uri ("{0}/health" -f $url) -TimeoutSec 2
                 if ($h.status -eq "ok") { $ready = $true; break }
@@ -136,10 +153,16 @@ foreach ($slots in $candidates) {
         }
     }
     if ($ready -and -not $bad) {
-        $exp = if ($slots -ge 37) { "~17.9 tok/s short decode (55.7 ms/step)" } elseif ($slots -ge 36) { "~17.5 tok/s short decode (57.0 ms/step)" } elseif ($slots -ge 32) { "~16.8 tok/s short decode (59.6 ms/step)" } else { "~14-16 tok/s short decode" }
-        if ($Ctx -gt 32768) { $exp = "host f32 QSA; slower at long positions; no snapshots" }
-        Write-Host ("[qwen4] READY {0}  pid={1} slots={2} ctx={3} qsa={4} load={5}s" -f $url, $proc.Id, $slots, $Ctx, $(if ($qsaAllocOk) { "gpu-" + $QsaKv } else { "host-f32" }), $loadS)
-        Write-Host ("[qwen4] expected: {0}; p61 cold prefill ~3 s, repeat cached=61 (~0 ms); snapshot prefix reuse ON." -f $exp)
+        if ($Mode -eq "fast") {
+            $exp = if ($slots -ge 37) { "~20.2 tok/s short decode (49 ms/step)" } elseif ($slots -ge 36) { "~19.3-19.9 tok/s short decode" } elseif ($slots -ge 32) { "~18.5 tok/s short decode" } else { "~15-17 tok/s short decode" }
+            Write-Host ("[qwen4] READY {0}  pid={1} slots={2} ctx={3} mode=fast qsa=host-f32 load={4}s" -f $url, $proc.Id, $slots, $Ctx, $loadS)
+            Write-Host ("[qwen4] expected: {0}; host QSA f32 + CPU-share MoE (no snapshots; full replay on repeats; f32 near-ties differ from q8/llama)." -f $exp)
+        } else {
+            $exp = if ($slots -ge 37) { "~17.9 tok/s short decode (55.7 ms/step)" } elseif ($slots -ge 36) { "~17.5 tok/s short decode (57.0 ms/step)" } elseif ($slots -ge 32) { "~16.8 tok/s short decode (59.6 ms/step)" } else { "~14-16 tok/s short decode" }
+            if ($Ctx -gt 32768) { $exp = "host f32 QSA; slower at long positions; no snapshots" }
+            Write-Host ("[qwen4] READY {0}  pid={1} slots={2} ctx={3} mode=chat qsa={4} load={5}s" -f $url, $proc.Id, $slots, $Ctx, $(if ($qsaAllocOk) { "gpu-" + $QsaKv } else { "host-f32" }), $loadS)
+            Write-Host ("[qwen4] expected: {0}; p61 cold prefill ~3 s, repeat cached=61 (~0 ms); snapshot prefix reuse ON." -f $exp)
+        }
         Write-Host ("[qwen4] caveat: near-tie prompts can differ between q8_0 (llama-like) and f32/f16; use -QsaKv f16 -Slots 36 for f16.")
         Write-Host ("[qwen4] Ctrl+C stops this wrapper; server PID {0} (stop with: Stop-Process -Id {0})" -f $proc.Id)
         Wait-Process -Id $proc.Id

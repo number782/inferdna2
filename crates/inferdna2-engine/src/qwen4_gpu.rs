@@ -1,4 +1,4 @@
-﻿//! Qwen4 GPU offload layer for `Qwen4Cpu`: routes the heavy MoE expert and
+//! Qwen4 GPU offload layer for `Qwen4Cpu`: routes the heavy MoE expert and
 //! lm_head GEMVs to Vulkan while the host keeps orchestration/state.
 //!
 //! Design (bring-up): the raw expert tensors (all layers) are copied once
@@ -109,6 +109,15 @@ fn qsa_kv_f16() -> bool {
         .map(|v| v.eq_ignore_ascii_case("f16"))
         .unwrap_or(false)
         || std::env::var_os("INF_QWEN4_QSA_F16").is_some()
+}
+
+/// Opt-in: host-decided MoE + CPU-share, but keep GPU QSA attention and
+/// snapshots (used by the fast Q6_K path; `INF_QWEN4_HOST_MOE=1` +
+/// `INF_QWEN4_HOST_MOE_GPU_QSA=1`).
+fn host_moe_gpu_qsa_mode() -> bool {
+    std::env::var("INF_QWEN4_HOST_MOE_GPU_QSA")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
 }
 
 /// Quantize an f32 row-major matrix (`out_dim` rows of `in_dim` values) to
@@ -3807,6 +3816,11 @@ impl Qwen4Gpu {
         hidden: usize,
         ff: usize,
     ) -> Result<(), String> {
+        // Timing-only diagnostic: skip the whole MoE block (output stale/wrong)
+        // to measure how much of decode is MoE vs attention/GDN/head.
+        if std::env::var_os("INF_QWEN4_SKIP_MOE").is_some() {
+            return Ok(());
+        }
         let e = &self.exp[l];
         let sg = self.shared_mats[l][0];
         let su = self.shared_mats[l][1];
@@ -3847,15 +3861,19 @@ impl Qwen4Gpu {
             [1, 1, 1],
         );
         barrier(&self.vk, cmd);
-        let gx = gate_b.max(up_b).max(down_b).div_ceil(4096);
-        self.kernels.moe_cache_copy.dispatch(
-            &self.vk,
-            cmd,
-            self.moe_cache_copy_sets[l],
-            &push_u32s(&[meta_off, gate_b, up_b, down_b, ag]),
-            [gx, 1, 24],
-        );
-        barrier(&self.vk, cmd);
+        // Timing-only diagnostic: skip device-side cache fills (stale slots ->
+        // wrong output) to measure the PCIe-DMA share of the dev path.
+        if std::env::var_os("INF_QWEN4_MOE_NODMA").is_none() {
+            let gx = gate_b.max(up_b).max(down_b).div_ceil(4096);
+            self.kernels.moe_cache_copy.dispatch(
+                &self.vk,
+                cmd,
+                self.moe_cache_copy_sets[l],
+                &push_u32s(&[meta_off, gate_b, up_b, down_b, ag]),
+                [gx, 1, 24],
+            );
+            barrier(&self.vk, cmd);
+        }
 
         let gate_iq = iq_ty_code(e.gate_ty);
         let gate_extra = iq_extra_ty_code(e.gate_ty);
@@ -4038,7 +4056,8 @@ impl Qwen4Gpu {
                     0,
                     O_SLOT as u32,
                 ]),
-                [(hidden as u32).div_ceil(8).max(1), 1, 8],
+            // 4 rows/wave x 8 waves/WG = 32 rows/WG (gemv_q6k_down_dev).
+            [(hidden as u32).div_ceil(32).max(1), 1, 8],
             );
         } else {
             return Err(format!(
@@ -4250,7 +4269,9 @@ impl Qwen4Gpu {
             return;
         }
         self.qsa_attempted.set(max_ctx);
-        if !self.gpu_moe_on() || std::env::var_os("INF_QWEN4_HOST_QSA").is_some() {
+        if (!self.gpu_moe_on() && !host_moe_gpu_qsa_mode())
+            || std::env::var_os("INF_QWEN4_HOST_QSA").is_some()
+        {
             self.qsa_on.set(false);
             return;
         }
@@ -4520,7 +4541,9 @@ impl Qwen4Gpu {
     /// Qwen4 snapshots need the GPU MoE path (device GDN/PLE state) and the GPU
     /// QSA attention state (the QSA history/pool buffers are snapshotted).
     pub fn supports_snapshot(&self) -> bool {
-        self.gpu_moe_on() && self.qsa_on.get() && self.qsa_state.borrow().is_some()
+        (self.gpu_moe_on() || host_moe_gpu_qsa_mode())
+            && self.qsa_on.get()
+            && self.qsa_state.borrow().is_some()
     }
 
     fn ensure_snap(&mut self, need: u64) -> Result<(), String> {
@@ -4721,7 +4744,10 @@ impl Qwen4Gpu {
     /// sequence so the host can restore `Qwen4Cpu::tokens`. All device state is
     /// written back via the staging buffer and fenced before returning.
     pub fn restore_state(&mut self, data: &[u8]) -> Result<Vec<u32>, String> {
-        if !self.gpu_moe_on() || !self.qsa_on.get() || self.qsa_state.borrow().is_none() {
+        if (!self.gpu_moe_on() && !host_moe_gpu_qsa_mode())
+            || !self.qsa_on.get()
+            || self.qsa_state.borrow().is_none()
+        {
             return Err("Qwen4 snapshots require GPU MoE + GPU QSA attention".into());
         }
         if data.len() < Q4_SNAP_HEADER_WORDS * 4 {
@@ -5222,6 +5248,69 @@ impl Qwen4Gpu {
         self.ring_submit(ridx);
         self.calls.set(self.calls.get() + 16);
         Ok(())
+    }
+
+    /// Host-MoE + GPU-QSA path (`INF_QWEN4_HOST_MOE=1 INF_QWEN4_HOST_MOE_GPU_QSA=1`):
+    /// same GPU QSA projections/attention/wo + ffn mHC as `qsa_layer_gpu`, but
+    /// stops after the router logits and returns them to the host, which then
+    /// runs the host top-k / CPU-share MoE (`moe()`). One synchronous submit
+    /// (`self.cmd`), like `mhc_ffn_pipe` on the older host-QSA path.
+    pub fn qsa_attn_ffn_pipe(
+        &self,
+        l: usize,
+        qsa_mats: [MatRef; 6],
+        mhc_mats: (MatRef, MatRef),
+        comb_moe: bool,
+        pos: usize,
+    ) -> Result<Vec<f32>, String> {
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        if comb_moe {
+            self.dispatch_combine(self.cmd, self.mhc_combine_moe_set);
+            barrier(&self.vk, self.cmd);
+        }
+        self.mhc_stage(self.cmd, mhc_mats, self.mhc_norm_sets[l][0], true)?;
+        barrier(&self.vk, self.cmd);
+        for (i, mat) in qsa_mats.iter().take(5).enumerate() {
+            self.dispatch_dev(self.cmd, mat, i)?;
+        }
+        barrier(&self.vk, self.cmd);
+        self.record_qsa_attn(self.cmd, l, pos)?;
+        barrier(&self.vk, self.cmd);
+        let wo = qsa_mats[5];
+        let set = self.wo_qsa_set(wo.ty)?;
+        if let Some(code) = iq_extra_ty_code(wo.ty) {
+            dispatch_gemv_extra(&self.vk, &self.kernels, self.cmd, set, &wo, code, 0)?;
+        } else {
+            dispatch_gemv(
+                &self.vk,
+                &self.kernels,
+                self.cmd,
+                set,
+                &wo,
+                self.dense.tab_word,
+            )?;
+        }
+        barrier(&self.vk, self.cmd);
+        self.dispatch_combine(self.cmd, self.mhc_combine_wo_set);
+        barrier(&self.vk, self.cmd);
+        let mats = self.mhc_mats(l, false);
+        self.mhc_stage(self.cmd, mats, self.mhc_norm_sets[l][1], true)?;
+        barrier(&self.vk, self.cmd);
+        let roff = *self
+            .router_off
+            .get(l)
+            .ok_or_else(|| format!("qsa_attn_ffn_pipe: layer {l} out of range"))?;
+        self.kernels.gemv_f32.dispatch(
+            &self.vk,
+            self.cmd,
+            self.mhc_router_dev_set,
+            &push_u32s(&[roff, self.gdn_hidden as u32, self.router_n as u32]),
+            [self.router_n as u32, 1, 1],
+        );
+        self.poll.finish(&self.vk, self.cmd, self.fence);
+        self.calls.set(self.calls.get() + 9);
+        Ok(self.read_host(&self.router_out, self.router_n))
     }
 
     // ---- round 130: layer-major batched prefill (`INF_QWEN4_BATCH`) ----
@@ -6118,7 +6207,9 @@ impl Qwen4Gpu {
                         std::thread::available_parallelism()
                             .map(|n| n.get())
                             .unwrap_or(8)
-                            .min(8)
+                            // 6 workers best with the GPU/driver threads on
+                            // this box (8 = 19.6, 6 = 19.9-20.2, 10+ slower).
+                            .min(6)
                     })
                     .clamp(1, 16);
                 *cp = Some(crate::cpu_share::CpuPool::new(t)?);
@@ -6543,11 +6634,13 @@ impl Qwen4Gpu {
             self.moe_pending.set(false);
         }
         let e = &self.exp[l];
-        // Round 146: CPU-share hybrid for non-IQ routed experts (Q6_K/Q4_K).
-        // Missed experts are computed by the persistent AVX2 CPU pool from the
-        // host arena (no PCIe weight DMA); the VRAM cache is still populated
-        // under a fill-then-admit policy so frequently reused experts move to
-        // GPU hits. `INF_QWEN4_CPU_SHARE=0` restores the pure DMA/LRU path.
+        // CPU-share hybrid for Q6_K/Q4_K routed experts (opt-in,
+        // `INF_QWEN4_CPU_SHARE=1`): missed experts are computed by the
+        // persistent AVX2 CPU pool from the host arena (no PCIe weight DMA);
+        // the VRAM cache fills empty slots and (with the default admit=999)
+        // does not promote/evict once full. On the host-decided Q6_K path this
+        // removes the ~28 ms/token PCIe cache-fill bottleneck (17.4 -> 20.2
+        // tok/s at 37 slots).
         let cpu_share_on = ids.len() <= 8
             && crate::cpu_share::expert_supported(e.gate_ty, e.up_ty, e.down_ty)
             && std::env::var("INF_QWEN4_CPU_SHARE")
@@ -6556,7 +6649,11 @@ impl Qwen4Gpu {
         let admit_thr: u32 = std::env::var("INF_QWEN4_CPU_SHARE_ADMIT")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(3)
+            // Fill the cache's empty slots, then never promote/evict: on this
+            // pack promotions cost ~0.4 ms/PCIe-copy each and measured slower
+            // than computing the miss on the AVX2 pool (admit 3 -> 17.4 t/s,
+            // admit 999 -> 20.2 t/s at 37 slots).
+            .unwrap_or(999)
             .max(1);
         // ---- expert cache lookup (LRU slots/layer) + DMA promotions from the
         //      imported host arena into cache slots.

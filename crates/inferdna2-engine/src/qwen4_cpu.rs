@@ -1336,12 +1336,17 @@ impl Qwen4Cpu {
         };
         let ff = self.cfg.moe_ffn as usize;
         let gpu_moe = self.gpu.as_ref().map(|g| g.gpu_moe_on()).unwrap_or(false);
-        if gpu_moe {
+        let host_gpu_qsa = !gpu_moe
+            && std::env::var("INF_QWEN4_HOST_MOE_GPU_QSA")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+        if gpu_moe || host_gpu_qsa {
             if let Some(gpu) = self.gpu.as_mut() {
                 gpu.prepare_qsa(self.max_ctx);
             }
         }
-        let gpu_qsa = gpu_moe && self.gpu.as_ref().map(|g| g.gpu_qsa_on()).unwrap_or(false);
+        let gpu_qsa =
+            (gpu_moe || host_gpu_qsa) && self.gpu.as_ref().map(|g| g.gpu_qsa_on()).unwrap_or(false);
         if let Some(gpu) = &self.gpu {
             if gpu_moe {
                 gpu.write_residual_deferred(&res)?;
@@ -1445,10 +1450,18 @@ impl Qwen4Cpu {
                     MixerW::Qsa(w) => {
                         let mats = gpu.qsa_mats(l).ok_or("GPU QSA projections missing")?;
                         if gpu_qsa {
-                            // Whole QSA layer (projections + GPU attention +
-                            // wo + ffn mHC + router + MoE) deferred on device.
                             let tsq = Instant::now();
-                            gpu.qsa_layer_gpu(l, mats, mhc_mats, comb, pos, ff)?;
+                            if gpu_moe {
+                                // Whole QSA layer (projections + GPU attention +
+                                // wo + ffn mHC + router + MoE) deferred on device.
+                                gpu.qsa_layer_gpu(l, mats, mhc_mats, comb, pos, ff)?;
+                            } else {
+                                // Host-MoE + GPU-QSA fast path: GPU attention +
+                                // wo + ffn mHC + router, then host top-k/CPU-share
+                                // MoE below (`moe_out`).
+                                gpu_router_logits =
+                                    Some(gpu.qsa_attn_ffn_pipe(l, mats, mhc_mats, comb, pos)?);
+                            }
                             t_qsa_proj += tsq.elapsed().as_secs_f64();
                             (Vec::new(), Vec::new())
                         } else {
@@ -1575,8 +1588,13 @@ impl Qwen4Cpu {
                 } else {
                     let logits = match &self.layers[l].mixer {
                         MixerW::Qsa(_) => {
-                            let mats = gpu.qsa_mats(l).ok_or("GPU QSA projections missing")?;
-                            gpu.mhc_ffn_pipe(l, Some((mats[5], &block)), false)?
+                            if let Some(v) = gpu_router_logits.take() {
+                                v
+                            } else {
+                                let mats =
+                                    gpu.qsa_mats(l).ok_or("GPU QSA projections missing")?;
+                                gpu.mhc_ffn_pipe(l, Some((mats[5], &block)), false)?
+                            }
                         }
                         // GDN layer: ffn mHC + router already ran in the fused
                         // attn+ffn submit (gdn_mix_pipe).

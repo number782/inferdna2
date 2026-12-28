@@ -70,16 +70,19 @@ supported** — see [STATUS.md](STATUS.md#models).
 .\target\release\inferdna2.exe run <muse> --prompt "The capital of France is" --max-new 32 --spec draft --draft S:\qwen4\dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --spec-k 14
 .\target\release\inferdna2.exe run <muse> --prompt "Describe this image." --mmproj S:\qwen4\mmproj-muse-glimmer-1.5-30b-f16.gguf --image shot.png --max-new 64
 
-# Qwen4 standard = UD-Q6_K_XL on the default GPU path (Q6_K GPU MoE + GPU QSA + snapshots)
+# Qwen4 standard = UD-Q6_K_XL; chat/default mode = GPU QSA + GPU MoE + snapshots
 $q6 = 'c:\llm\Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf'
 .\target\release\inferdna2.exe run $q6 --prompt "The capital of France is" --raw --max-new 32 --token-ids --ctx 4096
-.\tools\ref\qwen4_serve.ps1 -Ctx 4096 -Port 8080                     # recommended: 36 slots quiet (37 opportunistic, 32 safe), retries fallbacks
+.\tools\ref\qwen4_serve.ps1 -Ctx 4096 -Port 8080                     # chat: 36 slots quiet (37 opportunistic, 32 safe), snapshots, retries fallbacks
+.\tools\ref\qwen4_serve.ps1 -Mode fast -Ctx 4096 -Port 8080          # fastest single-turn: host f32 QSA + CPU-share MoE, 37 slots = 20.2 t/s (no snapshots)
 .\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080      # auto 32-slot cache; repeat prompts cached (snapshots); 16.8 t/s
 $env:INF_QWEN4_CACHE_SLOTS='36'; .\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080   # quiet desktop standard: 17.5 t/s (5.89 GiB)
 $env:INF_QWEN4_CACHE_SLOTS='37'; .\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080   # opportunistic if it fits: 17.9 t/s; can fail to host fallback -> use launcher
+$env:INF_QWEN4_HOST_MOE='1'; $env:INF_QWEN4_CPU_SHARE='1'; $env:INF_QWEN4_CACHE_SLOTS='37'; .\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080  # fast mode (20.2 t/s, no snapshots)
 $env:INF_QWEN4_CACHE_SLOTS='24'; .\target\release\inferdna2.exe serve $q6 --ctx 32768 --port 8080  # GPU QSA 400 MiB
 $env:INF_QWEN4_QSA_KV='f16'; .\target\release\inferdna2.exe run $q6 --prompt "The capital of Germany is" --raw --max-new 8 --ctx 4096  # near-lossless QSA; +50 MiB -> 36 slots
-$env:INF_QWEN4_HOST_MOE='1'; .\target\release\inferdna2.exe run $q6 --prompt "…" --raw --max-new 32 --ctx 4096   # f32 host QSA/host MoE (no snapshots; 18.9–20.5 t/s short, near-ties differ from q8/llama)
+$env:INF_QWEN4_HOST_MOE='1'; .\target\release\inferdna2.exe run $q6 --prompt "…" --raw --max-new 32 --ctx 4096   # f32 host QSA/host MoE baseline 18.4 t/s @36 (no CPU-share)
+$env:INF_QWEN4_HOST_MOE='1'; $env:INF_QWEN4_HOST_MOE_GPU_QSA='1'; $env:INF_QWEN4_CPU_SHARE='1'; .\target\release\inferdna2.exe run $q6 --prompt "…" --raw --max-new 32 --ctx 4096   # experimental host MoE + GPU QSA (17.2 t/s @36 short; snapshots allowed)
 .\target\release\inferdna2.exe mtpcheck $q6 --mtp c:\llm\mtp-Qwen4-35B-A3B-Q8_0.gguf --prompt "The capital of France is" --max-new 16   # MTP math/acceptance probe (host reference; --spec mtp not wired yet)
 
 # Qwen4 IQ3_XXS oracle / reference path (unchanged)

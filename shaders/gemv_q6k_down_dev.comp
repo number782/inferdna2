@@ -7,6 +7,7 @@
 layout(local_size_x = 256) in;
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
 layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
 layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
@@ -86,39 +87,38 @@ void main() {
     if (eidx >= n_used) return;
     uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
     uint wave = wg * waves + sg;
-    uint r = wave;
-    if (r >= out_dim) return;
+    // 4 rows per wave: lanes 0..7 row0, 8..15 row1, ...; within a row the 8
+    // lanes cover (block 0/1 x sub 0..3) in gemv_q6_k's weight-window layout
+    // (one 5-word window per ql/ql+32/qh stream, 4 calls each).
+    uint row_in_wave = lane >> 3u;
+    uint t = lane & 7u;
+    uint b0 = t >> 2u;
+    uint sub = t & 3u;
+    uint n = sub >> 1u;
+    uint hi = sub & 1u;
+    uint l_start = hi * 16u;
+    uint isv = hi;
+    uint r = wave * 4u + row_in_wave;
+    bool valid = r < out_dim;
+    uint rr = valid ? r : 0u;
     uint nblocks = in_dim >> 8u;
     uint row_bytes = nblocks * 210u;
     uint wbase = meta[meta_off + 8u + eidx];
-    uint base = wbase + r * row_bytes;
+    uint base = wbase + rr * row_bytes;
     uint xeb = x_base + eidx * x_stride;
     float acc = 0.0;
-    uint total = nblocks * 16u;
-    for (uint t = lane; t < total; t += 32u) {
-        uint b = t >> 4u;
-        uint rem = t & 15u;
-        uint sub = rem >> 2u;
-        uint call = rem & 3u;
-        uint n = sub >> 1u;
-        uint hi = sub & 1u;
-        uint l_start = hi * 16u;
-        uint isv = hi;
+    for (uint b = b0; b < nblocks; b += 2u) {
         uint boff = base + b * 210u;
         float d = wh(boff + 208u);
-        uint ql = boff + n * 64u + l_start + call * 4u;
-        uint qh = boff + 128u + n * 32u + l_start + call * 4u;
+        uint ql = boff + n * 64u + l_start;
+        uint qh = boff + 128u + n * 32u + l_start;
         uint scn = boff + 192u + n * 8u + isv;
         float s1 = float(s8(scn + 0u));
         float s2 = float(s8(scn + 2u));
         float s3 = float(s8(scn + 4u));
         float s4 = float(s8(scn + 6u));
-        uint eb = b * 256u + n * 128u + l_start + call * 4u;
+        uint eb = b * 256u + n * 128u + l_start;
         uint e4 = xeb + (eb >> 2u);
-        vec4 a0 = xv[e4 + 0u];
-        vec4 b0v = xv[e4 + 8u];
-        vec4 c0 = xv[e4 + 16u];
-        vec4 e0 = xv[e4 + 24u];
         uint sh = (ql & 3u) << 3u;
         uint wl0 = ql >> 2u;
         uint wl1 = (ql + 32u) >> 2u;
@@ -127,8 +127,21 @@ void main() {
         uint m0 = w[wl1 + 0u], m1 = w[wl1 + 1u], m2 = w[wl1 + 2u], m3 = w[wl1 + 3u], m4 = w[wl1 + 4u];
         uint h0 = w[whb + 0u], h1 = w[whb + 1u], h2 = w[whb + 2u], h3 = w[whb + 3u], h4 = w[whb + 4u];
         q6_dot4(pack4(l0, l1, sh), pack4(m0, m1, sh), pack4(h0, h1, sh),
-                a0, b0v, c0, e0, d, s1, s2, s3, s4, acc);
+                xv[e4 + 0u], xv[e4 + 8u], xv[e4 + 16u], xv[e4 + 24u],
+                d, s1, s2, s3, s4, acc);
+        q6_dot4(pack4(l1, l2, sh), pack4(m1, m2, sh), pack4(h1, h2, sh),
+                xv[e4 + 1u], xv[e4 + 9u], xv[e4 + 17u], xv[e4 + 25u],
+                d, s1, s2, s3, s4, acc);
+        q6_dot4(pack4(l2, l3, sh), pack4(m2, m3, sh), pack4(h2, h3, sh),
+                xv[e4 + 2u], xv[e4 + 10u], xv[e4 + 18u], xv[e4 + 26u],
+                d, s1, s2, s3, s4, acc);
+        q6_dot4(pack4(l3, l4, sh), pack4(m3, m4, sh), pack4(h3, h4, sh),
+                xv[e4 + 3u], xv[e4 + 11u], xv[e4 + 19u], xv[e4 + 27u],
+                d, s1, s2, s3, s4, acc);
     }
-    acc = subgroupAdd(acc);
-    if (lane == 0u) o[o_base + eidx * o_stride + r] = acc;
+    // Sum the 8 lanes of this row without crossing row boundaries.
+    acc += subgroupShuffleXor(acc, 1u);
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 4u);
+    if (valid && t == 0u) o[o_base + eidx * o_stride + r] = acc;
 }
