@@ -159,7 +159,9 @@ unimplemented-architecture assessments.
    8192→32768 entries and forced radix for >8192 pools; kernel bench 32772
    set-exact (7.7e-7), 33000 attention 2.8e-4 with 37/512 pools swapped at the
    score cutoff from f32 indexer accumulation (1.4e-4) — near-tie, not a kernel
-   bug; e2e long positions not exercised; MTP (`blk.40`) and prompt batching are
+   bug; e2e long positions not exercised; ctx131072 compact serve (20 slots):
+   short_cold 14.2 t/s, p61 repeat 0 ms cached=61, gen 13.0–14.2 t/s;
+   MTP (`blk.40`) and prompt batching are
    assessed but not implemented; MoE cache-miss copy ~6–8 ms/token remains;
    long-context GQA-shared attention is slower here (env opt-in only).
 3. **Qwen4 host fallbacks** (`INF_QWEN4_HOST_QSA=1`, `INF_QWEN4_HOST_MOE=1`,

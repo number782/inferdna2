@@ -53,7 +53,11 @@ milliseconds actually go, what is validated, and the remaining gaps.
     with CPU scores to **1.4e-4** (2.3e-4 at 32772; f32 accumulation order),
     **37/512 pools swap at the score cutoff** and attention differs by
     **2.8e-4** (<2e-3) — a near-tie selection effect, not a kernel bug.
-    65k/131k end-to-end runs are still only at pos 61.
+    **Round-12 e2e at ctx131072 (20 slots, compact bench)**: health 17.3 s;
+    short_cold 32-gen **14.2 t/s** (prompt 489 ms), short_repeat 0 ms cached=5
+    **14.1 t/s**, warm64 **13.8 t/s**, p61_cold prompt 4.44 s (56 new), p61_repeat
+    **0 ms cached=61** (Q4HS snapshot at 131k ctx) gen 13.0 t/s. All positions
+    in these runs are still < 1k; >32k positions remain unexercised e2e.
 - **Where the ms go (dev/chat path, 36 slots, 57.0 ms/step)** — corrected:
   - `INF_QWEN4_SKIP_MOE=1` (skip whole MoE block): **22.8 ms** → MoE ≈ 34 ms.
   - `INF_QWEN4_MOE_NODMA=1` (skip device cache fill only): **28.8 ms** →
@@ -370,6 +374,14 @@ Dev/chat, 36 slots, **57.0 ms/step**:
     7.7e-7). The bench now asserts indexer keys vs CPU < 5e-3 and prints
     `set_diff`/`keys_vs_cpu`. So >32k GPU QSA is numerically consistent with
     the host reference; end-to-end 65k/131k was still only exercised at pos 61.
+  - **Round-12 shader promotions + 131k e2e**: replacing the three
+    `vkCmdCopyBuffer` promotion copies with the device-side `moe_cache_copy`
+    shader (host-imported arena → cache; meta uploaded from the host mirror)
+    produced identical outputs but **no speed change**: 128-gen 22.4 vs 22.5
+    t/s in one A/B pair and 21.2 vs 21.4 in another (within noise). The DMA
+    path is already bandwidth-bound; experiment reverted. `ctx131072` compact
+    serve (20 slots) validated snapshots: p61_repeat 0 ms cached=61, short
+    repeat 0 ms cached=5; decode 13.8–14.2 t/s.
   - **Fast vs chat prefill crossover**: p257 fast 13.93 s vs chat batch
     13.24 s; p617 fast 37.7 s vs chat 30.6 s. Fast wins decode/short prompts
     (26.3 repeat, 21.9 cold short); **use `-Mode chat` for prompts >~150
@@ -468,6 +480,8 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   QSA high-position kernel bench: `INF_QSA_TEST_POS={2100,16000,32772,32768,33000}`
   `cargo test --release -p inferdna2-engine --lib qsa_gpu_bench -- --ignored --nocapture`;
   bench prints `keys_vs_cpu` / `set_diff` (round 11).
+  `q6_ctx131k.json` + `q4_bench/logs/q6_ctx131k.json` (ctx 131k compact serve);
+  `q6fast_shpromo_*` (shader-promotion A/B).
 - Correctness: `q4_qsa_*`, `q4_qsahost_report.md`.
 - Bench/reports: `q4_bench_report.md`, `q4_cpufast_report.md`,
   `q4_hostmoe_report.md`, `q4_mtp_report.md`, `q4_qsahost_report.md`.
@@ -489,4 +503,7 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   attention 2.8e-4 with differing pool set); round-11 follow-up = this commit
   (diagnosed 33000 pool-set difference: indexer keys vs CPU maxdiff 1.4e-4
   from f32 accumulation, 37/512 near-cutoff swaps, attention 2.8e-4;
-  near-tie not kernel bug; bench asserts keys <5e-3 and reports set_diff).
+  near-tie not kernel bug; bench asserts keys <5e-3 and reports set_diff);
+  round-12 follow-up = this commit (shader-promotion A/B neutral → reverted;
+  ctx131072 compact serve validated Q4HS snapshots: p61 0 ms cached=61,
+  short repeat 0 ms cached=5, decode 13.8–14.2 t/s).
