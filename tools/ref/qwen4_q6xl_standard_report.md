@@ -93,9 +93,11 @@ milliseconds actually go, what is validated, and the remaining gaps.
 - **No host-QSA bug**: host/CPU f32 QSA matches GPU f16 to max|Δlogit| 0.00185;
   host Q8_0 round-trip reproduces GPU q8 to 0.00007. q8 QSA K/V is lossy and
   llama-like at near-ties (Germany/France); `INF_QWEN4_QSA_KV=f16` near-lossless.
-- **Slot ceilings**: dev 36 reliable (37 fits only at free ≥~7.1 GiB; 38 fails);
-  host fast 37 fits (38 fails); host fast launcher real-launch test: 37 READY,
-  `/health` ok. Auto-fit cap 32 remains safe default.
+- **Slot ceilings (round 18)**: chat/dev **41 slots** fit with ~7.0 GiB free
+  (cache 4036 MiB; Q6_K int8 head or Q8 head), **38** with `-HeadQ6` at
+  ~6.2 GiB, **36** without at ~6.3 GiB; 42+ caps at 41. Fast-mode 37 remains
+  the practical ceiling (fast 38 was slower, 16.2 t/s). Auto-fit cap 32
+  remains safe default.
 - **llama.cpp**: no-MTP 16.4–17.3 tok/s; MTP greedy steady 20.8–24.5; cold
   prefill 61/262/617 tok 2.16/2.91/3.73 s vs dev ~3.15/13.1/30.6 s. Fast mode
   **now beats llama MTP on warm/repeat (25.7–25.9 vs 20.8–24.5)** and matches
@@ -470,6 +472,17 @@ Dev/chat, 36 slots, **57.0 ms/step**:
     still fits; 42+ caps at 41. Launcher auto-picks 41 at ≥7.0 GiB free,
     38 with `-HeadQ6` at ≥6.2 GiB. **Still not 8–10 s / 20 s**; MTP and
     33k e2e remain open.
+  - **Round-19 long-position e2e + parities**: added `--prompt-file` to
+    `run` and `--file` to `tok` (long prompts without command-line limits;
+    `run` logs the prompt token count). A 195-section technical prompt is
+    **33,556 tokens** (ctx 40960; 36 slots; hybrid GDN; raw, greedy, 32 new)
+    with passcodes `K7M2QX9PL4` / `V3N8RT6WZ1` at ~25 % / ~75 %. q8_0 and
+    f16 QSA runs are compared at >32k positions (below). `q4-qsahost`
+    report confirms host f32 QSA matches GPU f16 to 0.00185 and emulated
+    q8 to 7e-5: the q8-vs-f16 branch flips are the q8_0 K/V representation
+    amplified by MoE near-ties, not a kernel bug; `INF_QWEN4_QSA_KV=f16`
+    is the near-lossless option (state 50→85 MiB at ctx 4096, 400→680 MiB
+    at ctx 32768).
   - **Fast vs chat prefill crossover**: p257 fast 13.93 s vs chat batch
     13.24 s; p617 fast 37.7 s vs chat 30.6 s. Fast wins decode/short prompts
     (26.3 repeat, 21.9 cold short); **use `-Mode chat` for prompts >~150

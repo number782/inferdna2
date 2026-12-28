@@ -156,7 +156,8 @@ fn print_help() {
     println!("      --image <path>               RGB image (PNG/JPEG, repeatable) to encode and feed at <|patch|>");
     println!("                                   (run/chat; requires chat template, i.e. no --raw; Muse CPU only)");
     println!("      --image-max-tokens <n>       smart_resize budget in merged 28px cells (default 1024; 896x896 -> 1024 emb)");
-    println!("      --prompt <text>              prompt text (default: \"Hello\")");
+println!("      --prompt <text>              prompt text (default: \"Hello\")");
+println!("      --prompt-file <path>         read prompt text from a UTF-8 file (long prompts)");
     println!("      --prompt-ids <a,b,c>         bypass tokenizer; feed these token ids");
     println!("      --ids-file <path>            read comma/whitespace separated token ids from a file");
     println!("      --max-new <n>                tokens to generate (default 8)");
@@ -550,19 +551,34 @@ fn dump_gguf(path: &str, verbose: bool) -> Result<(), String> {
 
 fn cmd_tok(args: &[String]) -> Result<(), String> {
     let Some(model) = args.first() else {
-        return Err("usage: inferdna2 tok <model.gguf> <text...> [--chat] [--think]".into());
+        return Err("usage: inferdna2 tok <model.gguf> <text...> [--chat] [--think] [--file <path>]".into());
     };
     let mut chat = false;
     let mut think = false;
+    let mut file: Option<String> = None;
     let mut words: Vec<&str> = Vec::new();
-    for a in &args[1..] {
-        match a.as_str() {
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
             "--chat" => chat = true,
             "--think" => think = true,
-            _ => words.push(a.as_str()),
+            "--file" => {
+                i += 1;
+                file = Some(
+                    args.get(i)
+                        .ok_or("--file needs a path")?
+                        .clone(),
+                );
+            }
+            a => words.push(a),
         }
+        i += 1;
     }
-    let text = words.join(" ");
+    let text = match file {
+        Some(path) => std::fs::read_to_string(&path)
+            .map_err(|e| format!("read --file {path}: {e}"))?,
+        None => words.join(" "),
+    };
     let g = Gguf::open(model)?;
     let tok = Tokenizer::from_gguf(&g)?;
     let full = if chat {
@@ -650,6 +666,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut prompt: Option<String> = None;
     let mut prompt_ids: Option<Vec<u32>> = None;
     let mut ids_file: Option<String> = None;
+    let mut prompt_file: Option<String> = None;
     let mut max_new: usize = 8;
     let mut raw = false;
     let mut think = false;
@@ -668,6 +685,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         let a = args[i].as_str();
         match a {
             "--prompt" => prompt = Some(val(args, &mut i, a)?.to_string()),
+            "--prompt-file" => prompt_file = Some(val(args, &mut i, a)?.to_string()),
             "--prompt-ids" => {
                 let s = val(args, &mut i, a)?;
                 prompt_ids = Some(
@@ -792,7 +810,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         image_ranges = ranges;
         ids
     } else {
-        let text = prompt.unwrap_or_else(|| "Hello".to_string());
+        let text = if let Some(path) = prompt_file.as_deref() {
+            std::fs::read_to_string(path)
+                .map_err(|e| format!("read --prompt-file {path}: {e}"))?
+        } else {
+            prompt.unwrap_or_else(|| "Hello".to_string())
+        };
         if raw {
             sess.tok.encode(&text)
         } else {

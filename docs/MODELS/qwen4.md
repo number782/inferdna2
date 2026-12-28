@@ -66,8 +66,11 @@ Current-state reference for the `qwen4exp` backend. Round history and raw measur
 > keeps GPU QSA (400 MiB); auto picks chat above 8192. **QSA K/V caveat:** default q8_0 differs from f32/f16 at near-ties
 > (`Germany` first-token f32/F16 `Ġ__` 16.2404 vs `ĠBerlin` 16.2220; q8 flips
 > to Berlin, matching llama q4_0). Host f32 QSA matches GPU f16 to
-> max|Δlogit|=0.00185; no host-QSA bug. `INF_QWEN4_QSA_KV=f16` is the
-> near-lossless option (+50 MiB at ctx4096 → 36 slots). Per-layer serial:
+> max|Δlogit|=0.00185; no host-QSA bug (host/q8 emulation matches GPU q8 to
+> 7e-5; report `tools/ref/scan_work/q4_qsahost_report.md`).
+> `INF_QWEN4_QSA_KV=f16` is the near-lossless option: state 50→85 MiB at
+> ctx4096 (+35; ~40 slots at 7.0 GiB free), 400→680 MiB at ctx32768 (+280).
+> Per-layer serial:
 > ~1.1–1.2 ms each, head ~3 ms, PLE 0.05 ms (host fallback 10 ms). MTP: math/acceptance validated
 > (France 69 %, Germany 93 %, Python 65 %; host reference + `inferdna2
 > mtpcheck` now merged in main), GPU draft + batched verify + `--spec mtp`
