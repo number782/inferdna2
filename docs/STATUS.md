@@ -171,7 +171,11 @@ unimplemented-architecture assessments.
    **Q6_K head** opt-in (`INF_QWEN4_HEAD_Q6=1`): output head Q8_0→Q6_K
    515.3→397.9 MiB (−117.5 MiB > 98 MiB 38-slot shortfall), greedy ids
    identical on Germany/France at 8 slots, head-neutral decode there;
-   38-slot fit unverified under external GPU load;
+   38-slot fit unverified under external GPU load; **row-split hybrid GDN
+   MoE** (`INF_QWEN4_BATCH_HYBRID=1`): 8-slot p61 prompt 4.85 s (all-CPU
+   3.38 s, GPU 8.58 s), 16-gen 8.5 t/s, ids `…,1521`; projected p257 ≈9.5 s
+   at 36 slots, unverified (36-slot init now fails post-cache 11 KB alloc
+   under external GPU pressure, with or without Q6_K head);
    MTP (`blk.40`) and prompt batching are
    assessed but not implemented; MoE cache-miss copy ~6–8 ms/token remains;
    long-context GQA-shared attention is slower here (env opt-in only).

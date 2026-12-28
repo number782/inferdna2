@@ -83,7 +83,12 @@ options, env vars, troubleshooting). Highlights:
   on when cache slots ≤ 12; experts read from the GGUF mmap by default
   (`INF_QWEN4_BATCH_CPU_MOE_MMAP=0` → arena, mmap ~10–18 % faster). 8 slots
   p61 prompt 3.43 s vs 8.58 s GPU (2.5×), 16-gen 8.3 vs 6.4 t/s, ids exact
-  vs arena; p257 14.79 s (still above the 8–10 s target). Not implemented/closed: cache slots >90 blocked by
+  vs arena; p257 14.79 s (still above the 8–10 s target).
+  `INF_QWEN4_BATCH_HYBRID=1` row-splits GDN MoE (odd rows CPU, even rows GPU
+  cache, overlapped; QSA all-GPU): 8-slot p61 4.85 s, ids exact; projected
+  p257 ≈9.5 s at 36 slots, but 36-slot timing is unverified because external
+  GPU memory pressure now fails 36-slot init at a post-cache 11 KB alloc.
+  Not implemented/closed: cache slots >90 blocked by
   hard u32 4 GiB−1 MiB offset cap (clamp 90; needs u64/segmented offsets);
   grouped/async MoE per-row (≈660k dispatches at 2058; needs multi-row router/
   union cache plan/grouped GEMMs); mHC multi-row down kernel; Qwen4 MTP/DFlash2

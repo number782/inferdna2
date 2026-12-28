@@ -428,6 +428,20 @@ Dev/chat, 36 slots, **57.0 ms/step**:
     8–10 s target. 38-slot/headroom re-test still blocked by external GPU
     memory pressure (38-slot init now reaches the post-cache staging alloc
     and fails at 11 KB; BATCH_M=12 did not help, reverted to 16).
+  - **Round-16 row-split hybrid GDN MoE (`INF_QWEN4_BATCH_HYBRID=1`)**:
+    async CPU-MoE job (`batch_cpu_moe_start`/`finish`) now overlaps with a
+    second ring command: GDN layers send odd rows (+ last row) to the CPU
+    pool (mmap experts) while even rows run the normal GPU cache/DMA path,
+    then CPU post-MoE is a third ring command; QSA layers keep the GPU MoE
+    path. `head_last` on the last row stays in the CPU group and is posted
+    last. At 8 slots p61: prompt **4.85 s** (all-CPU 3.38 s, GPU 8.58 s),
+    16-gen 8.5 t/s, greedy ids `…,9338,1521` (same as all-CPU/arena; GPU
+    path gives `…,11` near-tie). **36-slot timing not verifiable in this
+    session**: external GPU memory pressure now fails even 36-slot init at
+    the same 11 KB post-cache allocation (with or without Q6_K head).
+    Projection from the 8-slot components: GDN MoE ~7.1 s of p257's 13.24 s
+    GPU prefill → ~3.6 s hybrid, total ≈9.5 s (target 8–10 s) once 36 slots
+    fit again; needs a quiet-GPU re-run.
   - **Fast vs chat prefill crossover**: p257 fast 13.93 s vs chat batch
     13.24 s; p617 fast 37.7 s vs chat 30.6 s. Fast wins decode/short prompts
     (26.3 repeat, 21.9 cold short); **use `-Mode chat` for prompts >~150
@@ -482,10 +496,14 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
    the arena. It **does** win when the GPU cache is small: at 8 slots p61
    prefill **3.43 s** vs 8.58 s GPU (`=auto` enables CPU MoE when slots ≤ 12),
    greedy ids match the arena path exactly (the last-token near-tie flip is
-   vs the GPU path); 16-gen decode 8.3 vs 6.4 t/s. Remaining unlock for 8–10 s:
-   hybrid GPU-cache hits + CPU misses in the batch and/or a faster
-   mmap/arena read path; then reuse the grouped primitive as the MTP
-   verifier. Fast mode still uses prompt-phase admit=12/16 (p257 13.93 s,
+   vs the GPU path); 16-gen decode 8.3 vs 6.4 t/s. **Round-16 row-split
+   hybrid GDN MoE** (`INF_QWEN4_BATCH_HYBRID=1`) overlaps CPU rows with GPU
+   rows; 8-slot p61 4.85 s, ids `…,1521`; projected p257 ≈9.5 s from the
+   GDN-MoE share (7.1 s GPU → ~3.6 s hybrid) but **36-slot verification is
+   blocked**: external GPU memory pressure now fails 36-slot init at the
+   same 11 KB post-cache alloc with or without Q6_K head. Re-test on a quiet
+   GPU; then reuse the grouped primitive as the MTP verifier. Fast mode
+   still uses prompt-phase admit=12/16 (p257 13.93 s,
    p617 37.7 s): route prompts >~150 tokens to `-Mode chat`.
 4. **Decode non-MoE 23 ms**: QSA/GDN/dense kernel efficiency, head 3 ms,
    host sync overhead; long-context host QSA slows. Fast-mode admission=4 now
@@ -551,6 +569,9 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   Mmap CPU MoE: `bcm_mmap_{0,1}.log` (arena vs mmap p61), `bcm_mmap_verify.log`
   (ids exact), `bcm_mmap_p257.log` (8-slot p257 14.79 s), `fast38_q6*.log`
   (38-slot probes).
+  Hybrid GDN MoE: `hybrid_p61_s8.log` (8-slot p61 4.85 s, ids exact),
+  `chat36_probe.log` / `chat36_q6probe.log` (36-slot init blocked under
+  external GPU load), `async_refactor_check.log` (all-CPU regression).
 - Correctness: `q4_qsa_*`, `q4_qsahost_report.md`.
 - Bench/reports: `q4_bench_report.md`, `q4_cpufast_report.md`,
   `q4_hostmoe_report.md`, `q4_mtp_report.md`, `q4_qsahost_report.md`.
@@ -585,3 +606,7 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   Round-15 follow-up = this commit (batch CPU MoE mmap read default:
   16-row pool 18.97→15.55 ms, 8-slot p61 prompt 4.04→3.43 s, 8.3 t/s gen,
   ids exact; p257 14.79 s, still above 8–10 s target).
+  Round-16 follow-up = this commit (row-split hybrid GDN MoE: async CPU job
+  overlapped with GPU rows in a second ring command, CPU post in a third;
+  8-slot p61 4.85 s, ids `…,1521`; projected p257 ≈9.5 s; 36-slot
+  verification blocked by external GPU memory pressure).
