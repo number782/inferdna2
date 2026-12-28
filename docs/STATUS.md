@@ -169,17 +169,19 @@ unimplemented-architecture assessments.
    `BATCH_M=15`. **Q6_K head** opt-in (`INF_QWEN4_HEAD_Q6=1`): Q8_0→Q6_K
    515.3→397.9 MiB (−117.5 MiB), int8-dot `gemv_i8_q6k`, greedy ids
    identical to Q8 int8 head on Germany/France; 38 slots fit at ~6.2 GiB
-   free, 41 at ~7.0 GiB. **Batch CPU MoE** (`INF_QWEN4_BATCH_CPU_MOE=1|auto`;
-   `auto` at slots ≤12): 8-slot p61 prompt **3.43 s vs 8.58 s GPU** (2.5×),
-   16-gen 8.3 vs 6.4 t/s, ids exact (mmap read default; `_MMAP=0` → arena;
-   mmap 10–18 % faster); p257 14.79 s all-CPU. **Row-split hybrid GDN MoE**
-   (`INF_QWEN4_BATCH_HYBRID=1`): verified at 38/41 slots — p257 **12.97 s
-   GPU → 11.81 s (38) → 11.57 s (41)**, p617 **30.6 → 27.63 s (38)**, p61
-   38 prompt 3.05 s, 16-gen 16.1 t/s; still not 8–10 s / 20 s (per-layer
-   CPU pre/post + QSA all-GPU; mod=3 CPU 5/15 slower at 12.63 s).
-   Launcher `-HeadQ6`/`-Hybrid`/`-BatchCpuMoe`; auto picks 41 at ≥7.0 GiB
-   free, 38 with `-HeadQ6` at ≥6.2 GiB. MTP (`blk.40`) and 33k e2e are
-   assessed/bench-only, not implemented; MoE cache-miss copy
+    **Batch CPU MoE (default-on; `INF_QWEN4_BATCH_CPU_MOE=0` restores GPU
+    batch)**: 36-slot p257 **9.78 s** / p617 **22.38 s** vs GPU batch 13.26 /
+    38.56 s, greedy ids match, 128-gen chat decode 17.0 t/s, serve snapshots
+    intact; 8-slot p61 prompt **3.43 s vs 8.58 s GPU** (2.5×), 16-gen 8.3 vs
+    6.4 t/s, ids exact (mmap read default; `_MMAP=0` → arena; mmap 10–18 %
+    faster). **Row-split hybrid GDN MoE** (`INF_QWEN4_BATCH_HYBRID=1`, opt-in):
+    p257 10.65 s / p617 25.01 s at 36 slots (11.57 / 27.63 at 41/38 earlier).
+    Launcher `-HeadQ6`/`-Hybrid`/`-BatchCpuMoe`; auto picks 41 at ≥7.0 GiB
+    free, 38 with `-HeadQ6` at ≥6.2 GiB. **33,556-token e2e** (ctx 40960,
+    q8_0 QSA): 2,005 s prefill, both planted passcodes recovered exactly.
+    MTP (`blk.40`) cost measured net-negative (host draft 466 ms/round vs
+    246 ms target baseline); GPU draft/verify/`--spec mtp` deferred. MoE
+    cache-miss copy
    ~6–8 ms/token remains;
    long-context GQA-shared attention is slower here (env opt-in only).
 3. **Qwen4 host fallbacks** (`INF_QWEN4_HOST_QSA=1`, `INF_QWEN4_HOST_MOE=1`,

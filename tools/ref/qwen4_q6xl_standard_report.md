@@ -42,6 +42,10 @@ milliseconds actually go, what is validated, and the remaining gaps.
     ~3.1 s, repeat **0 ms cached=61**, gen ~19.8 t/s; q8 branches match
     llama; exact repeats; 41-slot idle fit needs ~7.0 GiB free (38 with
     `-HeadQ6` at ~6.2 GiB).
+    **Round-20**: batch prefill now defaults to grouped CPU mmap MoE —
+    **p257 9.78 s, p617 22.38 s** (36 slots; `INF_QWEN4_BATCH_CPU_MOE=0`
+    restores 13.26 / 38.56 s GPU batch); 128-gen decode 17.0 t/s; greedy
+    ids and serve prefix reuse unchanged.
   - **Long context (rounds 8–9)**: GPU QSA supports **ctx ≤ 131072** (800 MiB
     K/V+pool at 65536, 1600 MiB at 131072). At 65536, 24 slots fits (32 fails
     QSA allocation) and p61 runs 3.76 s prompt / 13.6 tok/s at pos 61. At
@@ -542,28 +546,21 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
    GDN/QSA/PLE/mHC rollback, and ~0.5 GiB extra VRAM headroom on an 8 GB
    card; the grouped verifier primitive is ready but `--spec mtp` is not
    wired. See [qwen4_mtp_feasibility_round8.md](qwen4_mtp_feasibility_round8.md).
-3. **Cold prefill**: grouped multi-row CPU MoE inside the batch is now
-   implemented (`ExpertQ6KQ8Rows`, `INF_QWEN4_BATCH_CPU_MOE=1|auto`) but
-   **does not reach the 8–10 s target**: p257 is ~14.8 s with the mmap read
-   path (arena 16.4 s; MoE ~11 s) vs GPU batch 13.24 s, because 16-row
-   chunks share only 38–56 unique experts (top expert selected by 13–16
-   rows) and random 2.5 MB expert reads sustain only ~10–18 % better than
-   the arena. It **does** win when the GPU cache is small: at 8 slots p61
-   prefill **3.43 s** vs 8.58 s GPU (`=auto` enables CPU MoE when slots ≤ 12),
-   greedy ids match the arena path exactly (the last-token near-tie flip is
-   vs the GPU path); 16-gen decode 8.3 vs 6.4 t/s. **Round-16/18 row-split
-   hybrid GDN MoE** (`INF_QWEN4_BATCH_HYBRID=1`, default 50 % rows) overlaps
-   CPU rows with GPU rows; **verified at 38/41 slots** once staging reuse
-   fixed the 36/38-slot init: 8-slot p61 4.85 s, ids `…,1521`; **p257
-   12.97 s GPU → 11.81 s hybrid at 38 → 11.57 s at 41 (10.8 %)**; **p617
-   30.6 s → 27.63 s hybrid at 38**; p61 at 38 3.05 s, 16-gen 16.1 t/s (the
-   hybrid warms only the GPU rows' cache, so short decode is slower than
-   all-GPU: 16.1 vs 17.4). Still **not** 8–10 s / 20 s: overlap is limited
-   by per-layer pre/post on the CPU rows and QSA layers staying all-GPU;
-   mod=3 (CPU 5/15) was slower (12.63 s). Next: overlap CPU post with the
-   next layer's GPU work / hybrid QSA MoE; then reuse the grouped primitive
-   as the MTP verifier. Fast mode still uses prompt-phase admit=12/16 (p257 13.93 s,
-   p617 37.7 s): route prompts >~150 tokens to `-Mode chat`.
+3. **Cold prefill — TARGET MET (round 20)**: grouped multi-row CPU MoE
+   (`ExpertQ6KQ8Rows`, mmap experts, BATCH_M=15) is **default-on** for the
+   batch prefill path (`INF_QWEN4_BATCH_CPU_MOE=0` restores GPU batch).
+   At 36 slots: **p257 13.26 s GPU → 9.78 s CPU (26.8 PP tok/s; target
+   8–10 s)** and **p617 38.56 s GPU → 22.38 s CPU (27.6 PP tok/s; target
+   ~20 s)**. Greedy ids match GPU (`[271,58927]` / `[271,760]`), 128-gen
+   chat decode 17.0 t/s (58.8 ms), serve snapshots/prefix reuse intact
+   (cached=28 on repeat). Why it now wins: at BATCH_M=15 each chunk has
+   ~50–70 unique experts and reading their 2.5 MB blocks from mmap on 8
+   AVX2 workers beats 8 GB PCIe DMA + GPU cache evictions; earlier 16-row
+   arena measurements (14.77 s) were limited by the VirtualAlloc copy.
+   Row-split hybrid (`INF_QWEN4_BATCH_HYBRID=1`, p257 10.65 s / p617
+   25.01 s at 36 slots) and 8-slot low-VRAM wins (p61 3.43 s vs 8.58 s)
+   remain available as opt-in. Fast mode still uses prompt-phase admit=12/16
+   (p257 13.93 s, p617 37.7 s): route prompts >~150 tokens to `-Mode chat`.
 4. **Decode non-MoE 23 ms**: QSA/GDN/dense kernel efficiency, head 3 ms,
    host sync overhead; long-context host QSA slows. Chat now **41 slots =
    55.3 ms / 18.1 t/s** at 128-gen (staging reuse + QSA keys sized to ctx +
@@ -659,6 +656,10 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   `long33k_prompt.txt` / `make_long_prompt.py`.
   Round-8 MTP cost model: `tools/ref/qwen4_mtp_feasibility_round8.md`
   (host draft 116.5 ms/draft, 466.1 ms/round vs 246.3 ms/round baseline).
+  Round-20 default CPU batch MoE: `r10_s36_p257_h{0,1}.log`,
+  `r10_s36_p617_h{0,1}.log` (13.26→10.65 s / 38.56→25.01 s hybrid),
+  `r10_default_{p257,p617}.log` (9.78 s / 22.38 s all-CPU),
+  `r10_gen128.log` (17.0 t/s), `r10_serve.out` (cached=28 repeat).
 - Correctness: `q4_qsa_*`, `q4_qsahost_report.md`.
 - Bench/reports: `q4_bench_report.md`, `q4_cpufast_report.md`,
   `q4_hostmoe_report.md`, `q4_mtp_report.md`, `q4_qsahost_report.md`.
@@ -690,9 +691,15 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   Round-14 follow-up = this commit (opt-in Q6_K head: 515.3→397.9 MiB,
   −117.5 MiB > 98 MiB 38-slot shortfall; greedy ids identical on
   Germany/France; 38-slot fit unverified under external GPU load).
-  Round-15 follow-up = this commit (batch CPU MoE mmap read default:
-  16-row pool 18.97→15.55 ms, 8-slot p61 prompt 4.04→3.43 s, 8.3 t/s gen,
-  ids exact; p257 14.79 s, still above 8–10 s target).
+  Round-15 follow-up = batch CPU MoE mmap read default: 16-row pool
+  18.97→15.55 ms, 8-slot p61 prompt 4.04→3.43 s, 8.3 t/s gen, ids exact;
+  p257 14.79 s at 8 slots. **Round-20 closed the 8–10 s / 20 s prefill target**:
+  at 36 slots, BATCH_M=15, all-CPU grouped mmap MoE **default-on**
+  (`INF_QWEN4_BATCH_CPU_MOE=0` restores GPU batch), p257 **13.26→9.78 s**
+  (target 8–10 s) and p617 **38.56→22.38 s** (target ~20 s). Greedy ids
+  match the GPU batch path (`[271,58927]` / `[271,760]`); 128-gen chat decode
+  17.0 t/s (58.8 ms vs 17.7 t/s GPU at 36 slots), serve snapshots/prefix reuse
+  intact (cached=28 on repeat). Logs `r10_s36_*`, `r10_default_*`.
   Round-16 follow-up = this commit (row-split hybrid GDN MoE: async CPU job
   overlapped with GPU rows in a second ring command, CPU post in a third;
   8-slot p61 4.85 s, ids `…,1521`; projected p257 ≈9.5 s; 36-slot

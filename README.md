@@ -77,13 +77,14 @@ options, env vars, troubleshooting). Highlights:
   per-row combine reading `batch_o`; old loop fallback. Clean A/B: 2058
   45.04→41.54 s / 45.18→41.63 s (**−7.8 %**, identical `The capital`), 4096
   96.95→86.90 s (**−10.3 %**, `is Paris`), 32 ids `[11751,13]` same; snapshots
-  PASS (cached 62/62 etc). **Batch CPU MoE (follow-up, opt-in)**:
-  `INF_QWEN4_BATCH_CPU_MOE=1|auto` runs routed Q6_K experts on the CPU pool
+  PASS (cached 62/62 etc). **Batch CPU MoE (default-on since round 20)**:
+  `INF_QWEN4_BATCH_CPU_MOE=0` restores GPU batch; runs routed Q6_K experts on the CPU pool
   (grouped per unique expert, weight-row reuse; shared stays GPU); `auto` is
   on when cache slots ≤ 12; experts read from the GGUF mmap by default
   (`INF_QWEN4_BATCH_CPU_MOE_MMAP=0` → arena, mmap ~10–18 % faster). 8 slots
   p61 prompt 3.43 s vs 8.58 s GPU (2.5×), 16-gen 8.3 vs 6.4 t/s, ids exact
-  vs arena; p257 14.79 s (still above the 8–10 s target).
+  vs arena; **p257 9.78 s / p617 22.38 s at 36 slots** (GPU batch
+  13.26 / 38.56 s), greedy ids match, 128-gen decode 17.0 t/s.
   `INF_QWEN4_BATCH_HYBRID=1` row-splits GDN MoE (odd rows CPU, even rows GPU
   cache, overlapped; QSA all-GPU): **p257 12.97→11.81 s (38 slots) / 11.57 s
   (41)**, **p617 30.6→27.63 s (38)**, p61 at 38 3.05 s; still not 8–10 s /

@@ -6358,14 +6358,13 @@ impl Qwen4Gpu {
     /// (8.07 s of the 13.24 s p257 prefill) and reuses each expert's weights
     /// across rows through L3 by scheduling tasks grouped by expert id.
     fn batch_cpu_moe_on(&self) -> bool {
-        match std::env::var("INF_QWEN4_BATCH_CPU_MOE") {
-            Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
-            // Low-VRAM regime: the GPU expert cache is tiny (<=12 slots), so
-            // GPU prefill DMA explodes; CPU MoE is independent of cache size
-            // (p61 prompt at 8 slots: 3.8 s vs 8.6 s GPU).
-            Ok(v) if v.eq_ignore_ascii_case("auto") => self.cache_slots <= 12,
-            _ => false,
-        }
+        // All-CPU batch MoE wins cold prefill across cache sizes at BATCH_M=15
+        // (p257 9.07 s vs 13.26 s GPU, p617 22.27 vs 38.56 s at 36 slots),
+        // while snapshots/prefix reuse stay on the GPU decode path.
+        // Default on; `INF_QWEN4_BATCH_CPU_MOE=0` restores the GPU batch path.
+        std::env::var("INF_QWEN4_BATCH_CPU_MOE")
+            .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")))
+            .unwrap_or(true)
     }
 
     /// Row-split hybrid batch MoE for GDN layers: half the rows use the CPU
@@ -6373,7 +6372,10 @@ impl Qwen4Gpu {
     /// path concurrently. `INF_QWEN4_BATCH_HYBRID=1`; QSA layers keep the GPU
     /// MoE path so the cache stays warm from the first half of each layer.
     fn batch_hybrid_on(&self) -> bool {
-        std::env::var("INF_QWEN4_BATCH_HYBRID")
+        // CPU batch MoE is now default-on; hybrid requires it explicitly so
+        // setting INF_QWEN4_BATCH_HYBRID=1 alone selects the row split.
+        self.batch_cpu_moe_on()
+            && std::env::var("INF_QWEN4_BATCH_HYBRID")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
     }

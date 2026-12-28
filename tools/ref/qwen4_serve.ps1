@@ -161,7 +161,7 @@ $env:INF_QWEN4_HOST_MOE_GPU_QSA = $null
 $env:INF_QWEN4_CPU_SHARE = $null
 $env:INF_QWEN4_HEAD_Q6 = if ($HeadQ6) { "1" } else { $null }
 $env:INF_QWEN4_BATCH_HYBRID = if ($Hybrid) { "1" } else { $null }
-$env:INF_QWEN4_BATCH_CPU_MOE = if ($BatchCpuMoe) { "auto" } else { $null }
+$env:INF_QWEN4_BATCH_CPU_MOE = if ($BatchCpuMoe) { "1" } else { $null }
 if ($Mode -eq "fast") {
     $env:INF_QWEN4_HOST_MOE = "1"
     $env:INF_QWEN4_CPU_SHARE = "1"
