@@ -715,6 +715,11 @@ pub struct Qwen4Gpu {
     exp: Vec<ExpertInfo>,
     arena: Vec<Buffer>,
     arena_ptrs: Vec<*mut u8>,
+    /// Raw mmap pointers (gate, up, down) for each layer's routed experts
+    /// (`GgufSet` stays alive in `Qwen4Cpu`). Used by the opt-in batch CPU MoE
+    /// path to read expert weights from the page cache instead of the
+    /// imported arena; valid while the model is open.
+    expert_mmap: Vec<[usize; 3]>,
     arena_idx: Vec<[usize; 3]>,
     /// Prompt-prefill admission phase (`moe()` host cache): long prompts
     /// (>=128 tokens) promote less eagerly (admit=12) so the prompt does not
@@ -1545,12 +1550,14 @@ impl Qwen4Gpu {
         let mut exp = Vec::with_capacity(n_layer);
         let mut arena = Vec::with_capacity(n_layer * 3);
         let mut arena_ptrs: Vec<*mut u8> = Vec::with_capacity(n_layer * 3);
+        let mut expert_mmap: Vec<[usize; 3]> = Vec::with_capacity(n_layer);
         let mut arena_idx = vec![[usize::MAX; 3]; n_layer];
         let mut arena_bytes = 0u64;
         let mut max_stride = 0u64;
         for l in 0..n_layer {
             let mut ty = [GgmlType::Q8_0; 3];
             let mut per = [0u64; 3];
+            let mut mm = [0usize; 3];
             for (k, suffix) in [
                 "ffn_gate_exps.weight",
                 "ffn_up_exps.weight",
@@ -1562,6 +1569,7 @@ impl Qwen4Gpu {
                 let name = format!("blk.{l}.{suffix}");
                 let t = g.tensor(&name).ok_or_else(|| format!("missing {name}"))?;
                 let data = g.tensor_bytes(&name).ok_or_else(|| format!("cannot read {name}"))?;
+                mm[k] = data.as_ptr() as usize;
                 ty[k] = t.ty;
                 if t.byte_size % n_experts as u64 != 0 {
                     return Err(format!("{name}: byte_size {} not divisible by {n_experts}", t.byte_size));
@@ -1595,6 +1603,7 @@ impl Qwen4Gpu {
                     }
                 }
             }
+            expert_mmap.push(mm);
             let ag = align_up(per[0], 16);
             let au = align_up(per[1], 16);
             let ad = align_up(per[2], 16);
@@ -2178,6 +2187,7 @@ impl Qwen4Gpu {
             exp,
             arena,
             arena_ptrs,
+            expert_mmap,
             arena_idx,
             prefill_phase: std::cell::Cell::new(false),
             prefill_admit: std::cell::Cell::new(4),
@@ -6284,9 +6294,26 @@ impl Qwen4Gpu {
             ex_list.push(ex);
             slot_lists.push(sl);
         }
-        let gate_base = self.arena_ptrs[self.arena_idx[l][0]] as *const u8;
-        let up_base = self.arena_ptrs[self.arena_idx[l][1]] as *const u8;
-        let down_base = self.arena_ptrs[self.arena_idx[l][2]] as *const u8;
+        // Read experts from the GGUF mmap/page cache instead of the imported
+        // arena (default; ~18% faster in the batch CPU pool). Safe while the
+        // model's mmap is alive; Qwen4Gpu is dropped before Qwen4Cpu.g.
+        // `INF_QWEN4_BATCH_CPU_MOE_MMAP=0` restores the arena.
+        let use_mmap = std::env::var("INF_QWEN4_BATCH_CPU_MOE_MMAP")
+            .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+            .unwrap_or(true);
+        let (gate_base, up_base, down_base) = if use_mmap {
+            (
+                self.expert_mmap[l][0] as *const u8,
+                self.expert_mmap[l][1] as *const u8,
+                self.expert_mmap[l][2] as *const u8,
+            )
+        } else {
+            (
+                self.arena_ptrs[self.arena_idx[l][0]] as *const u8,
+                self.arena_ptrs[self.arena_idx[l][1]] as *const u8,
+                self.arena_ptrs[self.arena_idx[l][2]] as *const u8,
+            )
+        };
         let mut tasks = Vec::with_capacity(ex_list.len());
         for (ti, &ex) in ex_list.iter().enumerate() {
             let sl = &slot_lists[ti];

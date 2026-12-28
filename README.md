@@ -80,9 +80,10 @@ options, env vars, troubleshooting). Highlights:
   PASS (cached 62/62 etc). **Batch CPU MoE (follow-up, opt-in)**:
   `INF_QWEN4_BATCH_CPU_MOE=1|auto` runs routed Q6_K experts on the CPU pool
   (grouped per unique expert, weight-row reuse; shared stays GPU); `auto` is
-  on when cache slots ≤ 12. 36 slots p257 14.77 s vs GPU 13.24 s (slower;
-  arena random read ~5–9 GB/s), but 8 slots p61 prompt 3.80 s vs 8.58 s GPU
-  (2.26×), 15/16 greedy ids match (last near-tie). Not implemented/closed: cache slots >90 blocked by
+  on when cache slots ≤ 12; experts read from the GGUF mmap by default
+  (`INF_QWEN4_BATCH_CPU_MOE_MMAP=0` → arena, mmap ~10–18 % faster). 8 slots
+  p61 prompt 3.43 s vs 8.58 s GPU (2.5×), 16-gen 8.3 vs 6.4 t/s, ids exact
+  vs arena; p257 14.79 s (still above the 8–10 s target). Not implemented/closed: cache slots >90 blocked by
   hard u32 4 GiB−1 MiB offset cap (clamp 90; needs u64/segmented offsets);
   grouped/async MoE per-row (≈660k dispatches at 2058; needs multi-row router/
   union cache plan/grouped GEMMs); mHC multi-row down kernel; Qwen4 MTP/DFlash2

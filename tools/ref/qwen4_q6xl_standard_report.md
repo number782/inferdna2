@@ -416,6 +416,18 @@ Dev/chat, 36 slots, **57.0 ms/step**:
     runs. **38-slot fit not verified in this session**: other GPU users left
     <2 GiB free, so 38-slot init still failed a tiny alloc after the head
     saving; expected to fit when quiet. Default off.
+  - **Round-15 batch CPU MoE mmap read path (default)**: read the routed
+    experts directly from the GGUF mmap/page cache instead of the imported
+    host arena (`expert_mmap` pointers captured at open;
+    `INF_QWEN4_BATCH_CPU_MOE_MMAP=0` restores the arena). Mmap is ~10–18 %
+    faster: 16-row layer pool 18.97→15.55 ms; 8-slot p61 prompt
+    **4.04→3.43 s** (GPU 8.58 s), 16-gen **8.3 t/s** (GPU 6.4); greedy ids
+    identical to the arena path including the 16th token
+    (`…,9338,1521`). 8-slot p257 CPU MoE 14.79 s (rows16 pool 14.74 ms,
+    MoE ~11.3 s); still slower than 36-slot GPU 13.24 s and well above the
+    8–10 s target. 38-slot/headroom re-test still blocked by external GPU
+    memory pressure (38-slot init now reaches the post-cache staging alloc
+    and fails at 11 KB; BATCH_M=12 did not help, reverted to 16).
   - **Fast vs chat prefill crossover**: p257 fast 13.93 s vs chat batch
     13.24 s; p617 fast 37.7 s vs chat 30.6 s. Fast wins decode/short prompts
     (26.3 repeat, 21.9 cold short); **use `-Mode chat` for prompts >~150
@@ -427,10 +439,10 @@ Dev/chat, 36 slots, **57.0 ms/step**:
   issue as decode). Cold p617 30.6 s vs llama 3.73 s is therefore mostly
   expert-cache DMA, not dense compute; a batched MoE (grouped expert GEMM or
   CPU-share inside the batch) is the unlock for prefill and MTP verify.
-  Round 13 implemented it (grouped multi-row, opt-in/`auto`): 36-slot p257
-  14.77 s (slower than GPU 13.24 s; arena random-read ~5–9 GB/s), but at
-  8 slots p61 prompt 3.80 s vs 8.58 s GPU — useful under VRAM pressure, not
-  yet the 8–10 s target.
+  Round 13 implemented it (grouped multi-row, opt-in/`auto`): p257 ~14.8 s
+  with the mmap read path (arena 16.4 s; slower than GPU 13.24 s), but at
+  8 slots p61 prompt **3.43 s vs 8.58 s GPU** — useful under VRAM pressure,
+  not yet the 8–10 s target.
 - **Round-3 default/analysis changes**: launcher `-Mode auto` (default) picks
   fast for ctx ≤ 8192 and chat above; host-QSA q8 emulation is now opt-in
   (`INF_QWEN4_QSA_HOST_Q8=1` / `-FastQsa q8`), not auto-on with CPU-share;
@@ -463,13 +475,14 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
    (validated acceptance 65–93 %; llama +40 % over no-MTP here).
 3. **Cold prefill**: grouped multi-row CPU MoE inside the batch is now
    implemented (`ExpertQ6KQ8Rows`, `INF_QWEN4_BATCH_CPU_MOE=1|auto`) but
-   **does not reach the 8–10 s target**: at 36 slots p257 is 14.77 s
-   (MoE 11.8 s) vs GPU batch 13.24 s, because the imported host arena gives
-   only ~5–9 GB/s on random 2.5 MB expert blocks and 16-row chunks share
-   only 38–56 unique experts (top expert selected by 13–16 rows). It **does**
-   win when the GPU cache is small: at 8 slots p61 prefill 3.80 s vs 8.58 s
-   GPU (`=auto` enables CPU MoE when slots ≤ 12), greedy ids match for
-   15/16 tokens (last token near-tie flip). Remaining unlock for 8–10 s:
+   **does not reach the 8–10 s target**: p257 is ~14.8 s with the mmap read
+   path (arena 16.4 s; MoE ~11 s) vs GPU batch 13.24 s, because 16-row
+   chunks share only 38–56 unique experts (top expert selected by 13–16
+   rows) and random 2.5 MB expert reads sustain only ~10–18 % better than
+   the arena. It **does** win when the GPU cache is small: at 8 slots p61
+   prefill **3.43 s** vs 8.58 s GPU (`=auto` enables CPU MoE when slots ≤ 12),
+   greedy ids match the arena path exactly (the last-token near-tie flip is
+   vs the GPU path); 16-gen decode 8.3 vs 6.4 t/s. Remaining unlock for 8–10 s:
    hybrid GPU-cache hits + CPU misses in the batch and/or a faster
    mmap/arena read path; then reuse the grouped primitive as the MTP
    verifier. Fast mode still uses prompt-phase admit=12/16 (p257 13.93 s,
@@ -535,6 +548,9 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   heap experts 129 MB in 4.87 ms).
   Q6_K head: `headcmp_{0,1}_{Germany,France}.log` (identical ids), `head38.log`
   (38-slot init under external VRAM pressure), test `q6_k_head_row_roundtrip`.
+  Mmap CPU MoE: `bcm_mmap_{0,1}.log` (arena vs mmap p61), `bcm_mmap_verify.log`
+  (ids exact), `bcm_mmap_p257.log` (8-slot p257 14.79 s), `fast38_q6*.log`
+  (38-slot probes).
 - Correctness: `q4_qsa_*`, `q4_qsahost_report.md`.
 - Bench/reports: `q4_bench_report.md`, `q4_cpufast_report.md`,
   `q4_hostmoe_report.md`, `q4_mtp_report.md`, `q4_qsahost_report.md`.
@@ -566,3 +582,6 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   Round-14 follow-up = this commit (opt-in Q6_K head: 515.3→397.9 MiB,
   −117.5 MiB > 98 MiB 38-slot shortfall; greedy ids identical on
   Germany/France; 38-slot fit unverified under external GPU load).
+  Round-15 follow-up = this commit (batch CPU MoE mmap read default:
+  16-row pool 18.97→15.55 ms, 8-slot p61 prompt 4.04→3.43 s, 8.3 t/s gen,
+  ids exact; p257 14.79 s, still above 8–10 s target).

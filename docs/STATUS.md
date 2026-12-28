@@ -163,9 +163,11 @@ unimplemented-architecture assessments.
    short_cold 14.2 t/s, p61 repeat 0 ms cached=61, gen 13.0–14.2 t/s;
    **batch CPU MoE** opt-in (`INF_QWEN4_BATCH_CPU_MOE=1|auto`; `auto` at
    slots ≤12): 36-slot p257 14.77 s vs GPU 13.24 s (arena random read
-   ~5–9 GB/s; 8–10 s target not met), but 8-slot p61 prompt 3.80 s vs 8.58 s
-   GPU, 15/16 greedy ids match (last near-tie); grouped per-expert
-   Q6_K×Q8_K with weight-row reuse;
+   ~5–9 GB/s; 8–10 s target not met), but 8-slot p61 prompt **3.43 s vs
+   8.58 s GPU** (2.5×), 16-gen 8.3 vs 6.4 t/s, ids exact (mmap read default;
+   `INF_QWEN4_BATCH_CPU_MOE_MMAP=0` → arena; mmap 10–18 % faster; rows16
+   pool 18.97→15.55 ms); p257 14.79 s; grouped per-expert Q6_K×Q8_K with
+   weight-row reuse;
    **Q6_K head** opt-in (`INF_QWEN4_HEAD_Q6=1`): output head Q8_0→Q6_K
    515.3→397.9 MiB (−117.5 MiB > 98 MiB 38-slot shortfall), greedy ids
    identical on Germany/France at 8 slots, head-neutral decode there;
