@@ -80,6 +80,7 @@ $env:INF_QWEN4_CACHE_SLOTS='37'; .\target\release\inferdna2.exe serve $q6 --ctx 
 $env:INF_QWEN4_CACHE_SLOTS='24'; .\target\release\inferdna2.exe serve $q6 --ctx 32768 --port 8080  # GPU QSA 400 MiB
 $env:INF_QWEN4_QSA_KV='f16'; .\target\release\inferdna2.exe run $q6 --prompt "The capital of Germany is" --raw --max-new 8 --ctx 4096  # near-lossless QSA; +50 MiB -> 36 slots
 $env:INF_QWEN4_HOST_MOE='1'; .\target\release\inferdna2.exe run $q6 --prompt "…" --raw --max-new 32 --ctx 4096   # f32 host QSA/host MoE (no snapshots; 18.9–20.5 t/s short, near-ties differ from q8/llama)
+.\target\release\inferdna2.exe mtpcheck $q6 --mtp c:\llm\mtp-Qwen4-35B-A3B-Q8_0.gguf --prompt "The capital of France is" --max-new 16   # MTP math/acceptance probe (host reference; --spec mtp not wired yet)
 
 # Qwen4 IQ3_XXS oracle / reference path (unchanged)
 .\target\release\inferdna2.exe run S:\qwen4\qwen4-35b-iq3\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --prompt "The capital of France is" --raw --max-new 8 --token-ids --dump-logits

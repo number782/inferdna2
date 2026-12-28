@@ -189,10 +189,11 @@ Q6_K_XL, ctx 4096, greedy, first-token logits for `"The capital of Germany is"`:
 - Q8 PLE also avoids the f32 PLE bandwidth (84→22 MiB); at 32 slots it took
   16.8 vs 15.8 tok/s pre-change (some run variance).
 
-## 5. MTP foundation (validated, not wired for speed)
+## 5. MTP foundation (validated, merged; not wired for speed)
 
-Branch `q4-mtp` (`cb446b4`): `qwen4_mtp.rs` host reference + `inferdna2
-mtpcheck`; exact llama draft-mtp semantics verified (MTP consumes target
+`q4-mtp` (`cb446b4`) is merged into main as `3d1fca2`: `qwen4_mtp.rs` host
+reference + `inferdna2 mtpcheck <target.gguf> --mtp <mtp.gguf>`; exact llama
+draft-mtp semantics verified (MTP consumes target
 residual `h_{p-1}` + token; one QSA layer; own KV/indexer pool; top-8 Q8_0 MoE
 + shared; own head). Greedy acceptance on Q6_K_XL: France 69.2 % (3.25
 tok/round), Germany 92.9 % (4.25), Python 65.2 % (3.50). Host draft is
@@ -205,7 +206,8 @@ prefill is not a verify win.
 1. **Q6_K GEMV kernel efficiency** (biggest decode lever now): compute-bound;
    try 2/4-row-per-wave with shared x (like `gemv_q6k_r2`), 128-thread WGs,
    or fusing down+reduce; measure against 55.7 ms.
-2. **MTP**: GPU draft engine + real batched target verify + `--spec mtp`.
+2. **MTP**: host reference + `mtpcheck` are merged; GPU draft engine + real
+   batched target verify + `--spec mtp` wiring remain.
 3. **Cold prefill**: batched MoE / grouped expert GEMM for prompt rows (p617
    30.6 s vs llama 3.73 s; batch prefill only helps dense).
 4. **VRAM ceiling**: 37 slots max with Q8 PLE + GPU QSA; 38 fails. Could try
@@ -236,5 +238,6 @@ prefill is not a verify win.
   `lead_dev_serve_compact.json`; tracked copy `tools/ref/q4_bench_report.md`.
 - Reports: `q4_cpufast_report.md`, `q4_hostmoe_report.md`, `q4_mtp_report.md`,
   `q4_qsahost_report.md` (tracked copies under `tools/ref/`).
-- Branches: main WIP; `q4-mtp` cb446b4; `q4-hostmoe` ff602f3; `q4-cpufast`
+- Branches: main `e23c9d9` + MTP `3d1fca2`; `q4-mtp` cb446b4 merged;
+  `q4-hostmoe` ff602f3; `q4-cpufast`
   d52386f/a627738; `q4-qsahost` (diagnostic only, no source fix needed).

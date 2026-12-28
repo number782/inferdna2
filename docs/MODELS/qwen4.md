@@ -25,8 +25,9 @@ Current-state reference for the `qwen4exp` backend. Round history and raw measur
 > near-lossless option (+50 MiB at ctx4096 → 36 slots). Decode is GPU-compute
 > bound: MoE cache DMA is hidden (`MOE_NODMA` 58.3 vs 55.7 ms); serial layers
 > ~1.1–1.2 ms each, head ~3 ms, PLE 0.05 ms (host fallback 10 ms). MTP: math/acceptance validated
-> (France 69 %, Germany 93 %, Python 65 %; `mtpcheck` on branch `q4-mtp`), GPU
-> draft + batched verify pending. `INF_QWEN4_CPU_SHARE=1` is opt-in research
+> (France 69 %, Germany 93 %, Python 65 %; host reference + `inferdna2
+> mtpcheck` now merged in main), GPU draft + batched verify + `--spec mtp`
+> pending. `INF_QWEN4_CPU_SHARE=1` is opt-in research
 > (no speed win yet; 17.4–17.5 tok/s). `INF_QWEN4_HOST_MOE=1` = f32 host QSA +
 > host MoE, no snapshots, 32 slots 18.9–19.5 / 38 slots 20.5 tok/s short,
 > long-pos slower; use for A/B only. Full report:
