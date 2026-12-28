@@ -482,7 +482,13 @@ Dev/chat, 36 slots, **57.0 ms/step**:
     q8 to 7e-5: the q8-vs-f16 branch flips are the q8_0 K/V representation
     amplified by MoE near-ties, not a kernel bug; `INF_QWEN4_QSA_KV=f16`
     is the near-lossless option (state 50→85 MiB at ctx 4096, 400→680 MiB
-    at ctx 32768).
+    at ctx 32768). **q8_0 33.6k e2e result**: prompt **2,005 s (16.7 PP
+    tok/s)**, gen 12.4 tok/s, output `K7M2QX9PL4 V3N8RT6WZ1` — **both
+    passcodes at ~25 % and ~75 % depth recovered exactly** (first >32k e2e
+    production radix validation; previously only kernel bench pos 32772/33000
+    and short-position 65k/131k). f16 QSA at ctx 40960 needs 850 MiB state
+    and fails GPU allocation at 36 slots (6810/6569 MiB), falling back to
+    host QSA; use ~32 slots for f16 QSA at 40k ctx. Log `long33k_q8.log`.
   - **Fast vs chat prefill crossover**: p257 fast 13.93 s vs chat batch
     13.24 s; p617 fast 37.7 s vs chat 30.6 s. Fast wins decode/short prompts
     (26.3 repeat, 21.9 cold short); **use `-Mode chat` for prompts >~150
@@ -568,7 +574,11 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
    selection: pos 32772 set-exact (7.7e-7), pos 33000 attention 2.8e-4 with
    37/512 pools swapped at the indexer cutoff from f32 score accumulation
    (keys vs CPU 1.4e-4) — near-tie, not a kernel bug; still only pos 61
-   end-to-end at 65k/131k.
+    end-to-end at 65k/131k. **Round 19 closed the >32k e2e gap (q8_0)**:
+    33,556-token prompt at ctx 40960 (36 slots, hybrid GDN) processed in
+    2,005 s (16.7 tok/s) and recovered both planted passcodes at ~25% / ~75%
+    depth: `K7M2QX9PL4 V3N8RT6WZ1`. f16 QSA at ctx 40960 / 36 slots needed
+    850 MiB state and fell back to host QSA (~32 slots for f16 at 40k).
 8. **38–41 slots / Q6_K head (resolved)**: root causes were a post-cache
    **11 408 B host-visible staging allocation** for the cache tables
    (`upload_bytes_at_reuse_host` now reuses `x_buf`), the fixed 32768-entry
@@ -636,6 +646,9 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   (identical ids), `hybrid38_p257.log`, `hybrid41_p257.log` (11.81/11.57 s),
   `hybrid38_p617.log` (27.63 s), `hybrid38_p61.log` (3.05 s, ids `…,1521`),
   `fast38_gen128_i8.log` (fast 38 is slow, 16.2 t/s).
+  Round-19: `long33k_q8.log` (33,556-token e2e: 2,005 s, both passcodes),
+  `long33k_f16.log` (f16 QSA state alloc failed at 36 slots -> host QSA),
+  `long33k_prompt.txt` / `make_long_prompt.py`.
 - Correctness: `q4_qsa_*`, `q4_qsahost_report.md`.
 - Bench/reports: `q4_bench_report.md`, `q4_cpufast_report.md`,
   `q4_hostmoe_report.md`, `q4_mtp_report.md`, `q4_qsahost_report.md`.
