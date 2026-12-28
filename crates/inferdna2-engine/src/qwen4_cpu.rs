@@ -976,16 +976,30 @@ impl Qwen4Cpu {
     /// (and the MoE/head combine that only feeds it); the deferred queue is
     /// drained before the next token's host uploads.
     pub fn prefill(&mut self, ids: &[u32]) -> Result<(), String> {
-        if self.batch_prefill_eligible(ids) {
-            return self.prefill_batch(ids);
+        if let Some(g) = &self.gpu {
+            g.begin_prefill(ids.len());
         }
-        if let Some((last, rest)) = ids.split_last() {
+        let res = if self.batch_prefill_eligible(ids) {
+            self.prefill_batch(ids)
+        } else if let Some((last, rest)) = ids.split_last() {
+            let mut r = Ok(());
             for &t in rest {
-                self.step_inner(t, false)?;
+                if let Err(e) = self.step_inner(t, false) {
+                    r = Err(e);
+                    break;
+                }
             }
-            self.step_inner(*last, true)?;
+            if r.is_ok() {
+                r = self.step_inner(*last, true).map(|_| ());
+            }
+            r
+        } else {
+            Ok(())
+        };
+        if let Some(g) = &self.gpu {
+            g.end_prefill();
         }
-        Ok(())
+        res
     }
 
     /// Decode one token; leaves logits for the next position.
@@ -1101,6 +1115,9 @@ impl Qwen4Cpu {
         self.tokens = tokens;
         self.last_logits.clear();
         self.gpu_dirty = false;
+        if let Some(g) = &self.gpu {
+            g.end_prefill();
+        }
         Ok(())
     }
 
@@ -1226,6 +1243,10 @@ impl Qwen4Cpu {
             self.prefill(ids)?;
             return Ok(Vec::new());
         }
+        if let Some(g) = &self.gpu {
+            g.begin_prefill(ids.len());
+        }
+        let res = (|| -> Result<Vec<(u32, Vec<u8>)>, String> {
         let base = self.tokens.len();
         let mut out = Vec::new();
         let mut si = 0usize;
@@ -1241,6 +1262,11 @@ impl Qwen4Cpu {
             }
         }
         Ok(out)
+        })();
+        if let Some(g) = &self.gpu {
+            g.end_prefill();
+        }
+        res
     }
 
     /// Logits produced by the most recent `step`/`prefill`/`decode_token`.
@@ -1280,6 +1306,9 @@ impl Qwen4Cpu {
     pub fn reset(&mut self) {
         self.tokens.clear();
         self.last_logits.clear();
+        if let Some(g) = &self.gpu {
+            g.end_prefill();
+        }
         self.ple_hist.iter_mut().for_each(|v| *v = 0.0);
         let hc = self.q4.hc_count as usize;
         let hidden = self.cfg.hidden as usize;
@@ -1446,6 +1475,9 @@ impl Qwen4Cpu {
 
     /// One token step; returns full logits `[vocab]` and updates state.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, String> {
+        if let Some(g) = &self.gpu {
+            g.end_prefill();
+        }
         self.step_inner(token, true)
     }
 

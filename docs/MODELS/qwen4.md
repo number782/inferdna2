@@ -12,11 +12,13 @@ Current-state reference for the `qwen4exp` backend. Round history and raw measur
 > **`-Mode auto` is the default: fast for ctx ≤ 8192, chat above**:
 > - **fast (default short/medium)** (`-Mode fast`): host f32 QSA + **CPU-share
 >   MoE** (`INF_QWEN4_HOST_MOE=1 INF_QWEN4_CPU_SHARE=1`, 6 AVX2 threads,
->   **admit=4** hot-set promotion; **int8-dot Q8_0 head** default); **37 slots
->   with Q4HS host-QSA snapshots ON:** **20.9 tok/s cold short, 26.1 repeat,
->   26.0 warm64, 22.9 at 128-gen** (short_cold 20.9 / short_repeat 26.1
->   cached=5; p61_cold 2868 ms, p61_repeat 0 ms cached=61 gen 20.9; raw
->   32-gen 21.3; f32 head 20.5 / 22.6). Admit sweep:
+>   **admit=4** decode hot-set, **admit=12** prompt phase for ≥128-token
+>   prompts; **int8-dot Q8_0 head** default); **37 slots with Q4HS host-QSA
+>   snapshots ON:** **20.9–21.9 tok/s cold short, 26.1–26.3 repeat,
+>   25.8–26.0 warm64, 22.9 at 128-gen** (short_cold 21.9 / short_repeat 26.3
+>   cached=5 / short_warm_64 25.8 in the final phase run; p61_cold 2809 ms,
+>   p61_repeat 0 ms cached=61 gen 20.7; raw 32-gen 21.3; f32 head 20.5 /
+>   22.6). Admit sweep:
 >   128-gen 4=22.5, 8=21.8, 16=20.9, 32=19.7, 999=18.5 (fill-only lost as the
 >   hot set drifted). Germany → "Berlin. That's correct!…"
 >   (matches q8/llama); France completes "Paris. The capital of Spain is
@@ -24,7 +26,10 @@ Current-state reference for the `qwen4exp` backend. Round history and raw measur
 >   emulates q8 K/V (17.8–18.7, 18.1 at 32-gen; France matches llama; Germany's first token
 >   flips to a multiple-choice branch from CPU-share Q8K noise, logit RMS
 >   0.166 vs dev q8). Q8K CPU misses vs f32 GPU hits mean repeat near-ties can
->   differ (p61 repeat exact).
+>   differ (p61 repeat exact). **Prefill**: p61 ~2.8–3.3 s, p257 **13.95 s**
+>   (phase admit=12; 15.15 s at admit=4), p617 40.4 s. Fast prefill degrades
+>   with prompt length, so **use `-Mode chat` for prompts >~150 tokens**
+>   (batch prefill p257 13.24 s, p617 30.6 s).
 > - **chat (parity / long context)** (`-Mode chat`, auto >8192): GPU QSA(q8) +
 >   GPU MoE + snapshots + int8-dot head; **36 slots quiet = 17.7 tok/s** (56.5 ms; 37
 >   opportunistic 17.9; auto 32 = 16.8); p61 cold ~3.1 s, repeat **0 ms**
@@ -38,7 +43,9 @@ Current-state reference for the `qwen4exp` backend. Round history and raw measur
 > fill-only). **Prefill has the same bottleneck**
 > (p257 13.24 s: `NODMA` 5.17 s → DMA 8.07 s/61 %; `SKIP_MOE` 3.41 s → MoE
 > compute 1.76 s, batched non-MoE 3.41 s); batched MoE is the prefill/MTP-verify
-> unlock. **38 slots fails** (CPU fallback); `--ctx 32768` chat with 24 slots
+> unlock. Fast-mode prompt-phase admit=12 cuts p257 15.15→13.95 s but long
+> prompts still belong to `-Mode chat`. **38 slots fails** (CPU fallback,
+> even after freeing batch scratch: free VRAM <98 MB); `--ctx 32768` chat with 24 slots
 > keeps GPU QSA (400 MiB); auto picks chat above 8192. **QSA K/V caveat:** default q8_0 differs from f32/f16 at near-ties
 > (`Germany` first-token f32/F16 `Ġ__` 16.2404 vs `ĠBerlin` 16.2220; q8 flips
 > to Berlin, matching llama q4_0). Host f32 QSA matches GPU f16 to

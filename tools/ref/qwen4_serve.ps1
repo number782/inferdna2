@@ -2,15 +2,17 @@
 #
 # Two modes (both use snapshots/prefix reuse). Default -Mode auto picks fast
 # for ctx <= 8192 and chat above:
-#   -Mode fast: host QSA + CPU-share Q6_KxQ8_K MoE (admit=4, 6 AVX2 threads)
-#     + int8-dot Q8_0 head; 37 slots = ~20.9 tok/s cold short, ~26.1 tok/s
-#     repeat, ~26.0 warm, ~22.9 at 128-gen with f32 QSA (Germany->Berlin; France completes "Paris. ...Spain
+#   -Mode fast: host QSA + CPU-share Q6_KxQ8_K MoE (admit=4 decode, admit=12
+#     prompt phase for >=128-token prompts, 6 AVX2 threads) + int8-dot Q8_0
+#     head; 37 slots = ~20.9-21.9 tok/s cold short, ~26.1-26.3 repeat,
+#     ~25.8-26.0 warm, ~22.9 at 128-gen with f32 QSA (Germany->Berlin; France completes "Paris. ...Spain
 #     is Madrid", both coherent), or ~17.8-18.7
 #     with -FastQsa q8 (France matches llama's "not London"). Host-QSA
 #     snapshots give 0 ms cached repeats; Q8K hit/miss path mixing can vary
-#     near-ties on repeat.
+#     near-ties on repeat. Prefill: p61 ~2.8-3.3 s, p257 13.95 s, p617 40.4 s;
+#     for prompts >~150 tokens use -Mode chat (batch prefill: 13.24 / 30.6 s).
 #   -Mode chat: GPU-decided Q6_K MoE + GPU QSA (q8_0 K/V) + Q8 PLE; 36 slots
-#     quiet = 17.5 tok/s; q8 branches match llama; exact repeats; best for
+#     quiet = 17.7 tok/s; q8 branches match llama; exact repeats; best for
 #     long context / strict parity.
 # The launcher:
 #   1. picks a safe INF_QWEN4_CACHE_SLOTS for the requested --ctx and free VRAM,
@@ -22,10 +24,9 @@
 #   5. only ever stops the child it started itself.
 #
 #   .\qwen4_serve.ps1 -DryRun
-#   .\qwen4_serve.ps1                                  # auto: ctx 4096 -> fast (~20.8 cold / ~25.7 warm, snapshots)
-#   .\qwen4_serve.ps1 -Mode chat                       # parity/chat: GPU QSA+MoE, 36 slots = 17.5 t/s, exact repeats
+#   .\qwen4_serve.ps1                                  # auto: ctx 4096 -> fast (~21 cold / ~26 repeat, snapshots); short prompts
+#   .\qwen4_serve.ps1 -Mode chat                       # parity/long prompts: GPU QSA+MoE, 36 slots = 17.7 t/s, exact repeats
 #   .\qwen4_serve.ps1 -Mode fast -FastQsa q8           # host QSA q8-emulated: France/llama near-tie; 17.8-18.7 t/s
-#   .\qwen4_serve.ps1 -Mode fast -FastQsa q8           # host QSA q8-emulated: France/llama near-ties
 #   .\qwen4_serve.ps1 -Ctx 32768 -Slots 24             # GPU QSA 400 MiB
 #   .\qwen4_serve.ps1 -QsaKv f16 -Slots 36             # chat: near-lossless f32/f16 QSA
 #   .\qwen4_serve.ps1 -Ctx 131072                      # host f32 QSA fallback (slower, no snapshots)
@@ -177,14 +178,14 @@ foreach ($slots in $candidates) {
     if ($ready -and -not $bad) {
         if ($Mode -eq "fast") {
             $exp = if ($FastQsa -eq "f32") {
-                if ($slots -ge 37) { "~20.9 tok/s cold short, ~26.1 tok/s warm/repeat (22.9 at 128-gen; snapshots on)" } elseif ($slots -ge 36) { "~19.5-20 tok/s cold short, ~24 tok/s warm/repeat" } else { "~18 tok/s cold short" }
+                if ($slots -ge 37) { "~20.9-21.9 tok/s cold short, ~25.8-26.3 tok/s warm/repeat (22.9 at 128-gen; snapshots on)" } elseif ($slots -ge 36) { "~19.5-20 tok/s cold short, ~24 tok/s warm/repeat" } else { "~18 tok/s cold short" }
             } else {
                 if ($slots -ge 37) { "~17.8-18.7 tok/s short decode (snapshots on; admit=4)" } else { "~17-18 tok/s short decode" }
             }
             Write-Host ("[qwen4] READY {0}  pid={1} slots={2} ctx={3} mode=fast qsa=host-{4} load={5}s" -f $url, $proc.Id, $slots, $Ctx, $FastQsa, $loadS)
             Write-Host ("[qwen4] expected: {0}; host QSA + CPU-share Q8K MoE; prefix snapshots ON (repeat ~0 ms; Q8K hit/miss near-ties may vary). Germany->Berlin; France->'Paris. ... Spain is Madrid' (both coherent; -FastQsa q8 gives llama's 'France is not London')." -f $exp)
         } else {
-            $exp = if ($slots -ge 37) { "~17.9 tok/s short decode (55.7 ms/step)" } elseif ($slots -ge 36) { "~17.5 tok/s short decode (57.0 ms/step)" } elseif ($slots -ge 32) { "~16.8 tok/s short decode (59.6 ms/step)" } else { "~14-16 tok/s short decode" }
+            $exp = if ($slots -ge 37) { "~17.9 tok/s short decode (55.7 ms/step)" } elseif ($slots -ge 36) { "~17.7 tok/s short decode (56.5 ms/step)" } elseif ($slots -ge 32) { "~16.8 tok/s short decode (59.6 ms/step)" } else { "~14-16 tok/s short decode" }
             if ($Ctx -gt 32768) { $exp = "host f32 QSA; slower at long positions; no snapshots" }
             Write-Host ("[qwen4] READY {0}  pid={1} slots={2} ctx={3} mode=chat qsa={4} load={5}s" -f $url, $proc.Id, $slots, $Ctx, $(if ($qsaAllocOk) { "gpu-" + $QsaKv } else { "host-f32" }), $loadS)
             Write-Host ("[qwen4] expected: {0}; p61 cold prefill ~3 s, repeat cached=61 (~0 ms); snapshot prefix reuse ON." -f $exp)

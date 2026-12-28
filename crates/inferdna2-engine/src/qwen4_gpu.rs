@@ -713,6 +713,11 @@ pub struct Qwen4Gpu {
     arena: Vec<Buffer>,
     arena_ptrs: Vec<*mut u8>,
     arena_idx: Vec<[usize; 3]>,
+    /// Prompt-prefill admission phase (`moe()` host cache): long prompts
+    /// (>=128 tokens) promote less eagerly (admit=12) so the prompt does not
+    /// spend ~1 s on PCIe promotions; decode uses the admit=4 hot-set policy.
+    prefill_phase: std::cell::Cell<bool>,
+    prefill_admit: std::cell::Cell<u32>,
     pub calls: std::cell::Cell<u64>,
 }
 
@@ -2053,6 +2058,8 @@ impl Qwen4Gpu {
             arena,
             arena_ptrs,
             arena_idx,
+            prefill_phase: std::cell::Cell::new(false),
+            prefill_admit: std::cell::Cell::new(4),
             calls: std::cell::Cell::new(0),
         })
     }
@@ -6814,6 +6821,19 @@ impl Qwen4Gpu {
     /// `silu_mul_multi` -> 9 down GEMVs -> `moe_reduce_mix` (weighted sum +
     /// shared-expert sigmoid gate) into `moe_out_dev`. No host I/O; the shared
     /// gate vector lives in `shexp_gate_gpu`.
+    /// Mark the start/end of host-path prompt prefill for cache admission:
+    /// long prompts promote less eagerly (admit=12; p257 fast prefill 14.0 s
+    /// vs 15.1 s at admit=4), short prompts and decode keep admit=4.
+    pub fn begin_prefill(&self, prompt_tokens: usize) {
+        self.prefill_admit
+            .set(if prompt_tokens >= 128 { 12 } else { 4 });
+        self.prefill_phase.set(true);
+    }
+
+    pub fn end_prefill(&self) {
+        self.prefill_phase.set(false);
+    }
+
     pub fn moe(
         &self,
         l: usize,
@@ -6846,7 +6866,7 @@ impl Qwen4Gpu {
             && std::env::var("INF_QWEN4_CPU_SHARE")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-        let admit_thr: u32 = std::env::var("INF_QWEN4_CPU_SHARE_ADMIT")
+        let admit_env: u32 = std::env::var("INF_QWEN4_CPU_SHARE_ADMIT")
             .ok()
             .and_then(|v| v.parse().ok())
             // Promote an expert into the VRAM cache once it has been selected
@@ -6858,6 +6878,11 @@ impl Qwen4Gpu {
             // back once an expert is reused a handful of times.
             .unwrap_or(4)
             .max(1);
+        let admit_thr: u32 = if self.prefill_phase.get() {
+            self.prefill_admit.get().max(1)
+        } else {
+            admit_env
+        };
         // ---- expert cache lookup (LRU slots/layer) + DMA promotions from the
         //      imported host arena into cache slots.
         let mut slots: Vec<usize> = Vec::with_capacity(ids.len());
