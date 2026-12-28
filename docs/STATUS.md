@@ -174,8 +174,10 @@ unimplemented-architecture assessments.
    38-slot fit unverified under external GPU load; **row-split hybrid GDN
    MoE** (`INF_QWEN4_BATCH_HYBRID=1`): 8-slot p61 prompt 4.85 s (all-CPU
    3.38 s, GPU 8.58 s), 16-gen 8.5 t/s, ids `…,1521`; projected p257 ≈9.5 s
-   at 36 slots, unverified (36-slot init now fails post-cache 11 KB alloc
-   under external GPU pressure, with or without Q6_K head);
+   at 36 slots, unverified (36-slot init now fails post-cache 11 KB
+   host-visible / 5.7 KB device alloc under external GPU pressure, with or
+   without Q6_K head; QSA radix keys now sized to ctx `maxpools`, −124 KiB
+   at ctx 4096; launcher exposes `-HeadQ6`/`-Hybrid`/`-BatchCpuMoe`);
    MTP (`blk.40`) and prompt batching are
    assessed but not implemented; MoE cache-miss copy ~6–8 ms/token remains;
    long-context GQA-shared attention is slower here (env opt-in only).

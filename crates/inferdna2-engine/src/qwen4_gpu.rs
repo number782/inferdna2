@@ -4544,9 +4544,10 @@ impl Qwen4Gpu {
             &self.kernels.qsa_select,
             &[(&self.qsa_tmp, 0), (&pool, 0), (&self.qsa_sel, 0)],
         );
-        // Radix selection writes one ordered key per pool: size for the
-        // largest supported context (32768 pools at ctx 131072), not 8192.
-        let keys = match alloc_f32(&self.vk, (QSA_MAX_CTX / QSA_KPOOL) as u64, false) {
+        // Radix selection writes one ordered key per pool: allocate for this
+        // context (maxpools) rather than the 32768-pool 131k maximum, saving
+        // ~124 KiB at ctx 4096 for the 36/38-slot cache budget.
+        let keys = match alloc_f32(&self.vk, maxpools as u64, false) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("[qwen4-gpu] QSA radix keys alloc failed ({e}); using 16-WG QSA attention");

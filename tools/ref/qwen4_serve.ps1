@@ -51,6 +51,9 @@ param(
     [string]$HostAddr = "127.0.0.1",
     [string]$LogDir = (Join-Path $PSScriptRoot "logs"),
 [switch]$AllowHostQsa,             # accept f32 host-QSA fallback even for ctx <= 131072
+    [switch]$HeadQ6,               # chat: re-quantize Q8_0 output head to Q6_K (-117.5 MiB; 38-slot headroom; ids tested identical)
+    [switch]$Hybrid,               # chat: row-split hybrid GDN MoE (odd rows CPU mmap, even rows GPU cache; needs 36 slots)
+    [switch]$BatchCpuMoe,          # chat: force batch CPU MoE for all layers (auto at <=12 slots is implicit)
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
@@ -137,6 +140,9 @@ $env:INF_QWEN4_HOST_MOE = $null
 $env:INF_QWEN4_HOST_QSA = $null
 $env:INF_QWEN4_HOST_MOE_GPU_QSA = $null
 $env:INF_QWEN4_CPU_SHARE = $null
+$env:INF_QWEN4_HEAD_Q6 = if ($HeadQ6) { "1" } else { $null }
+$env:INF_QWEN4_BATCH_HYBRID = if ($Hybrid) { "1" } else { $null }
+$env:INF_QWEN4_BATCH_CPU_MOE = if ($BatchCpuMoe) { "auto" } else { $null }
 if ($Mode -eq "fast") {
     $env:INF_QWEN4_HOST_MOE = "1"
     $env:INF_QWEN4_CPU_SHARE = "1"
@@ -155,7 +161,7 @@ New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
 Write-Host ("[qwen4] binary : {0}" -f $Binary)
 Write-Host ("[qwen4] model  : {0}" -f $Model)
-Write-Host ("[qwen4] config : mode={0} req={1} fast_qsa={2} ctx={3} qsa_kv={4} slot_candidates=[{5}] free_vram={6} MB" -f $Mode, $modeReq, $FastQsa, $Ctx, $QsaKv, ($candidates -join ","), $vram.Free)
+Write-Host ("[qwen4] config : mode={0} req={1} fast_qsa={2} ctx={3} qsa_kv={4} head_q6={5} hybrid={6} batch_cpu_moe={7} slot_candidates=[{8}] free_vram={9} MB" -f $Mode, $modeReq, $FastQsa, $Ctx, $QsaKv, [bool]$HeadQ6, [bool]$Hybrid, [bool]$BatchCpuMoe, ($candidates -join ","), $vram.Free)
 if ($Ctx -gt 131072) {
     Write-Host "[qwen4] note: ctx > 131072 has no GPU QSA; using f32 host QSA (valid reference, slower at long positions, no snapshots)."
 }

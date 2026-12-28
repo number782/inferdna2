@@ -442,6 +442,15 @@ Dev/chat, 36 slots, **57.0 ms/step**:
     Projection from the 8-slot components: GDN MoE ~7.1 s of p257's 13.24 s
     GPU prefill → ~3.6 s hybrid, total ≈9.5 s (target 8–10 s) once 36 slots
     fit again; needs a quiet-GPU re-run.
+  - **Round-17 VRAM probes + launcher flags**: 36-slot init under current
+    external GPU load now gets the 3.4 GiB cache allocated and fails a tiny
+    post-cache allocation — host-visible staging **11 408 B** at BATCH_M=16,
+    or device-local **5 760 B** after shrinking the batch scratch
+    (BATCH_M=8); the QSA radix `keys` buffer now allocates `maxpools`
+    instead of the 32768-pool max (saves 124 KiB at ctx 4096), but that
+    does not cover the host-visible gap. 36 slots therefore still needs a
+    quiet GPU for hybrid timing. Launcher now exposes `-HeadQ6`, `-Hybrid`
+    and `-BatchCpuMoe` switches.
   - **Fast vs chat prefill crossover**: p257 fast 13.93 s vs chat batch
     13.24 s; p617 fast 37.7 s vs chat 30.6 s. Fast wins decode/short prompts
     (26.3 repeat, 21.9 cold short); **use `-Mode chat` for prompts >~150
@@ -501,8 +510,10 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
    rows; 8-slot p61 4.85 s, ids `…,1521`; projected p257 ≈9.5 s from the
    GDN-MoE share (7.1 s GPU → ~3.6 s hybrid) but **36-slot verification is
    blocked**: external GPU memory pressure now fails 36-slot init at the
-   same 11 KB post-cache alloc with or without Q6_K head. Re-test on a quiet
-   GPU; then reuse the grouped primitive as the MTP verifier. Fast mode
+   same 11 KB post-cache alloc with or without Q6_K head (or 5.7 KB
+   device-local with BATCH_M=8; QSA keys shrink saves 124 KiB at ctx 4096
+   but not the host-visible gap). Re-test on a quiet GPU; then reuse the
+   grouped primitive as the MTP verifier. Fast mode
    still uses prompt-phase admit=12/16 (p257 13.93 s,
    p617 37.7 s): route prompts >~150 tokens to `-Mode chat`.
 4. **Decode non-MoE 23 ms**: QSA/GDN/dense kernel efficiency, head 3 ms,
@@ -572,6 +583,10 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   Hybrid GDN MoE: `hybrid_p61_s8.log` (8-slot p61 4.85 s, ids exact),
   `chat36_probe.log` / `chat36_q6probe.log` (36-slot init blocked under
   external GPU load), `async_refactor_check.log` (all-CPU regression).
+  Round-17 probes: `probe36_r4.log`, `probe36_ctx2k.log`,
+  `probe36_b12.log`, `probe36_b8.log`, `probe36_keys.log`,
+  `probe36_b8keys.log` (36-slot post-cache failures at 11 408 B host-visible
+  or 5 760-10 240 B device-local).
 - Correctness: `q4_qsa_*`, `q4_qsahost_report.md`.
 - Bench/reports: `q4_bench_report.md`, `q4_cpufast_report.md`,
   `q4_hostmoe_report.md`, `q4_mtp_report.md`, `q4_qsahost_report.md`.
@@ -610,3 +625,7 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   overlapped with GPU rows in a second ring command, CPU post in a third;
   8-slot p61 4.85 s, ids `…,1521`; projected p257 ≈9.5 s; 36-slot
   verification blocked by external GPU memory pressure).
+  Round-17 follow-up = this commit (QSA radix keys sized to ctx's `maxpools`
+  — saves 124 KiB at ctx 4096; launcher `-HeadQ6`/`-Hybrid`/`-BatchCpuMoe`;
+  36-slot probes confirm the remaining gap is only the post-cache 11 KB
+  host-visible staging / 5.7 KB device allocation under external GPU load).
