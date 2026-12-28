@@ -8018,10 +8018,57 @@ mod qsa_gpu_bench {
             v
         };
         let sel_eq = gsel.len() == c_sel.len() && gsel.iter().zip(c_sel.iter()).all(|(a, b)| a == b);
+        let mut gs_sorted = gsel.clone();
+        gs_sorted.sort_unstable();
+        let mut cs_sorted = c_sel.clone();
+        cs_sorted.sort_unstable();
+        let set_diff = gs_sorted
+            .iter()
+            .zip(cs_sorted.iter())
+            .filter(|(a, b)| a != b)
+            .count();
         println!(
-            "sparse pos=sparse_pos maxdiff={d:e} gqa={dg:e} n_sel_cpu={} sel_eq={sel_eq}",
+            "sparse pos=sparse_pos maxdiff={d:e} gqa={dg:e} n_sel_cpu={} sel_eq={sel_eq} set_diff={set_diff}",
             c_sel.len()
         );
+        println!(
+            "gsel_max={:?} gsel_hi={} csel_max={:?} csel_hi={}",
+            gsel.iter().max(),
+            gsel.iter().filter(|&&c| c >= 32768).count(),
+            c_sel.iter().max(),
+            c_sel.iter().filter(|&&c| c >= 32768).count()
+        );
+        {
+            let qrows = crate::qwen4exp::qsa_query_rows(
+                &iq,
+                &idx_q_norm,
+                IH,
+                ID,
+                sh.n_rot.min(ID),
+                theta,
+                eps,
+                sparse_pos,
+            );
+            let cpu_scores =
+                crate::qwen4exp::qsa_indexer_scores(&qrows, &pool2.pooled, IH, ID, None);
+            let kv: Vec<u32> = unsafe {
+                let p = vk.map_raw(&keys) as *const u32;
+                let v: Vec<u32> = (0..cpu_scores.len()).map(|i| *p.add(i)).collect();
+                vk.unmap(&keys);
+                v
+            };
+            let mut md = 0f32;
+            for (p, &k) in kv.iter().enumerate() {
+                let bits = if k & 0x8000_0000 != 0 { k & 0x7fff_ffff } else { !k };
+                let sc = f32::from_bits(bits);
+                md = md.max((sc - cpu_scores[p]).abs());
+            }
+            println!("keys_vs_cpu maxdiff={md:e} n_pool={}", cpu_scores.len());
+            assert!(
+                md < 5e-3,
+                "QSA indexer keys differ from CPU scores: {md:e} (f32 accumulation expected <= ~2e-4)"
+            );
+        }
         if !sel_eq {
             let mut first = None;
             for i in 0..gsel.len() {

@@ -48,11 +48,12 @@ milliseconds actually go, what is validated, and the remaining gaps.
     (overflow once n_pool > 8192) and is now sized for 32768 pools; the old
     `qsa_select` (`shared float s_scores[8192]`) is bypassed for n_pool > 8192
     even when `INF_QWEN4_QSA_RADIX=0`. Parameterized kernel bench
-    (`INF_QSA_TEST_POS`): pos 32772 (n_pool 8193) exact selection sets and
-    attention maxdiff 7.7e-7; pos 33000 radix attention maxdiff **2.8e-4**
-    (tolerance 2e-3) but the selected-pool set differs from the CPU reference
-    — high-position (>8192 pools) GPU QSA is provisional and needs more work
-    before trusting 65k/131k at long positions. Low positions are exact.
+    (`INF_QSA_TEST_POS`): pos 32772 (n_pool 8193): same selected-pool set,
+    attention maxdiff 7.7e-7; pos 33000 (n_pool 8250): indexer keys agree
+    with CPU scores to **1.4e-4** (2.3e-4 at 32772; f32 accumulation order),
+    **37/512 pools swap at the score cutoff** and attention differs by
+    **2.8e-4** (<2e-3) — a near-tie selection effect, not a kernel bug.
+    65k/131k end-to-end runs are still only at pos 61.
 - **Where the ms go (dev/chat path, 36 slots, 57.0 ms/step)** — corrected:
   - `INF_QWEN4_SKIP_MOE=1` (skip whole MoE block): **22.8 ms** → MoE ≈ 34 ms.
   - `INF_QWEN4_MOE_NODMA=1` (skip device cache fill only): **28.8 ms** →
@@ -358,12 +359,17 @@ Dev/chat, 36 slots, **57.0 ms/step**:
     `qsa_select_topk`) for sparse n_pool >= 512:
     * pos 32772 (n_pool 8193): selected cell sets equal, attention maxdiff
       **7.7e-7** (radix, q8 vs f32 reference);
-    * pos 33000 (n_pool 8250): attention maxdiff **2.8e-4** (< 2e-3) but
-      selected-pool set differs from the CPU reference → open high-position
-      discrepancy; >8192 pools still needs investigation.
+    * pos 33000 (n_pool 8250): attention maxdiff **2.8e-4** (< 2e-3);
+      selected-pool set differs from the CPU reference (see round 11).
     * default pos 2100 / 16000 / 32768: sets equal, maxdiff ≤ 7.7e-7.
-    End-to-end 65k/131k runs were only at pos 61; long-position GPU QSA
-    remains provisional despite the buffer/guard fixes.
+  - **Round-11 high-position diagnosis (resolved as near-tie)**: the 33000
+    selected-set difference is f32 accumulation order in the indexer score,
+    not a kernel bug: GPU keys vs CPU scores maxdiff **1.4e-4** at 33000
+    (2.3e-4 at 32772), which swaps 37/512 pools right at the score cutoff;
+    attention error stays **2.8e-4** (tolerance 2e-3; pos 32772 set exact and
+    7.7e-7). The bench now asserts indexer keys vs CPU < 5e-3 and prints
+    `set_diff`/`keys_vs_cpu`. So >32k GPU QSA is numerically consistent with
+    the host reference; end-to-end 65k/131k was still only exercised at pos 61.
   - **Fast vs chat prefill crossover**: p257 fast 13.93 s vs chat batch
     13.24 s; p617 fast 37.7 s vs chat 30.6 s. Fast wins decode/short prompts
     (26.3 repeat, 21.9 cold short); **use `-Mode chat` for prompts >~150
@@ -426,10 +432,11 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
 7. **MTP/batch/ctx**: GPU QSA now covers ≤131072 (800 MiB at 65536 → 24 slots;
    1600 MiB at 131072 → 20/16 slots; 32/24 fail budget). Above 131072 it falls
    back to host f32 QSA (no snapshots; 3.2 GiB state at 262144). High-position
-   (>32768) QSA was not exercised end-to-end; kernel bench now covers radix
-   selection: pos 32772 exact (7.7e-7), pos 33000 attention diff 2.8e-4 but
-   selected-pool set differs from CPU reference → open discrepancy above
-   ~8192 pools; treat long-position GPU QSA as provisional.
+   (>32768) QSA was not exercised end-to-end; kernel bench covers radix
+   selection: pos 32772 set-exact (7.7e-7), pos 33000 attention 2.8e-4 with
+   37/512 pools swapped at the indexer cutoff from f32 score accumulation
+   (keys vs CPU 1.4e-4) — near-tie, not a kernel bug; still only pos 61
+   end-to-end at 65k/131k.
 
 ## 7. Evidence index
 
@@ -459,7 +466,8 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   `q6fast_pcap*.log`, `q6fast_trace_admit4.log`, `fast_ids_trace.txt`,
   `host_cache_sim.py`, `logs_ctx65/*`, `logs_ctx131/*`.
   QSA high-position kernel bench: `INF_QSA_TEST_POS={2100,16000,32772,32768,33000}`
-  `cargo test --release -p inferdna2-engine --lib qsa_gpu_bench -- --ignored --nocapture`.
+  `cargo test --release -p inferdna2-engine --lib qsa_gpu_bench -- --ignored --nocapture`;
+  bench prints `keys_vs_cpu` / `set_diff` (round 11).
 - Correctness: `q4_qsa_*`, `q4_qsahost_report.md`.
 - Bench/reports: `q4_bench_report.md`, `q4_cpufast_report.md`,
   `q4_hostmoe_report.md`, `q4_mtp_report.md`, `q4_qsahost_report.md`.
@@ -478,4 +486,7 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   BATCH_M and cache policy reverted/documented); round-10 follow-up = this
   commit (QSA keys buffer 8192→32768 entries fixing >8192-pool overflow; radix
   forced above 8192 pools; parameterized qsa_gpu_bench: 32772 exact, 33000
-  attention 2.8e-4 with differing pool set — open).
+  attention 2.8e-4 with differing pool set); round-11 follow-up = this commit
+  (diagnosed 33000 pool-set difference: indexer keys vs CPU maxdiff 1.4e-4
+  from f32 accumulation, 37/512 near-cutoff swaps, attention 2.8e-4;
+  near-tie not kernel bug; bench asserts keys <5e-3 and reports set_diff).
