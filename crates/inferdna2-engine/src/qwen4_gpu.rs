@@ -59,7 +59,7 @@ const QSA_IDX_DIM: usize = 128;
 const QSA_KPOOL: usize = 4;
 const QSA_TOPK: usize = 2048;
 const QSA_NROT: usize = 64;
-const QSA_MAX_CTX: usize = 65536;
+const QSA_MAX_CTX: usize = 131072;
 /// QSA K/V history storage (round 109): q8_0 blocks of 32 values (9 u32 words:
 /// f32 scale + 8 words of signed int8) => 72 words per 256-dim KV head row and
 /// 144 words per cell for both KV heads. `INF_QWEN4_QSA_KV=f16` selects the

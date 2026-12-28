@@ -18,7 +18,7 @@
 #   1. picks a safe INF_QWEN4_CACHE_SLOTS for the requested --ctx and free VRAM,
 #   2. starts `inferdna2 serve` with an explicit --ctx,
 #   3. watches stderr for the silent CPU fallback (`init failed ... keeping CPU
-#      path`) and for an unexpected GPU-QSA allocation fallback (ctx <= 65536),
+#      path`) and for an unexpected GPU-QSA allocation fallback (ctx <= 131072),
 #      retrying with fewer slots (never serving from the 0.3 tok/s CPU ref),
 #   4. waits for /health, prints the URL and expected numbers,
 #   5. only ever stops the child it started itself.
@@ -29,12 +29,14 @@
 #   .\qwen4_serve.ps1 -Mode fast -FastQsa q8           # host QSA q8-emulated: France/llama near-tie; 17.8-18.7 t/s
 #   .\qwen4_serve.ps1 -Ctx 32768 -Slots 24             # GPU QSA 400 MiB
 #   .\qwen4_serve.ps1 -Ctx 65536 -Slots 24             # GPU QSA 800 MiB (24 slots; 32 does not fit)
+#   .\qwen4_serve.ps1 -Ctx 131072 -Slots 20            # GPU QSA 1600 MiB (20 or 16 slots; 24 does not fit)
 #   .\qwen4_serve.ps1 -QsaKv f16 -Slots 36             # chat: near-lossless f32/f16 QSA
-#   .\qwen4_serve.ps1 -Ctx 131072                      # host f32 QSA fallback (slower, no snapshots)
+#   .\qwen4_serve.ps1 -Ctx 262144                      # host f32 QSA fallback (slower, no snapshots)
 #
-# Notes: ctx > 65536 has no GPU QSA (QSA_MAX_CTX=65536); it falls back to f32
+# Notes: ctx > 131072 has no GPU QSA (QSA_MAX_CTX=131072); it falls back to f32
 # host QSA (valid reference, slower at long positions, no snapshots). At
-# ctx 65536 GPU QSA takes 800 MiB so 24 cache slots is the safe fit. MTP is
+# ctx 65536 GPU QSA takes 800 MiB (24 slots); at 131072 it takes 1600 MiB
+# (20 slots quiet, 16 safe). MTP is
 # not wired yet; see tools/ref/qwen4_q6xl_standard_report.md and
 # tools/ref/q4_bench_report.md for measurements and caveats.
 param(
@@ -48,7 +50,7 @@ param(
     [ValidateSet("q8_0", "f16")][string]$QsaKv = "q8_0",
     [string]$HostAddr = "127.0.0.1",
     [string]$LogDir = (Join-Path $PSScriptRoot "logs"),
-[switch]$AllowHostQsa,             # accept f32 host-QSA fallback even for ctx <= 65536
+[switch]$AllowHostQsa,             # accept f32 host-QSA fallback even for ctx <= 131072
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
@@ -67,7 +69,8 @@ function Get-FreeVramMb {
 #   24 slots ~5.2 GiB, 32 slots ~5.55 GiB, 36 slots ~5.9 GiB, 37 slots ~6.0 GiB.
 #   37 slots fits only on a quiet desktop (free >= ~6.6 GiB before load); 38
 #   fails (CPU fallback) even on a quiet desktop. ctx 32768 adds ~400 MiB QSA;
-#   ctx 65536 adds ~800 MiB QSA (24 slots only).
+#   ctx 65536 adds ~800 MiB QSA (24 slots only); ctx 131072 adds ~1600 MiB
+#   (20 slots quiet, 16 safe).
 function Pick-Candidates([string]$req, [int]$ctx, [int]$freeMb, [string]$mode) {
     if ($req -ne "auto") {
         $n = [int]$req
@@ -76,12 +79,18 @@ function Pick-Candidates([string]$req, [int]$ctx, [int]$freeMb, [string]$mode) {
         elseif ($n -gt 24) { $list += @(24) }
         return $list
     }
-    if ($ctx -gt 65536) {
+    if ($ctx -gt 131072) {
         # host QSA fallback: keep 32 slots for cache hits when possible
         if ($freeMb -eq $null) { return @(32, 24) }
         if ($freeMb -ge 6200) { return @(32, 24) }
         if ($freeMb -ge 5400) { return @(24) }
         return @(24)
+    }
+    if ($ctx -gt 65536) {
+        # GPU QSA state is 1600 MiB at 131072: 20 slots fits quiet (~5.9 GiB),
+        # 16 slots is the safe fallback; 24 slots fails QSA allocation.
+        if ($freeMb -ne $null -and $freeMb -ge 6800) { return @(20, 16) }
+        return @(16)
     }
     if ($ctx -gt 32768) {
         # GPU QSA state is 800 MiB at 65536: 24 slots fits quiet (~5.5 GiB);
@@ -147,8 +156,8 @@ New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 Write-Host ("[qwen4] binary : {0}" -f $Binary)
 Write-Host ("[qwen4] model  : {0}" -f $Model)
 Write-Host ("[qwen4] config : mode={0} req={1} fast_qsa={2} ctx={3} qsa_kv={4} slot_candidates=[{5}] free_vram={6} MB" -f $Mode, $modeReq, $FastQsa, $Ctx, $QsaKv, ($candidates -join ","), $vram.Free)
-if ($Ctx -gt 65536) {
-    Write-Host "[qwen4] note: ctx > 65536 has no GPU QSA; using f32 host QSA (valid reference, slower at long positions, no snapshots)."
+if ($Ctx -gt 131072) {
+    Write-Host "[qwen4] note: ctx > 131072 has no GPU QSA; using f32 host QSA (valid reference, slower at long positions, no snapshots)."
 }
 if ($DryRun) { exit 0 }
 
@@ -176,8 +185,8 @@ foreach ($slots in $candidates) {
         if ($lm.Success) { $loadS = [double]$lm.Groups[1].Value }
         if ($txt -match 'QSA GPU attention: ctx=\d+, \d+ MiB') { $qsaAllocOk = $true }
         if ($txt -match 'QSA GPU attention: state alloc failed') { $qsaHost = $true }
-        if ($Mode -ne "fast" -and $Ctx -le 65536 -and $qsaHost -and -not $AllowHostQsa) { $bad = "GPU QSA state alloc failed -> host f32 QSA fallback"; break }
-        if ($Mode -eq "fast" -or $qsaAllocOk -or $Ctx -gt 65536 -or ($AllowHostQsa -and $qsaHost)) {
+        if ($Mode -ne "fast" -and $Ctx -le 131072 -and $qsaHost -and -not $AllowHostQsa) { $bad = "GPU QSA state alloc failed -> host f32 QSA fallback"; break }
+        if ($Mode -eq "fast" -or $qsaAllocOk -or $Ctx -gt 131072 -or ($AllowHostQsa -and $qsaHost)) {
             try {
                 $h = Invoke-RestMethod -Uri ("{0}/health" -f $url) -TimeoutSec 2
                 if ($h.status -eq "ok") { $ready = $true; break }
@@ -195,7 +204,7 @@ foreach ($slots in $candidates) {
             Write-Host ("[qwen4] expected: {0}; host QSA + CPU-share Q8K MoE; prefix snapshots ON (repeat ~0 ms; Q8K hit/miss near-ties may vary). Germany->Berlin; France->'Paris. ... Spain is Madrid' (both coherent; -FastQsa q8 gives llama's 'France is not London')." -f $exp)
         } else {
             $exp = if ($slots -ge 37) { "~17.9 tok/s short decode (55.7 ms/step)" } elseif ($slots -ge 36) { "~17.7 tok/s short decode (56.5 ms/step)" } elseif ($slots -ge 32) { "~16.8 tok/s short decode (59.6 ms/step)" } else { "~14-16 tok/s short decode" }
-            if ($Ctx -gt 65536) { $exp = "host f32 QSA; slower at long positions; no snapshots" }
+            if ($Ctx -gt 131072) { $exp = "host f32 QSA; slower at long positions; no snapshots" }
             Write-Host ("[qwen4] READY {0}  pid={1} slots={2} ctx={3} mode=chat qsa={4} load={5}s" -f $url, $proc.Id, $slots, $Ctx, $(if ($qsaAllocOk) { "gpu-" + $QsaKv } else { "host-f32" }), $loadS)
             Write-Host ("[qwen4] expected: {0}; p61 cold prefill ~3 s, repeat cached=61 (~0 ms); snapshot prefix reuse ON." -f $exp)
         }

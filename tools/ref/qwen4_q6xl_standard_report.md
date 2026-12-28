@@ -36,13 +36,15 @@ milliseconds actually go, what is validated, and the remaining gaps.
     full-state snapshots. **17.7 tok/s short decode @36 slots** (56.5 ms; 37 opportunistic 17.9;
     auto 32 16.8); p61 cold prefill ~3.1 s, repeat **0 ms cached=61**, gen
     ~19.8 tok/s; q8 branches match llama; exact repeats.
-  - **Long context (round 8)**: GPU QSA now supports **ctx ≤ 65536** (800 MiB
-    K/V+pool at 65536; 24 slots fits at quiet desktop). At ctx 65536, p61
-    prompt 3.76 s and 8-gen 13.6 tok/s at pos 61; output ids match the host
-    f32 fallback exactly (`[271,57590,11,19241,11,21047,11,23327]`). 32 slots
-    at 65536 fails QSA allocation (budget) → launcher uses 24. `ctx > 65536`
-    still falls back to host f32 QSA (valid reference, no snapshots). Only
-    low positions are exercised end-to-end; QSA kernels use u32 cell indices.
+  - **Long context (rounds 8–9)**: GPU QSA supports **ctx ≤ 131072** (800 MiB
+    K/V+pool at 65536, 1600 MiB at 131072). At 65536, 24 slots fits (32 fails
+    QSA allocation) and p61 runs 3.76 s prompt / 13.6 tok/s at pos 61. At
+    131072, **20 slots** fits quiet (16 safe; 24 fails QSA allocation), p61
+    runs 13.2 tok/s at pos 61, and generated ids match the host f32 fallback
+    exactly (`[271,57590,11,19241,11,21047,11,23327]`). Launcher picks 24 at
+    65k and [20,16] at 131k; `ctx > 131072` still falls back to host f32 QSA
+    (valid reference, no snapshots). Only low positions are exercised
+    end-to-end; QSA kernels use u32 cell indices.
 - **Where the ms go (dev/chat path, 36 slots, 57.0 ms/step)** — corrected:
   - `INF_QWEN4_SKIP_MOE=1` (skip whole MoE block): **22.8 ms** → MoE ≈ 34 ms.
   - `INF_QWEN4_MOE_NODMA=1` (skip device cache fill only): **28.8 ms** →
@@ -148,6 +150,7 @@ $env:INF_QWEN4_HOST_MOE='1'; $env:INF_QWEN4_CPU_SHARE='1'; $env:INF_QWEN4_HOST_M
 # Context / quality knobs
 $env:INF_QWEN4_CACHE_SLOTS='24'; .\target\release\inferdna2.exe serve $m --ctx 32768 --port 8080  # dev: GPU QSA 400 MiB (24-32 slots)
 $env:INF_QWEN4_CACHE_SLOTS='24'; .\target\release\inferdna2.exe serve $m --ctx 65536 --port 8080  # dev: GPU QSA 800 MiB (24 slots)
+$env:INF_QWEN4_CACHE_SLOTS='20'; .\target\release\inferdna2.exe serve $m --ctx 131072 --port 8080  # dev: GPU QSA 1600 MiB (20 slots quiet / 16 safe)
 $env:INF_QWEN4_QSA_KV='f16'; ...   # near-lossless q8/f16 QSA (+50 MiB -> dev 36 slots)
 .\target\release\inferdna2.exe mtpcheck $m --mtp c:\llm\mtp-Qwen4-35B-A3B-Q8_0.gguf --max-new 16
 ```
@@ -167,10 +170,11 @@ $env:INF_QWEN4_QSA_KV='f16'; ...   # near-lossless q8/f16 QSA (+50 MiB -> dev 36
   common prefix). Host QSA slows with long positions; p61 cold ~3.0 s, repeat
   **0 ms cached=61**. Use default chat/dev mode for long context, exact
   repeats, and q8-llama parity; use `-Mode fast` for short-prompt speed.
-- `--ctx <= 65536`: GPU QSA (400 MiB at 32768, 800 MiB at 65536; 24 slots at 65536,
-  24–32 at 32768), snapshots available. `--ctx > 65536`: auto picks chat; no GPU
-  QSA (host f32 fallback; Q4HS snapshots work in fast mode, dev host-QSA
-  fallback also has host state; long-pos host QSA slower).
+- `--ctx <= 131072`: GPU QSA (400 MiB at 32768, 800 MiB at 65536, 1600 MiB at
+  131072; 24–32 slots at 32768, 24 at 65536, 20/16 at 131072), snapshots
+  available. `--ctx > 131072`: auto picks chat; no GPU QSA (host f32 fallback;
+  Q4HS snapshots work in fast mode, dev host-QSA fallback also has host state;
+  long-pos host QSA slower).
 
 ## 3. Correctness: f32/f16 vs q8_0 QSA K/V (near-tie, not a bug)
 
@@ -241,7 +245,10 @@ Q6_K_XL, ctx 4096, greedy, first-token logits for `"The capital of Germany is"`:
 - ctx32768 dev: 24 slots, QSA GPU 400 MiB, 13.8 tok/s (8-gen earlier); 32 slots
   fits quiet (14.4 tok/s at pos 61). ctx65536 dev: 24 slots, GPU QSA 800 MiB,
   p61 prompt 3.76 s, 8-gen 13.6 tok/s at pos 61; 32 slots fails QSA alloc
-  (budget) → host fallback. ctx131072: host f32 QSA fallback.
+  (budget) → host fallback. ctx131072 dev: GPU QSA 1600 MiB; 20 slots fits
+  quiet (13.2 tok/s at pos 61; ids identical), 16 safe, 24 fails QSA alloc →
+  host fallback (13.1 tok/s at pos 61; at long positions GPU QSA expected
+  faster; not exercised >32k).
 
 ### 4.2 Where the ms go (corrected)
 
@@ -322,6 +329,17 @@ Dev/chat, 36 slots, **57.0 ms/step**:
   - **Round-8 GPU QSA ≤65536**: `QSA_MAX_CTX=65536`; 800 MiB state at 65536;
     p61 prompt 3.76 s, 8-gen 13.6 tok/s at pos 61, ids equal to host fallback;
     24 slots fits, 32 fails QSA alloc; ctx >65536 still host f32 fallback.
+  - **Round-9 GPU QSA ≤131072 + host fast cache analysis**: `QSA_MAX_CTX`
+    131072 (1600 MiB state): 20 slots fits quiet, 16 safe, 24 fails alloc;
+    p61 at 131072 with 20 slots: 13.2 tok/s at pos 61 and ids equal to host
+    fallback; launcher picks [20,16] and real boot verified (ready 15.8 s,
+    completion OK). Host fast cache trace (133 tokens, 37 slots, exact replay
+    matches trace): early 37 tokens average **90 misses / 46 promotions per
+    token**, 133-token average **49 / 18** (warm), explaining cold vs
+    repeat/warm; simulation says admit=4 baseline cash cost 9.68 ms/token,
+    admit=5 9.69, SLRU host +0.5%, LFU +3%, seen-on-hit admission +5%;
+    promotion caps hardware 1/2/4/8/∞ = 17.2/17.4/22.0/22.4/22.7 tok/s at
+    128-gen → unlimited best; host LRU+admit4 kept.
   - **Fast vs chat prefill crossover**: p257 fast 13.93 s vs chat batch
     13.24 s; p617 fast 37.7 s vs chat 30.6 s. Fast wins decode/short prompts
     (26.3 repeat, 21.9 cold short); **use `-Mode chat` for prompts >~150
@@ -381,11 +399,11 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
    select/attend for small n_cells.
 6. **Parity**: q8 QSA vs f32/f16 near-ties; CPU-share Q8_K activation; no
    bitwise claim. f16 option; near-tie tests documented.
-7. **MTP/batch/ctx**: GPU QSA now covers ≤65536 (800 MiB at 65536 → 24 slots;
-   32 fails budget). Above 65536 it falls back to host f32 QSA (no snapshots;
-   state would be 1.6 GiB at 131072). High-position (>32768) QSA was not
-   exercised end-to-end; kernels use u32 cell indices and low-position parity
-   matches host exactly.
+7. **MTP/batch/ctx**: GPU QSA now covers ≤131072 (800 MiB at 65536 → 24 slots;
+   1600 MiB at 131072 → 20/16 slots; 32/24 fail budget). Above 131072 it falls
+   back to host f32 QSA (no snapshots; 3.2 GiB state at 262144). High-position
+   (>32768) QSA was not exercised end-to-end; kernels use u32 cell indices
+   and low-position parity matches host exactly.
 
 ## 7. Evidence index
 
@@ -411,7 +429,9 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   `q6fast_allhit*`, `cache_sim.py`, `dev_moe_trace_128.txt`,
   `q6dev_slru_*`, `q6dev_lru_ctrl_128.log`, `q6chat_ctx65k_*`,
   `q6chat_ctx65536_ids.log`, `q6chat_ctx131072_ids.log`,
-  `q6batch_m32_*`, `q6batch_m64_*`, `logs_ctx65/*`.
+  `q6batch_m32_*`, `q6batch_m64_*`, `q6chat_ctx131k_s*.log`,
+  `q6fast_pcap*.log`, `q6fast_trace_admit4.log`, `fast_ids_trace.txt`,
+  `host_cache_sim.py`, `logs_ctx65/*`, `logs_ctx131/*`.
 - Correctness: `q4_qsa_*`, `q4_qsahost_report.md`.
 - Bench/reports: `q4_bench_report.md`, `q4_cpufast_report.md`,
   `q4_hostmoe_report.md`, `q4_mtp_report.md`, `q4_qsahost_report.md`.
@@ -422,7 +442,9 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   chat 17.7); round-6 follow-up `17415b5` (prompt-phase admit=12: fast
   p257 15.15→13.95 s; serve 21.9 cold / 26.3 repeat / 25.8 warm); round-7
   follow-up `8786950` (prompt-phase admit=16 for ≥512-token prompts: p617
-  40.4→37.7 s, p257 13.93 s); round-8 follow-up = this commit (GPU QSA
+  40.4→37.7 s, p257 13.93 s); round-8 follow-up `bf8925c` (GPU QSA
   ctx≤65536 with 24 slots at 65k, 800 MiB; SLRU cache policy: dev misses
-  −2.2%, ids unchanged; BATCH_M 32/64 neutral and reverted; cache-policy
-  simulation and all-hit routing documented as rejected).
+  −2.2%, ids unchanged; BATCH_M 32/64 neutral and reverted); round-9
+  follow-up = this commit (GPU QSA ≤131072 with 20/16 slots, 1600 MiB; host
+  fast cache trace/simulation: LRU+admit4 optimal, promotion caps worse;
+  BATCH_M and cache policy reverted/documented).
