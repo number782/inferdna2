@@ -14,8 +14,13 @@ Current-state reference for the `qwen4exp` backend. Round history and raw measur
 >   16.8); p61 cold ~3.1 s, repeat **0 ms** cached=61; q8 near-ties match llama.
 > - **fast single-turn** (`-Mode fast`): host f32 QSA + **CPU-share MoE**
 >   (`INF_QWEN4_HOST_MOE=1 INF_QWEN4_CPU_SHARE=1`, fill-only cache, 6 AVX2
->   threads; default admit=999); **37 slots = 20.2–20.3 tok/s** (49.3 ms),
->   36 slots 19.3–19.9. **No snapshots** (repeat full replay), f32 near-ties.
+>   threads; default admit=999); **37 slots = 21.6–22.9 tok/s short with
+>   Q4HS host-QSA snapshots ON** (short_cold 21.6 / short_repeat 22.9 cached=5;
+>   p61 repeat 0 ms cached=61; raw 32-gen 20.6). `-FastQsa q8` emulates q8 K/V
+>   (17.8–18.7; France matches llama, Germany still flips from CPU-share Q8K
+>   MoE noise). Q8K Q6_K×Q8_K vs f32 GPU hits mean repeat near-ties can differ
+>   with cache residency (p61 repeat was exact). f32 QSA France→Spain unless
+>   `-FastQsa q8`.
 > **Where the ms go (dev/chat 36, 57.0 ms):** `SKIP_MOE` 22.8 ms → MoE 34 ms;
 > `MOE_NODMA` 28.8 ms → **PCIe expert-cache fill ≈ 28 ms/token (~49 %)**;
 > MoE compute ≈ 6 ms; non-MoE 23 ms. First kernels were not the bottleneck

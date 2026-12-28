@@ -1120,6 +1120,38 @@ pub struct QsaAttnShape {
 /// Q/K norm+RoPE, sigmoid gate and GQA attention over selected cells. Returns
 /// `(attn[nh*hd], sel, mask, k_n, vraw)`; the caller applies the `wo`
 /// projection. Shared by the CPU reference and the GPU offload.
+///
+/// `INF_QWEN4_QSA_HOST_Q8=1` (or `INF_QWEN4_CPU_SHARE=1` unless overridden with
+/// `INF_QWEN4_QSA_HOST_Q8=0`) round-trips K/V through the same Q8_0 blocks the
+/// GPU QSA path stores (per-32 `amax/127` scale, round-to-nearest int8,
+/// clamp, dequant) before attention and history. This makes host-QSA output
+/// match the GPU q8/llama near-tie branches (France→France, Germany→Berlin)
+/// instead of the f32 branches, at negligible CPU cost.
+fn q8_0_roundtrip_inplace(v: &mut [f32]) {
+    debug_assert!(v.len() % 32 == 0);
+    for blk in v.chunks_mut(32) {
+        let amax = blk.iter().fold(0f32, |m, &x| m.max(x.abs()));
+        if amax <= 0.0 {
+            continue;
+        }
+        let scale = amax / 127.0;
+        let inv = 127.0 / amax;
+        for x in blk.iter_mut() {
+            let q = (*x * inv).round().clamp(-127.0, 127.0);
+            *x = q * scale;
+        }
+    }
+}
+
+fn host_qsa_q8_emulation() -> bool {
+    if let Ok(v) = std::env::var("INF_QWEN4_QSA_HOST_Q8") {
+        return v == "1" || v.eq_ignore_ascii_case("true");
+    }
+    std::env::var("INF_QWEN4_CPU_SHARE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn qsa_attention_pre(
     iq: &[f32],
@@ -1205,6 +1237,15 @@ pub(crate) fn qsa_attention_pre(
         rope_partial(dst, pos, sh.n_rot.min(hd), sh.theta);
     }
     let kv_n = nkv * hd;
+    let emu_q8 = host_qsa_q8_emulation();
+    let mut v_cur = Vec::new();
+    let mut v_src: &[f32] = vraw;
+    if emu_q8 {
+        q8_0_roundtrip_inplace(&mut k_n);
+        v_cur = vraw.to_vec();
+        q8_0_roundtrip_inplace(&mut v_cur);
+        v_src = &v_cur;
+    }
 
     // 4) GQA attention over selected cells only (mask 0 live / -inf dead).
     let scale = 1.0 / (hd as f32).sqrt();
@@ -1250,7 +1291,7 @@ pub(crate) fn qsa_attention_pre(
             }
             let p = sc[c] / sum;
             let vvec: &[f32] = if c == n_prev {
-                &vraw[kh * hd..(kh + 1) * hd]
+                &v_src[kh * hd..(kh + 1) * hd]
             } else {
                 &v_hist[c * kv_n + kh * hd..c * kv_n + (kh + 1) * hd]
             };
@@ -1262,7 +1303,11 @@ pub(crate) fn qsa_attention_pre(
             attn[h * hd + d] *= gate[h * hd + d];
         }
     }
-    (attn, sel, mask, k_n, vraw.to_vec())
+    if emu_q8 {
+        (attn, sel, mask, k_n, v_cur)
+    } else {
+        (attn, sel, mask, k_n, vraw.to_vec())
+    }
 }
 
 /// CPU reference for one QSA attention layer step (`build_qsa_sel` +

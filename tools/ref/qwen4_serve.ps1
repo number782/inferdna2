@@ -1,7 +1,13 @@
 # qwen4_serve.ps1 — standard launcher for Qwen4-35B-A3B-UD-Q6_K_XL on inferdna2.
 #
-# Default path is the validated **GPU-decided** Q6_K engine: Q6_K GPU MoE
-# kernels + GPU QSA (q8_0 K/V) + full-state snapshots/prefix reuse. The launcher:
+# Two modes (both use snapshots/prefix reuse):
+#   -Mode chat (default): GPU-decided Q6_K MoE + GPU QSA (q8_0 K/V) + Q8 PLE;
+#     36 slots quiet = 17.5 tok/s, q8 near-ties match llama; exact repeats.
+#   -Mode fast: host QSA + CPU-share Q6_KxQ8_K MoE (admit999, 6 AVX2 threads);
+#     37 slots = ~21.6-22.9 tok/s short (f32 QSA) or ~17.8-18.7 with
+#     -FastQsa q8; host-QSA snapshots give 0 ms cached repeats, though Q8K
+#     CPU-show hit/miss paths can vary near-ties on repeat.
+# The launcher:
 #   1. picks a safe INF_QWEN4_CACHE_SLOTS for the requested --ctx and free VRAM,
 #   2. starts `inferdna2 serve` with an explicit --ctx,
 #   3. watches stderr for the silent CPU fallback (`init failed ... keeping CPU
@@ -12,9 +18,11 @@
 #
 #   .\qwen4_serve.ps1 -DryRun
 #   .\qwen4_serve.ps1                                  # ctx 4096, auto slots, port 8080
-#   .\qwen4_serve.ps1 -Slots 37                        # quiet desktop: 16.9 tok/s short decode
+#   .\qwen4_serve.ps1 -Slots 36                        # chat quiet: 17.5 tok/s; 37 opportunistic
+#   .\qwen4_serve.ps1 -Mode fast                       # fastest: ~21.6-22.9 tok/s short, snapshots on
+#   .\qwen4_serve.ps1 -Mode fast -FastQsa q8           # host QSA q8-emulated: France/llama near-ties
 #   .\qwen4_serve.ps1 -Ctx 32768 -Slots 24             # GPU QSA 400 MiB
-#   .\qwen4_serve.ps1 -QsaKv f16 -Slots 36             # near-lossless f32/f16 near-ties
+#   .\qwen4_serve.ps1 -QsaKv f16 -Slots 36             # chat: near-lossless f32/f16 QSA
 #   .\qwen4_serve.ps1 -Ctx 131072                      # host f32 QSA fallback (slower, no snapshots)
 #
 # Notes: ctx > 32768 has no GPU QSA (QSA_MAX_CTX=32768); it falls back to f32
@@ -27,6 +35,7 @@ param(
     [int]$Ctx = 4096,
     [int]$Port = 8080,
     [ValidateSet("chat", "fast")][string]$Mode = "chat",   # chat: GPU QSA+snapshots; fast: host QSA + CPU-share, no snapshots
+    [ValidateSet("f32", "q8")][string]$FastQsa = "f32",    # fast mode host-QSA K/V: f32 (speed) or q8 (llama-like near-ties)
     [string]$Slots = "auto",           # auto | 24 | 32 | 36 | 37
     [ValidateSet("q8_0", "f16")][string]$QsaKv = "q8_0",
     [string]$HostAddr = "127.0.0.1",
@@ -105,9 +114,10 @@ $env:INF_QWEN4_CPU_SHARE = $null
 if ($Mode -eq "fast") {
     $env:INF_QWEN4_HOST_MOE = "1"
     $env:INF_QWEN4_CPU_SHARE = "1"
+    $env:INF_QWEN4_QSA_HOST_Q8 = if ($FastQsa -eq "q8") { "1" } else { "0" }
 } else {
     # chat/default: GPU-decided Q6_K MoE + GPU QSA + snapshots
-    $env:INF_QWEN4_CACHE_SLOTS = $null
+    $env:INF_QWEN4_QSA_HOST_Q8 = $null
 }
 if ($QsaKv -eq "f16") { $env:INF_QWEN4_QSA_KV = "f16" }
 else { $env:INF_QWEN4_QSA_KV = $null }
@@ -115,7 +125,7 @@ New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
 Write-Host ("[qwen4] binary : {0}" -f $Binary)
 Write-Host ("[qwen4] model  : {0}" -f $Model)
-Write-Host ("[qwen4] config : mode={0} ctx={1} qsa_kv={2} slot_candidates=[{3}] free_vram={4} MB" -f $Mode, $Ctx, $QsaKv, ($candidates -join ","), $vram.Free)
+Write-Host ("[qwen4] config : mode={0} fast_qsa={1} ctx={2} qsa_kv={3} slot_candidates=[{4}] free_vram={5} MB" -f $Mode, $FastQsa, $Ctx, $QsaKv, ($candidates -join ","), $vram.Free)
 if ($Ctx -gt 32768) {
     Write-Host "[qwen4] note: ctx > 32768 has no GPU QSA; using f32 host QSA (valid reference, slower at long positions, no snapshots)."
 }
@@ -154,9 +164,13 @@ foreach ($slots in $candidates) {
     }
     if ($ready -and -not $bad) {
         if ($Mode -eq "fast") {
-            $exp = if ($slots -ge 37) { "~20.2 tok/s short decode (49 ms/step)" } elseif ($slots -ge 36) { "~19.3-19.9 tok/s short decode" } elseif ($slots -ge 32) { "~18.5 tok/s short decode" } else { "~15-17 tok/s short decode" }
-            Write-Host ("[qwen4] READY {0}  pid={1} slots={2} ctx={3} mode=fast qsa=host-f32 load={4}s" -f $url, $proc.Id, $slots, $Ctx, $loadS)
-            Write-Host ("[qwen4] expected: {0}; host QSA f32 + CPU-share MoE (no snapshots; full replay on repeats; f32 near-ties differ from q8/llama)." -f $exp)
+            $exp = if ($FastQsa -eq "f32") {
+                if ($slots -ge 37) { "~21.6-22.9 tok/s short decode (snapshots on)" } elseif ($slots -ge 36) { "~19.5-21 tok/s short decode" } else { "~18-19 tok/s short decode" }
+            } else {
+                if ($slots -ge 37) { "~17.8-18.7 tok/s short decode (snapshots on)" } else { "~17-18 tok/s short decode" }
+            }
+            Write-Host ("[qwen4] READY {0}  pid={1} slots={2} ctx={3} mode=fast qsa=host-{4} load={5}s" -f $url, $proc.Id, $slots, $Ctx, $FastQsa, $loadS)
+            Write-Host ("[qwen4] expected: {0}; host QSA + CPU-share Q8K MoE; prefix snapshots ON (fast mode repeat ~0 ms, but Q8K hit/miss near-ties may vary; f32 QSA France->Spain unless -FastQsa q8)." -f $exp)
         } else {
             $exp = if ($slots -ge 37) { "~17.9 tok/s short decode (55.7 ms/step)" } elseif ($slots -ge 36) { "~17.5 tok/s short decode (57.0 ms/step)" } elseif ($slots -ge 32) { "~16.8 tok/s short decode (59.6 ms/step)" } else { "~14-16 tok/s short decode" }
             if ($Ctx -gt 32768) { $exp = "host f32 QSA; slower at long positions; no snapshots" }

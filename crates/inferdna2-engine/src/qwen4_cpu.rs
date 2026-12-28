@@ -995,15 +995,17 @@ impl Qwen4Cpu {
 
     // ---- round 111: full-state snapshots for prompt-prefix reuse ----
 
-    /// Snapshots are available when the GPU MoE path owns the GDN/PLE state and
-    /// the GPU QSA attention state owns the K/V history + pool. Host-fallback
-    /// modes (`INF_QWEN4_HOST_MOE`, `INF_QWEN4_HOST_QSA`, `INF_QWEN4_GPU_TRACE`)
-    /// keep the old full-replay behavior.
+    /// Snapshots are available when the GPU owns the GDN/PLE state and either
+    /// (a) GPU QSA owns K/V history + pool, or (b) host QSA owns it and the
+    /// host-side `QsaState`s are serialized alongside the GPU recurrent state
+    /// (host-MoE/CPU-share fast mode, host QSA dev mode).
     pub fn supports_state_snapshot(&self) -> bool {
-        self.gpu
-            .as_ref()
-            .map(|g| g.supports_snapshot())
-            .unwrap_or(false)
+        match &self.gpu {
+            Some(g) => {
+                g.supports_snapshot() || (!g.gpu_qsa_on() && g.recurrent_snapshot_ready())
+            }
+            None => false,
+        }
     }
 
     /// Capture the full sequence state at `self.tokens.len()` (GDN conv/delta,
@@ -1011,26 +1013,201 @@ impl Qwen4Cpu {
     pub fn snapshot_state(&mut self) -> Result<Vec<u8>, String> {
         self.sync_gpu_before_host()?;
         let tokens = self.tokens.clone();
-        let gpu = self
+        let gpu_qsa = self
+            .gpu
+            .as_ref()
+            .map(|g| g.supports_snapshot())
+            .unwrap_or(false);
+        if gpu_qsa {
+            let gpu = self
+                .gpu
+                .as_mut()
+                .ok_or("Qwen4 snapshot: GPU offload not initialized")?;
+            return gpu.snapshot_state(&tokens);
+        }
+        if !self.supports_state_snapshot() {
+            return Err("Qwen4 snapshot: GPU recurrent state not initialized".into());
+        }
+        let rec = self
             .gpu
             .as_mut()
-            .ok_or("Qwen4 snapshot: GPU offload not initialized")?;
-        gpu.snapshot_state(&tokens)
+            .ok_or("Qwen4 snapshot: GPU offload not initialized")?
+            .snapshot_recurrent()?;
+        // Host-QSA snapshot: [Q4HS, version, pos, n_tokens, n_qsa, rec_len,
+        // host_len] + tokens + GPU recurrent blob + per-QSA-layer state.
+        const MAGIC: u32 = 0x5134_4853; // "Q4HS"
+        const VERSION: u32 = 1;
+        let mut host = Vec::new();
+        let mut n_qsa = 0usize;
+        for (l, st) in self.qsa.iter().enumerate() {
+            let Some(st) = st else { continue };
+            n_qsa += 1;
+            let q = &st.pool;
+            for v in [
+                l as u32,
+                q.n_cells as u32,
+                st.k_hist.len() as u32,
+                st.v_hist.len() as u32,
+                q.raw.len() as u32,
+                q.pooled.len() as u32,
+            ] {
+                host.extend_from_slice(&v.to_le_bytes());
+            }
+            for slice in [&st.k_hist, &st.v_hist, &q.raw, &q.pooled] {
+                for &v in slice {
+                    host.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        let pos = tokens.len();
+        let mut out = Vec::new();
+        for v in [
+            MAGIC,
+            VERSION,
+            pos as u32,
+            tokens.len() as u32,
+            n_qsa as u32,
+            rec.len() as u32,
+            host.len() as u32,
+        ] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for &t in &tokens {
+            out.extend_from_slice(&t.to_le_bytes());
+        }
+        out.extend_from_slice(&rec);
+        out.extend_from_slice(&host);
+        Ok(out)
     }
 
     /// Restore a snapshot produced by `snapshot_state`; resets the host token
     /// sequence and logits to the snapshot position.
     pub fn restore_state(&mut self, data: &[u8]) -> Result<(), String> {
         self.sync_gpu_before_host()?;
-        let gpu = self
+        let gpu_qsa = self
             .gpu
-            .as_mut()
-            .ok_or("Qwen4 snapshot: GPU offload not initialized")?;
-        let tokens = gpu.restore_state(data)?;
+            .as_ref()
+            .map(|g| g.supports_snapshot())
+            .unwrap_or(false);
+        let tokens = if gpu_qsa {
+            let gpu = self
+                .gpu
+                .as_mut()
+                .ok_or("Qwen4 snapshot: GPU offload not initialized")?;
+            gpu.restore_state(data)?
+        } else {
+            self.restore_host_qsa_state(data)?
+        };
         self.tokens = tokens;
         self.last_logits.clear();
         self.gpu_dirty = false;
         Ok(())
+    }
+
+    /// Restore a host-QSA snapshot (`snapshot_state` when GPU QSA is off).
+    fn restore_host_qsa_state(&mut self, data: &[u8]) -> Result<Vec<u32>, String> {
+        const MAGIC: u32 = 0x5134_4853;
+        const VERSION: u32 = 1;
+        if data.len() < 28 {
+            return Err("Qwen4 host snapshot too short".into());
+        }
+        let rd = |i: usize| -> u32 {
+            u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap())
+        };
+        if rd(0) != MAGIC {
+            return Err("Qwen4 host snapshot magic mismatch".into());
+        }
+        if rd(1) != VERSION {
+            return Err(format!("Qwen4 host snapshot version {} unsupported", rd(1)));
+        }
+        let pos = rd(2) as usize;
+        let n_tokens = rd(3) as usize;
+        let n_qsa = rd(4) as usize;
+        let rec_len = rd(5) as usize;
+        let host_len = rd(6) as usize;
+        if n_tokens != pos || pos > self.max_ctx {
+            return Err(format!("Qwen4 host snapshot pos {pos} / tokens {n_tokens} invalid"));
+        }
+        let expected = 28 + n_tokens * 4 + rec_len + host_len;
+        if data.len() != expected {
+            return Err(format!(
+                "Qwen4 host snapshot size {} != expected {expected}",
+                data.len()
+            ));
+        }
+        let toff = 28;
+        let mut tokens = Vec::with_capacity(n_tokens);
+        for i in 0..n_tokens {
+            tokens.push(u32::from_le_bytes(
+                data[toff + i * 4..toff + i * 4 + 4].try_into().unwrap(),
+            ));
+        }
+        let rec = &data[toff + n_tokens * 4..toff + n_tokens * 4 + rec_len];
+        self.gpu
+            .as_mut()
+            .ok_or("Qwen4 snapshot: GPU offload not initialized")?
+            .restore_recurrent(rec)?;
+        // Parse the host QSA states.
+        let mut off = toff + n_tokens * 4 + rec_len;
+        let end = data.len();
+        let nkv = self.cfg.n_kv_heads as usize;
+        let hd = self.cfg.head_dim as usize;
+        let idx_dim = self.q4.indexer_key_len as usize;
+        let kpool = self.q4.kpool as usize;
+        let mut seen = 0usize;
+        while off < end {
+            if end - off < 24 {
+                return Err("Qwen4 host snapshot QSA state truncated".into());
+            }
+            let u = |o: usize| u32::from_le_bytes(data[o..o + 4].try_into().unwrap()) as usize;
+            let l = u(off);
+            let n_cells = u(off + 4);
+            let k_len = u(off + 8);
+            let v_len = u(off + 12);
+            let raw_len = u(off + 16);
+            let pooled_len = u(off + 20);
+            off += 24;
+            let want_k = pos * nkv * hd;
+            if n_cells != pos
+                || k_len != want_k
+                || v_len != want_k
+                || raw_len != pos * idx_dim
+                || pooled_len != (pos / kpool) * idx_dim
+            {
+                return Err(format!("Qwen4 host snapshot QSA layer {l} shape mismatch"));
+            }
+            let total = (k_len + v_len + raw_len + pooled_len) * 4;
+            if end - off < total {
+                return Err("Qwen4 host snapshot QSA data truncated".into());
+            }
+            let st = self
+                .qsa
+                .get_mut(l)
+                .and_then(|s| s.as_mut())
+                .ok_or_else(|| format!("Qwen4 host snapshot: QSA layer {l} not present"))?;
+            let mut take = |n: usize| -> Vec<f32> {
+                let mut v = Vec::with_capacity(n);
+                for i in 0..n {
+                    v.push(f32::from_le_bytes(
+                        data[off + i * 4..off + i * 4 + 4].try_into().unwrap(),
+                    ));
+                }
+                off += n * 4;
+                v
+            };
+            st.k_hist = take(k_len);
+            st.v_hist = take(v_len);
+            st.pool.raw = take(raw_len);
+            st.pool.pooled = take(pooled_len);
+            st.pool.n_cells = n_cells;
+            seen += 1;
+        }
+        if seen != n_qsa {
+            return Err(format!(
+                "Qwen4 host snapshot parsed {seen} QSA states, expected {n_qsa}"
+            ));
+        }
+        Ok(tokens)
     }
 
     /// Prefill `ids` while saving full-state snapshots after the selected

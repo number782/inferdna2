@@ -74,11 +74,12 @@ supported** — see [STATUS.md](STATUS.md#models).
 $q6 = 'c:\llm\Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf'
 .\target\release\inferdna2.exe run $q6 --prompt "The capital of France is" --raw --max-new 32 --token-ids --ctx 4096
 .\tools\ref\qwen4_serve.ps1 -Ctx 4096 -Port 8080                     # chat: 36 slots quiet (37 opportunistic, 32 safe), snapshots, retries fallbacks
-.\tools\ref\qwen4_serve.ps1 -Mode fast -Ctx 4096 -Port 8080          # fastest single-turn: host f32 QSA + CPU-share MoE, 37 slots = 20.2 t/s (no snapshots)
+.\tools\ref\qwen4_serve.ps1 -Mode fast -Ctx 4096 -Port 8080          # fastest: host f32 QSA + CPU-share MoE, 37 slots = 21.6-22.9 t/s short, Q4HS snapshots on
+.\tools\ref\qwen4_serve.ps1 -Mode fast -FastQsa q8 -Ctx 4096         # host QSA q8-emulated: France matches llama/GPU q8; 17.8-18.7 t/s (CPU-Q8K noise)
 .\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080      # auto 32-slot cache; repeat prompts cached (snapshots); 16.8 t/s
 $env:INF_QWEN4_CACHE_SLOTS='36'; .\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080   # quiet desktop standard: 17.5 t/s (5.89 GiB)
 $env:INF_QWEN4_CACHE_SLOTS='37'; .\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080   # opportunistic if it fits: 17.9 t/s; can fail to host fallback -> use launcher
-$env:INF_QWEN4_HOST_MOE='1'; $env:INF_QWEN4_CPU_SHARE='1'; $env:INF_QWEN4_CACHE_SLOTS='37'; .\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080  # fast mode (20.2 t/s, no snapshots)
+$env:INF_QWEN4_HOST_MOE='1'; $env:INF_QWEN4_CPU_SHARE='1'; $env:INF_QWEN4_CACHE_SLOTS='37'; $env:INF_QWEN4_QSA_HOST_Q8='0'; .\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080  # fast f32 QSA + Q4HS snapshots (21.6-22.9 short)
 $env:INF_QWEN4_CACHE_SLOTS='24'; .\target\release\inferdna2.exe serve $q6 --ctx 32768 --port 8080  # GPU QSA 400 MiB
 $env:INF_QWEN4_QSA_KV='f16'; .\target\release\inferdna2.exe run $q6 --prompt "The capital of Germany is" --raw --max-new 8 --ctx 4096  # near-lossless QSA; +50 MiB -> 36 slots
 $env:INF_QWEN4_HOST_MOE='1'; .\target\release\inferdna2.exe run $q6 --prompt "…" --raw --max-new 32 --ctx 4096   # f32 host QSA/host MoE baseline 18.4 t/s @36 (no CPU-share)

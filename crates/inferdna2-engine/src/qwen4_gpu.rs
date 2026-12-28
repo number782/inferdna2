@@ -4538,6 +4538,168 @@ impl Qwen4Gpu {
 
     // ---- round 111: full-state snapshots for prompt-prefix reuse ----
 
+    /// True when the GPU owns the recurrent state (GDN conv/delta + PLE conv
+    /// history), so host-QSA mode can snapshot it even without GPU QSA state.
+    pub fn recurrent_snapshot_ready(&self) -> bool {
+        !self.gdn_sets.is_empty()
+    }
+
+    /// Snapshot only the GPU-owned recurrent state (GDN conv/delta + PLE conv
+    /// history). Used by host-QSA snapshots, where QSA K/V history lives in
+    /// `Qwen4Cpu::qsa` instead of VRAM. Caller must sync first.
+    pub fn snapshot_recurrent(&mut self) -> Result<Vec<u8>, String> {
+        let gdn_layers: Vec<usize> = (0..self.gdn_sets.len())
+            .filter(|&l| self.gdn_sets[l].is_some())
+            .collect();
+        let conv_b = self.gdn_conv_stride as u64 * 4;
+        let delta_b = self.gdn_delta_stride as u64 * 4;
+        let ple_bytes = self.ple.as_ref().map(|p| p.hist.size).unwrap_or(0);
+        let need = conv_b
+            .max(delta_b)
+            .max(ple_bytes)
+            .max(4096)
+            .max(16 * 1024 * 1024);
+        self.ensure_snap(need)?;
+        let mut out = Vec::new();
+        for v in [
+            gdn_layers.len() as u32,
+            conv_b as u32,
+            delta_b as u32,
+            ple_bytes as u32,
+        ] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let snap = self.snap_buf.as_ref().unwrap();
+        if !gdn_layers.is_empty() {
+            let conv_regions: Vec<(u64, u64)> = gdn_layers
+                .iter()
+                .map(|&l| (l as u64 * conv_b, conv_b))
+                .collect();
+            snap_read_regions(
+                &self.vk,
+                self.cmd,
+                self.fence,
+                snap,
+                &self.gdn_conv_state,
+                &conv_regions,
+                &mut out,
+            )?;
+            let delta_regions: Vec<(u64, u64)> = gdn_layers
+                .iter()
+                .map(|&l| (l as u64 * delta_b, delta_b))
+                .collect();
+            snap_read_regions(
+                &self.vk,
+                self.cmd,
+                self.fence,
+                snap,
+                &self.gdn_delta_state,
+                &delta_regions,
+                &mut out,
+            )?;
+        }
+        if ple_bytes > 0 {
+            let p = self.ple.as_ref().unwrap();
+            snap_read_regions(
+                &self.vk,
+                self.cmd,
+                self.fence,
+                snap,
+                &p.hist,
+                &[(0, ple_bytes)],
+                &mut out,
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// Restore the buffer produced by `snapshot_recurrent`. Caller must sync
+    /// first; all writes are fenced before returning.
+    pub fn restore_recurrent(&mut self, data: &[u8]) -> Result<(), String> {
+        if data.len() < 16 {
+            return Err("Qwen4 recurrent snapshot too short".into());
+        }
+        let rd = |i: usize| -> u32 {
+            u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap())
+        };
+        let n_gdn = rd(0) as usize;
+        let conv_b = rd(1) as u64;
+        let delta_b = rd(2) as u64;
+        let ple_bytes = rd(3) as u64;
+        let gdn_layers: Vec<usize> = (0..self.gdn_sets.len())
+            .filter(|&l| self.gdn_sets[l].is_some())
+            .collect();
+        let cur_conv_b = self.gdn_conv_stride as u64 * 4;
+        let cur_delta_b = self.gdn_delta_stride as u64 * 4;
+        let cur_ple = self.ple.as_ref().map(|p| p.hist.size).unwrap_or(0);
+        if n_gdn != gdn_layers.len()
+            || conv_b != cur_conv_b
+            || delta_b != cur_delta_b
+            || ple_bytes != cur_ple
+        {
+            return Err("Qwen4 recurrent snapshot layout mismatch".into());
+        }
+        let expected = 16u64 + n_gdn as u64 * (conv_b + delta_b) + ple_bytes;
+        if data.len() as u64 != expected {
+            return Err(format!(
+                "Qwen4 recurrent snapshot size {} != expected {expected}",
+                data.len()
+            ));
+        }
+        let need = conv_b
+            .max(delta_b)
+            .max(ple_bytes)
+            .max(4096)
+            .max(16 * 1024 * 1024);
+        self.ensure_snap(need)?;
+        let mut off = 16usize;
+        let snap = self.snap_buf.as_ref().unwrap();
+        if !gdn_layers.is_empty() {
+            let conv_regions: Vec<(u64, u64)> = gdn_layers
+                .iter()
+                .map(|&l| (l as u64 * conv_b, conv_b))
+                .collect();
+            snap_write_regions(
+                &self.vk,
+                self.cmd,
+                self.fence,
+                snap,
+                &self.gdn_conv_state,
+                &conv_regions,
+                data,
+                &mut off,
+            )?;
+            let delta_regions: Vec<(u64, u64)> = gdn_layers
+                .iter()
+                .map(|&l| (l as u64 * delta_b, delta_b))
+                .collect();
+            snap_write_regions(
+                &self.vk,
+                self.cmd,
+                self.fence,
+                snap,
+                &self.gdn_delta_state,
+                &delta_regions,
+                data,
+                &mut off,
+            )?;
+        }
+        if ple_bytes > 0 {
+            let p = self.ple.as_ref().unwrap();
+            snap_write_regions(
+                &self.vk,
+                self.cmd,
+                self.fence,
+                snap,
+                &p.hist,
+                &[(0, ple_bytes)],
+                data,
+                &mut off,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Qwen4 snapshots need the GPU MoE path (device GDN/PLE state) and the GPU
     /// QSA attention state (the QSA history/pool buffers are snapshotted).
     pub fn supports_snapshot(&self) -> bool {
