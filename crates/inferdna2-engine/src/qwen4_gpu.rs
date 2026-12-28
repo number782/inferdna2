@@ -787,6 +787,85 @@ fn build_weight_buffer(
     ))
 }
 
+/// Re-quantize one f32 row (length multiple of 256) to a Q6_K block row
+/// (210 bytes per 256 values). Used for the opt-in Q6_K lm_head: the GGUF
+/// stores `output.weight` as Q8_0 (515 MiB); a Q6_K head is ~398 MiB, enough
+/// to fit a 38th expert-cache slot (~98 MiB short at 37 slots). Scale/group
+/// layout matches `dequant_q6_k`: scales[16] cover consecutive 16-value
+/// groups; ql carries low nibbles and qh the high 2 bits.
+fn quantize_q6_k_row(x: &[f32], out: &mut Vec<u8>) {
+    let nb = x.len() / 256;
+    for b in 0..nb {
+        let xb = &x[b * 256..(b + 1) * 256];
+        let mut amax = [0f32; 16];
+        for g in 0..16 {
+            let mut m = 0f32;
+            for t in 0..16 {
+                let a = xb[g * 16 + t].abs();
+                if a > m {
+                    m = a;
+                }
+            }
+            amax[g] = m;
+        }
+        let block_max = amax.iter().copied().fold(0f32, f32::max);
+        let d = block_max / (32.0 * 127.0);
+        let mut sc = [0i8; 16];
+        let mut scales = [0f32; 16];
+        if d > 0.0 {
+            for g in 0..16 {
+                let sv = (amax[g] / (32.0 * d)).round().clamp(1.0, 127.0);
+                sc[g] = sv as i8;
+                scales[g] = d * sv;
+            }
+        }
+        let mut ql = [0u8; 128];
+        let mut qh = [0u8; 64];
+        for g in 0..16 {
+            for t in 0..16 {
+                let v = xb[g * 16 + t];
+                let q = if scales[g] > 0.0 {
+                    (v / scales[g]).round().clamp(-32.0, 31.0) as i32 + 32
+                } else {
+                    32
+                };
+                let q = (q & 63) as u32;
+                let n128 = g / 8;
+                let gp = g % 8;
+                let is = gp % 2;
+                let part = gp / 2;
+                let l = is * 16 + t;
+                let lo = (q & 15) as u8;
+                let hi = ((q >> 4) & 3) as u8;
+                match part {
+                    0 => {
+                        ql[n128 * 64 + l] |= lo;
+                        qh[n128 * 32 + l] |= hi;
+                    }
+                    1 => {
+                        ql[n128 * 64 + l + 32] |= lo;
+                        qh[n128 * 32 + l] |= hi << 2;
+                    }
+                    2 => {
+                        ql[n128 * 64 + l] |= lo << 4;
+                        qh[n128 * 32 + l] |= hi << 4;
+                    }
+                    _ => {
+                        ql[n128 * 64 + l + 32] |= lo << 4;
+                        qh[n128 * 32 + l] |= hi << 6;
+                    }
+                }
+            }
+        }
+        out.extend_from_slice(&ql);
+        out.extend_from_slice(&qh);
+        for g in 0..16 {
+            out.push(sc[g] as u8);
+        }
+        out.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+    }
+}
+
 impl Qwen4Gpu {
     /// Initialize GPU offload: upload the Q6_K head + 40 shared experts, copy
     /// all expert tensors into an imported host arena and allocate scratch.
@@ -855,14 +934,51 @@ impl Qwen4Gpu {
             .map_err(|e| format!("extra table alloc: {e}"))?;
         upload_bytes(&vk, &extra_tab, &ext)?;
 
-        // ---- head: output.weight Q6_K
+        // ---- head: output.weight Q6_K (or opt-in Q6_K re-quantization)
         let head_name = "output.weight";
         let ht = g.tensor(head_name).ok_or("missing output.weight")?;
         let hb = g.tensor_bytes(head_name).ok_or("cannot read output.weight")?;
-        let (head_wb, _ho) = build_weight_buffer(&vk, &kernels, &[hb], &x_buf, &o_buf, &extra_tab)?;
+        let head_q6 = std::env::var("INF_QWEN4_HEAD_Q6")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+            && ht.ty != GgmlType::Q6_K;
+        let (head_wb, head_ty) = if head_q6 {
+            if ht.ty != GgmlType::Q8_0 || hidden % 256 != 0 || hidden % 32 != 0 {
+                return Err(format!(
+                    "INF_QWEN4_HEAD_Q6: unsupported head type {} (need Q8_0, hidden%256==0)",
+                    ht.ty.name()
+                ));
+            }
+            let rowb = (hidden / 32) * 34;
+            if hb.len() < vocab * rowb {
+                return Err("INF_QWEN4_HEAD_Q6: output.weight too short".into());
+            }
+            let t_q = Instant::now();
+            let mut q6: Vec<u8> = Vec::with_capacity(vocab * (hidden / 256) * 210);
+            let mut row = vec![0f32; hidden];
+            for r in 0..vocab {
+                let rb = &hb[r * rowb..(r + 1) * rowb];
+                dequantize_row(ht.ty, rb, &mut row)
+                    .map_err(|e| format!("head q6 dequant row {r}: {e}"))?;
+                quantize_q6_k_row(&row, &mut q6);
+            }
+            let (wb, _) = build_weight_buffer(&vk, &kernels, &[&q6], &x_buf, &o_buf, &extra_tab)?;
+            eprintln!(
+                "[qwen4-gpu] head Q6_K re-quantized from {} in {:.2}s ({:.1} MiB vs {:.1} MiB)",
+                ht.ty.name(),
+                t_q.elapsed().as_secs_f64(),
+                q6.len() as f64 / (1024.0 * 1024.0),
+                hb.len() as f64 / (1024.0 * 1024.0)
+            );
+            drop(q6);
+            (wb, GgmlType::Q6_K)
+        } else {
+            let (wb, _) = build_weight_buffer(&vk, &kernels, &[hb], &x_buf, &o_buf, &extra_tab)?;
+            (wb, ht.ty)
+        };
         let head_mat = MatRef {
             off: 0,
-            ty: ht.ty,
+            ty: head_ty,
             in_dim: hidden as u32,
             out_dim: vocab as u32,
         };
@@ -7753,6 +7869,35 @@ impl Drop for Qwen4Gpu {
 mod dev_moe_bench {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn q6_k_head_row_roundtrip() {
+        let mut x = vec![0f32; 512];
+        let mut s = 0x1234_5678u64;
+        for v in x.iter_mut() {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *v = ((s >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 3.0;
+        }
+        let mut q = Vec::new();
+        quantize_q6_k_row(&x, &mut q);
+        assert_eq!(q.len(), 2 * 210);
+        let mut y = vec![0f32; 512];
+        dequantize_row(GgmlType::Q6_K, &q, &mut y).unwrap();
+        let mut max_abs = 0f32;
+        let mut max_err = 0f32;
+        for i in 0..x.len() {
+            max_abs = max_abs.max(x[i].abs());
+            max_err = max_err.max((x[i] - y[i]).abs());
+        }
+        eprintln!("[q6-head] roundtrip max_err={max_err:e} max_abs={max_abs:e}");
+        eprintln!(
+            "[q6-head] x0..4={:?} y0..4={:?} qbytes={:?}",
+            &x[..4],
+            &y[..4],
+            &q[..8]
+        );
+        assert!(max_err < 0.12 * max_abs, "Q6_K quantizer error too large: {max_err}");
+    }
 
     fn topk_cpu(logits: &[f32], k: usize, dld: usize) -> (Vec<usize>, Vec<f32>) {
         let mut order: Vec<usize> = (0..logits.len()).collect();

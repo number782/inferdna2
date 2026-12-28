@@ -166,6 +166,10 @@ unimplemented-architecture assessments.
    ~5–9 GB/s; 8–10 s target not met), but 8-slot p61 prompt 3.80 s vs 8.58 s
    GPU, 15/16 greedy ids match (last near-tie); grouped per-expert
    Q6_K×Q8_K with weight-row reuse;
+   **Q6_K head** opt-in (`INF_QWEN4_HEAD_Q6=1`): output head Q8_0→Q6_K
+   515.3→397.9 MiB (−117.5 MiB > 98 MiB 38-slot shortfall), greedy ids
+   identical on Germany/France at 8 slots, head-neutral decode there;
+   38-slot fit unverified under external GPU load;
    MTP (`blk.40`) and prompt batching are
    assessed but not implemented; MoE cache-miss copy ~6–8 ms/token remains;
    long-context GQA-shared attention is slower here (env opt-in only).

@@ -62,7 +62,10 @@ options, env vars, troubleshooting). Highlights:
   `--spec off|prompt|draft|auto|mtp`, `--draft`, `--spec-k`, `--mmproj`, `--image`.
  - **Qwen4:** `INF_QWEN4_QSA_KV=f16` (near-lossless K/V history) vs default q8;
   `INF_QWEN4_CACHE_SLOTS`, `INF_QWEN4_HOST_QSA=1` / `INF_QWEN4_HOST_MOE=1`
-  fallbacks; `INF_QWEN4_BATCH` layer-major B=16 prefill (round 130; **round
+  fallbacks; `INF_QWEN4_HEAD_Q6=1` re-quantizes the Q8_0 output head to
+  Q6_K (515→398 MiB, −117.5 MiB; greedy ids identical on Germany/France;
+  +3.5–6.5 s load; intended 38-slot headroom, fit unverified under current
+  external VRAM pressure); `INF_QWEN4_BATCH` layer-major B=16 prefill (round 130; **round
   132 default ON for prompt chunks ≥24 tokens**, `=0` off, `=1` forces;
   `INF_QWEN4_BATCH_DEBUG=1` logs policy; short <24 stays token path; 2058
   50.6→46.3 s quiet −7.8 %, 4096 104.0→96.6 s −7.1 % r130; 4096 default-on

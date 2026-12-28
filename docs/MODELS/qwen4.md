@@ -46,7 +46,14 @@ Current-state reference for the `qwen4exp` backend. Round history and raw measur
 > compute 1.76 s, batched non-MoE 3.41 s); batched MoE is the prefill/MTP-verify
 > unlock. Fast-mode prompt-phase admit=12 cuts p257 15.15→13.95 s but long
 > prompts still belong to `-Mode chat`. **38 slots fails** (CPU fallback,
-> even after freeing batch scratch: free VRAM <98 MB); `--ctx 32768` chat with 24–32 slots;
+> even after freeing batch scratch: free VRAM <98 MB); **opt-in Q6_K head**
+> `INF_QWEN4_HEAD_Q6=1` re-quantizes the Q8_0 `output.weight` to Q6_K at load:
+> head 515.3→397.9 MiB (**−117.5 MiB**), > the 98 MiB needed for a 38th slot
+> (expected to fit when the GPU is quiet; not verified in the round-14
+> session because other GPU users left <2 GiB free, so 38-slot init still
+> failed a tiny alloc). Greedy ids identical on Germany/France at 8 slots;
+> decode 107.5→106.9 / 101.5→100.7 ms at 8 slots (cache-bound, head neutral);
+> re-quantize costs 3.5–6.5 s at load; default off. `--ctx 32768` chat with 24–32 slots;
 > `--ctx 65536` chat with 24 slots (GPU QSA state 800 MiB; 32 slots fails QSA
 > allocation and falls back to host f32); `--ctx 131072` chat with 20 slots quiet
 > (16 safe; GPU QSA 1600 MiB; 24 slots fails allocation)

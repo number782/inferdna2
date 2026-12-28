@@ -404,6 +404,18 @@ Dev/chat, 36 slots, **57.0 ms/step**:
       unchanged (BATCH_M back to 16). Next unlock for 8–10 s: hybrid
       GPU-cache hits + CPU misses in the batch, or a faster mmap/arena read
       path; MTP verifier can reuse this grouped kernel once prefill is fast.
+  - **Round-14 Q6_K head for 38-slot headroom (opt-in)**: `INF_QWEN4_HEAD_Q6=1`
+    re-quantizes the Q8_0 `output.weight` (vocab 248320) to Q6_K at load
+    (`quantize_q6_k_row`, scales/ql/qh layout verified by roundtrip test:
+    max err 4.96e-2 on max 1.50). Head drops **515.3→397.9 MiB (−117.5 MiB)**,
+    more than the **98 MiB** that 38 slots was short; re-quantization costs
+    3.5–6.5 s at open. At 8 slots, greedy ids are **identical** to the Q8_0
+    int8 head on Germany and France (both `[1259,3846,13,271,760,6511,314,9564]`
+    and `[11751,11,321,279,6511,314,9564,369]`), decode 107.5→106.9 ms
+    (Germany) and 101.5→100.7 ms (France) — head-neutral in cache-bound
+    runs. **38-slot fit not verified in this session**: other GPU users left
+    <2 GiB free, so 38-slot init still failed a tiny alloc after the head
+    saving; expected to fit when quiet. Default off.
   - **Fast vs chat prefill crossover**: p257 fast 13.93 s vs chat batch
     13.24 s; p617 fast 37.7 s vs chat 30.6 s. Fast wins decode/short prompts
     (26.3 repeat, 21.9 cold short); **use `-Mode chat` for prompts >~150
@@ -478,6 +490,11 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
    37/512 pools swapped at the indexer cutoff from f32 score accumulation
    (keys vs CPU 1.4e-4) — near-tie, not a kernel bug; still only pos 61
    end-to-end at 65k/131k.
+8. **38 slots / Q6_K head**: `INF_QWEN4_HEAD_Q6=1` re-quantizes the Q8_0
+   output head to Q6_K (515.3→397.9 MiB, −117.5 MiB vs 98 MiB shortfall at
+   37 slots). Greedy ids identical on Germany/France at 8 slots; re-quantize
+   costs 3.5–6.5 s at load. 38-slot fit could not be verified under current
+   external GPU memory pressure (<2 GiB free); expected to fit quiet.
 
 ## 7. Evidence index
 
@@ -516,6 +533,8 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   (`=auto` at 8 slots, p61 3.80 s), `bcm_run257.log` / `bcm_cpu_run.log`
   (direct run trace), `rows_helper.log` (grouped-task microbench: 50 distinct
   heap experts 129 MB in 4.87 ms).
+  Q6_K head: `headcmp_{0,1}_{Germany,France}.log` (identical ids), `head38.log`
+  (38-slot init under external VRAM pressure), test `q6_k_head_row_roundtrip`.
 - Correctness: `q4_qsa_*`, `q4_qsahost_report.md`.
 - Bench/reports: `q4_bench_report.md`, `q4_cpufast_report.md`,
   `q4_hostmoe_report.md`, `q4_mtp_report.md`, `q4_qsahost_report.md`.
@@ -544,3 +563,6 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   commit (grouped multi-row batch CPU MoE opt-in/`auto`: 36-slot p257 14.77 s
   vs GPU 13.24 s, but 8-slot p61 prompt 3.80 s vs 8.58 s GPU; arena random
   read ~5–9 GB/s is the limit; 15/16 ids match GPU).
+  Round-14 follow-up = this commit (opt-in Q6_K head: 515.3→397.9 MiB,
+  −117.5 MiB > 98 MiB 38-slot shortfall; greedy ids identical on
+  Germany/France; 38-slot fit unverified under external GPU load).
