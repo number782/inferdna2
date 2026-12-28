@@ -12,10 +12,11 @@ milliseconds actually go, what is validated, and the remaining gaps.
   - **Fast (default for short/medium ctx)** (`-Mode fast`): host QSA +
     **CPU-share MoE** (AVX2 Q6_K×Q8_K pool, **admit=4 hot-set promotion**;
     `INF_QWEN4_HOST_MOE=1 INF_QWEN4_CPU_SHARE=1`) at **37 slots with
-    snapshots ON**: **20.8 tok/s cold short, 25.7 tok/s repeat, 25.9 warm
-    64-gen, 22.6 at 128-gen** (`short_cold` 20.8, `short_repeat` 25.7
-    cached=5, `short_warm_64` 25.9; `p61_cold` 2846 ms, `p61_repeat` 0 ms
-    cached=61 gen 20.2; raw 32-gen 20.5). Host-QSA snapshots
+    snapshots ON, int8-dot Q8_0 head)**: **20.9 tok/s cold short, 26.1 tok/s
+    repeat, 26.0 warm 64-gen, 22.9 at 128-gen** (`short_cold` 20.9,
+    `short_repeat` 26.1 cached=5, `short_warm_64` 26.0; `p61_cold` 2868 ms,
+    `p61_repeat` 0 ms cached=61 gen 20.9; raw 32-gen 21.3; 128-gen 22.9 vs
+    22.6 with f32 head). Host-QSA snapshots
     use the Q4HS format. Default is **f32 host QSA**: Germany→"Berlin. That's
     correct!…" (matches q8/llama); France completes "Paris. The capital of
     Spain is Madrid. …" (coherent; q8/llama instead continues "France is not
@@ -26,8 +27,8 @@ milliseconds actually go, what is validated, and the remaining gaps.
     2.6e-4). Repeat outputs can vary at near-ties because Q8K CPU misses vs
     f32 GPU hits depend on cache residency (p61 repeat was exact).
   - **Chat (parity / long context)** (`-Mode chat`, auto above ctx 8192):
-    GPU-decided Q6_K MoE + GPU QSA(q8) + Q8 PLE + full-state snapshots.
-    **17.5 tok/s short decode @36 slots** (57.0 ms; 37 opportunistic 17.9;
+    GPU-decided Q6_K MoE + GPU QSA(q8) + Q8 PLE + int8-dot Q8_0 head +
+    full-state snapshots. **17.7 tok/s short decode @36 slots** (56.5 ms; 37 opportunistic 17.9;
     auto 32 16.8); p61 cold prefill ~3.1 s, repeat **0 ms cached=61**, gen
     ~19.8 tok/s; q8 branches match llama; exact repeats.
 - **Where the ms go (dev/chat path, 36 slots, 57.0 ms/step)** — corrected:
@@ -88,6 +89,15 @@ milliseconds actually go, what is validated, and the remaining gaps.
 - **CPU-share without DMA**: on host mode, with admit=999 the CPU computes
   misses from the host arena (no PCIe), GPU computes hits/shared and runs
   reduce; measured 20.2 vs 18.4 baseline vs 17.4 with the old admit=3.
+- **int8-dot Q8_0 head (default)**: the lm_head GEMV now uses
+  `gemv_i8_q8_0` (x quantized to int8 per 32-block in LDS, 16 rows/WG)
+  instead of f32-x `gemv_q8_0`; `INF_QWEN4_DENSE_I8=0` restores f32. Faster
+  by 1–4 %: fast 128-gen 22.6→22.9, raw 32-gen 20.5→21.3, serve repeat
+  25.7→26.1 / warm 25.9→26.0; chat 17.5→17.7. Greedy output was identical
+  on tested near-ties (France q8 ids, Germany→Berlin, 2+2). Full GDN+head
+  int8 measured faster still (fast raw 32-gen 21.8) but flipped Germany to
+  the multiple-choice branch (GDN activation quantisation), so GDN int8 was
+  discarded and only the head is default.
 - **Host-MoE + GPU-QSA pipe** (`INF_QWEN4_HOST_MOE=1
   INF_QWEN4_HOST_MOE_GPU_QSA=1` + CPU-share): `qsa_attn_ffn_pipe` runs GPU QSA
   attention + wo + ffn mHC + router, returns logits to the host MoE/CPU-share,
@@ -184,16 +194,16 @@ Q6_K_XL, ctx 4096, greedy, first-token logits for `"The capital of Germany is"`:
 
 | mode/config | tokens | time | tok/s | ms/step | notes |
 |---|---|---|---|---|---|
-| **fast host 37**, admit=4, f32 QSA (`-Mode fast` default) | 32 | 1510 ms | **20.5** | 48.7 | raw run; 16-gen 20.0, 64-gen 21.8, 128-gen **22.6** (44.3 ms) |
-| **fast + snapshots**, admit=4: short_cold / short_repeat | 32 | 1538 / 1246 ms | **20.8 / 25.7** | 48.1 / 38.9 | cached=5; short_warm_64 **25.9** |
-| fast + snapshots, p61_cold / p61_repeat (admit=4) | 61 | 2846 / 0 ms | gen 17.7 / 20.2 | — | cached=61; gen 905 / 793 ms |
+| **fast host 37**, admit=4, f32 QSA, **head int8** (`-Mode fast` default) | 32 | 1459 ms | **21.3** | 47.1 | raw run; 128-gen **22.9** (43.6 ms); f32 head 20.5 / 22.6 |
+| **fast + snapshots**, admit=4, head int8: short_cold / short_repeat | 32 | 1529 / 1224 ms | **20.9 / 26.1** | 47.8 / 38.3 | cached=5; short_warm_64 **26.0** |
+| fast + snapshots, p61_cold / p61_repeat (admit=4, head int8) | 61 | 2868 / 0 ms | gen 17.5 / 20.9 | — | cached=61; gen 913 / 764 ms |
 | fast + snapshots, admit=999 (previous default) | 32 | 1482 / 1398 ms | 21.6 / 22.9 | 46.3 / 43.7 | short_warm_64 21.1; long 128-gen only 18.5 |
 | fast + snapshots, q8-emulated host QSA (`-FastQsa q8`, admit=4) | 32 | 1712 ms | 18.1 | 55.2 | France matches llama; Germany multiple-choice (CPU Q8K) |
 | fast host 37, f32 CPU MoE (`CPU_SHARE_Q8K=0`) | 32 | 3045 ms | 10.2 | 98.2 | accurate (France/ Germany match q8) but CPU f32 too slow |
 | fast host 36 (admit=999) | 32 | 1610 ms | 19.3 | 51.9 | 36 slots 16-gen 19.9 |
 | host baseline 36 (no CPU-share) | 16 | 816 ms | 18.4 | 54.4 | PEI DMA bound |
 | chat/dev 37 (Q8 PLE) | 32 | 1728 ms | 17.9 | 55.7 | opportunistic; fits if free ≥ 7.1 GiB |
-| **chat/dev 36** (Q8 PLE) | 32 | 1767 ms | **17.5** | 57.0 | quiet standard; snapshots |
+| **chat/dev 36** (Q8 PLE, head int8) | 32 | 1753 ms | **17.7** | 56.5 | quiet standard; snapshots; f32 head 17.5 |
 | chat/dev 32 (auto) | 32 | 1847 ms | 16.8 | 59.6 | safe auto |
 | dev 36 **NODMA** (wrong output, timing) | 16 | 432 ms | 34.7 | 28.8 | skips cache-fill DMA |
 | dev 36 **SKIP_MOE** (wrong output, timing) | 16 | 342 ms | 43.9 | 22.8 | skips whole MoE |
@@ -247,10 +257,22 @@ Dev/chat, 36 slots, **57.0 ms/step**:
   reverted: BATCH_M 32 (p257 13.16 vs 13.24 s, noise), fused-vs-two-stage
   per-miss threshold (fused all still best: 64-gen 20.4–20.5 vs 19.6 for
   two-stage), and a hybrid batch prefill with host/CPU-share MoE per row
-  (`INF_QWEN4_BATCH_CPU_MOE` prototype, ~550 lines): p257 12.87 s vs 13.24 s
-  (+3 % only — per-row ring flush/host-sync overhead ate the DMA saving);
-  reverted, no code kept. This confirms prefill needs *expert-grouped* CPU
-  batched MoE, not per-row host calls.
+    (`INF_QWEN4_BATCH_CPU_MOE` prototype, ~550 lines): p257 12.87 s vs 13.24 s
+    (+3 % only — per-row ring flush/host-sync overhead ate the DMA saving).
+    A second prototype staged all rows' pre-MoE state (residual, inject, mix,
+    router logits) per layer, ran host MoE per row into per-row `batch_moe`
+    outputs, then combined all rows in one ring (grouped pre/post phases):
+    p257 **12.86 s** with admit=999 (vs 13.24 s; +3 %), i.e. the remaining
+    cost is the per-row `moe()` submit/host-sync itself, not the ring flush.
+    Both prototypes were reverted; prefill needs *expert-grouped* CPU MoE
+    (one CPU submit per layer for all rows, GPU hits grouped too).
+  - **Round-5 head int8**: head `gemv_i8_q8_0` gives fast 128-gen 22.9 vs
+    22.6, raw 32-gen 21.3 vs 20.5, serve repeat 26.1 vs 25.7, chat 17.7 vs
+    17.5; tested outputs identical (France q8 ids, Germany Berlin, 2+2).
+    Full GDN+head int8 reached raw 32-gen 21.8 (+6 %) but flipped Germany
+    (GDN x-quant); GDN int8 was dropped. Q8_0 GEMV vectorisation of the
+    f32-x kernel was neutral and reverted. `INF_QWEN4_DENSE_I8=0` restores
+    f32 head.
 - **Prefill breakdown (p257, batch M=16, ctx4096, 36 slots)**:
   normal **13.24 s**; `NODMA` 5.17 s; `SKIP_MOE` 3.41 s → MoE cache-fill
   DMA **8.07 s (61 %)**, MoE compute 1.76 s (13 %), batched non-MoE 3.41 s
@@ -289,10 +311,12 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
 2. **MTP**: GPU draft engine + real batched target verify + `--spec mtp`
    (validated acceptance 65–93 %; llama +40 % over no-MTP here).
 3. **Cold prefill**: **expert-grouped CPU-share MoE inside the batch** is the
-   unlock (p257 DMA 8.07 s of 13.24 s; p617 30.6 s vs llama 3.73 s). A
-   per-row host-MoE prototype cut only 3 % (sync overhead); one would need to
-   accumulate rows per expert and compute each expert once per chunk (llama
-   `--cpu-moe`-style), then verify MTP drafts with the same primitive.
+   unlock (p257 DMA 8.07 s of 13.24 s; p617 30.6 s vs llama 3.73 s). Two
+   per-row host-MoE prototypes (direct flush; staged rows + per-row
+   `batch_moe` outputs) both cut only ~3 %; per-row `moe()` submit/host sync is
+   the residual cost. One would need to accumulate rows per expert, compute
+   each expert once per chunk on CPU (llama `--cpu-moe`-style) and group GPU
+   hits too, then verify MTP drafts with the same primitive.
 4. **Decode non-MoE 23 ms**: QSA/GDN/dense kernel efficiency, head 3 ms,
    host sync overhead; long-context host QSA slows. Fast-mode admission=4 now
    captures the hot set (25.7–25.9 t/s warm/repeat).
@@ -320,12 +344,14 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   `q6prefill_{normal,nodma,skip}.log`, `q6fast_f32_{fr,de}_text.log`,
   `q6fast_clip*`, `q6fast_tune_*`, `q6fast_spin*`, `q6fast_q8_*`,
   `q6fast_long_a*.log`, `q6fast_short*_a*.log`, `q6fast_fmax*`,
-  `q6_fast_admit4.json`, `q6prefill_{normal,nodma,skip,hybrid}*`.
+  `q6_fast_admit4.json`, `q6prefill_{normal,nodma,skip,hybrid,grouped}*`,
+  `q6fast_i8*`, `q6fast_densei8*`, `q6dev_i8*`, `q6_fast_head_i8.json`.
 - Correctness: `q4_qsa_*`, `q4_qsahost_report.md`.
 - Bench/reports: `q4_bench_report.md`, `q4_cpufast_report.md`,
   `q4_hostmoe_report.md`, `q4_mtp_report.md`, `q4_qsahost_report.md`.
 - Commits: `e23c9d9`, MTP `3d1fca2`, docs `c9c5e57`, fast-mode/attribution
   `d42ce5f`, host-QSA snapshots `69675f4`; round-4 follow-up = this commit
-  (launcher default auto: fast ≤8192 / chat above; q8 emulation opt-in;
-  fast admit=4: 22.6 tok/s 128-gen, 25.7 repeat; prefill breakdown showing
-  MoE DMA 61 %; hybrid batch prototype reverted).
+  (admit=4: 22.6 tok/s 128-gen, 25.7 repeat); round-5/6 follow-up = this commit
+  (int8-dot Q8_0 head default: fast 22.9 128-gen / 21.3 raw / 26.1 repeat,
+  chat 17.7; grouped batch and GDN-int8 prototypes reverted; prefill
+  breakdown showing MoE DMA 61 %).

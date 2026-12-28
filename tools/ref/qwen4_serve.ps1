@@ -2,9 +2,9 @@
 #
 # Two modes (both use snapshots/prefix reuse). Default -Mode auto picks fast
 # for ctx <= 8192 and chat above:
-#   -Mode fast: host QSA + CPU-share Q6_KxQ8_K MoE (admit=4, 6 AVX2 threads);
-#     37 slots = ~20.8 tok/s cold short, ~25.7 tok/s repeat/warm, ~22.6 at
-#     128-gen with f32 QSA (Germany->Berlin; France completes "Paris. ...Spain
+#   -Mode fast: host QSA + CPU-share Q6_KxQ8_K MoE (admit=4, 6 AVX2 threads)
+#     + int8-dot Q8_0 head; 37 slots = ~20.9 tok/s cold short, ~26.1 tok/s
+#     repeat, ~26.0 warm, ~22.9 at 128-gen with f32 QSA (Germany->Berlin; France completes "Paris. ...Spain
 #     is Madrid", both coherent), or ~17.8-18.7
 #     with -FastQsa q8 (France matches llama's "not London"). Host-QSA
 #     snapshots give 0 ms cached repeats; Q8K hit/miss path mixing can vary
@@ -122,9 +122,13 @@ if ($Mode -eq "fast") {
     $env:INF_QWEN4_HOST_MOE = "1"
     $env:INF_QWEN4_CPU_SHARE = "1"
     $env:INF_QWEN4_QSA_HOST_Q8 = if ($FastQsa -eq "q8") { "1" } else { "0" }
+    # int8-dot Q8_0 head: ~+2-3 % decode, Germany/France near-ties preserved
+    # (GDN dense int8 flips Germany, so head only). Set to 0 to force f32 head.
+    if (-not $env:INF_QWEN4_DENSE_I8) { $env:INF_QWEN4_DENSE_I8 = "head" }
 } else {
     # chat/default: GPU-decided Q6_K MoE + GPU QSA + snapshots
     $env:INF_QWEN4_QSA_HOST_Q8 = $null
+    $env:INF_QWEN4_DENSE_I8 = $null
 }
 if ($QsaKv -eq "f16") { $env:INF_QWEN4_QSA_KV = "f16" }
 else { $env:INF_QWEN4_QSA_KV = $null }
@@ -173,7 +177,7 @@ foreach ($slots in $candidates) {
     if ($ready -and -not $bad) {
         if ($Mode -eq "fast") {
             $exp = if ($FastQsa -eq "f32") {
-                if ($slots -ge 37) { "~20.8 tok/s cold short, ~25.7 tok/s warm/repeat (22.6 at 128-gen; snapshots on)" } elseif ($slots -ge 36) { "~19.5-20 tok/s cold short, ~24 tok/s warm/repeat" } else { "~18 tok/s cold short" }
+                if ($slots -ge 37) { "~20.9 tok/s cold short, ~26.1 tok/s warm/repeat (22.9 at 128-gen; snapshots on)" } elseif ($slots -ge 36) { "~19.5-20 tok/s cold short, ~24 tok/s warm/repeat" } else { "~18 tok/s cold short" }
             } else {
                 if ($slots -ge 37) { "~17.8-18.7 tok/s short decode (snapshots on; admit=4)" } else { "~17-18 tok/s short decode" }
             }

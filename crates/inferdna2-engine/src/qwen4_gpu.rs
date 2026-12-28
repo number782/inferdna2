@@ -617,6 +617,9 @@ pub struct Qwen4Gpu {
     head_down_set: vk::DescriptorSet,
     head_up_set: vk::DescriptorSet,
     head_x_set: vk::DescriptorSet,
+    /// Optional int8-dot Q8_0 head (`INF_QWEN4_DENSE_I8=1|head`): x is
+    /// quantized to int8 per 32-block in LDS, 16 rows/WG (gemv_i8_q8_0).
+    head_i8_set: Option<vk::DescriptorSet>,
     hc_norm_gpu: Buffer,
     /// Device-local attention blocks / MoE output and their combine sources:
     /// GDN `ssm_out` writes `gdn_blk_dev`; QSA `wo` writes `wo_out`; MoE
@@ -1109,6 +1112,26 @@ impl Qwen4Gpu {
             gemv_kernel(&kernels, head_mat.ty)?,
             &[(&head_wb.buf, 0), (&mhc_mix, 0), (&o_buf, 0)],
         );
+        // int8-dot Q8_0 head (gemv_i8_q8_0: x quantized to int8 in LDS, 16
+        // rows/WG) is the default: ~1-4 % faster decode, and greedy output is
+        // identical on the tested near-tie prompts (Germany Berlin, France,
+        // 2+2). `INF_QWEN4_DENSE_I8=0` restores the f32-x head.
+        let head_i8_set = if head_mat.ty == GgmlType::Q8_0
+            && std::env::var("INF_QWEN4_DENSE_I8")
+                .map(|v| {
+                    let v = v.to_ascii_lowercase();
+                    !(v == "0" || v == "false" || v == "off" || v == "none")
+                })
+                .unwrap_or(true)
+        {
+            Some(mk_set(
+                &vk,
+                &kernels.gemv_i8_q8k0,
+                &[(&head_wb.buf, 0), (&mhc_mix, 0), (&o_buf, 0)],
+            ))
+        } else {
+            None
+        };
         let gdn_blk_dev = alloc_f32(&vk, hidden as u64, false)?;
         let moe_out_dev = alloc_f32(&vk, hidden as u64, false)?;
         let mhc_combine_moe_set = mk_set(
@@ -1960,6 +1983,7 @@ impl Qwen4Gpu {
             head_down_set,
             head_up_set,
             head_x_set,
+            head_i8_set,
             hc_norm_gpu,
             gdn_blk_dev,
             moe_out_dev,
@@ -3400,14 +3424,28 @@ impl Qwen4Gpu {
             [hidden.div_ceil(256) as u32, 1, 1],
         );
         barrier(&self.vk, self.cmd);
-        dispatch_gemv(
-            &self.vk,
-            &self.kernels,
-            self.cmd,
-            self.head_x_set,
-            &self.head_mat,
-            self.head.tab_word,
-        )?;
+        if let Some(i8set) = self.head_i8_set {
+            self.kernels.gemv_i8_q8k0.dispatch(
+                &self.vk,
+                self.cmd,
+                i8set,
+                &push_u32s(&[
+                    self.head_mat.off,
+                    self.head_mat.in_dim,
+                    self.head_mat.out_dim,
+                ]),
+                [(self.head_mat.out_dim / 16).max(1), 1, 1],
+            );
+        } else {
+            dispatch_gemv(
+                &self.vk,
+                &self.kernels,
+                self.cmd,
+                self.head_x_set,
+                &self.head_mat,
+                self.head.tab_word,
+            )?;
+        }
         self.poll.finish(&self.vk, self.cmd, self.fence);
         self.calls.set(self.calls.get() + 4);
         Ok(self.read_host(&self.o_buf, vocab))
