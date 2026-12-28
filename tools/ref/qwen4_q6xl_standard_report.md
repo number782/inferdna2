@@ -18,8 +18,9 @@ milliseconds actually go, what is validated, and the remaining gaps.
     final phase run; `p61_cold` 2809 ms; `p61_repeat` 0 ms cached=61 gen
     20.7; raw 32-gen 21.3; 128-gen 22.9 vs 22.6 with f32 head). **Fast
     prefill degrades with prompt length** (CPU misses + promotions): p257
-    13.95 s with prompt-phase admit=12 (15.15 s at admit=4), p617 40.4 s —
-    vs chat batch 13.24 s / 30.6 s. **Use `-Mode chat` for prompts roughly
+    13.93 s with prompt-phase admit=12 (15.15 s at admit=4), p617 **37.7 s**
+    with prompt-phase admit=16 (40.4 s at admit=12) — vs chat batch 13.24 s /
+    30.6 s. **Use `-Mode chat` for prompts roughly
     >150 tokens**; auto fast suits short prompts. Host-QSA snapshots
     use the Q4HS format. Default is **f32 host QSA**: Germany→"Berlin. That's
     correct!…" (matches q8/llama); France completes "Paris. The capital of
@@ -201,7 +202,7 @@ Q6_K_XL, ctx 4096, greedy, first-token logits for `"The capital of Germany is"`:
 | **fast host 37**, admit=4, f32 QSA, **head int8** (`-Mode fast` default) | 32 | 1459 ms | **21.3** | 47.1 | raw run; 128-gen **22.9** (43.6 ms); f32 head 20.5 / 22.6 |
 | **fast + snapshots**, head int8, prompt-phase admission: short_cold / short_repeat | 32 | 1462 / 1215 ms | **21.9 / 26.3** | 45.7 / 38.0 | cached=5; short_warm_64 **25.8** |
 | fast + snapshots, p61_cold / p61_repeat (head int8) | 61 | 2809 / 0 ms | gen 17.6 / 20.7 | — | cached=5 → 56 new; gen 910 / 772 ms |
-| fast prefill p257 / p617 (head int8, phase admit) | 257 / 617 | 13946 / 40381 ms | 18.8 / 15.3 | — | chat batch prefill 13.24 / 30.6 s |
+| fast prefill p257 / p617 (head int8; phase admit 12 / 16) | 257 / 617 | 13934 / 37693 ms | 18.8 / 16.4 | — | chat batch prefill 13.24 / 30.6 s |
 | fast + snapshots, admit=999 (previous default) | 32 | 1482 / 1398 ms | 21.6 / 22.9 | 46.3 / 43.7 | short_warm_64 21.1; long 128-gen only 18.5 |
 | fast + snapshots, q8-emulated host QSA (`-FastQsa q8`, admit=4) | 32 | 1712 ms | 18.1 | 55.2 | France matches llama; Germany multiple-choice (CPU Q8K) |
 | fast host 37, f32 CPU MoE (`CPU_SHARE_Q8K=0`) | 32 | 3045 ms | 10.2 | 98.2 | accurate (France/ Germany match q8) but CPU f32 too slow |
@@ -278,17 +279,26 @@ Dev/chat, 36 slots, **57.0 ms/step**:
     (GDN x-quant); GDN int8 was dropped. Q8_0 GEMV vectorisation of the
     f32-x kernel was neutral and reverted. `INF_QWEN4_DENSE_I8=0` restores
     f32 head.
-  - **Round-6 prompt-phase admission (fast prefill)**: the host cache now
-    uses `admit=12` while prefilling prompts ≥128 tokens (decode keeps
-    admit=4). p257 fast prefill **15.15 → 13.95 s** (−8 %); sweep: admit
+  - **Prompt-phase admission (fast prefill, round 6 + round 7 scaling)**: the
+    host cache uses `admit=12` while prefilling prompts 128–511 tokens and
+    `admit=16` for ≥512 tokens (decode keeps admit=4; override with
+    `INF_QWEN4_PREFILL_ADMIT`). p257 fast prefill **15.15 → 13.93 s**
+    (−8 %; sweep: admit
     2=17.21, 4=15.15, 8=14.06, **12=14.03**, 16=14.16, 32=14.98, 999=15.95 s.
     p61: admit 4=3.32 s (full 61 tokens; bench `p61_cold` caches 5 → 2.81 s),
-    8=3.40, 16=3.47 — so short prompts keep admit=4. Tested/reverted this
-    round: GDN int8 `late`/`all` (128-gen 22.0 / 22.5 vs 22.9; no gain),
+    3=3.36, 5=3.36, 6=3.30, 8=3.40, 16=3.47 — short prompts keep admit=4.
+    p617: admit 12=40.4, **16=37.95**, 24=37.8, 32=38.3 s → **40.4 → 37.7 s**
+    (−6.7 %; prompt-length-scaling round 7). Tested/reverted: GDN int8
+    `late`/`all` (128-gen 22.0 / 22.5 vs 22.9; no gain),
     lazy cache fill (15.4 vs 22.9; CPU early tokens too slow), freeing batch
-    scratch in host mode (38 slots still fails: free VRAM <98 MB).
-  - **Fast vs chat prefill crossover**: p257 fast 13.95 s vs chat batch
-    13.24 s; p617 fast 40.4 s vs chat 30.6 s. Fast wins decode/short prompts
+    scratch in host mode (38 slots still fails: free VRAM <98 MB), routing
+    all-hit layers through `moe_cpu_share` (21.9 vs 22.9 t/s), and offline
+    cache-policy simulation on a 133-token dev trace (`dev_moe_trace_128.txt`,
+    `cache_sim.py`): SLRU0.5 only −3.4 % misses; LFU +59 %; admission +3–42 %;
+    static/online pinning +2–28 % (reserved slots starve LRU); profile prewarm
+    ≈ neutral once preload DMA is counted. LRU stays the right policy.
+  - **Fast vs chat prefill crossover**: p257 fast 13.93 s vs chat batch
+    13.24 s; p617 fast 37.7 s vs chat 30.6 s. Fast wins decode/short prompts
     (26.3 repeat, 21.9 cold short); **use `-Mode chat` for prompts >~150
     tokens** (batch prefill, 17.7 tok/s decode, exact repeats).
 - **Prefill breakdown (p257, batch M=16, ctx4096, 36 slots)**:
@@ -335,8 +345,8 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
    the residual cost. One would need to accumulate rows per expert, compute
    each expert once per chunk on CPU (llama `--cpu-moe`-style) and group GPU
    hits too, then verify MTP drafts with the same primitive. Fast mode now
-   uses prompt-phase admit=12 (p257 13.95 s) but still trails chat batch for
-   long prompts (p617 40.4 s vs 30.6 s): route prompts >~150 tokens to
+   uses prompt-phase admit=12/16 (p257 13.93 s, p617 37.7 s) but still trails
+   chat batch for long prompts (p617 37.7 s vs 30.6 s): route prompts >~150 tokens to
    `-Mode chat`, or give fast mode a batched prefill path.
 4. **Decode non-MoE 23 ms**: QSA/GDN/dense kernel efficiency, head 3 ms,
    host sync overhead; long-context host QSA slows. Fast-mode admission=4 now
@@ -368,7 +378,9 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   `q6_fast_admit4.json`, `q6prefill_{normal,nodma,skip,hybrid,grouped}*`,
   `q6fast_i8*`, `q6fast_densei8*`, `q6dev_i8*`, `q6_fast_head_i8.json`,
   `q6fast_phase*`, `q6_fast_phase.json`, `q6fast_prefill_p257_a*.log`,
-  `q6fast_lazy_a*.log`, `q6chat_ctx32k_s*.log`, `q6fast_allcpu*.log`.
+  `q6fast_lazy_a*.log`, `q6chat_ctx32k_s*.log`, `q6fast_allcpu*.log`,
+  `q6fast_scale_*`, `q6fast_p257_pa*.log`, `q6fast_p617_pa*.log`,
+  `q6fast_allhit*`, `cache_sim.py`, `dev_moe_trace_128.txt`.
 - Correctness: `q4_qsa_*`, `q4_qsahost_report.md`.
 - Bench/reports: `q4_bench_report.md`, `q4_cpufast_report.md`,
   `q4_hostmoe_report.md`, `q4_mtp_report.md`, `q4_qsahost_report.md`.
@@ -376,7 +388,9 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   `d42ce5f`, host-QSA snapshots `69675f4`; round-4 follow-up = this commit
   (admit=4: 22.6 tok/s 128-gen, 25.7 repeat); round-5 follow-up `362d989`
   (int8-dot Q8_0 head default: fast 22.9 128-gen / 21.3 raw / 26.1 repeat,
-  chat 17.7); round-6 follow-up = this commit (prompt-phase admit=12: fast
-  p257 15.15→13.95 s, p617 40.4 s vs chat 30.6 s; serve 21.9 cold / 26.3
-  repeat / 25.8 warm; GDN-int8 late/all, lazy fill, batch-scratch free, GDN
-  int8 all reverted; grouped batch prototypes documented as reverted).
+  chat 17.7); round-6 follow-up `17415b5` (prompt-phase admit=12: fast
+  p257 15.15→13.95 s; serve 21.9 cold / 26.3 repeat / 25.8 warm); round-7
+  follow-up = this commit (prompt-phase admit=16 for ≥512-token prompts:
+  p617 40.4→37.7 s, p257 13.93 s; cache-policy simulation and all-hit
+  routing rejected; GDN-int8 late/all, lazy fill, batch-scratch free,
+  prewarm/pinning reverted/documented).

@@ -12,7 +12,7 @@ Current-state reference for the `qwen4exp` backend. Round history and raw measur
 > **`-Mode auto` is the default: fast for ctx ≤ 8192, chat above**:
 > - **fast (default short/medium)** (`-Mode fast`): host f32 QSA + **CPU-share
 >   MoE** (`INF_QWEN4_HOST_MOE=1 INF_QWEN4_CPU_SHARE=1`, 6 AVX2 threads,
->   **admit=4** decode hot-set, **admit=12** prompt phase for ≥128-token
+>   **admit=4** decode hot-set, **admit=12/16** prompt phase for ≥128 / ≥512-token
 >   prompts; **int8-dot Q8_0 head** default); **37 slots with Q4HS host-QSA
 >   snapshots ON:** **20.9–21.9 tok/s cold short, 26.1–26.3 repeat,
 >   25.8–26.0 warm64, 22.9 at 128-gen** (short_cold 21.9 / short_repeat 26.3
@@ -26,8 +26,9 @@ Current-state reference for the `qwen4exp` backend. Round history and raw measur
 >   emulates q8 K/V (17.8–18.7, 18.1 at 32-gen; France matches llama; Germany's first token
 >   flips to a multiple-choice branch from CPU-share Q8K noise, logit RMS
 >   0.166 vs dev q8). Q8K CPU misses vs f32 GPU hits mean repeat near-ties can
->   differ (p61 repeat exact). **Prefill**: p61 ~2.8–3.3 s, p257 **13.95 s**
->   (phase admit=12; 15.15 s at admit=4), p617 40.4 s. Fast prefill degrades
+>   differ (p61 repeat exact). **Prefill**: p61 ~2.8–3.3 s, p257 **13.93 s**
+>   (phase admit=12; 15.15 s at admit=4), p617 **37.7 s** (phase admit=16;
+>   40.4 s at admit=12; override `INF_QWEN4_PREFILL_ADMIT`). Fast prefill degrades
 >   with prompt length, so **use `-Mode chat` for prompts >~150 tokens**
 >   (batch prefill p257 13.24 s, p617 30.6 s).
 > - **chat (parity / long context)** (`-Mode chat`, auto >8192): GPU QSA(q8) +

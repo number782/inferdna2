@@ -2,14 +2,14 @@
 #
 # Two modes (both use snapshots/prefix reuse). Default -Mode auto picks fast
 # for ctx <= 8192 and chat above:
-#   -Mode fast: host QSA + CPU-share Q6_KxQ8_K MoE (admit=4 decode, admit=12
-#     prompt phase for >=128-token prompts, 6 AVX2 threads) + int8-dot Q8_0
+#   -Mode fast: host QSA + CPU-share Q6_KxQ8_K MoE (admit=4 decode, admit=12/16
+#     prompt phase for >=128 / >=512-token prompts, 6 AVX2 threads) + int8-dot Q8_0
 #     head; 37 slots = ~20.9-21.9 tok/s cold short, ~26.1-26.3 repeat,
 #     ~25.8-26.0 warm, ~22.9 at 128-gen with f32 QSA (Germany->Berlin; France completes "Paris. ...Spain
 #     is Madrid", both coherent), or ~17.8-18.7
 #     with -FastQsa q8 (France matches llama's "not London"). Host-QSA
 #     snapshots give 0 ms cached repeats; Q8K hit/miss path mixing can vary
-#     near-ties on repeat. Prefill: p61 ~2.8-3.3 s, p257 13.95 s, p617 40.4 s;
+#     near-ties on repeat. Prefill: p61 ~2.8-3.3 s, p257 13.93 s, p617 37.7 s;
 #     for prompts >~150 tokens use -Mode chat (batch prefill: 13.24 / 30.6 s).
 #   -Mode chat: GPU-decided Q6_K MoE + GPU QSA (q8_0 K/V) + Q8 PLE; 36 slots
 #     quiet = 17.7 tok/s; q8 branches match llama; exact repeats; best for

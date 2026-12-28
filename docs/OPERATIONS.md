@@ -75,7 +75,7 @@ $q6 = 'c:\llm\Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf'
 .\target\release\inferdna2.exe run $q6 --prompt "The capital of France is" --raw --max-new 32 --token-ids --ctx 4096
 .\tools\ref\qwen4_serve.ps1 -Ctx 4096 -Port 8080                     # auto: fast <=8192 ctx (37 slots, ~20.9-21.9 cold / ~26 repeat t/s, Q4HS snapshots, head int8), chat above; short prompts
 .\tools\ref\qwen4_serve.ps1 -Mode chat -Ctx 4096 -Port 8080          # parity/long prompts: GPU QSA+MoE, 36 slots quiet = 17.7 t/s, exact repeats; batch prefill p257 13.24 s / p617 30.6 s
-.\tools\ref\qwen4_serve.ps1 -Mode fast -Ctx 4096 -Port 8080          # short prompts: host f32 QSA + CPU-share MoE (admit=4 decode / 12 prompt) + head int8 = ~21 cold / ~26 repeat; prefill p61 ~2.8 s, p257 13.95 s, p617 40.4 s
+.\tools\ref\qwen4_serve.ps1 -Mode fast -Ctx 4096 -Port 8080          # short prompts: host f32 QSA + CPU-share MoE (admit=4 decode / 12-16 prompt) + head int8 = ~21 cold / ~26 repeat; prefill p61 ~2.8 s, p257 13.93 s, p617 37.7 s
 .\tools\ref\qwen4_serve.ps1 -Mode fast -FastQsa q8 -Ctx 4096         # host QSA q8-emulated: France matches llama/GPU q8; 17.8-18.7 t/s (CPU-Q8K noise)
 .\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080      # auto 32-slot cache; repeat prompts cached (snapshots); 16.8 t/s
 $env:INF_QWEN4_CACHE_SLOTS='36'; .\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080   # quiet desktop standard: 17.5 t/s (5.89 GiB)

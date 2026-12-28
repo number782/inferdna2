@@ -6825,8 +6825,22 @@ impl Qwen4Gpu {
     /// long prompts promote less eagerly (admit=12; p257 fast prefill 14.0 s
     /// vs 15.1 s at admit=4), short prompts and decode keep admit=4.
     pub fn begin_prefill(&self, prompt_tokens: usize) {
-        self.prefill_admit
-            .set(if prompt_tokens >= 128 { 12 } else { 4 });
+        // Longer prompts favour even less eager promotion: p617 admit 12 =
+        // 40.4 s, 16 = 37.95 s, 24 = 37.8 s, 32 = 38.3 s; p257 stays best at
+        // 12 (14.03 s at 12 vs 14.29 s at 16).
+        let auto = if prompt_tokens >= 512 {
+            16
+        } else if prompt_tokens >= 128 {
+            12
+        } else {
+            4
+        };
+        let a = std::env::var("INF_QWEN4_PREFILL_ADMIT")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(auto)
+            .max(1);
+        self.prefill_admit.set(a);
         self.prefill_phase.set(true);
     }
 
