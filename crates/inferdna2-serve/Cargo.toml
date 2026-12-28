@@ -13,3 +13,7 @@ inferdna2-engine = { path = "../inferdna2-engine" }
 serde_json.workspace = true
 base64 = "0.22"
 regex-syntax = "0.8"
+
+[features]
+default = []
+qwen4-mtp = ["inferdna2-engine/qwen4-mtp"]

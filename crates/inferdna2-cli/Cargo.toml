@@ -21,3 +21,8 @@ inferdna2-vulkan = { path = "../inferdna2-vulkan" }
 inferdna2-engine = { path = "../inferdna2-engine" }
 inferdna2-serve = { path = "../inferdna2-serve" }
 serde_json.workspace = true
+
+[features]
+default = []
+## Forward to inferdna2-engine::qwen4-mtp (see engine Cargo.toml).
+qwen4-mtp = ["inferdna2-engine/qwen4-mtp", "inferdna2-serve/qwen4-mtp"]

@@ -96,6 +96,9 @@ $env:INF_QWEN4_HOST_MOE='1'; .\target\release\inferdna2.exe run $q6 --prompt "�
 $env:INF_QWEN4_HOST_MOE='1'; $env:INF_QWEN4_HOST_MOE_GPU_QSA='1'; $env:INF_QWEN4_CPU_SHARE='1'; .\target\release\inferdna2.exe run $q6 --prompt "…" --raw --max-new 32 --ctx 4096   # experimental host MoE + GPU QSA (17.2 t/s @36 short; snapshots allowed)
 $env:INF_QWEN4_CACHE_SLOTS='36'; .\target\release\inferdna2.exe run $q6 --prompt $p257 --raw --max-new 2   # default grouped CPU mmap MoE prefill: p257 9.78 s / p617 22.38 s; INF_QWEN4_BATCH_CPU_MOE=0 restores GPU batch; INF_QWEN4_BATCH_HYBRID=1 row-splits (10.65 / 25.01 s)
 $env:INF_QWEN4_BATCH_HYBRID='1'; $env:INF_QWEN4_CACHE_SLOTS='41'; .\target\release\inferdna2.exe run $q6 --prompt "…" --raw --max-new 8   # row-split hybrid GDN MoE (odd rows CPU, even rows GPU cache, overlapped; QSA all-GPU); p257 11.57 s, p617 27.63 s; INF_QWEN4_BATCH_HYBRID_MOD=3 for 1/3 CPU
+# Qwen4 native MTP (opt-in feature, slower than baseline; requires --features qwen4-mtp build):
+cargo build --release -p inferdna2-cli --features qwen4-mtp
+.\target\release\inferdna2.exe run $q6 --spec mtp --mtp 'c:\llm\mtp-Qwen4-35B-A3B-Q8_0.gguf' --spec-k 2 --prompt "The answer to 2+2 is" --raw --max-new 16   # ~1-2 tok/s (host draft 466 ms/round); rollback via prefix replay; greedy-only
 $env:INF_QWEN4_HEAD_Q6='1'; .\target\release\inferdna2.exe run $q6 --prompt "The capital of Germany is" --raw --max-new 8   # Q6_K output head (Q8_0→Q6_K): 515→398 MiB, −117.5 MiB; ids identical; +3.5–6.5 s load
 .\target\release\inferdna2.exe mtpcheck $q6 --mtp c:\llm\mtp-Qwen4-35B-A3B-Q8_0.gguf --prompt "The capital of France is" --max-new 16   # MTP math/acceptance probe (host reference; --spec mtp not wired yet)
 

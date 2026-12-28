@@ -263,6 +263,8 @@ impl Runner<'_> {
             Runner::Qwen35(e) => e.verify_drafts(drafts),
             Runner::Qwen35Moe(e) => e.verify_drafts(drafts),
             Runner::MuseCpu(e) => e.verify_drafts(drafts),
+            #[cfg(feature = "qwen4-mtp")]
+            Runner::Qwen4(e) => e.verify_drafts(drafts),
             Runner::Qwen4(_) => {
                 Err("speculative decoding is not yet supported with the qwen4exp backend".into())
             }
@@ -307,6 +309,8 @@ impl Runner<'_> {
     /// Native MTP head available in this model/backend (qwen35 / qwen35moe).
     pub fn mtp_available(&self) -> bool {
         match self {
+            #[cfg(feature = "qwen4-mtp")]
+            Runner::Qwen4(e) => e.mtp_available(),
             Runner::Qwen35(e) => e.mtp_available(),
             Runner::Qwen35Moe(e) => e.mtp_available(),
             _ => false,
@@ -314,6 +318,10 @@ impl Runner<'_> {
     }
     pub fn enable_mtp(&mut self) -> Result<(), String> {
         match self {
+            #[cfg(feature = "qwen4-mtp")]
+            Runner::Qwen4(e) => e.enable_mtp(std::env::var("INF_QWEN4_MTP").map_err(|_| {
+                "--spec mtp for qwen4exp requires --mtp <mtp.gguf>".to_string()
+            })?),
             Runner::Qwen35(e) => e.enable_mtp(),
             Runner::Qwen35Moe(e) => e.enable_mtp(),
             _ => Err("native MTP drafting is only supported for qwen35/qwen35moe (Vulkan)".into()),
@@ -323,6 +331,8 @@ impl Runner<'_> {
     /// pending target hidden state.
     pub fn mtp_draft_first(&mut self, token: u32) -> Result<Vec<f32>, String> {
         match self {
+            #[cfg(feature = "qwen4-mtp")]
+            Runner::Qwen4(e) => e.mtp_draft_first(token),
             Runner::Qwen35(e) => e.mtp_draft_first(token),
             Runner::Qwen35Moe(e) => e.mtp_draft_first(token),
             _ => Err("native MTP drafting is only supported for qwen35/qwen35moe (Vulkan)".into()),
@@ -331,6 +341,8 @@ impl Runner<'_> {
     /// Chained MTP draft forward at `pos` using the previous MTP hidden output.
     pub fn mtp_draft_next(&mut self, pos: u32, token: u32) -> Result<Vec<f32>, String> {
         match self {
+            #[cfg(feature = "qwen4-mtp")]
+            Runner::Qwen4(e) => e.mtp_draft_next(pos, token),
             Runner::Qwen35(e) => e.mtp_draft_next(pos, token),
             Runner::Qwen35Moe(e) => e.mtp_draft_next(pos, token),
             _ => Err("native MTP drafting is only supported for qwen35/qwen35moe (Vulkan)".into()),

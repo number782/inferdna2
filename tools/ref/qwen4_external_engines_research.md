@@ -125,3 +125,36 @@ prebuilt ~1,930 PP / 84–146 dec. Key ideas:
    our `q4-qsahost` finding (q8_0 K/V near-tie amplification; `INF_QWEN4_QSA_KV=f16`).
 5. **Not portable**: CUDA/HIP kernels, ROCm/TheRock bundles, Paiton's compiler —
    all require toolchains/GPUs we do not have.
+
+## 6. Live local Strata run on the same RX 6600M (user log, 2026-12-28 22:43)
+
+The user ran the community `strata.exe` build on **this same RDNA2 RX 6600M**
+with `trunk40-Qwen4-35B-A3B-UD-Q4_K_XL.gguf` + separate MTP `blk.40` pack
+(`--mtp C:\strata\model\mtp-rt-blk40 --spec 3 --spec-min-p 0.5`, `--ple-io direct`,
+`--kv q4_0`, `--max-context 262144`, `--kv-resident 20480`, `--vram-reserve-mib 1024`):
+**37.9 tok/s** on a 154-token answer (36.5% expert cache hit), 262,144 ctx,
+ready in ~1–2 min. Key log facts worth chewing on:
+- **PCIe probe measured 6.8 GB/s host→device** and set `pcie_frac 0.19`
+  (vs default 0.55); `STRATA_VERIFY_DEVICE_HITS=1` then forces `pcie_frac 0.00`
+  (on-device VRAM hit planning). Our own GPU batch DMA was 8.07 s for p257;
+  the PCIe-bound expert cache fill is the shared bottleneck and both engines
+  solve it by avoiding host→device transfers for misses.
+- **Native pack + mapped host memory**: 19.92 GiB experts loaded at 1.65 GiB/s
+  in 21 s; only 538 experts (1.04 GiB) in the VRAM cache; 492 native projection
+  matrices (1770.66 MiB) loaded in 1.2 s; token embedding IQ4_NL (273 MiB)
+  stays in mapped host memory; `per_layer_token_embd.weight` is **not** in the
+  trunk GGUF (served from a separate Engram file via `--ple-io direct`).
+- **RDNA2-specific defaults**: `gfx103 (RDNA2): 42 exact speed switches`
+  (`MTP_FUSE_HEAD_GR`, `GDN_*`, `EXPERT_V2`, `PF_*`, `SPEC_COST`,
+  `MULTI_BLOCK_ARGMAX`, ...), plus `HIP_FAST_DEC`, `HC_UPMIX`, `simt2 QSA
+  selector`, `DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=0` for RX 6000. Their MTP
+  path fuses the head/GDN and uses cost-based `--spec-min-p 0.5` gating —
+  exactly the GPU-draft + batched-verify + cost-model work our round-8/11
+  measurements showed is required before MTP can beat non-spec here.
+- **Memory guard**: `limit 95.9 GiB (meminfo), current 71.5 GiB, available
+  24.5 GiB, floor 4096 MiB` — same `MemAvailable`/commit discipline as
+  Caldera-Phoenix.
+- **Context/KV tiering**: `--kv q4_0` + `--kv-resident 20480` (20,480 KV cells
+  on GPU, rest streamed/host) gives 262K context on an 8 GB card. Our GPU QSA
+  caps at 131072 (800 MiB at 65k, 1600 MiB at 131k) and needs 850 MiB at
+  40k with f16; adding a resident-window KV tier is the analogous lever.

@@ -123,7 +123,8 @@ fn print_help() {
     println!("                                         qwen35moe verify is exact but sequential (no speedup yet));");
     println!("                                   auto = draft when --draft is given, else prompt;");
     println!("                                   auto = draft if --draft given else prompt");
-    println!("      --draft <model.gguf>         draft model for --spec draft|auto: dense (e.g. Qwen3-0.6B) or Muse DFlash2");
+println!("      --draft <model.gguf>         draft model for --spec draft|auto: dense (e.g. Qwen3-0.6B) or Muse DFlash2");
+println!("      --mtp <mtp.gguf>             Qwen4 native MTP block (blk.40) for --spec mtp (feature qwen4-mtp)");
     println!("                                   (`dflash` arch, e.g. dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf; Muse greedy-only)");
     println!("      --spec-k <n>                 draft tokens per step (1..=8 prompt/dense draft, 1..=15 mtp/DFlash2; default 4);");
     println!("                                   prompt/draft adaptive: grows to 8 on full acceptance, shrinks to max(1, accepted)");
@@ -247,6 +248,7 @@ struct ModelFlags {
     profile: Option<String>,
     spec_mode: SpecMode,
     draft_model: Option<String>,
+    mtp_model: Option<String>,
     spec_k: u32,
     spec_ngram: u32,
     cpu_share: u32,
@@ -275,6 +277,7 @@ impl Default for ModelFlags {
             profile: None,
             spec_mode: SpecMode::Off,
             draft_model: None,
+            mtp_model: None,
             spec_k: 4,
             spec_ngram: 3,
             cpu_share: 0,
@@ -305,6 +308,7 @@ impl ModelFlags {
             profile: self.profile.clone(),
             spec_mode: self.spec_mode,
             draft_model: self.draft_model.clone(),
+            mtp_model: self.mtp_model.clone(),
             spec_k: self.spec_k,
             spec_ngram: self.spec_ngram,
             cpu_share: self.cpu_share,
@@ -335,6 +339,7 @@ fn try_model_flag(mf: &mut ModelFlags, args: &[String], i: &mut usize) -> Result
         "--profile" => mf.profile = Some(val(args, i, a)?.to_string()),
         "--spec" => mf.spec_mode = SpecMode::parse(val(args, i, a)?)?,
         "--draft" | "--draft-model" => mf.draft_model = Some(val(args, i, a)?.to_string()),
+        "--mtp" => mf.mtp_model = Some(val(args, i, a)?.to_string()),
         "--spec-k" | "--spec-draft-k" => mf.spec_k = p_u32(val(args, i, a)?, a)?,
         "--spec-ngram" => mf.spec_ngram = p_u32(val(args, i, a)?, a)?,
         "--cpu-share" => mf.cpu_share = p_u32(val(args, i, a)?, a)?,

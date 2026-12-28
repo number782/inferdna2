@@ -15,6 +15,8 @@ use inferdna2_gguf::{dequantize_row, GgufSet, TensorInfo};
 use inferdna2_model::{ModelConfig, Qwen4Config};
 
 use crate::qwen4_gpu::{BATCH_M, QsaGpuCfg, Qwen4Gpu};
+#[cfg(feature = "qwen4-mtp")]
+use crate::qwen4_mtp::Qwen4Mtp;
 use crate::qwen4exp::{
     GdnShape, GdnState, GdnWeights, HcMix, PleShape, PleWeights, QsaAttnShape, QsaAttnWeights,
     QsaKeyPool, gdn_step, matvec_rows_par, mhc_combine, ple_embedding, ple_layer,
@@ -345,6 +347,8 @@ pub struct Qwen4Cpu {
     /// Residual streams of the most recent token that ran the head (CPU path;
     /// GPU path reads the device residual on demand). Used by Qwen4 MTP.
     last_res: Vec<f32>,
+    #[cfg(feature = "qwen4-mtp")]
+    mtp: Option<Qwen4Mtp>,
     max_ctx: usize,
     pub trace: bool,
 }
@@ -730,6 +734,8 @@ impl Qwen4Cpu {
             gpu_dirty: false,
             last_logits: Vec::new(),
             last_res: Vec::new(),
+            #[cfg(feature = "qwen4-mtp")]
+            mtp: None,
             max_ctx: default_max_ctx,
             trace: std::env::var("INF_QWEN4_CPU_TRACE").is_ok(),
         };
@@ -1996,6 +2002,62 @@ impl Qwen4Cpu {
             return Err("last_residual: no head step yet".into());
         }
         Ok(self.last_res.clone())
+    }
+
+    // ---- Qwen4 native MTP speculative decoding (`--spec mtp`, feature-gated) ----
+    // Host `Qwen4Mtp` (blk.40) drafts; the existing batched target prefill over
+    // the drafted suffix verifies; stateful GDN/QSA/PLE/mHC rollback is done by
+    // replaying the accepted prefix. Greedy only; opt-in via `--mtp <path>`.
+
+
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn enable_mtp(&mut self, path: impl AsRef<std::path::Path>) -> Result<(), String> {
+        self.mtp = Some(Qwen4Mtp::open(&self.cfg, path)?);
+        Ok(())
+    }
+
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn mtp_available(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    #[cfg(feature = "qwen4-mtp")]
+    fn mtp_forward(
+        &mut self,
+        h_in: &[f32],
+        token: u32,
+        pos: usize,
+        need_logits: bool,
+    ) -> Result<Vec<f32>, String> {
+        let mtp = self.mtp.as_mut().ok_or("Qwen4 MTP not enabled")?;
+        Ok(mtp.forward(h_in, token, pos, need_logits)?.logits)
+    }
+
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn mtp_draft_first(&mut self, token: u32) -> Result<Vec<f32>, String> {
+        let h = self.last_residual()?;
+        let pos = self.tokens.len();
+        self.mtp_forward(&h, token, pos, true)
+    }
+
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn mtp_draft_next(&mut self, pos: u32, token: u32) -> Result<Vec<f32>, String> {
+        let h = self.last_residual()?;
+        self.mtp_forward(&h, token, pos as usize, true)
+    }
+
+    /// Verify `drafts` (target next token + chained MTP drafts) with the
+    /// target token path, returning target logits after each drafted token.
+    /// Stateful GDN/QSA means the caller must replay the accepted prefix
+    /// afterwards (`reset` + `prefill`) — no partial snapshot rollback.
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn verify_drafts(&mut self, drafts: &[u32]) -> Result<Vec<Vec<f32>>, String> {
+        let mut out = Vec::with_capacity(drafts.len());
+        for &d in drafts {
+            let lg = self.step(d)?;
+            out.push(lg);
+        }
+        Ok(out)
     }
 }
 

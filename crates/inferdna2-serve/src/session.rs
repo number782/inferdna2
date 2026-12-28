@@ -101,6 +101,8 @@ pub struct ModelConfigOpts {
     pub spec_mode: SpecMode,
     /// Draft model GGUF path for `--spec draft|auto` (must share the target tokenizer).
     pub draft_model: Option<String>,
+    /// Qwen4 native MTP block GGUF path for `--spec mtp` (`blk.40`).
+    pub mtp_model: Option<String>,
     /// Number of draft tokens proposed per speculative step (1..=8; default 4).
     pub spec_k: u32,
     /// Prompt-lookup n-gram length (default 3).
@@ -141,6 +143,7 @@ impl Default for ModelConfigOpts {
             profile: None,
             spec_mode: SpecMode::Off,
             draft_model: None,
+            mtp_model: None,
             spec_k: 4,
             spec_ngram: 3,
             cpu_share: 0,
@@ -872,9 +875,9 @@ impl Session {
         tok: Arc<Tokenizer>,
         cfg: ModelConfig,
     ) -> Result<Self, String> {
-        if !matches!(o.spec_mode, SpecMode::Off | SpecMode::Auto) {
+        if !matches!(o.spec_mode, SpecMode::Off | SpecMode::Auto | SpecMode::Mtp) {
             return Err(
-                "qwen4exp supports --spec off only (prompt/draft/MTP speculation not yet wired)"
+                "qwen4exp supports --spec off, auto, or mtp (opt-in --mtp <path>)"
                     .into(),
             );
         }
@@ -882,6 +885,19 @@ impl Session {
         let ctx = o.ctx.unwrap_or(16384).max(1).min(native_ctx);
         let mut eng = Qwen4Cpu::open_with_ctx(model, ctx as usize)?;
         eng.set_max_ctx(ctx as usize);
+        #[cfg(feature = "qwen4-mtp")]
+        if matches!(o.spec_mode, SpecMode::Mtp) {
+            let path = o
+                .mtp_model
+                .as_deref()
+                .ok_or("--spec mtp requires --mtp <mtp.gguf> for qwen4exp")?;
+            eng.enable_mtp(path)?;
+            unsafe { std::env::set_var("INF_QWEN4_MTP", path) };
+        }
+        #[cfg(not(feature = "qwen4-mtp"))]
+        if matches!(o.spec_mode, SpecMode::Mtp) {
+            return Err("--spec mtp for qwen4exp requires the qwen4-mtp feature".into());
+        }
         srv_log!(
             "[inferdna2] qwen4exp {} backend; ctx={} (stateful GDN/QSA; prefix snapshots when GPU MoE+QSA active, else full replay)",
             if eng.gpu_enabled() {
@@ -908,7 +924,11 @@ impl Session {
             snap_model_key: snap_model_key(model),
             draft: None,
             muse_draft: None,
-            spec_mode: SpecMode::Off,
+            spec_mode: if matches!(o.spec_mode, SpecMode::Mtp) {
+                SpecMode::Mtp
+            } else {
+                SpecMode::Off
+            },
             spec_k,
             spec_k_cur: spec_k,
             spec_ngram: o.spec_ngram.max(1),
@@ -1341,7 +1361,10 @@ impl Session {
             }
         }
         if matches!(spec_mode, SpecMode::Mtp) {
-            if !matches!(&runner, Runner::Qwen35(_) | Runner::Qwen35Moe(_)) {
+            if !matches!(
+                &runner,
+                Runner::Qwen35(_) | Runner::Qwen35Moe(_) | Runner::Qwen4(_)
+            ) {
                 return Err("--spec mtp requires the qwen35/qwen35moe Vulkan engine".into());
             }
             runner.enable_mtp()?;
@@ -2662,6 +2685,23 @@ impl Session {
                 // accepted drafts when max_new cut the block short).
                 let keep_drafts = emitted.min(r);
                 let new_pos = base + keep_drafts as u32;
+                // Qwen4's stateful GDN/QSA/PLE/mHC engine has no partial
+                // snapshot rollback: `set_pos` is a no-op away from the current
+                // position. Replay the committed prefix after a rejected suffix
+                // so the recurrent state matches `kv_tokens` exactly.
+                #[cfg(feature = "qwen4-mtp")]
+                if matches!(self.spec_mode, SpecMode::Mtp)
+                    && matches!(self.runner, Runner::Qwen4(_))
+                    && new_pos < self.runner.pos()
+                {
+                    let mut replay = kv_tokens[..base as usize].to_vec();
+                    replay.extend_from_slice(&drafts[..keep_drafts]);
+                    self.runner.reset();
+                    if let Err(e) = self.runner.prefill(&replay) {
+                        self.reset_state();
+                        return Err(format!("Qwen4 MTP rollback replay: {e}"));
+                    }
+                }
                 self.runner.set_pos(new_pos);
                 if let Some(d) = self.draft.as_mut() {
                     d.set_pos(new_pos);

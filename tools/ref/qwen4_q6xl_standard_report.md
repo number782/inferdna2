@@ -544,8 +544,20 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
    pay for the draft. A production `--spec mtp` requires a GPU draft engine
    (30 Q8_0 tensors / 464.24 MiB), a batched target verify with stateful
    GDN/QSA/PLE/mHC rollback, and ~0.5 GiB extra VRAM headroom on an 8 GB
-   card; the grouped verifier primitive is ready but `--spec mtp` is not
-   wired. See [qwen4_mtp_feasibility_round8.md](qwen4_mtp_feasibility_round8.md).
+    card. See [qwen4_mtp_feasibility_round8.md](qwen4_mtp_feasibility_round8.md).
+    **Round-11 `--spec mtp` wired (opt-in `qwen4-mtp` Cargo feature, off by
+    default)**: `--mtp <mtp.gguf>` for `qwen4exp`, `Runner::Qwen4` MTP draft/
+    verify hooks, and prefix-replay rollback (`set_pos` is a no-op on the
+    stateful GDN/QSA engine). Build with
+    `cargo build --release -p inferdna2-cli --features qwen4-mtp`. With
+    `--spec-k 2`, Germany 32 tokens: **1.0–2.1 tok/s** (draft ~466 ms/round
+    + verify ~205–266 ms/round + replay) vs **17.7 tok/s** non-spec; 38
+    drafted / 22 accepted (57.9%). Greedy ids diverge after token 30
+    (Germany) / token 4 (France), but match exactly on the high-margin
+    `"The answer to 2+2 is"` (16/16). Confirms the cost model: MTP without a
+    GPU draft engine and batched verify is a **10–17× regression**, so it
+    stays feature-gated; the rollback + verifier hooks are in place for a
+    future GPU-draft implementation.
 3. **Cold prefill — TARGET MET (round 20)**: grouped multi-row CPU MoE
    (`ExpertQ6KQ8Rows`, mmap experts, BATCH_M=15) is **default-on** for the
    batch prefill path (`INF_QWEN4_BATCH_CPU_MOE=0` restores GPU batch).

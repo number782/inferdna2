@@ -13,3 +13,9 @@ inferdna2-kernels = { path = "../inferdna2-kernels" }
 matrixmultiply = "0.3"
 png = "0.18"
 jpeg-decoder = "0.3"
+
+[features]
+default = []
+## Opt-in Qwen4-35B-A3B native MTP (`--spec mtp` with `--mtp <path>`):
+## host blk.40 draft + batched target verify + prefix-replay rollback.
+qwen4-mtp = []
