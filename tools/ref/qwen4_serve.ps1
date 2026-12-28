@@ -11,9 +11,12 @@
 #     snapshots give 0 ms cached repeats; Q8K hit/miss path mixing can vary
 #     near-ties on repeat. Prefill: p61 ~2.8-3.3 s, p257 13.93 s, p617 37.7 s;
 #     for prompts >~150 tokens use -Mode chat (batch prefill: 13.24 / 30.6 s).
-#   -Mode chat: GPU-decided Q6_K MoE + GPU QSA (q8_0 K/V) + Q8 PLE; 36 slots
-#     quiet = 17.7 tok/s; q8 branches match llama; exact repeats; best for
-#     long context / strict parity.
+#   -Mode chat: GPU-decided Q6_K MoE + GPU QSA (q8_0 K/V) + Q8 PLE; 41 slots
+#     quiet = 18.1 tok/s (36 = 17.7; 38 = 17.9-18.0); q8 branches match
+#     llama; exact repeats; best for long context / strict parity. -HeadQ6
+#     re-quantizes the output head to Q6_K (-117.5 MiB) and lets 38-41 slots
+#     fit under tighter free VRAM (38 at ~6.2 GiB free = 17.4 tok/s, 41 at
+#     ~7.0 GiB = 17.8 tok/s; greedy ids identical on Germany/France).
 # The launcher:
 #   1. picks a safe INF_QWEN4_CACHE_SLOTS for the requested --ctx and free VRAM,
 #   2. starts `inferdna2 serve` with an explicit --ctx,
@@ -46,7 +49,7 @@ param(
     [int]$Port = 8080,
     [ValidateSet("auto", "chat", "fast")][string]$Mode = "auto",   # auto: fast for ctx<=8192, chat above; chat: GPU QSA+parity; fast: host QSA+CPU-share
     [ValidateSet("f32", "q8")][string]$FastQsa = "f32",    # fast mode host-QSA K/V: f32 (speed) or q8 (llama-like near-ties)
-    [string]$Slots = "auto",           # auto | 24 | 32 | 36 | 37
+    [string]$Slots = "auto",           # auto | 24 | 32 | 36 | 37 | 38 | 41 (claim caps at the free-VRAM budget)
     [ValidateSet("q8_0", "f16")][string]$QsaKv = "q8_0",
     [string]$HostAddr = "127.0.0.1",
     [string]$LogDir = (Join-Path $PSScriptRoot "logs"),
@@ -70,15 +73,18 @@ function Get-FreeVramMb {
 
 # Measured model GPU footprints (Q6_K_XL, Q8 PLE + q8 QSA, ~1.0-1.2 GiB desktop):
 #   24 slots ~5.2 GiB, 32 slots ~5.55 GiB, 36 slots ~5.9 GiB, 37 slots ~6.0 GiB.
-#   37 slots fits only on a quiet desktop (free >= ~6.6 GiB before load); 38
-#   fails (CPU fallback) even on a quiet desktop. ctx 32768 adds ~400 MiB QSA;
+#   41 slots fits on a quiet desktop (free >= ~7.0 GiB before load); 38 fits
+#   at ~6.2 GiB with -HeadQ6 (Q6_K head 398 MiB vs 515 MiB), and 36 at
+#   ~6.3 GiB without it. ctx 32768 adds ~400 MiB QSA;
 #   ctx 65536 adds ~800 MiB QSA (24 slots only); ctx 131072 adds ~1600 MiB
 #   (20 slots quiet, 16 safe).
-function Pick-Candidates([string]$req, [int]$ctx, [int]$freeMb, [string]$mode) {
+function Pick-Candidates([string]$req, [int]$ctx, [int]$freeMb, [string]$mode, [bool]$headQ6) {
     if ($req -ne "auto") {
         $n = [int]$req
         $list = @($n)
-        if ($n -ge 36) { $list += @(32, 24) }
+        if ($n -ge 41) { $list += @(41, 38, 36, 32, 24) }
+        elseif ($n -ge 38) { $list += @(36, 32, 24) }
+        elseif ($n -ge 36) { $list += @(32, 24) }
         elseif ($n -gt 24) { $list += @(24) }
         return $list
     }
@@ -120,8 +126,21 @@ function Pick-Candidates([string]$req, [int]$ctx, [int]$freeMb, [string]$mode) {
         if ($freeMb -ge 5200) { return @(24) }
         return @(24)
     }
-    if ($freeMb -ge 7100) { return @(37, 36, 32, 24) }
-    if ($freeMb -ge 6400) { return @(36, 32, 24) }
+    if ($headQ6) {
+        # Q6_K output head (-117.5 MiB) + staging reuse: 38 slots fit at
+        # ~6.2 GiB free (tested at free 6371 MB: 38 x 3.74 GiB cache + 398 MiB
+        # head); 41 slots fit at ~7.0 GiB free (tested at free 7252 MB).
+        # 38 gives 17.4 t/s at 128-gen; 41 gives 17.8 t/s, ids identical to
+        # the Q8 int8 head.
+        if ($freeMb -ge 7000) { return @(41, 38, 36, 32, 24) }
+        if ($freeMb -ge 6200) { return @(38, 36, 32, 24) }
+        if ($freeMb -ge 5900) { return @(36, 32, 24) }
+        if ($freeMb -ge 5200) { return @(32, 24) }
+        return @(24)
+    }
+    if ($freeMb -ge 7000) { return @(41, 38, 36, 32, 24) }
+    if ($freeMb -ge 6500) { return @(38, 36, 32, 24) }
+    if ($freeMb -ge 6300) { return @(36, 32, 24) }
     if ($freeMb -ge 5900) { return @(32, 24) }
     if ($freeMb -ge 5200) { return @(24) }
     return @(24)
@@ -133,7 +152,7 @@ if (-not (Test-Path $Model)) { Write-Error "[qwen4] model not found: $Model"; ex
 $modeReq = $Mode
 if ($Mode -eq "auto") { $Mode = if ($Ctx -le 8192) { "fast" } else { "chat" } }
 $vram = Get-FreeVramMb
-$candidates = Pick-Candidates $Slots $Ctx $vram.Free $Mode
+$candidates = Pick-Candidates $Slots $Ctx $vram.Free $Mode ([bool]$HeadQ6)
 if ($candidates.Count -eq 0) { $candidates = @(24) }
 
 $env:INF_QWEN4_HOST_MOE = $null

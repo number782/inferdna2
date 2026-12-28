@@ -26,6 +26,7 @@ use super::{
     MatRef, alloc_bytes, alloc_f32, barrier, dispatch_gemv, dispatch_gemv_extra,
     dispatch_gemv_extra_batch, dispatch_gemv_iq_batch, dispatch_gemm, extra_iq_table_bytes,
     gemv_r4_on, iq_extra_ty_code, iq_ty_code, mk_set, upload_bytes, upload_bytes_at,
+    upload_bytes_at_reuse_host,
     snap_fence_barrier, snap_read_regions, snap_write_regions,
 };
 
@@ -260,7 +261,7 @@ const O_SLOT: usize = 12288;
 const N_OSLOT: usize = 20;
 /// Batched dense GEMM scratch (round 129): up to 16 rows of X (`BATCH_X_CAP`
 /// f32/row) and O (`BATCH_O_CAP` f32/row), host-visible for upload/readback.
-pub(crate) const BATCH_M: usize = 16;
+pub(crate) const BATCH_M: usize = 15;
 const BATCH_X_CAP: usize = 8192;
 const BATCH_O_CAP: usize = 12288;
 /// Round 133: per-row QSA input block in `qsa_in` (5 O slots) for the batched
@@ -1264,7 +1265,7 @@ impl Qwen4Gpu {
         // rows/WG) is the default: ~1-4 % faster decode, and greedy output is
         // identical on the tested near-tie prompts (Germany Berlin, France,
         // 2+2). `INF_QWEN4_DENSE_I8=0` restores the f32-x head.
-        let head_i8_set = if head_mat.ty == GgmlType::Q8_0
+        let head_i8_set = if (head_mat.ty == GgmlType::Q8_0 || head_mat.ty == GgmlType::Q6_K)
             && std::env::var("INF_QWEN4_DENSE_I8")
                 .map(|v| {
                     let v = v.to_ascii_lowercase();
@@ -1272,9 +1273,14 @@ impl Qwen4Gpu {
                 })
                 .unwrap_or(true)
         {
+            let i8k = if head_mat.ty == GgmlType::Q6_K {
+                &kernels.gemv_i8_q6k
+            } else {
+                &kernels.gemv_i8_q8k0
+            };
             Some(mk_set(
                 &vk,
-                &kernels.gemv_i8_q8k0,
+                i8k,
                 &[(&head_wb.buf, 0), (&mhc_mix, 0), (&o_buf, 0)],
             ))
         } else {
@@ -1797,7 +1803,14 @@ impl Qwen4Gpu {
         for (i, w) in tw.iter().enumerate() {
             tbuf[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }
-        upload_bytes_at(&vk, &cbuf, cache_data, &tbuf)?;
+        if table_bytes > 0 && x_buf.size >= table_bytes {
+            // Reuse the host-visible x_buf for this small table upload: avoids
+            // allocating a fresh staging buffer when the host-visible heap is
+            // nearly full (36/38 cache slots under external GPU load).
+            upload_bytes_at_reuse_host(&vk, &cbuf, cache_data, &x_buf, &tbuf)?;
+        } else {
+            upload_bytes_at(&vk, &cbuf, cache_data, &tbuf)?;
+        }
         let csets = KSets::new(&vk, &kernels, &cbuf, &x_buf, &o_buf, &extra_tab);
         let cache = WBuf {
             buf: cbuf,
@@ -3581,7 +3594,12 @@ impl Qwen4Gpu {
         );
         barrier(&self.vk, self.cmd);
         if let Some(i8set) = self.head_i8_set {
-            self.kernels.gemv_i8_q8k0.dispatch(
+            let i8k = if self.head_mat.ty == GgmlType::Q6_K {
+                &self.kernels.gemv_i8_q6k
+            } else {
+                &self.kernels.gemv_i8_q8k0
+            };
+            i8k.dispatch(
                 &self.vk,
                 self.cmd,
                 i8set,
@@ -6164,7 +6182,15 @@ impl Qwen4Gpu {
             // Row-split hybrid GDN MoE: odd rows (+ last) on the CPU pool,
             // even rows (excluding last) on the GPU cache/DMA path, overlapped.
             let hidden = self.gdn_hidden;
-            let mut cpu_rows: Vec<usize> = (1..rows).step_by(2).collect();
+            // CPU share: every `mod`-th row (default 2 = odd rows, ~50 %),
+            // always including the last row so head_last is posted last.
+            let hybrid_mod = std::env::var("INF_QWEN4_BATCH_HYBRID_MOD")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(2)
+                .clamp(2, 8);
+            let mut cpu_rows: Vec<usize> =
+                (0..rows).filter(|r| r % hybrid_mod == hybrid_mod - 1).collect();
             if rows > 0 && !cpu_rows.contains(&(rows - 1)) {
                 cpu_rows.push(rows - 1);
             }

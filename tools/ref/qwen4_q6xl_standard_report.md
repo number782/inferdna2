@@ -33,9 +33,15 @@ milliseconds actually go, what is validated, and the remaining gaps.
     f32 GPU hits depend on cache residency (p61 repeat was exact).
   - **Chat (parity / long context)** (`-Mode chat`, auto above ctx 8192):
     GPU-decided Q6_K MoE + GPU QSA(q8) + Q8 PLE + int8-dot Q8_0 head +
-    full-state snapshots. **17.7 tok/s short decode @36 slots** (56.5 ms; 37 opportunistic 17.9;
-    auto 32 16.8); p61 cold prefill ~3.1 s, repeat **0 ms cached=61**, gen
-    ~19.8 tok/s; q8 branches match llama; exact repeats.
+    full-state snapshots. **41 slots = 18.1 tok/s short decode (55.3 ms,
+    128-gen; round 18: staging-buffer reuse + QSA keys sized to ctx +
+    BATCH_M=15); 36 slots = 17.7; 38 slots with `-HeadQ6` = 17.4; 41 with
+    `-HeadQ6` = 17.8; auto 32 16.8**. Q6_K output head (`INF_QWEN4_HEAD_Q6=1`):
+    515.3→397.9 MiB (−117.5 MiB), int8-dot via `gemv_i8_q6k`; greedy ids
+    **identical** to the Q8 int8 head on Germany/France. p61 cold prefill
+    ~3.1 s, repeat **0 ms cached=61**, gen ~19.8 t/s; q8 branches match
+    llama; exact repeats; 41-slot idle fit needs ~7.0 GiB free (38 with
+    `-HeadQ6` at ~6.2 GiB).
   - **Long context (rounds 8–9)**: GPU QSA supports **ctx ≤ 131072** (800 MiB
     K/V+pool at 65536, 1600 MiB at 131072). At 65536, 24 slots fits (32 fails
     QSA allocation) and p61 runs 3.76 s prompt / 13.6 tok/s at pos 61. At
@@ -451,10 +457,23 @@ Dev/chat, 36 slots, **57.0 ms/step**:
     does not cover the host-visible gap. 36 slots therefore still needs a
     quiet GPU for hybrid timing. Launcher now exposes `-HeadQ6`, `-Hybrid`
     and `-BatchCpuMoe` switches.
+  - **Round-18 41 slots + Q6_K int8 head + hybrid verified (external GPU
+    load cleared)**: `upload_bytes_at_reuse_host` removed the 11 408 B
+    staging alloc; **41 slots fit** (cache 4036 MiB) with head 515.3 MiB,
+    `BATCH_M=15`, and QSA keys at `maxpools`. Measurements: **chat 41 slots
+    18.1 t/s @128-gen (55.3 ms)**, 36 slots 17.7, 38 `-HeadQ6` 17.4, 41
+    `-HeadQ6` 17.8; Q6_K int8 head (`gemv_i8_q6k`) greedy ids identical to
+    Q8 int8 head on Germany/France (`[19241,13,271,4639,579,4252,0,2972]`
+    / `[11751,13,561,6511,314,9338,369,524]`). Hybrid GDN MoE: **p257
+    12.97→11.81 s (38)→11.57 s (41)**; **p617 30.6→27.63 s (38)**; p61 38
+    prompt 3.05 s, 16-gen 16.1 t/s (half-warm cache). 36 slots no-head
+    still fits; 42+ caps at 41. Launcher auto-picks 41 at ≥7.0 GiB free,
+    38 with `-HeadQ6` at ≥6.2 GiB. **Still not 8–10 s / 20 s**; MTP and
+    33k e2e remain open.
   - **Fast vs chat prefill crossover**: p257 fast 13.93 s vs chat batch
     13.24 s; p617 fast 37.7 s vs chat 30.6 s. Fast wins decode/short prompts
     (26.3 repeat, 21.9 cold short); **use `-Mode chat` for prompts >~150
-    tokens** (batch prefill, 17.7 tok/s decode, exact repeats).
+    tokens** (batch prefill; 41 slots = 18.1 tok/s decode, exact repeats).
 - **Prefill breakdown (p257, batch M=16, ctx4096, 36 slots)**:
   normal **13.24 s**; `NODMA` 5.17 s; `SKIP_MOE` 3.41 s → MoE cache-fill
   DMA **8.07 s (61 %)**, MoE compute 1.76 s (13 %), batched non-MoE 3.41 s
@@ -505,20 +524,25 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
    the arena. It **does** win when the GPU cache is small: at 8 slots p61
    prefill **3.43 s** vs 8.58 s GPU (`=auto` enables CPU MoE when slots ≤ 12),
    greedy ids match the arena path exactly (the last-token near-tie flip is
-   vs the GPU path); 16-gen decode 8.3 vs 6.4 t/s. **Round-16 row-split
-   hybrid GDN MoE** (`INF_QWEN4_BATCH_HYBRID=1`) overlaps CPU rows with GPU
-   rows; 8-slot p61 4.85 s, ids `…,1521`; projected p257 ≈9.5 s from the
-   GDN-MoE share (7.1 s GPU → ~3.6 s hybrid) but **36-slot verification is
-   blocked**: external GPU memory pressure now fails 36-slot init at the
-   same 11 KB post-cache alloc with or without Q6_K head (or 5.7 KB
-   device-local with BATCH_M=8; QSA keys shrink saves 124 KiB at ctx 4096
-   but not the host-visible gap). Re-test on a quiet GPU; then reuse the
-   grouped primitive as the MTP verifier. Fast mode
-   still uses prompt-phase admit=12/16 (p257 13.93 s,
+   vs the GPU path); 16-gen decode 8.3 vs 6.4 t/s. **Round-16/18 row-split
+   hybrid GDN MoE** (`INF_QWEN4_BATCH_HYBRID=1`, default 50 % rows) overlaps
+   CPU rows with GPU rows; **verified at 38/41 slots** once staging reuse
+   fixed the 36/38-slot init: 8-slot p61 4.85 s, ids `…,1521`; **p257
+   12.97 s GPU → 11.81 s hybrid at 38 → 11.57 s at 41 (10.8 %)**; **p617
+   30.6 s → 27.63 s hybrid at 38**; p61 at 38 3.05 s, 16-gen 16.1 t/s (the
+   hybrid warms only the GPU rows' cache, so short decode is slower than
+   all-GPU: 16.1 vs 17.4). Still **not** 8–10 s / 20 s: overlap is limited
+   by per-layer pre/post on the CPU rows and QSA layers staying all-GPU;
+   mod=3 (CPU 5/15) was slower (12.63 s). Next: overlap CPU post with the
+   next layer's GPU work / hybrid QSA MoE; then reuse the grouped primitive
+   as the MTP verifier. Fast mode still uses prompt-phase admit=12/16 (p257 13.93 s,
    p617 37.7 s): route prompts >~150 tokens to `-Mode chat`.
 4. **Decode non-MoE 23 ms**: QSA/GDN/dense kernel efficiency, head 3 ms,
-   host sync overhead; long-context host QSA slows. Fast-mode admission=4 now
-   captures the hot set (25.8–26.3 t/s warm/repeat); prompt-phase admit=12.
+   host sync overhead; long-context host QSA slows. Chat now **41 slots =
+   55.3 ms / 18.1 t/s** at 128-gen (staging reuse + QSA keys sized to ctx +
+   BATCH_M=15); the Q6_K int8 head adds ~1 ms (17.8 t/s at 41 / 17.4 at 38)
+   as the price of −117.5 MiB headroom. Fast-mode admission=4 now captures
+   the hot set (25.8–26.3 t/s warm/repeat); prompt-phase admit=12.
 5. **GPU QSA cost at short ctx** (~0.7 ms/layer vs host QSA over few cells):
    could add a host-QSA fast path for dev MoE (no snapshots) or optimize QSA
    select/attend for small n_cells.
@@ -532,11 +556,16 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
    37/512 pools swapped at the indexer cutoff from f32 score accumulation
    (keys vs CPU 1.4e-4) — near-tie, not a kernel bug; still only pos 61
    end-to-end at 65k/131k.
-8. **38 slots / Q6_K head**: `INF_QWEN4_HEAD_Q6=1` re-quantizes the Q8_0
-   output head to Q6_K (515.3→397.9 MiB, −117.5 MiB vs 98 MiB shortfall at
-   37 slots). Greedy ids identical on Germany/France at 8 slots; re-quantize
-   costs 3.5–6.5 s at load. 38-slot fit could not be verified under current
-   external GPU memory pressure (<2 GiB free); expected to fit quiet.
+8. **38–41 slots / Q6_K head (resolved)**: root causes were a post-cache
+   **11 408 B host-visible staging allocation** for the cache tables
+   (`upload_bytes_at_reuse_host` now reuses `x_buf`), the fixed 32768-entry
+   radix-keys buffer (now `maxpools`; −124 KiB at 4k), the Q8_0 output head
+   (515.3 MiB; `INF_QWEN4_HEAD_Q6=1` re-quantizes to Q6_K 397.9 MiB, int8
+   dot via `gemv_i8_q6k`), and BATCH_M=16 (now 15). **41 slots fit at
+   ~7.0 GiB free** (tested free 7252 MB; 18.1 t/s with Q8 head, 17.8 with
+   Q6 int8 head), and **38 slots fit at ~6.2 GiB free** with `-HeadQ6`
+   (17.4 t/s); Q6 int8 head greedy ids are identical to the Q8 int8 head on
+   Germany/France. Head re-quantization costs 3.1–3.7 s at load.
 
 ## 7. Evidence index
 
@@ -587,6 +616,13 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   `probe36_b12.log`, `probe36_b8.log`, `probe36_keys.log`,
   `probe36_b8keys.log` (36-slot post-cache failures at 11 408 B host-visible
   or 5 760-10 240 B device-local).
+  Round-18: `probe36_reuse.log` / `probe38_reuse.log` / `probe38_b15.log`
+  (36/38 fit), `probe40_reuse.log` / `probe48_reuse.log` (40 fit; 48 caps
+  at 41), `chat41_gen128_q8.log` (18.1 t/s), `chat41_gen128_i8.log` (17.8),
+  `headq6i8_{Germany,France}.log` vs `headq8_36_{Germany,France}.log`
+  (identical ids), `hybrid38_p257.log`, `hybrid41_p257.log` (11.81/11.57 s),
+  `hybrid38_p617.log` (27.63 s), `hybrid38_p61.log` (3.05 s, ids `…,1521`),
+  `fast38_gen128_i8.log` (fast 38 is slow, 16.2 t/s).
 - Correctness: `q4_qsa_*`, `q4_qsahost_report.md`.
 - Bench/reports: `q4_bench_report.md`, `q4_cpufast_report.md`,
   `q4_hostmoe_report.md`, `q4_mtp_report.md`, `q4_qsahost_report.md`.
@@ -629,3 +665,6 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   — saves 124 KiB at ctx 4096; launcher `-HeadQ6`/`-Hybrid`/`-BatchCpuMoe`;
   36-slot probes confirm the remaining gap is only the post-cache 11 KB
   host-visible staging / 5.7 KB device allocation under external GPU load).
+  Round-18 follow-up = this commit (staging reuse via `x_buf`, Q6_K int8
+  head, BATCH_M=15, 41 slots at 18.1 t/s, hybrid p257 11.57 s / p617 27.63 s,
+  launcher auto-41; Q6 int8 head ids identical to Q8 int8 head).

@@ -349,6 +349,64 @@ pub(crate) fn upload_bytes_at(
     Ok(())
 }
 
+/// Upload bytes to a device-local buffer at `dst_off` by reusing an existing
+/// host-visible buffer (`src_host`, size >= data.len()) as the transfer
+/// source. Avoids allocating a fresh staging buffer, which matters when the
+/// host-visible heap is nearly full (36/38 cache slots under external GPU
+/// load).
+pub(crate) fn upload_bytes_at_reuse_host(
+    vk: &Vulkan,
+    dst: &Buffer,
+    dst_off: u64,
+    src_host: &Buffer,
+    data: &[u8],
+) -> Result<(), String> {
+    if dst_off + data.len() as u64 > dst.size {
+        return Err(format!(
+            "upload_bytes_at_reuse_host: {} + {} bytes > destination {} bytes",
+            dst_off,
+            data.len(),
+            dst.size
+        ));
+    }
+    if data.len() as u64 > src_host.size {
+        return Err(format!(
+            "upload_bytes_at_reuse_host: {} bytes > source {} bytes",
+            data.len(),
+            src_host.size
+        ));
+    }
+    unsafe {
+        let p = vk.map_raw(src_host);
+        std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+        vk.unmap(src_host);
+    }
+    let pool = vk.create_command_pool(vk.transfer.family);
+    let cmd = vk.allocate_command_buffers(pool, 1)[0];
+    let fence = vk.create_fence();
+    vk.reset_cmd(cmd);
+    vk.begin_cmd(cmd);
+    unsafe {
+        vk.device.cmd_copy_buffer(
+            cmd,
+            src_host.buffer,
+            dst.buffer,
+            &[vk::BufferCopy {
+                src_offset: 0,
+                dst_offset: dst_off,
+                size: data.len() as u64,
+            }],
+        );
+    }
+    vk.end_cmd(cmd);
+    vk.submit_wait(vk.transfer.handle, cmd, fence);
+    unsafe {
+        vk.device.destroy_fence(fence, None);
+        vk.device.destroy_command_pool(pool, None);
+    }
+    Ok(())
+}
+
 /// Upload bytes to a device-local buffer via a temporary write-combined staging
 /// buffer and one transfer-queue copy.
 fn upload_bytes(vk: &Vulkan, dst: &Buffer, data: &[u8]) -> Result<(), String> {
