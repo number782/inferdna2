@@ -105,7 +105,7 @@ $env:INF_QWEN4_HOST_QSA='1'; .\target\release\inferdna2.exe run <qwen4-iq3> --pr
 ### Common model flags
 
 - `--ctx <n>` — KV/context length (default 16384 MoE/Qwen4, 4096 dense/Muse;
-Qwen4 GPU QSA supports up to 131072 (800 MiB state at 65k → 24 slots; 1600 MiB at 131k → 20/16 slots), above → host QSA fallback).
+Qwen4 GPU QSA supports up to 131072 (800 MiB state at 65k → 24 slots; 1600 MiB at 131k → 20/16 slots), above → host QSA fallback; positions >32k are provisional: kernel bench 32772 exact, 33000 attention diff 2.8e-4 but pool selection differs from CPU reference — prefer ctx ≤32768 or host QSA for strict long-position parity).
 - `--kv <q8|f16|q4>` — KV format (default q8; q4 for 128K Qwen3 path).
 - `--chunk <n>` / `--moe-chunk <n>` — dense / grouped MoE prefill chunk sizes
   (defaults 128 / 512; 0 = token-by-token for MoE).

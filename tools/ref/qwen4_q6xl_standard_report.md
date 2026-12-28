@@ -43,8 +43,16 @@ milliseconds actually go, what is validated, and the remaining gaps.
     runs 13.2 tok/s at pos 61, and generated ids match the host f32 fallback
     exactly (`[271,57590,11,19241,11,21047,11,23327]`). Launcher picks 24 at
     65k and [20,16] at 131k; `ctx > 131072` still falls back to host f32 QSA
-    (valid reference, no snapshots). Only low positions are exercised
-    end-to-end; QSA kernels use u32 cell indices.
+    (valid reference, no snapshots). **High-position validation (round 10)**
+    found and fixed two >32k bugs: the radix-keys buffer was 8192 entries
+    (overflow once n_pool > 8192) and is now sized for 32768 pools; the old
+    `qsa_select` (`shared float s_scores[8192]`) is bypassed for n_pool > 8192
+    even when `INF_QWEN4_QSA_RADIX=0`. Parameterized kernel bench
+    (`INF_QSA_TEST_POS`): pos 32772 (n_pool 8193) exact selection sets and
+    attention maxdiff 7.7e-7; pos 33000 radix attention maxdiff **2.8e-4**
+    (tolerance 2e-3) but the selected-pool set differs from the CPU reference
+    — high-position (>8192 pools) GPU QSA is provisional and needs more work
+    before trusting 65k/131k at long positions. Low positions are exact.
 - **Where the ms go (dev/chat path, 36 slots, 57.0 ms/step)** — corrected:
   - `INF_QWEN4_SKIP_MOE=1` (skip whole MoE block): **22.8 ms** → MoE ≈ 34 ms.
   - `INF_QWEN4_MOE_NODMA=1` (skip device cache fill only): **28.8 ms** →
@@ -339,7 +347,23 @@ Dev/chat, 36 slots, **57.0 ms/step**:
     repeat/warm; simulation says admit=4 baseline cash cost 9.68 ms/token,
     admit=5 9.69, SLRU host +0.5%, LFU +3%, seen-on-hit admission +5%;
     promotion caps hardware 1/2/4/8/∞ = 17.2/17.4/22.0/22.4/22.7 tok/s at
-    128-gen → unlimited best; host LRU+admit4 kept.
+      128-gen → unlimited best; host LRU+admit4 kept.
+  - **Round-10 >32k QSA fixes + kernel bench**: `qsa_keys` was 8192 f32
+    entries but the radix path writes one key per pool, so ctx > 32768
+    (n_pool > 8192) overflowed it; now sized to `QSA_MAX_CTX/QSA_KPOOL`
+    (32768 entries). The old tiled `qsa_select` (`shared s_scores[8192]`) is
+    now bypassed for n_pool > 8192 even when `INF_QWEN4_QSA_RADIX=0`.
+    `qsa_gpu_bench` is parameterized with `INF_QSA_TEST_POS` and now
+    dispatches the production radix path (`qsa_select_score` +
+    `qsa_select_topk`) for sparse n_pool >= 512:
+    * pos 32772 (n_pool 8193): selected cell sets equal, attention maxdiff
+      **7.7e-7** (radix, q8 vs f32 reference);
+    * pos 33000 (n_pool 8250): attention maxdiff **2.8e-4** (< 2e-3) but
+      selected-pool set differs from the CPU reference → open high-position
+      discrepancy; >8192 pools still needs investigation.
+    * default pos 2100 / 16000 / 32768: sets equal, maxdiff ≤ 7.7e-7.
+    End-to-end 65k/131k runs were only at pos 61; long-position GPU QSA
+    remains provisional despite the buffer/guard fixes.
   - **Fast vs chat prefill crossover**: p257 fast 13.93 s vs chat batch
     13.24 s; p617 fast 37.7 s vs chat 30.6 s. Fast wins decode/short prompts
     (26.3 repeat, 21.9 cold short); **use `-Mode chat` for prompts >~150
@@ -402,8 +426,10 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
 7. **MTP/batch/ctx**: GPU QSA now covers ≤131072 (800 MiB at 65536 → 24 slots;
    1600 MiB at 131072 → 20/16 slots; 32/24 fail budget). Above 131072 it falls
    back to host f32 QSA (no snapshots; 3.2 GiB state at 262144). High-position
-   (>32768) QSA was not exercised end-to-end; kernels use u32 cell indices
-   and low-position parity matches host exactly.
+   (>32768) QSA was not exercised end-to-end; kernel bench now covers radix
+   selection: pos 32772 exact (7.7e-7), pos 33000 attention diff 2.8e-4 but
+   selected-pool set differs from CPU reference → open discrepancy above
+   ~8192 pools; treat long-position GPU QSA as provisional.
 
 ## 7. Evidence index
 
@@ -432,6 +458,8 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   `q6batch_m32_*`, `q6batch_m64_*`, `q6chat_ctx131k_s*.log`,
   `q6fast_pcap*.log`, `q6fast_trace_admit4.log`, `fast_ids_trace.txt`,
   `host_cache_sim.py`, `logs_ctx65/*`, `logs_ctx131/*`.
+  QSA high-position kernel bench: `INF_QSA_TEST_POS={2100,16000,32772,32768,33000}`
+  `cargo test --release -p inferdna2-engine --lib qsa_gpu_bench -- --ignored --nocapture`.
 - Correctness: `q4_qsa_*`, `q4_qsahost_report.md`.
 - Bench/reports: `q4_bench_report.md`, `q4_cpufast_report.md`,
   `q4_hostmoe_report.md`, `q4_mtp_report.md`, `q4_qsahost_report.md`.
@@ -447,4 +475,7 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   −2.2%, ids unchanged; BATCH_M 32/64 neutral and reverted); round-9
   follow-up = this commit (GPU QSA ≤131072 with 20/16 slots, 1600 MiB; host
   fast cache trace/simulation: LRU+admit4 optimal, promotion caps worse;
-  BATCH_M and cache policy reverted/documented).
+  BATCH_M and cache policy reverted/documented); round-10 follow-up = this
+  commit (QSA keys buffer 8192→32768 entries fixing >8192-pool overflow; radix
+  forced above 8192 pools; parameterized qsa_gpu_bench: 32772 exact, 33000
+  attention 2.8e-4 with differing pool set — open).
