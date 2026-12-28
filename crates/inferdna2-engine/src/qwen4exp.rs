@@ -1121,12 +1121,12 @@ pub struct QsaAttnShape {
 /// `(attn[nh*hd], sel, mask, k_n, vraw)`; the caller applies the `wo`
 /// projection. Shared by the CPU reference and the GPU offload.
 ///
-/// `INF_QWEN4_QSA_HOST_Q8=1` (or `INF_QWEN4_CPU_SHARE=1` unless overridden with
-/// `INF_QWEN4_QSA_HOST_Q8=0`) round-trips K/V through the same Q8_0 blocks the
+/// `INF_QWEN4_QSA_HOST_Q8=1` round-trips K/V through the same Q8_0 blocks the
 /// GPU QSA path stores (per-32 `amax/127` scale, round-to-nearest int8,
-/// clamp, dequant) before attention and history. This makes host-QSA output
-/// match the GPU q8/llama near-tie branches (France→France, Germany→Berlin)
-/// instead of the f32 branches, at negligible CPU cost.
+/// clamp, dequant) before attention and history. Opt-in: f32 host QSA is the
+/// default fast-mode path (faster; Germany→Berlin matches; France and Germany
+/// are both coherent at the near-ties). q8 emulation matches the GPU q8/llama
+/// France branch (`France is not London`) at some speed cost.
 fn q8_0_roundtrip_inplace(v: &mut [f32]) {
     debug_assert!(v.len() % 32 == 0);
     for blk in v.chunks_mut(32) {
@@ -1144,10 +1144,7 @@ fn q8_0_roundtrip_inplace(v: &mut [f32]) {
 }
 
 fn host_qsa_q8_emulation() -> bool {
-    if let Ok(v) = std::env::var("INF_QWEN4_QSA_HOST_Q8") {
-        return v == "1" || v.eq_ignore_ascii_case("true");
-    }
-    std::env::var("INF_QWEN4_CPU_SHARE")
+    std::env::var("INF_QWEN4_QSA_HOST_Q8")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
 }

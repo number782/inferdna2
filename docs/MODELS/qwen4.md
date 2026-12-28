@@ -8,27 +8,33 @@ Current-state reference for the `qwen4exp` backend. Round history and raw measur
 > `gemv_q6k_down_dev` kernels support Q6_K routed experts in `record_moe_gpu`
 > (GPU QSA, full-state snapshots/prefix reuse, batch-prefill eligibility).
 > **Q8_0 PLE key/value** (84→22 MiB; `gemv_q8_0`) makes GPU PLE + GPU QSA fit
-> with 36–37 cache slots. **Two modes** via `tools/ref/qwen4_serve.ps1`:
-> - **chat/default** (`-Mode chat`): GPU QSA(q8) + GPU MoE + snapshots;
->   **36 slots quiet = 17.5 tok/s** (57.0 ms; 37 opportunistic 17.9; auto 32 =
->   16.8); p61 cold ~3.1 s, repeat **0 ms** cached=61; q8 near-ties match llama.
-> - **fast single-turn** (`-Mode fast`): host f32 QSA + **CPU-share MoE**
->   (`INF_QWEN4_HOST_MOE=1 INF_QWEN4_CPU_SHARE=1`, fill-only cache, 6 AVX2
->   threads; default admit=999); **37 slots = 21.6–22.9 tok/s short with
->   Q4HS host-QSA snapshots ON** (short_cold 21.6 / short_repeat 22.9 cached=5;
->   p61 repeat 0 ms cached=61; raw 32-gen 20.6). `-FastQsa q8` emulates q8 K/V
->   (17.8–18.7; France matches llama, Germany still flips from CPU-share Q8K
->   MoE noise). Q8K Q6_K×Q8_K vs f32 GPU hits mean repeat near-ties can differ
->   with cache residency (p61 repeat was exact). f32 QSA France→Spain unless
->   `-FastQsa q8`.
+> with 36–37 cache slots. **Two modes** via `tools/ref/qwen4_serve.ps1`;
+> **`-Mode auto` is the default: fast for ctx ≤ 8192, chat above**:
+> - **fast (default short/medium)** (`-Mode fast`): host f32 QSA + **CPU-share
+>   MoE** (`INF_QWEN4_HOST_MOE=1 INF_QWEN4_CPU_SHARE=1`, fill-only cache, 6 AVX2
+>   threads, admit=999); **37 slots = 21.6–22.9 tok/s short with Q4HS host-QSA
+>   snapshots ON** (short_cold 21.6 / short_repeat 22.9 cached=5; p61 repeat
+>   0 ms cached=61; raw 32-gen 20.6). Germany → "Berlin. That's correct!…"
+>   (matches q8/llama); France completes "Paris. The capital of Spain is
+>   Madrid. …" (coherent; q8/llama says "France is not London"). `-FastQsa q8`
+>   emulates q8 K/V (17.8–18.7; France matches llama; Germany's first token
+>   flips to a multiple-choice branch from CPU-share Q8K noise, logit RMS
+>   0.166 vs dev q8). Q8K CPU misses vs f32 GPU hits mean repeat near-ties can
+>   differ (p61 repeat exact).
+> - **chat (parity / long context)** (`-Mode chat`, auto >8192): GPU QSA(q8) +
+>   GPU MoE + snapshots; **36 slots quiet = 17.5 tok/s** (57.0 ms; 37
+>   opportunistic 17.9; auto 32 = 16.8); p61 cold ~3.1 s, repeat **0 ms**
+>   cached=61; q8 branches match llama; exact repeats.
 > **Where the ms go (dev/chat 36, 57.0 ms):** `SKIP_MOE` 22.8 ms → MoE 34 ms;
 > `MOE_NODMA` 28.8 ms → **PCIe expert-cache fill ≈ 28 ms/token (~49 %)**;
 > MoE compute ≈ 6 ms; non-MoE 23 ms. First kernels were not the bottleneck
 > (generic-window rewrite neutral). Fast mode removes the 28 ms PCIe fill by
 > computing misses on CPU from host RAM (0.07–0.09 ms/expert); host CPU-share
-> admit3 was 17.4, admit999/6t 20.2. **38 slots fails** (CPU fallback);
-> `--ctx 32768` dev with 24 slots keeps GPU QSA (400 MiB); >32768 host f32 QSA
-> (slower, no snapshots). **QSA K/V caveat:** default q8_0 differs from f32/f16 at near-ties
+> admit3 was 17.4, admit999/6t 20.2. **Prefill has the same bottleneck**
+> (p257 13.24 s: `NODMA` 5.17 s → DMA 8.07 s/61 %; `SKIP_MOE` 3.41 s → MoE
+> compute 1.76 s, batched non-MoE 3.41 s); batched MoE is the prefill/MTP-verify
+> unlock. **38 slots fails** (CPU fallback); `--ctx 32768` chat with 24 slots
+> keeps GPU QSA (400 MiB); auto picks chat above 8192. **QSA K/V caveat:** default q8_0 differs from f32/f16 at near-ties
 > (`Germany` first-token f32/F16 `Ġ__` 16.2404 vs `ĠBerlin` 16.2220; q8 flips
 > to Berlin, matching llama q4_0). Host f32 QSA matches GPU f16 to
 > max|Δlogit|=0.00185; no host-QSA bug. `INF_QWEN4_QSA_KV=f16` is the
@@ -37,7 +43,8 @@ Current-state reference for the `qwen4exp` backend. Round history and raw measur
 > (France 69 %, Germany 93 %, Python 65 %; host reference + `inferdna2
 > mtpcheck` now merged in main), GPU draft + batched verify + `--spec mtp`
 > pending. `INF_QWEN4_HOST_MOE=1` alone = f32 host QSA + host MoE (36 slots
-> baseline 18.4); add `INF_QWEN4_CPU_SHARE=1` = fast mode (20.2 @37).
+> baseline 18.4); add `INF_QWEN4_CPU_SHARE=1` = fast mode (21.6–22.9 @37 with
+> snapshots); `INF_QWEN4_QSA_HOST_Q8=1` opts into q8-emulated host K/V.
 > `INF_QWEN4_HOST_MOE_GPU_QSA=1` adds GPU QSA + snapshots to host MoE
 > (17.2 @36 short — GPU QSA overhead; experimental). Full report:
 > [qwen4_q6xl_standard_report.md](../../tools/ref/qwen4_q6xl_standard_report.md),

@@ -7,34 +7,46 @@ milliseconds actually go, what is validated, and the remaining gaps.
 
 ## TL;DR
 
-- **Two validated modes, same Q6_K_XL pack**:
-  - **Chat/default** (launcher `-Mode chat`): GPU-decided Q6_K MoE + GPU QSA(q8)
-    + full-state snapshots. **17.5 tok/s short decode @36 slots** (57.0 ms;
-    37 opportunistic 17.9; auto 32 16.8); p61 cold prefill ~3.1 s, repeat
-    **0 ms cached=61**, gen ~19.8 tok/s. q8 near-ties match llama.
-  - **Fast** (`-Mode fast`): host QSA + **CPU-share MoE** (AVX2 Q6_K×Q8_K
+- **Two validated modes, same Q6_K_XL pack; launcher default `-Mode auto` =
+  fast for ctx ≤ 8192, chat above**:
+  - **Fast (default for short/medium ctx)** (`-Mode fast`): host QSA +
+    **CPU-share MoE** (AVX2 Q6_K×Q8_K
     pool, fill-only cache; `INF_QWEN4_HOST_MOE=1 INF_QWEN4_CPU_SHARE=1`) at
     **37 slots: 21.6–22.9 tok/s short decode with snapshots ON**
     (`short_cold` 21.6, `short_repeat` 22.9 cached=5, `p61_repeat` 0 ms
     cached=61; gen 18.6–19.3 after p61; raw 32-gen 20.6). Host-QSA snapshots
-    are new this round (Q4HS format). f32 QSA near-ties: France→Spain;
-    `-FastQsa q8` emulates q8 K/V (17.8–18.7 tok/s; France matches llama,
-    Germany flips because CPU-share Q8K activation noise shifts logits
-    RMS 0.166 vs dev q8). Repeat outputs can vary at near-ties because Q8K
-    CPU misses vs f32 GPU hits depend on cache residency.
+    use the Q4HS format. Default is **f32 host QSA**: Germany→"Berlin. That's
+    correct!…" (matches q8/llama); France completes "Paris. The capital of
+    Spain is Madrid. …" (coherent; q8/llama instead continues "France is not
+    London"); both branches are factually coherent. `-FastQsa q8` emulates q8
+    K/V (17.8–18.7 tok/s; France matches llama, Germany's first token flips
+    to a multiple-choice branch because CPU-share Q8K activation noise shifts
+    logits RMS 0.166 vs dev q8; host f32 MoE + q8 emu matches dev q8 to
+    2.6e-4). Repeat outputs can vary at near-ties because Q8K CPU misses vs
+    f32 GPU hits depend on cache residency (p61 repeat was exact).
+  - **Chat (parity / long context)** (`-Mode chat`, auto above ctx 8192):
+    GPU-decided Q6_K MoE + GPU QSA(q8) + Q8 PLE + full-state snapshots.
+    **17.5 tok/s short decode @36 slots** (57.0 ms; 37 opportunistic 17.9;
+    auto 32 16.8); p61 cold prefill ~3.1 s, repeat **0 ms cached=61**, gen
+    ~19.8 tok/s; q8 branches match llama; exact repeats.
 - **Where the ms go (dev/chat path, 36 slots, 57.0 ms/step)** — corrected:
   - `INF_QWEN4_SKIP_MOE=1` (skip whole MoE block): **22.8 ms** → MoE ≈ 34 ms.
   - `INF_QWEN4_MOE_NODMA=1` (skip device cache fill only): **28.8 ms** →
     **PCIe expert-cache DMA ≈ 28 ms/token (~49 % of decode)**.
   - Remaining MoE compute (select + Q6_K gate/up/down + shared + reduce) ≈ 6 ms;
     non-MoE (attention/GDN/head/PLE) ≈ 23 ms.
+  - **Prefill has the same bottleneck**: p257 (batch 16) 13.24 s normal;
+    `NODMA` 5.17 s → **MoE cache-fill DMA ≈ 8.07 s (61 %)**; `SKIP_MOE` 3.41 s
+    → MoE compute ≈ 1.76 s (13 %), batched non-MoE ≈ 3.41 s (26 %, 13.3
+    ms/token). Batch dense/GDN/QSA is already efficient; **batched MoE (or
+    CPU-share inside batch) is the prefill and MTP-verify unlock**.
   - **The first device Q6_K kernels were not the bottleneck**: rewriting them
     to the generic 1×weight-window mapping (~4.5× fewer weight loads) measured
     neutral (17.5→17.6 tok/s). The fix was removing the PCIe cache fill:
     CPU-share computes misses on 6 AVX2 threads from host RAM, recovering
     ~7 ms → **49.3 ms** (20.3 tok/s).
   - **Q8_0 PLE** (84→22 MiB) makes GPU PLE + GPU QSA + 36–37 cache slots fit;
-  PLE GPU submit 0.05 ms vs 10 ms host fallback; PLE 0.05 ms/token.
+    PLE GPU submit 0.05 ms vs 10 ms host fallback; PLE 0.05 ms/token.
 - **No host-QSA bug**: host/CPU f32 QSA matches GPU f16 to max|Δlogit| 0.00185;
   host Q8_0 round-trip reproduces GPU q8 to 0.00007. q8 QSA K/V is lossy and
   llama-like at near-ties (Germany/France); `INF_QWEN4_QSA_KV=f16` near-lossless.
@@ -85,15 +97,16 @@ milliseconds actually go, what is validated, and the remaining gaps.
 ```powershell
 $m = 'c:\llm\Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf'
 
-# Chat / multi-turn / long context: GPU QSA + GPU MoE + snapshots (default launcher mode)
-.\tools\ref\qwen4_serve.ps1 -Ctx 4096 -Port 8080                 # 36 slots quiet -> 17.5 tok/s; 37 opportunistic
+# Default auto: fast for ctx <= 8192 (21.6-22.9 tok/s short, snapshots); chat above
+.\tools\ref\qwen4_serve.ps1 -Ctx 4096 -Port 8080                 # auto -> fast, 37 slots
+.\tools\ref\qwen4_serve.ps1 -Mode chat -Ctx 4096 -Port 8080      # parity/long: 36 slots quiet -> 17.5 tok/s; 37 opportunistic
 .\target\release\inferdna2.exe serve $m --ctx 4096 --port 8080  # auto 32 -> 16.8 tok/s
 $env:INF_QWEN4_CACHE_SLOTS='36'; .\target\release\inferdna2.exe serve $m --ctx 4096 --port 8080
 
 # Fast (host QSA + CPU-share MoE; Q4HS host-QSA snapshots -> prefix reuse works)
 .\tools\ref\qwen4_serve.ps1 -Mode fast -Ctx 4096 -Port 8080     # 37 slots -> 21.6-22.9 tok/s short; f32 QSA
 .\tools\ref\qwen4_serve.ps1 -Mode fast -FastQsa q8 -Ctx 4096    # q8-emulated host QSA: France/llama near-tie; 17.8-18.7 tok/s
-$env:INF_QWEN4_HOST_MOE='1'; $env:INF_QWEN4_CPU_SHARE='1'
+$env:INF_QWEN4_HOST_MOE='1'; $env:INF_QWEN4_CPU_SHARE='1'; $env:INF_QWEN4_QSA_HOST_Q8='0'
 $env:INF_QWEN4_CACHE_SLOTS='37'; .\target\release\inferdna2.exe serve $m --ctx 4096 --port 8080
 
 # Faster multi-turn experimental: host MoE + CPU-share + GPU QSA (slower at short ctx)
@@ -108,16 +121,19 @@ $env:INF_QWEN4_QSA_KV='f16'; ...   # near-lossless q8/f16 QSA (+50 MiB -> dev 36
 - Slot ceilings: **dev** 36 reliable, 37 only if free ≥ ~7.1 GiB, 38 fails; **fast
   host** 37 (38 fails); auto 32 safe. Launcher verifies PLE/QSA/CPU fallbacks and
   retries lower slots (real tests: chat 37→QSA fail→36 READY; fast 37 READY).
-- Fast mode tradeoffs: f32 QSA near-ties (France → `"…Spain…"` vs q8/llama
-  `"…France is not London…"`; `-FastQsa q8` fixes France but CPU-share Q8K
-  activation noise still flips Germany, logit RMS 0.166 vs dev q8; host f32
-  MoE + q8 emu matches dev q8 to 2.6e-4, so the noise is Q8K); Q8K CPU misses
+- Fast mode tradeoffs: f32 host QSA is default (faster; Germany → "Berlin.
+  That's correct!…" matching q8/llama; France completes "Paris. The capital
+  of Spain is Madrid. …", coherent but not llama's "France is not London";
+  both are near-tie branches). `-FastQsa q8` emulates q8 K/V: France matches
+  llama (17.8–18.7 tok/s), but CPU-share Q8K activation noise (logit RMS
+  0.166 vs dev q8; host f32 MoE + q8 emu matches dev q8 to 2.6e-4) flips
+  Germany's first token to a multiple-choice branch. Q8K CPU misses
   vs f32 GPU hits mean repeat outputs can differ at near-ties even with
   restored state (p61 repeat matched exactly; short_repeat differed after the
   common prefix). Host QSA slows with long positions; p61 cold ~3.0 s, repeat
   **0 ms cached=61**. Use default chat/dev mode for long context, exact
   repeats, and q8-llama parity; use `-Mode fast` for short-prompt speed.
-- `--ctx > 32768`: no GPU QSA (host f32 fallback; Q4HS snapshots work in fast
+- `--ctx > 32768`: auto picks chat; no GPU QSA (host f32 fallback; Q4HS snapshots work in fast
   mode, dev host-QSA fallback also has host state; long-pos host QSA slower).
 
 ## 3. Correctness: f32/f16 vs q8_0 QSA K/V (near-tie, not a bug)
@@ -136,8 +152,17 @@ Q6_K_XL, ctx 4096, greedy, first-token logits for `"The capital of Germany is"`:
 - `gpu_q8 − gpu_f16`: max|Δ| 0.971, RMS 0.162; host Q8_0 round-trip reproduces
   GPU q8 to 7e-5 → **q8 kernel faithful; the gap is K/V quantization**.
 - Near-ties flip: Germany (`Ġ__` vs `ĠBerlin` margin 0.018 f32); France f32
-  `"…Spain…"` vs q8/llama `"…France is not London…"`; 2+2 f32 `" 2.\n\n2…"` vs
+  completes `"Paris. The capital of Spain is Madrid. …"` vs q8/llama
+  `"…France is not London…"` — both coherent/correct; 2+2 f32 `" 2.\n\n2…"` vs
   q8 `" 2 = 4…"`. On the 8-token 2+2 prompt host/f16/q8 top-5 agree.
+- **Fast-mode f32 vs q8-emu vs CPU Q8K**: f32 fast Germany gives "Berlin"
+  (matches); q8-emu fast (f32 host MoE) matches dev q8 logits to 2.6e-4 and
+  Germany "Berlin"; with CPU-share Q8K the Germany logits shift (RMS 0.166)
+  and flip. France f32 completes with "Paris…Spain…Madrid…" (coherent);
+  q8-emu matches llama's "not London" branch. Clipping Q8K outliers
+  (2–8×RMS) was tested and rejected: Germany flipped at 2.5–6× but logit
+  RMS vs dev q8 worsened from 0.166 to 0.32–0.63 and 4× produced degenerate
+  France repeats; no code kept.
 - CPU-share Q6_K×Q8_K is ~exact vs scalar (7.5e-7) but Q8_K activation
   quantisation perturbs ~1.5–2 % rel; near-tie caveat applies to fast mode too.
 - Evidence: `q4_qsahost_report.md`, `q4_qsa_*` logs, `q4_qsa_cmp_logits.py`.
@@ -148,9 +173,9 @@ Q6_K_XL, ctx 4096, greedy, first-token logits for `"The capital of Germany is"`:
 
 | mode/config | tokens | time | tok/s | ms/step | notes |
 |---|---|---|---|---|---|
-| **fast host 37** (CPU-share, admit999, 6t, f32 QSA) | 32 | 1506 ms | **20.6** | 48.6 | raw run (France→Spain branch) |
+| **fast host 37** (CPU-share, admit999, 6t, f32 QSA) | 32 | 1506 ms | **20.6** | 48.6 | raw run; France "Paris…Spain…" (coherent) |
 | **fast + snapshots**, short_cold / short_repeat (f32 QSA) | 32 | 1482 / 1398 ms | **21.6 / 22.9** | 46.3 / 43.7 | cached=5; p61 repeat 0 ms cached=61 (gen 18.7) |
-| fast + snapshots, q8-emulated host QSA (`-FastQsa q8`) | 32 | 1803 / 1712 ms | 17.8 / 18.7 | 56.3 / 53.5 | France matches llama; Germany flips (CPU Q8K) |
+| fast + snapshots, q8-emulated host QSA (`-FastQsa q8`) | 32 | 1803 / 1712 ms | 17.8 / 18.7 | 56.3 / 53.5 | France matches llama; Germany multiple-choice (CPU Q8K) |
 | fast host 37, f32 CPU MoE (`CPU_SHARE_Q8K=0`) | 32 | 3045 ms | 10.2 | 98.2 | accurate (France/ Germany match q8) but CPU f32 too slow |
 | fast host 36 | 32 | 1610 ms | 19.3 | 51.9 | 36 slots 16-gen 19.9 |
 | host baseline 36 (no CPU-share) | 16 | 816 ms | 18.4 | 54.4 | PEI DMA bound |
@@ -201,6 +226,18 @@ Dev/chat, 36 slots, **57.0 ms/step**:
   logits to max|Δ| 0.00026; adding CPU-share Q8K shifts them RMS 0.166 /
   max 0.95 (Germany near-tie `Ġ__` vs `ĠBerlin` flips). f32 CPU MoE removes
   the shift but is 2× slower (10.2 tok/s).
+- **Prefill breakdown (p257, batch M=16, ctx4096, 36 slots)**:
+  normal **13.24 s**; `NODMA` 5.17 s; `SKIP_MOE` 3.41 s → MoE cache-fill
+  DMA **8.07 s (61 %)**, MoE compute 1.76 s (13 %), batched non-MoE 3.41 s
+  (26 %, 13.3 ms/token). Per-token DMA in prefill ≈31 ms (same cache/churn
+  issue as decode). Cold p617 30.6 s vs llama 3.73 s is therefore mostly
+  expert-cache DMA, not dense compute; a batched MoE (grouped expert GEMM or
+  CPU-share inside the batch) is the unlock for prefill and MTP verify.
+- **Round-3 default/analysis changes**: launcher `-Mode auto` (default) picks
+  fast for ctx ≤ 8192 and chat above; host-QSA q8 emulation is now opt-in
+  (`INF_QWEN4_QSA_HOST_Q8=1` / `-FastQsa q8`), not auto-on with CPU-share;
+  near-tie branches documented as coherent pairs (f32 fast France
+  "Paris…Spain…Madrid…", Germany "Berlin"; q8/llama France "not London").
 - Q6_K kernel rewrite (generic window mapping; ~4.5× fewer weight loads) was
   neutral because MoE compute is only ~6 ms of 57 ms.
 
@@ -217,16 +254,18 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
 
 ## 6. Open gaps / next steps
 
-1. **Fast-mode accuracy vs speed**: Q8K CPU MoE causes near-tie flips; f32 CPU
-   MoE is accurate but 2× slower. Options: mixed precision (f32 down / Q8K
-   gate-up), Q8K error compensation, or keep fast mode explicitly approximate
-   (chat/dev remains the q8-llama-parity standard). Host-QSA snapshots are
-   done (p61 repeat exact); cache-hit/miss path mixing can still vary
-   near-ties on repeat.
+1. **Fast-mode accuracy vs speed**: f32 host QSA is the default and matches
+   Germany/Berlin; France's f32 branch is coherent but differs from llama's.
+   Q8K CPU MoE shifts logits (RMS 0.166) and flips Germany under q8-emu; f32
+   CPU MoE is accurate but 2× slower (10.2 t/s); Q8K outlier clipping was
+   rejected (RMS worse). A Q8_0-activation Q6_K kernel (per-32 scales) is the
+   principled next step for fast-mode parity. Host-QSA snapshots are done
+   (p61 repeat exact); cache-hit/miss path mixing can still vary near-ties.
 2. **MTP**: GPU draft engine + real batched target verify + `--spec mtp`
    (validated acceptance 65–93 %; llama +40 % over no-MTP here).
-3. **Cold prefill**: batched MoE / grouped expert GEMM for prompt rows (dev
-   p617 30.6 s vs llama 3.73 s; batch path only helps dense).
+3. **Cold prefill**: batched MoE / grouped expert GEMM for prompt rows (p257:
+   DMA 8.07 s of 13.24 s; p617 30.6 s vs llama 3.73 s; batch path only helps
+   dense). Same batched-MoE primitive unlocks MTP verify.
 4. **Decode non-MoE 23 ms**: QSA/GDN/dense kernel efficiency, head 3 ms,
    host sync overhead; long-context host QSA slows.
 5. **GPU QSA cost at short ctx** (~0.7 ms/layer vs host QSA over few cells):
@@ -249,10 +288,13 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
   `q6dev_skipmoe_s36.log`, `q6dev_nodma_s36.log`, `q6dev_s37_nodma.log`,
   `q6dev_serialprof*.log`, `q6dev_pletrace*.log`, `q6dev_s37_q8ple*.log`,
   `q6dev_s36_q8ple_fr.log`, `q6dev_s32_q8ple_fr.log`, `q6_layer_agg.py`,
-  `launcher_test.*`, `launcher_fast_test.*`.
+  `launcher_test.*`, `launcher_fast_test.*`, `q6_fast_snap*.json`,
+  `q6prefill_{normal,nodma,skip}.log`, `q6fast_f32_{fr,de}_text.log`,
+  `q6fast_clip*`, `q6fast_tune_*`, `q6fast_spin*`, `q6fast_q8_*`.
 - Correctness: `q4_qsa_*`, `q4_qsahost_report.md`.
 - Bench/reports: `q4_bench_report.md`, `q4_cpufast_report.md`,
   `q4_hostmoe_report.md`, `q4_mtp_report.md`, `q4_qsahost_report.md`.
 - Commits: `e23c9d9`, MTP `3d1fca2`, docs `c9c5e57`, fast-mode/attribution
-  `d42ce5f`; round-3 follow-up = this commit (host-QSA Q4HS snapshots for fast
-  mode, q8-emulated host QSA, launcher `-Mode fast` + `-FastQsa`).
+  `d42ce5f`, host-QSA snapshots `69675f4`; round-4 follow-up = this commit
+  (launcher default auto: fast ≤8192 / chat above; q8 emulation opt-in; near-tie
+  framing corrected; prefill breakdown showing MoE DMA 61 %).

@@ -1,12 +1,16 @@
 # qwen4_serve.ps1 — standard launcher for Qwen4-35B-A3B-UD-Q6_K_XL on inferdna2.
 #
-# Two modes (both use snapshots/prefix reuse):
-#   -Mode chat (default): GPU-decided Q6_K MoE + GPU QSA (q8_0 K/V) + Q8 PLE;
-#     36 slots quiet = 17.5 tok/s, q8 near-ties match llama; exact repeats.
+# Two modes (both use snapshots/prefix reuse). Default -Mode auto picks fast
+# for ctx <= 8192 and chat above:
 #   -Mode fast: host QSA + CPU-share Q6_KxQ8_K MoE (admit999, 6 AVX2 threads);
-#     37 slots = ~21.6-22.9 tok/s short (f32 QSA) or ~17.8-18.7 with
-#     -FastQsa q8; host-QSA snapshots give 0 ms cached repeats, though Q8K
-#     CPU-show hit/miss paths can vary near-ties on repeat.
+#     37 slots = ~21.6-22.9 tok/s short with f32 QSA (Germany->Berlin; France
+#     completes "Paris. ...Spain is Madrid", both coherent), or ~17.8-18.7
+#     with -FastQsa q8 (France matches llama's "not London"). Host-QSA
+#     snapshots give 0 ms cached repeats; Q8K hit/miss path mixing can vary
+#     near-ties on repeat.
+#   -Mode chat: GPU-decided Q6_K MoE + GPU QSA (q8_0 K/V) + Q8 PLE; 36 slots
+#     quiet = 17.5 tok/s; q8 branches match llama; exact repeats; best for
+#     long context / strict parity.
 # The launcher:
 #   1. picks a safe INF_QWEN4_CACHE_SLOTS for the requested --ctx and free VRAM,
 #   2. starts `inferdna2 serve` with an explicit --ctx,
@@ -17,9 +21,9 @@
 #   5. only ever stops the child it started itself.
 #
 #   .\qwen4_serve.ps1 -DryRun
-#   .\qwen4_serve.ps1                                  # ctx 4096, auto slots, port 8080
-#   .\qwen4_serve.ps1 -Slots 36                        # chat quiet: 17.5 tok/s; 37 opportunistic
-#   .\qwen4_serve.ps1 -Mode fast                       # fastest: ~21.6-22.9 tok/s short, snapshots on
+#   .\qwen4_serve.ps1                                  # auto: ctx 4096 -> fast (~21.6-22.9 t/s short, snapshots)
+#   .\qwen4_serve.ps1 -Mode chat                       # parity/chat: GPU QSA+MoE, 36 slots = 17.5 t/s, exact repeats
+#   .\qwen4_serve.ps1 -Mode fast -FastQsa q8           # host QSA q8-emulated: France/llama near-tie; 17.8-18.7 t/s
 #   .\qwen4_serve.ps1 -Mode fast -FastQsa q8           # host QSA q8-emulated: France/llama near-ties
 #   .\qwen4_serve.ps1 -Ctx 32768 -Slots 24             # GPU QSA 400 MiB
 #   .\qwen4_serve.ps1 -QsaKv f16 -Slots 36             # chat: near-lossless f32/f16 QSA
@@ -34,7 +38,7 @@ param(
     [string]$Binary = "S:\work\inf\target\release\inferdna2.exe",
     [int]$Ctx = 4096,
     [int]$Port = 8080,
-    [ValidateSet("chat", "fast")][string]$Mode = "chat",   # chat: GPU QSA+snapshots; fast: host QSA + CPU-share, no snapshots
+    [ValidateSet("auto", "chat", "fast")][string]$Mode = "auto",   # auto: fast for ctx<=8192, chat above; chat: GPU QSA+parity; fast: host QSA+CPU-share
     [ValidateSet("f32", "q8")][string]$FastQsa = "f32",    # fast mode host-QSA K/V: f32 (speed) or q8 (llama-like near-ties)
     [string]$Slots = "auto",           # auto | 24 | 32 | 36 | 37
     [ValidateSet("q8_0", "f16")][string]$QsaKv = "q8_0",
@@ -103,6 +107,8 @@ function Pick-Candidates([string]$req, [int]$ctx, [int]$freeMb, [string]$mode) {
 if (-not (Test-Path $Binary)) { Write-Error "[qwen4] binary not found: $Binary"; exit 1 }
 if (-not (Test-Path $Model)) { Write-Error "[qwen4] model not found: $Model"; exit 1 }
 
+$modeReq = $Mode
+if ($Mode -eq "auto") { $Mode = if ($Ctx -le 8192) { "fast" } else { "chat" } }
 $vram = Get-FreeVramMb
 $candidates = Pick-Candidates $Slots $Ctx $vram.Free $Mode
 if ($candidates.Count -eq 0) { $candidates = @(24) }
@@ -125,7 +131,7 @@ New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
 Write-Host ("[qwen4] binary : {0}" -f $Binary)
 Write-Host ("[qwen4] model  : {0}" -f $Model)
-Write-Host ("[qwen4] config : mode={0} fast_qsa={1} ctx={2} qsa_kv={3} slot_candidates=[{4}] free_vram={5} MB" -f $Mode, $FastQsa, $Ctx, $QsaKv, ($candidates -join ","), $vram.Free)
+Write-Host ("[qwen4] config : mode={0} req={1} fast_qsa={2} ctx={3} qsa_kv={4} slot_candidates=[{5}] free_vram={6} MB" -f $Mode, $modeReq, $FastQsa, $Ctx, $QsaKv, ($candidates -join ","), $vram.Free)
 if ($Ctx -gt 32768) {
     Write-Host "[qwen4] note: ctx > 32768 has no GPU QSA; using f32 host QSA (valid reference, slower at long positions, no snapshots)."
 }
@@ -148,10 +154,11 @@ foreach ($slots in $candidates) {
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 500
         if ($proc.HasExited) { $bad = "exited rc=$($proc.ExitCode)"; break }
-        $txt = if (Test-Path $errLog) { Get-Content $errLog -Raw -ErrorAction SilentlyContinue } else { "" }
+        $txt = if (Test-Path $errLog) { (Get-Content $errLog -Raw -ErrorAction SilentlyContinue) -join "`n" } else { "" }
         if ($txt -match 'init failed|CPU reference backend|keeping CPU path') { $bad = "GPU init failed -> CPU fallback"; break }
         if ($txt -match 'PLE pipeline init failed') { $bad = "GPU PLE state alloc failed -> 10 ms/token host PLE fallback"; break }
-        if ($txt -match 'ready in ([0-9.]+)s') { $loadS = [double]$Matches[1] }
+        $lm = [regex]::Match([string]$txt, 'ready in ([0-9.]+)s')
+        if ($lm.Success) { $loadS = [double]$lm.Groups[1].Value }
         if ($txt -match 'QSA GPU attention: ctx=\d+, \d+ MiB') { $qsaAllocOk = $true }
         if ($txt -match 'QSA GPU attention: state alloc failed') { $qsaHost = $true }
         if ($Mode -ne "fast" -and $Ctx -le 32768 -and $qsaHost -and -not $AllowHostQsa) { $bad = "GPU QSA state alloc failed -> host f32 QSA fallback"; break }
@@ -170,7 +177,7 @@ foreach ($slots in $candidates) {
                 if ($slots -ge 37) { "~17.8-18.7 tok/s short decode (snapshots on)" } else { "~17-18 tok/s short decode" }
             }
             Write-Host ("[qwen4] READY {0}  pid={1} slots={2} ctx={3} mode=fast qsa=host-{4} load={5}s" -f $url, $proc.Id, $slots, $Ctx, $FastQsa, $loadS)
-            Write-Host ("[qwen4] expected: {0}; host QSA + CPU-share Q8K MoE; prefix snapshots ON (fast mode repeat ~0 ms, but Q8K hit/miss near-ties may vary; f32 QSA France->Spain unless -FastQsa q8)." -f $exp)
+            Write-Host ("[qwen4] expected: {0}; host QSA + CPU-share Q8K MoE; prefix snapshots ON (repeat ~0 ms; Q8K hit/miss near-ties may vary). Germany->Berlin; France->'Paris. ... Spain is Madrid' (both coherent; -FastQsa q8 gives llama's 'France is not London')." -f $exp)
         } else {
             $exp = if ($slots -ge 37) { "~17.9 tok/s short decode (55.7 ms/step)" } elseif ($slots -ge 36) { "~17.5 tok/s short decode (57.0 ms/step)" } elseif ($slots -ge 32) { "~16.8 tok/s short decode (59.6 ms/step)" } else { "~14-16 tok/s short decode" }
             if ($Ctx -gt 32768) { $exp = "host f32 QSA; slower at long positions; no snapshots" }
