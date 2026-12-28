@@ -1300,6 +1300,8 @@ impl Qwen4Cpu {
         let mut t_qsa_proj = 0f64;
         let mut t_qsa_host = 0f64;
         let mut t_gdn = 0f64;
+        let prof_layer = std::env::var_os("INF_QWEN4_PROF_LAYER").is_some();
+        let prof_sync = std::env::var_os("INF_QWEN4_PROF_SYNC").is_some();
         let t_step_start = Instant::now();
         let gdn_shape = GdnShape {
             hidden,
@@ -1359,7 +1361,10 @@ impl Qwen4Cpu {
                     .last()
                     .cloned()
                     .unwrap_or_default();
+                let t_rows = ts.elapsed();
                 let emb_ng = ple_embedding(&self.g, &rows)?;
+                let t_emb = ts.elapsed();
+                let t_pipe0 = Instant::now();
                 if self.gpu.as_ref().map(|g| g.ple_ready()).unwrap_or(false) {
                     let gpu = self.gpu.as_ref().unwrap();
                     if gpu_moe && self.q4.ple_layers.len() == 1 {
@@ -1379,6 +1384,16 @@ impl Qwen4Cpu {
                         conv: &pw.conv,
                     };
                     ple_layer(&mut res, &emb_ng, &w, &ple_shape, &mut self.ple_hist, eps);
+                }
+                if std::env::var_os("INF_QWEN4_PLE_TRACE").is_some() {
+                    eprintln!(
+                        "[qwen4-ple] rows={:.2}ms emb={:.2}ms pipe={:.2}ms rows_n={} emb_n={}",
+                        t_rows.as_secs_f64() * 1000.0,
+                        (t_emb - t_rows).as_secs_f64() * 1000.0,
+                        t_pipe0.elapsed().as_secs_f64() * 1000.0,
+                        rows.len(),
+                        emb_ng.len()
+                    );
                 }
                 t_ple += ts.elapsed().as_secs_f64();
             }
@@ -1609,6 +1624,27 @@ impl Qwen4Cpu {
                     t_layer.elapsed().as_secs_f64() * 1000.0
                 );
             }
+            if prof_layer || prof_sync {
+                let ms_submit = t_layer.elapsed().as_secs_f64() * 1000.0;
+                let mut wait_ms = 0.0;
+                if prof_sync {
+                    if let Some(gpu) = &self.gpu {
+                        gpu.wait_deferred()?;
+                        wait_ms = t_layer.elapsed().as_secs_f64() * 1000.0 - ms_submit;
+                    }
+                }
+                if prof_layer {
+                    let kind = match self.layers[l].mixer {
+                        MixerW::Gdn(_) => "gdn",
+                        MixerW::Qsa(_) => "qsa",
+                    };
+                    let ple = if self.q4.ple_layers.contains(&(l as u32)) { "+ple" } else { "" };
+                    eprintln!(
+                        "[qwen4-layer] pos={pos} l={l} kind={kind}{ple} submit={ms_submit:.2} wait={wait_ms:.2} total={:.2}ms",
+                        ms_submit + wait_ms
+                    );
+                }
+            }
         }
         let ts_head = Instant::now();
         let logits = if !need_head {
@@ -1637,13 +1673,42 @@ impl Qwen4Cpu {
         };
         let t_head = ts_head.elapsed().as_secs_f64();
         t_mix_ffn += t_head;
-        if gpu_moe && std::env::var_os("INF_QWEN4_MOE_STATS").is_some() {
-            if let Some(gpu) = &self.gpu {
-                let m = gpu.read_moe_stats();
-                let nl = m.len() / 64;
-                let miss: u32 = (0..nl).map(|l| m[l * 64 + 42]).sum();
-                let per: Vec<String> = (0..nl).map(|l| m[l * 64 + 42].to_string()).collect();
-                eprintln!("[qwen4-moe] misses={miss} per_layer={}", per.join(","));
+        if gpu_moe {
+            let want_stats = std::env::var_os("INF_QWEN4_MOE_STATS").is_some();
+            let trace_path = std::env::var("INF_QWEN4_MOE_TRACE").ok();
+            if (want_stats || trace_path.is_some()) && self.gpu.is_some() {
+                if let Some(gpu) = &self.gpu {
+                    let m = gpu.read_moe_stats();
+                    let nl = m.len() / 64;
+                    if want_stats {
+                        let miss: u32 = (0..nl).map(|l| m[l * 64 + 42]).sum();
+                        let per: Vec<String> =
+                            (0..nl).map(|l| m[l * 64 + 42].to_string()).collect();
+                        eprintln!("[qwen4-moe] misses={miss} per_layer={}", per.join(","));
+                    }
+                    if let Some(path) = trace_path {
+                        // One line per token: pos token | layer0 ids | layer1 ids | ...
+                        let mut line = format!("{pos} {token}");
+                        for l in 0..nl {
+                            line.push('|');
+                            for k in 0..8 {
+                                if k > 0 {
+                                    line.push(',');
+                                }
+                                line.push_str(&m[l * 64 + 16 + k].to_string());
+                            }
+                        }
+                        line.push('\n');
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&path)
+                        {
+                            use std::io::Write;
+                            let _ = f.write_all(line.as_bytes());
+                        }
+                    }
+                }
             }
         }
         if std::env::var_os("INF_QWEN4_PROF").is_some() {

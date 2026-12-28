@@ -1,4 +1,4 @@
-//! Qwen4 GPU offload layer for `Qwen4Cpu`: routes the heavy MoE expert and
+﻿//! Qwen4 GPU offload layer for `Qwen4Cpu`: routes the heavy MoE expert and
 //! lm_head GEMVs to Vulkan while the host keeps orchestration/state.
 //!
 //! Design (bring-up): the raw expert tensors (all layers) are copied once
@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use ash::vk;
 
-use inferdna2_gguf::{GgmlType, GgufSet, dequantize_row};
+use inferdna2_gguf::{GgmlType, GgufSet, dequantize_row, f32_to_f16};
 use inferdna2_kernels::FwdKernels;
 use inferdna2_vulkan::{Buffer, Kernel, Vulkan, push_u32s};
 
@@ -109,6 +109,29 @@ fn qsa_kv_f16() -> bool {
         .map(|v| v.eq_ignore_ascii_case("f16"))
         .unwrap_or(false)
         || std::env::var_os("INF_QWEN4_QSA_F16").is_some()
+}
+
+/// Quantize an f32 row-major matrix (`out_dim` rows of `in_dim` values) to
+/// Q8_0 blocks (34 B per 32 values: f16 scale + 32 int8), the layout read by
+/// `gemv_q8_0` and by GGUF Q8_0 tensors.
+fn quant_q8_0_weights(vals: &[f32], in_dim: usize) -> Result<Vec<u8>, String> {
+    if in_dim == 0 || in_dim % 32 != 0 || vals.len() % in_dim != 0 {
+        return Err(format!(
+            "quant_q8_0_weights: shape {} not row-aligned to 32 ({in_dim})",
+            vals.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(vals.len() / 32 * 34);
+    for chunk in vals.chunks_exact(32) {
+        let amax = chunk.iter().fold(0f32, |m, &v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        out.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+        for &v in chunk {
+            out.push((v * id).round().clamp(-127.0, 127.0) as i8 as u8);
+        }
+    }
+    Ok(out)
 }
 
 fn qsa_use_gqa(n_cells: usize) -> bool {
@@ -466,10 +489,20 @@ pub struct Qwen4Gpu {
     moe_cache_copy_sets: Vec<vk::DescriptorSet>,
     moe_gateup_iq_dev_set: vk::DescriptorSet,
     moe_down8_iq_dev_set: vk::DescriptorSet,
+    moe_gateup_q6k_dev_set: vk::DescriptorSet,
+    moe_down_q6k_dev_set: vk::DescriptorSet,
     moe_extra_gateup_dev_set: vk::DescriptorSet,
     moe_extra_down_dev_set: vk::DescriptorSet,
     moe_reduce_dev_set: vk::DescriptorSet,
     moe_clock: std::cell::Cell<u32>,
+    /// Round 146: CPU-share hybrid MoE state for host-decided non-IQ experts
+    /// (Q6_K/Q4_K): host-visible copy of each missed expert's down output,
+    /// per-layer per-expert reference counts for admission, and the persistent
+    /// row-parallel CPU expert pool. `cpu_share` env `INF_QWEN4_CPU_SHARE=0`
+    /// restores the pure DMA/LRU path.
+    cpu_o_host: Buffer,
+    cache_seen: std::cell::RefCell<Vec<Vec<u32>>>,
+    cpu_pool: std::cell::RefCell<Option<crate::cpu_share::CpuPool>>,
     ring_cmds: Vec<vk::CommandBuffer>,
     ring_fences: Vec<vk::Fence>,
     ring_pending: Vec<std::cell::Cell<bool>>,
@@ -1126,7 +1159,11 @@ impl Qwen4Gpu {
             &kernels.mhc_mixed,
             &[(&mhc_xn, 0), (&mhc_gate, 0), (&mhc_mix, 0)],
         );
-        let mhc_mix_dev = alloc_f32(&vk, hidden as u64, false)?;
+        // Host-visible so the CPU-share MoE path can read the ffn mixed input
+        // without a separate staging copy (host path only; 8 KB per layer).
+        let mhc_mix_dev = alloc_f32(&vk, hidden as u64, true)?;
+        // Host staging for CPU-computed missed-expert down outputs (8 slots x hidden).
+        let cpu_o_host = alloc_f32(&vk, (8 * hidden) as u64, true)?;
         let mhc_mixed_set_dev = mk_set(
             &vk,
             &kernels.mhc_mixed,
@@ -1493,6 +1530,17 @@ impl Qwen4Gpu {
                 }
             }
         };
+        // Large-expert packs (Q6_K: ~98 MiB per slot across 40 layers) can
+        // exhaust VRAM late in init when auto-fit scoops up almost all of the
+        // current free budget (observed: auto picked 41 slots on a quiet
+        // desktop, then `vkAllocateMemory` failed for a tiny buffer and the
+        // engine silently fell back to the CPU reference). Default to a safe
+        // 32-slot cache; 36-38 fits only on a quiet desktop and is opt-in via
+        // INF_QWEN4_CACHE_SLOTS. Small-expert packs (IQ3 ~44 MiB/slot) keep the
+        // existing auto-fit behavior.
+        if slots_env.is_none() && per_slot_bytes(1) > 64 * 1024 * 1024 && slots > 32 {
+            slots = 32;
+        }
         if slots_env.is_none()
             && std::env::var_os("INF_QWEN4_HOST_QSA").is_none()
             && std::env::var_os("INF_QWEN4_HOST_MOE").is_none()
@@ -1700,6 +1748,26 @@ impl Qwen4Gpu {
                 (&moe_meta, 0),
             ],
         );
+        let moe_gateup_q6k_dev_set = mk_set(
+            &vk,
+            &kernels.gemv_q6k_gateup_dev,
+            &[
+                (&cache.buf, 0),
+                (&mhc_mix_dev, 0),
+                (&x_buf, 0),
+                (&moe_meta, 0),
+            ],
+        );
+        let moe_down_q6k_dev_set = mk_set(
+            &vk,
+            &kernels.gemv_q6k_down_dev,
+            &[
+                (&cache.buf, 0),
+                (&x_buf, 0),
+                (&o_buf, 0),
+                (&moe_meta, 0),
+            ],
+        );
         let moe_reduce_dev_set = mk_set(
             &vk,
             &kernels.moe_reduce_mix_dev,
@@ -1802,10 +1870,15 @@ impl Qwen4Gpu {
             moe_cache_copy_sets,
             moe_gateup_iq_dev_set,
             moe_down8_iq_dev_set,
+            moe_gateup_q6k_dev_set,
+            moe_down_q6k_dev_set,
             moe_extra_gateup_dev_set,
             moe_extra_down_dev_set,
             moe_reduce_dev_set,
             moe_clock: std::cell::Cell::new(0),
+            cpu_o_host,
+            cache_seen: std::cell::RefCell::new(vec![vec![0u32; n_experts]; n_layer]),
+            cpu_pool: std::cell::RefCell::new(None),
             ring_cmds,
             ring_fences,
             ring_pending: (0..RING).map(|_| std::cell::Cell::new(false)).collect(),
@@ -2512,8 +2585,16 @@ impl Qwen4Gpu {
             return Err("init_ple: weight length mismatch".into());
         }
         let hist_len = (kern - 1) * ngram;
-        let key_b = upload_f32_device(&self.vk, key)?;
-        let val_b = upload_f32_device(&self.vk, value)?;
+        // PLE key/value are read every token (84 MiB of f32 at emb_dim 2048).
+        // Keeping them as Q8_0 (~21 MiB) frees ~63 MiB of VRAM, which is the
+        // difference between PLE fitting and falling back to the ~10 ms host
+        // PLE at a 37-slot expert cache. `gemv_q8_0` takes f32 activations.
+        let key_q = quant_q8_0_weights(key, emb_dim)?;
+        let val_q = quant_q8_0_weights(value, emb_dim)?;
+        let key_b = alloc_bytes(&self.vk, key_q.len() as u64)?;
+        upload_bytes(&self.vk, &key_b, &key_q)?;
+        let val_b = alloc_bytes(&self.vk, val_q.len() as u64)?;
+        upload_bytes(&self.vk, &val_b, &val_q)?;
         // `ple_conv_add` reads the conv weights as raw BF16 pairs.
         let mut conv_bytes = vec![0u8; conv.len() * 2];
         for (i, v) in conv.iter().enumerate() {
@@ -2535,12 +2616,12 @@ impl Qwen4Gpu {
         fill_zero(&self.vk, self.cmd, self.fence, &hist_b)?;
         let set_key = mk_set(
             &self.vk,
-            &self.kernels.gemv_f32,
+            &self.kernels.gemv_q8k0,
             &[(&key_b, 0), (&emb_b, 0), (&key_out, 0)],
         );
         let set_val = mk_set(
             &self.vk,
-            &self.kernels.gemv_f32,
+            &self.kernels.gemv_q8k0,
             &[(&val_b, 0), (&emb_b, 0), (&val_out, 0)],
         );
         let set_norm_key = mk_set(
@@ -2641,7 +2722,7 @@ impl Qwen4Gpu {
             self.dispatch_combine(self.cmd, self.mhc_combine_moe_set);
             barrier(&self.vk, self.cmd);
         }
-        self.kernels.gemv_f32.dispatch(
+        self.kernels.gemv_q8k0.dispatch(
             &self.vk,
             self.cmd,
             p.set_key,
@@ -2649,7 +2730,7 @@ impl Qwen4Gpu {
             [hc_dim as u32, 1, 1],
         );
         barrier(&self.vk, self.cmd);
-        self.kernels.gemv_f32.dispatch(
+        self.kernels.gemv_q8k0.dispatch(
             &self.vk,
             self.cmd,
             p.set_val,
@@ -2714,6 +2795,8 @@ impl Qwen4Gpu {
     pub fn ple_pipe_deferred(&self, emb: &[f32], comb_moe: bool) -> Result<(), String> {
         let p = self.ple.as_ref().ok_or("PLE GPU pipeline not initialized")?;
         let hc_dim = p.hc * p.hidden;
+        let trace = std::env::var_os("INF_QWEN4_PLE_TRACE").is_some();
+        let t0 = Instant::now();
         if emb.len() != p.emb_dim {
             return Err(format!(
                 "ple_pipe_deferred: emb {} vs {}",
@@ -2726,15 +2809,17 @@ impl Qwen4Gpu {
             std::ptr::copy_nonoverlapping(emb.as_ptr(), q, p.emb_dim);
             self.vk.unmap(&p.emb);
         }
+        let t_map = t0.elapsed();
         let eps_bits = p.eps.to_bits();
         let inv_sqrt = (1.0f32 / (p.hidden as f32).sqrt()).to_bits();
         let hist_len = (p.kern - 1) * p.ngram;
         let (ridx, cmd) = self.ring_acquire();
+        let t_ring = t0.elapsed();
         if comb_moe {
             self.dispatch_combine(cmd, self.mhc_combine_moe_set);
             barrier(&self.vk, cmd);
         }
-        self.kernels.gemv_f32.dispatch(
+        self.kernels.gemv_q8k0.dispatch(
             &self.vk,
             cmd,
             p.set_key,
@@ -2742,7 +2827,7 @@ impl Qwen4Gpu {
             [hc_dim as u32, 1, 1],
         );
         barrier(&self.vk, cmd);
-        self.kernels.gemv_f32.dispatch(
+        self.kernels.gemv_q8k0.dispatch(
             &self.vk,
             cmd,
             p.set_val,
@@ -2795,7 +2880,19 @@ impl Qwen4Gpu {
             ]),
             [(hc_dim as u32).div_ceil(256), 1, 1],
         );
+        let t_rec = t0.elapsed();
         self.ring_submit(ridx);
+        if trace {
+            let el = t0.elapsed();
+            eprintln!(
+                "[qwen4-ple-gpu] map={:.2}ms ring={:.2}ms record={:.2}ms submit={:.2}ms total={:.2}ms",
+                t_map.as_secs_f64() * 1000.0,
+                (t_ring - t_map).as_secs_f64() * 1000.0,
+                (t_rec - t_ring).as_secs_f64() * 1000.0,
+                (el - t_rec).as_secs_f64() * 1000.0,
+                el.as_secs_f64() * 1000.0
+            );
+        }
         self.calls.set(self.calls.get() + 1);
         Ok(())
     }
@@ -3833,6 +3930,43 @@ impl Qwen4Gpu {
                 &push_u32s(&[ff as u32]),
                 [(ff as u32).div_ceil(64), 9, 1],
             );
+        } else if e.gate_ty == GgmlType::Q6_K {
+            // Non-IQ packs (UD-Q6_K_XL): routed Q6_K gate/up fused kernel
+            // reading the device meta (all 8 experts, one dispatch) plus the
+            // shared Q8_0 gate/up fused kernel -> X slots 0..7 / 8.
+            if e.up_ty != GgmlType::Q6_K || e.ag != e.gate_b {
+                return Err(format!(
+                    "record_moe_gpu: layer {l} routed Q6_K gate/up layout unsupported (up {:?}, ag {} gate_b {})",
+                    e.up_ty, e.ag, e.gate_b
+                ));
+            }
+            if sg.ty != GgmlType::Q8_0 || su.ty != GgmlType::Q8_0 {
+                return Err(format!(
+                    "record_moe_gpu: layer {l} shared gate/up must be Q8_0 (got {:?}/{:?})",
+                    sg.ty, su.ty
+                ));
+            }
+            self.kernels.gemv_q6k_gateup_dev.dispatch(
+                &self.vk,
+                cmd,
+                self.moe_gateup_q6k_dev_set,
+                &push_u32s(&[
+                    meta_off,
+                    e.ag as u32,
+                    hidden as u32,
+                    ff as u32,
+                    0,
+                    X_SLOT as u32,
+                ]),
+                [(ff as u32).div_ceil(8).max(1), 1, 8],
+            );
+            self.kernels.gemv_q8_gateup.dispatch(
+                &self.vk,
+                cmd,
+                self.shexp_gateup_set,
+                &push_u32s(&[sg.off, su.off, hidden as u32, ff as u32]),
+                [ff as u32, 1, 1],
+            );
         } else {
             return Err(format!(
                 "record_moe_gpu: layer {l} routed gate type {:?} unsupported",
@@ -3887,6 +4021,24 @@ impl Qwen4Gpu {
                     1,
                 ]),
                 [gx, 1, 8],
+            );
+        } else if e.down_ty == GgmlType::Q6_K {
+            // Routed Q6_K down for all 8 experts in one meta-driven dispatch:
+            // X slots 0..7 -> O slots 0..7; shared Q8_0 down below writes slot 8.
+            self.kernels.gemv_q6k_down_dev.dispatch(
+                &self.vk,
+                cmd,
+                self.moe_down_q6k_dev_set,
+                &push_u32s(&[
+                    meta_off,
+                    ff as u32,
+                    hidden as u32,
+                    0,
+                    (X_SLOT / 4) as u32,
+                    0,
+                    O_SLOT as u32,
+                ]),
+                [(hidden as u32).div_ceil(8).max(1), 1, 8],
             );
         } else {
             return Err(format!(
@@ -5901,6 +6053,471 @@ impl Qwen4Gpu {
         self.qsa.get(l).copied().flatten()
     }
 
+    /// Hybrid CPU-share MoE for host-decided non-IQ packs (Q6_K/Q4_K routes).
+    ///
+    /// The host already knows the top-8 ids; `hit_ks` are experts resident in
+    /// the VRAM cache (computed on GPU), `miss_ks` are computed by the
+    /// persistent AVX2 CPU pool directly from the host-imported arena (no PCIe
+    /// weight copy). Promotions (`gc/uc/dc`) are copied asynchronously to VRAM
+    /// so reused experts become GPU hits. CPU work and the GPU hit/shared-expert
+    /// command buffer run concurrently; after both finish, CPU down outputs are
+    /// staged into O slots and `moe_reduce_mix` combines all slots.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_cpu_share(
+        &self,
+        l: usize,
+        ids: &[usize],
+        ws: &[f32],
+        hidden: usize,
+        ff: usize,
+        e: &ExpertInfo,
+        sg: &MatRef,
+        su: &MatRef,
+        sd: &MatRef,
+        hit_ks: &[usize],
+        miss_ks: &[usize],
+        slots: &[usize],
+        gc: &[vk::BufferCopy],
+        uc: &[vk::BufferCopy],
+        dc: &[vk::BufferCopy],
+        t_moe: Instant,
+    ) -> Result<(), String> {
+        let nm = miss_ks.len();
+        let trace = std::env::var_os("INF_QWEN4_CPU_SHARE_TRACE").is_some();
+        let x_host: Vec<f32> = if nm > 0 {
+            self.read_host(&self.mhc_mix_dev, hidden)
+        } else {
+            Vec::new()
+        };
+        let t_read = t_moe.elapsed().as_secs_f64() * 1000.0;
+        let q8k_on = std::env::var("INF_QWEN4_CPU_SHARE_Q8K")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let use_q8k_gateup = q8k_on
+            && e.gate_ty == GgmlType::Q6_K
+            && e.up_ty == GgmlType::Q6_K
+            && hidden % 256 == 0
+            && ff % 256 == 0;
+        let use_q8k_down = q8k_on
+            && e.down_ty == GgmlType::Q6_K
+            && ff % 256 == 0
+            && hidden % 256 == 0;
+        let fused_q6k = use_q8k_gateup
+            && use_q8k_down
+            && nm > 0
+            && std::env::var("INF_QWEN4_CPU_SHARE_FUSED")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
+        let threads = {
+            let mut cp = self.cpu_pool.borrow_mut();
+            if cp.is_none() && nm > 0 {
+                let t = std::env::var("INF_QWEN4_CPU_SHARE_THREADS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or_else(|| {
+                        std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(8)
+                            .min(8)
+                    })
+                    .clamp(1, 16);
+                *cp = Some(crate::cpu_share::CpuPool::new(t)?);
+            }
+            cp.as_ref().map(|p| p.threads()).unwrap_or(1)
+        };
+        let mut mact = vec![0f32; nm * ff];
+        let mut mout = vec![0f32; nm * hidden];
+        // Q8_K activation quantized once per layer for the gate/up stage.
+        let xq = if (use_q8k_gateup || fused_q6k) && nm > 0 {
+            Some(crate::cpu_share::Q8KAct::quantize(&x_host))
+        } else {
+            None
+        };
+        // Fused one-stage path (Q6_K gate/up/down, in-task barrier): one pool
+        // submit+wait per layer instead of two. `q6k_fused_chunks` keeps an
+        // expert's chunk tasks on distinct workers so the barrier cannot
+        // deadlock.
+        let chunks_fused = if fused_q6k {
+            crate::cpu_share::q6k_fused_chunks(threads, nm)
+        } else {
+            0
+        };
+        let t_sub = t_moe.elapsed().as_secs_f64() * 1000.0;
+        let barriers: Vec<std::sync::atomic::AtomicUsize> = if fused_q6k {
+            (0..nm).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect()
+        } else {
+            Vec::new()
+        };
+        // ---- stage 1: launch CPU gate+up+SiLU for every missed expert
+        let n1 = if nm > 0 {
+            let gate_base = self.arena_ptrs[self.arena_idx[l][0]] as *const u8;
+            let up_base = self.arena_ptrs[self.arena_idx[l][1]] as *const u8;
+            if fused_q6k {
+                let down_base = self.arena_ptrs[self.arena_idx[l][2]] as *const u8;
+                let mut jobs = Vec::with_capacity(nm * chunks_fused);
+                for (i, &k) in miss_ks.iter().enumerate() {
+                    let ex = ids[k];
+                    let gptr = unsafe { gate_base.add(ex * e.gate_b as usize) };
+                    let uptr = unsafe { up_base.add(ex * e.up_b as usize) };
+                    let dptr = unsafe { down_base.add(ex * e.down_b as usize) };
+                    let act = unsafe { mact.as_mut_ptr().add(i * ff) };
+                    let out = unsafe { mout.as_mut_ptr().add(i * hidden) };
+                    let rg = ff.div_ceil(chunks_fused).max(1);
+                    let rd = hidden.div_ceil(chunks_fused).max(1);
+                    for c in 0..chunks_fused {
+                        let g0 = (c * rg).min(ff);
+                        let g1 = ((c + 1) * rg).min(ff);
+                        let d0 = (c * rd).min(hidden);
+                        let d1 = ((c + 1) * rd).min(hidden);
+                        if g0 >= g1 && d0 >= d1 {
+                            continue;
+                        }
+                        jobs.push(crate::cpu_share::CpuTask::ExpertQ6KQ8 {
+                            gate: gptr,
+                            up: uptr,
+                            down: dptr,
+                            h: hidden as u32,
+                            ff: ff as u32,
+                            xq: xq.as_ref().unwrap().as_ptr(),
+                            act,
+                            out,
+                            gate_row_start: g0 as u32,
+                            gate_row_end: g1 as u32,
+                            down_row_start: d0 as u32,
+                            down_row_end: d1 as u32,
+                            barrier: &barriers[i] as *const std::sync::atomic::AtomicUsize,
+                            chunks: chunks_fused as u32,
+                        });
+                    }
+                }
+                self.cpu_pool
+                    .borrow_mut()
+                    .as_mut()
+                    .ok_or("cpu-share pool missing")?
+                    .submit(jobs)
+            } else {
+            let chunks = if use_q8k_gateup {
+                crate::cpu_share::Q6K_Q8K_CHUNKS
+            } else {
+                threads
+            };
+            let rows_per = ff.div_ceil(chunks).max(1);
+            let mut jobs = Vec::with_capacity(nm * chunks);
+            for (i, &k) in miss_ks.iter().enumerate() {
+                let ex = ids[k];
+                let gptr = unsafe { gate_base.add(ex * e.gate_b as usize) };
+                let uptr = unsafe { up_base.add(ex * e.up_b as usize) };
+                let act = unsafe { mact.as_mut_ptr().add(i * ff) };
+                let mut r0 = 0usize;
+                while r0 < ff {
+                    let r1 = (r0 + rows_per).min(ff);
+                    if let Some(xq) = &xq {
+                        jobs.push(crate::cpu_share::CpuTask::GateUpQ6KQ8 {
+                            gate: gptr,
+                            up: uptr,
+                            h: hidden as u32,
+                            xq: xq.as_ptr(),
+                            act,
+                            row_start: r0 as u32,
+                            row_end: r1 as u32,
+                        });
+                    } else {
+                        jobs.push(crate::cpu_share::CpuTask::GateUp {
+                            gate: gptr,
+                            up: uptr,
+                            gate_ty: e.gate_ty,
+                            up_ty: e.up_ty,
+                            h: hidden as u32,
+                            x: x_host.as_ptr(),
+                            act,
+                            row_start: r0 as u32,
+                            row_end: r1 as u32,
+                        });
+                    }
+                    r0 = r1;
+                }
+            }
+            self.cpu_pool
+                .borrow_mut()
+                .as_mut()
+                .ok_or("cpu-share pool missing")?
+                .submit(jobs)
+            }
+        } else {
+            0
+        };
+        // ---- GPU side, overlapped with the CPU GateUp stage: promotions DMA,
+        //      shared gate/up, hit gate/up, SiLU, shared down, hit down.
+        self.vk.reset_cmd(self.moe_cmd);
+        self.vk.begin_cmd(self.moe_cmd);
+        if !gc.is_empty() {
+            let mb = vk::MemoryBarrier {
+                src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                dst_access_mask: vk::AccessFlags::SHADER_READ,
+                ..Default::default()
+            };
+            unsafe {
+                self.vk.device.cmd_copy_buffer(
+                    self.moe_cmd,
+                    self.arena[self.arena_idx[l][0]].buffer,
+                    self.cache.buf.buffer,
+                    gc,
+                );
+                self.vk.device.cmd_copy_buffer(
+                    self.moe_cmd,
+                    self.arena[self.arena_idx[l][1]].buffer,
+                    self.cache.buf.buffer,
+                    uc,
+                );
+                self.vk.device.cmd_copy_buffer(
+                    self.moe_cmd,
+                    self.arena[self.arena_idx[l][2]].buffer,
+                    self.cache.buf.buffer,
+                    dc,
+                );
+                self.vk.device.cmd_pipeline_barrier(
+                    self.moe_cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[mb],
+                    &[],
+                    &[],
+                );
+            }
+        }
+        self.moe_gate_dispatch(self.moe_cmd, WKind::Shared, sg, 16)?;
+        self.moe_gate_dispatch(self.moe_cmd, WKind::Shared, su, 17)?;
+        for &k in hit_ks {
+            let base = self.cache_base[l] + slots[k] as u64 * e.stride;
+            let mat = MatRef {
+                off: base as u32,
+                ty: e.gate_ty,
+                in_dim: hidden as u32,
+                out_dim: (2 * ff) as u32,
+            };
+            self.moe_gate_dispatch(self.moe_cmd, WKind::Cache, &mat, k)?;
+        }
+        barrier(&self.vk, self.moe_cmd);
+        self.kernels.silu_mul_multi.dispatch(
+            &self.vk,
+            self.moe_cmd,
+            self.moe_silu_set,
+            &push_u32s(&[ff as u32]),
+            [(ff as u32).div_ceil(64), 9, 1],
+        );
+        barrier(&self.vk, self.moe_cmd);
+        {
+            let mut mat = *sd;
+            mat.in_dim = ff as u32;
+            mat.out_dim = hidden as u32;
+            let set = self.batch_set(WKind::Shared, mat.ty, 8, 8)?;
+            if let Some(code) = iq_extra_ty_code(mat.ty) {
+                dispatch_gemv_extra(&self.vk, &self.kernels, self.moe_cmd, set, &mat, code, 0)?;
+            } else {
+                dispatch_gemv(
+                    &self.vk,
+                    &self.kernels,
+                    self.moe_cmd,
+                    set,
+                    &mat,
+                    self.shared.tab_word,
+                )?;
+            }
+        }
+        for &k in hit_ks {
+            let base = self.cache_base[l] + slots[k] as u64 * e.stride + e.ag + e.au;
+            let mat = MatRef {
+                off: base as u32,
+                ty: e.down_ty,
+                in_dim: ff as u32,
+                out_dim: hidden as u32,
+            };
+            let set = self.batch_set(WKind::Cache, e.down_ty, k, k)?;
+            if let Some(code) = iq_extra_ty_code(e.down_ty) {
+                dispatch_gemv_extra(&self.vk, &self.kernels, self.moe_cmd, set, &mat, code, 0)?;
+            } else {
+                dispatch_gemv(
+                    &self.vk,
+                    &self.kernels,
+                    self.moe_cmd,
+                    set,
+                    &mat,
+                    self.cache.tab_word,
+                )?;
+            }
+        }
+        barrier(&self.vk, self.moe_cmd);
+        let t_part1 = t_moe.elapsed().as_secs_f64() * 1000.0;
+        self.vk.end_cmd(self.moe_cmd);
+        self.vk
+            .submit_async(self.vk.compute.handle, self.moe_cmd, self.moe_fence);
+        self.moe_pending.set(true);
+
+        // ---- stage 2: waiting for GateUp, then launch CPU down for misses.
+        let mut actqs: Vec<crate::cpu_share::Q8KAct> = Vec::new();
+        let nm2 = if nm > 0 {
+            self.cpu_pool
+                .borrow_mut()
+                .as_mut()
+                .ok_or("cpu-share pool missing")?
+                .wait(n1);
+            if fused_q6k {
+                0
+            } else {
+            let down_base = self.arena_ptrs[self.arena_idx[l][2]] as *const u8;
+            if use_q8k_down {
+                actqs = (0..nm)
+                    .map(|i| crate::cpu_share::Q8KAct::quantize(&mact[i * ff..(i + 1) * ff]))
+                    .collect();
+            }
+            let chunks = if use_q8k_down {
+                crate::cpu_share::Q6K_Q8K_CHUNKS
+            } else {
+                threads
+            };
+            let rows_per = hidden.div_ceil(chunks).max(1);
+            let mut jobs = Vec::with_capacity(nm * chunks);
+            for (i, &k) in miss_ks.iter().enumerate() {
+                let ex = ids[k];
+                let dptr = unsafe { down_base.add(ex * e.down_b as usize) };
+                let act = unsafe { mact.as_ptr().add(i * ff) };
+                let out = unsafe { mout.as_mut_ptr().add(i * hidden) };
+                let mut r0 = 0usize;
+                while r0 < hidden {
+                    let r1 = (r0 + rows_per).min(hidden);
+                    if use_q8k_down {
+                        jobs.push(crate::cpu_share::CpuTask::DownQ6KQ8 {
+                            down: dptr,
+                            ff: ff as u32,
+                            actq: actqs[i].as_ptr(),
+                            out,
+                            row_start: r0 as u32,
+                            row_end: r1 as u32,
+                        });
+                    } else {
+                        jobs.push(crate::cpu_share::CpuTask::Down {
+                            down: dptr,
+                            down_ty: e.down_ty,
+                            ff: ff as u32,
+                            act,
+                            out,
+                            row_start: r0 as u32,
+                            row_end: r1 as u32,
+                        });
+                    }
+                    r0 = r1;
+                }
+            }
+            self.cpu_pool
+                .borrow_mut()
+                .as_mut()
+                .ok_or("cpu-share pool missing")?
+                .submit(jobs)
+            }
+        } else {
+            0
+        };
+        // GPU part 1 should be or become done while CPU down runs.
+        if self.moe_pending.get() {
+            self.vk.wait_fence(self.moe_fence);
+            self.moe_pending.set(false);
+        }
+        if nm > 0 {
+            self.cpu_pool
+                .borrow_mut()
+                .as_mut()
+                .ok_or("cpu-share pool missing")?
+                .wait(nm2);
+            // Stage CPU down outputs into the host-visible buffer.
+            unsafe {
+                let p = self.vk.map_raw(&self.cpu_o_host) as *mut f32;
+                std::ptr::copy_nonoverlapping(mout.as_ptr(), p, nm * hidden);
+            }
+            unsafe {
+                self.vk.unmap(&self.cpu_o_host);
+            }
+        }
+        let t_cpu = t_moe.elapsed().as_secs_f64() * 1000.0;
+        let t_pool = t_moe.elapsed().as_secs_f64() * 1000.0;
+
+        // ---- part 2: copy CPU outputs into the missed O slots, then reduce.
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        if nm > 0 {
+            let mut copies = Vec::with_capacity(nm);
+            for (i, &k) in miss_ks.iter().enumerate() {
+                copies.push(vk::BufferCopy {
+                    src_offset: (i * hidden * 4) as u64,
+                    dst_offset: (k * O_SLOT * 4) as u64,
+                    size: (hidden * 4) as u64,
+                });
+            }
+            let mb = vk::MemoryBarrier {
+                src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                dst_access_mask: vk::AccessFlags::SHADER_READ,
+                ..Default::default()
+            };
+            unsafe {
+                self.vk.device.cmd_copy_buffer(
+                    self.cmd,
+                    self.cpu_o_host.buffer,
+                    self.o_buf.buffer,
+                    &copies,
+                );
+                self.vk.device.cmd_pipeline_barrier(
+                    self.cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[mb],
+                    &[],
+                    &[],
+                );
+            }
+        }
+        let mut pc: Vec<u32> = Vec::with_capacity(11);
+        pc.push(hidden as u32);
+        pc.push(ids.len() as u32);
+        pc.push((l * hidden) as u32);
+        for k in 0..8 {
+            pc.push(ws.get(k).copied().unwrap_or(0.0).to_bits());
+        }
+        self.kernels.moe_reduce_mix.dispatch(
+            &self.vk,
+            self.cmd,
+            self.moe_reduce_set,
+            &push_u32s(&pc),
+            [(hidden as u32).div_ceil(256), 1, 1],
+        );
+        // `poll.finish` appends its completion marker and ends the command
+        // buffer itself (do not end it here).
+        self.poll.finish(&self.vk, self.cmd, self.fence);
+        self.calls.set(
+            self.calls
+                .get()
+                + (hit_ks.len() as u64) * 2
+                + 3,
+        );
+        if trace {
+            eprintln!(
+                "[qwen4-cpu-share] l={l} hit={} miss={} promo={} thr={} fused={} chunks={} read={:.2} sub={:.2} rec={:.2} rest={:.2} total={:.2}ms",
+                hit_ks.len(),
+                nm,
+                gc.len(),
+                threads,
+                fused_q6k as u8,
+                chunks_fused,
+                t_read,
+                t_sub - t_read,
+                t_part1 - t_sub,
+                t_pool - t_part1,
+                t_moe.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Ok(())
+    }
+
     /// MoE FFN for one layer, all on device: merged expert-cache DMA copies ->
     /// 18 gate/up GEMVs reading X from `mhc_mix_dev` -> one 9-way
     /// `silu_mul_multi` -> 9 down GEMVs -> `moe_reduce_mix` (weighted sum +
@@ -5921,58 +6538,106 @@ impl Qwen4Gpu {
         // the submit/wake gap and overlaps the next pipe's host recording.
         let trace_on = std::env::var_os("INF_QWEN4_GPU_TRACE").is_some();
         let defer = !trace_on && std::env::var_os("INF_QWEN4_MOE_DEFER").is_none();
-        if defer && self.moe_pending.get() {
+        if self.moe_pending.get() {
             self.vk.wait_fence(self.moe_fence);
             self.moe_pending.set(false);
         }
         let e = &self.exp[l];
-        // ---- expert cache lookup (64 LRU slots/layer) + DMA misses from the
+        // Round 146: CPU-share hybrid for non-IQ routed experts (Q6_K/Q4_K).
+        // Missed experts are computed by the persistent AVX2 CPU pool from the
+        // host arena (no PCIe weight DMA); the VRAM cache is still populated
+        // under a fill-then-admit policy so frequently reused experts move to
+        // GPU hits. `INF_QWEN4_CPU_SHARE=0` restores the pure DMA/LRU path.
+        let cpu_share_on = ids.len() <= 8
+            && crate::cpu_share::expert_supported(e.gate_ty, e.up_ty, e.down_ty)
+            && std::env::var("INF_QWEN4_CPU_SHARE")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+        let admit_thr: u32 = std::env::var("INF_QWEN4_CPU_SHARE_ADMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3)
+            .max(1);
+        // ---- expert cache lookup (LRU slots/layer) + DMA promotions from the
         //      imported host arena into cache slots.
         let mut slots: Vec<usize> = Vec::with_capacity(ids.len());
         let mut gc: Vec<vk::BufferCopy> = Vec::new();
         let mut uc: Vec<vk::BufferCopy> = Vec::new();
         let mut dc: Vec<vk::BufferCopy> = Vec::new();
+        let mut hit_ks: Vec<usize> = Vec::new();
+        let mut miss_ks: Vec<usize> = Vec::new();
         let clock = self.cache_clock.get() + 1;
         self.cache_clock.set(clock);
         {
             let mut cids = self.cache_ids.borrow_mut();
             let mut ctick = self.cache_tick.borrow_mut();
-            for &ex in ids.iter() {
+            for (k, &ex) in ids.iter().enumerate() {
                 let ce = ex as u32;
-                let slot = match cids[l].iter().position(|&v| v == ce) {
-                    Some(s) => {
-                        ctick[l][s] = clock;
-                        s
+                if let Some(s) = cids[l].iter().position(|&v| v == ce) {
+                    ctick[l][s] = clock;
+                    slots.push(s);
+                    if cpu_share_on {
+                        hit_ks.push(k);
                     }
-                    None => {
-                        let s = (0..self.cache_slots)
-                            .min_by_key(|&s| ctick[l][s])
-                            .unwrap_or(0);
-                        cids[l][s] = ce;
-                        ctick[l][s] = clock;
-                        let dst = self.cache_base[l] + s as u64 * e.stride;
-                        gc.push(vk::BufferCopy {
-                            src_offset: ex as u64 * e.gate_b,
-                            dst_offset: dst,
-                            size: e.gate_b,
-                        });
-                        uc.push(vk::BufferCopy {
-                            src_offset: ex as u64 * e.up_b,
-                            dst_offset: dst + e.ag,
-                            size: e.up_b,
-                        });
-                        dc.push(vk::BufferCopy {
-                            src_offset: ex as u64 * e.down_b,
-                            dst_offset: dst + e.ag + e.au,
-                            size: e.down_b,
-                        });
-                        s
+                    continue;
+                }
+                let promote = if cpu_share_on {
+                    if cids[l].iter().any(|&v| v == u32::MAX) {
+                        // Cache still warming: take a free slot immediately.
+                        true
+                    } else {
+                        let mut seen = self.cache_seen.borrow_mut();
+                        let c = &mut seen[l][ex];
+                        *c = c.saturating_add(1);
+                        *c >= admit_thr
                     }
+                } else {
+                    true
                 };
-                slots.push(slot);
+                if promote {
+                    let s = cids[l]
+                        .iter()
+                        .position(|&v| v == u32::MAX)
+                        .unwrap_or_else(|| {
+                            (0..self.cache_slots)
+                                .min_by_key(|&s| ctick[l][s])
+                                .unwrap_or(0)
+                        });
+                    cids[l][s] = ce;
+                    ctick[l][s] = clock;
+                    let dst = self.cache_base[l] + s as u64 * e.stride;
+                    gc.push(vk::BufferCopy {
+                        src_offset: ex as u64 * e.gate_b,
+                        dst_offset: dst,
+                        size: e.gate_b,
+                    });
+                    uc.push(vk::BufferCopy {
+                        src_offset: ex as u64 * e.up_b,
+                        dst_offset: dst + e.ag,
+                        size: e.up_b,
+                    });
+                    dc.push(vk::BufferCopy {
+                        src_offset: ex as u64 * e.down_b,
+                        dst_offset: dst + e.ag + e.au,
+                        size: e.down_b,
+                    });
+                    slots.push(s);
+                    if cpu_share_on {
+                        miss_ks.push(k);
+                    }
+                } else {
+                    slots.push(0);
+                    miss_ks.push(k);
+                }
             }
         }
         let [sg, su, sd] = self.shared_mats[l];
+        if cpu_share_on && !miss_ks.is_empty() {
+            return self.moe_cpu_share(
+                l, ids, ws, hidden, ff, e, &sg, &su, &sd, &hit_ks, &miss_ks, &slots, &gc, &uc,
+                &dc, t_moe,
+            );
+        }
         let batch_on = std::env::var_os("INF_QWEN4_NO_MOE_BATCH").is_none();
         // Fused gate+up+SwiGLU: routed IQ batches (gate row r + up row r
         // sharing x, writing X slots 0..7) + shared Q8_0 (writing X slot 8),

@@ -1,5 +1,18 @@
 # Qwen4-35B-A3B UD-Q6_K_XL on `inferdna2` — replication check (2026-12-27)
 
+> **Follow-up (2026-12-28):** a first read of the Germany prompt (`"The capital
+> of Germany is"`: host/CPU f32 gives `" ____________."`, GPU QSA gives
+> `" Berlin."`) looked like a host-QSA bug, but logits comparison disproved
+> that: **host f32 QSA matches GPU f16 QSA to max|Δlogit| = 0.00185**; the
+> default **q8_0 QSA K/V** differs by RMS 0.162 / max 0.97 and is what flips
+> the near-tie (`Ġ__` 16.2404 vs `ĠBerlin` 16.2220 in f32/f16; q8 adds ~+0.08
+> to Berlin, matching llama's q4_0 KV). A host-side Q8_0 K/V round-trip
+> emulation reproduces GPU q8 logits to max|Δ| 0.00007, so the q8 kernel is
+> faithful and the gap is quantization loss. The near-tie caveat below stands:
+> f32 is the reference, q8_0 is lossy-yet-llama-matching. No host-QSA bug and
+> no q8 kernel bug; see `tools/ref/q4_qsahost_report.md` and
+> `qwen4_q6xl_standard_report.md` (new standard path with Q6_K GPU MoE).
+
 Question: can we replicate the user's llama.cpp setup (`Qwen4-35B-A3B-UD-Q6_K_XL` + `mtp-Qwen4-35B-A3B-Q8_0.gguf`, `-ngl 99 --cpu-moe -ot per_layer_token_embd=CPU -c 131072 --cache-type-k/v q4_0 --spec-type draft-mtp --spec-draft-n-max 3`, RX 6600M 8 GB, 96 GB RAM) with `inferdna2`, and what speed do we get?
 
 **Short answer.** It runs **only through the host-decided MoE fallback** (`INF_QWEN4_HOST_MOE=1`) with a reduced expert cache (`INF_QWEN4_CACHE_SLOTS=32`) and `--ctx` explicit. The default GPU-decided Qwen4 path rejects this pack (`record_moe_gpu: layer 0 routed gate type Q6_K unsupported`) because the fast GPU-MoE kernels support the IQ3_XXS recipe's expert types, not Q6_K. With the fallback, measured decode is **~18–19 tok/s at ctx 4096** and **~14.7 tok/s at ctx 131072**, versus **~20.5 tok/s (short, warm) / 26 tok/s (warm repeated long prompt)** from the user's llama MTP server on this box, and **~16.2 tok/s** from llama without MTP. No Qwen4 MTP in `inferdna2`; host-MoE has no snapshots/prefix reuse and token-by-token prefill. A prefix-reuse bug in `Session` for stateful backends without snapshots (repeat/multi-turn requests) was found and fixed during this check.

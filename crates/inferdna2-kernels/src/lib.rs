@@ -50,6 +50,11 @@ pub struct FwdKernels {
     pub gemv_iq_gateup_dev: Kernel,
     pub gemv_iq_down8_dev: Kernel,
     pub gemv_iq_extra_batch_dev: Kernel,
+    /// Device-decided Q6_K MoE variants (non-IQ packs such as UD-Q6_K_XL):
+    /// fused gate+up+SwiGLU (4 bindings, 6 u32 push) and down accumulation
+    /// (4 bindings, 7 u32 push), both reading per-layer meta; grid z = 8.
+    pub gemv_q6k_gateup_dev: Kernel,
+    pub gemv_q6k_down_dev: Kernel,
     /// QSA attention on GPU (round 107): prep (norms/RoPE/pool/history),
     /// indexer top-k pool selection, GQA attention over selected cells.
     pub qsa_prep: Kernel,
@@ -434,6 +439,8 @@ impl FwdKernels {
         gemv_iq_gateup_dev: vk.create_kernel(shaders::GEMV_IQ_GATEUP_DEV, Some(32), 4, 32)?,
         gemv_iq_down8_dev: vk.create_kernel(shaders::GEMV_IQ_DOWN8_DEV, Some(32), 4, 36)?,
         gemv_iq_extra_batch_dev: vk.create_kernel(shaders::GEMV_IQ_EXTRA_BATCH_DEV, Some(32), 5, 36)?,
+        gemv_q6k_gateup_dev: vk.create_kernel(shaders::GEMV_Q6K_GATEUP_DEV, Some(32), 4, 24)?,
+        gemv_q6k_down_dev: vk.create_kernel(shaders::GEMV_Q6K_DOWN_DEV, Some(32), 4, 28)?,
         qsa_prep: vk.create_kernel(shaders::QSA_PREP, None, 7, 32)?,
     qsa_select: vk.create_kernel(shaders::QSA_SELECT, None, 3, 20)?,
     qsa_select_score: vk.create_kernel(shaders::QSA_SELECT_SCORE, None, 3, 16)?,

@@ -8,3 +8,4 @@
 /tools/ref/*
 !/tools/ref/*.md
 !/tools/ref/*.py
+!/tools/ref/*.ps1

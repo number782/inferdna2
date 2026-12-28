@@ -27,7 +27,8 @@ exact flag list.
 | Qwen35-4B | `S:\qwen4\Qwen3.5-4B-UD-Q5_K_XL.gguf`; `S:\qwen4\Ornith-1.5-9B-uncensored.Q4_K_M.gguf` |
 | Qwen35-MoE 35B-A3B | `S:\qwen4\Cyber-Tiel-Coder-35B-A3B-MTP-UD-IQ3_XXS.gguf` |
 | Muse-Glimmer-1.5-30B | `S:\qwen4\Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf`; draft `S:\qwen4\dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`; vision `S:\qwen4\mmproj-muse-glimmer-1.5-30b-f16.gguf` |
-| Qwen4-35B-A3B | `S:\qwen4\qwen4-35b-iq3\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (pass the first shard; shard 2 resolves automatically) |
+| Qwen4-35B-A3B **standard (UD-Q6_K_XL)** | `c:\llm\Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf` (+ shard 2; pass shard 1) |
+| Qwen4-35B-A3B IQ3_XXS oracle | `S:\qwen4\qwen4-35b-iq3\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (pass the first shard; shard 2 resolves automatically) |
 | femto-mini-1.0_26B | `S:\qwen4\femto-mini-1.0_26B.gguf`; vision `S:\qwen4\mmproj-femto-mini-1.0_26B-Q8_0.gguf` (not wired yet) |
 
 Other GGUFs under `S:\qwen4` (e.g. `deepseek2`, `gemma4`, `llama`, `lfm3`,
@@ -69,11 +70,21 @@ supported** — see [STATUS.md](STATUS.md#models).
 .\target\release\inferdna2.exe run <muse> --prompt "The capital of France is" --max-new 32 --spec draft --draft S:\qwen4\dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --spec-k 14
 .\target\release\inferdna2.exe run <muse> --prompt "Describe this image." --mmproj S:\qwen4\mmproj-muse-glimmer-1.5-30b-f16.gguf --image shot.png --max-new 64
 
-# Qwen4 (GPU path; default q8 QSA history; f16 near-lossless; host references)
+# Qwen4 standard = UD-Q6_K_XL on the default GPU path (Q6_K GPU MoE + GPU QSA + snapshots)
+$q6 = 'c:\llm\Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf'
+.\target\release\inferdna2.exe run $q6 --prompt "The capital of France is" --raw --max-new 32 --token-ids --ctx 4096
+.\tools\ref\qwen4_serve.ps1 -Ctx 4096 -Port 8080                     # recommended: 36 slots quiet (37 opportunistic, 32 safe), retries fallbacks
+.\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080      # auto 32-slot cache; repeat prompts cached (snapshots); 16.8 t/s
+$env:INF_QWEN4_CACHE_SLOTS='36'; .\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080   # quiet desktop standard: 17.5 t/s (5.89 GiB)
+$env:INF_QWEN4_CACHE_SLOTS='37'; .\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080   # opportunistic if it fits: 17.9 t/s; can fail to host fallback -> use launcher
+$env:INF_QWEN4_CACHE_SLOTS='24'; .\target\release\inferdna2.exe serve $q6 --ctx 32768 --port 8080  # GPU QSA 400 MiB
+$env:INF_QWEN4_QSA_KV='f16'; .\target\release\inferdna2.exe run $q6 --prompt "The capital of Germany is" --raw --max-new 8 --ctx 4096  # near-lossless QSA; +50 MiB -> 36 slots
+$env:INF_QWEN4_HOST_MOE='1'; .\target\release\inferdna2.exe run $q6 --prompt "…" --raw --max-new 32 --ctx 4096   # f32 host QSA/host MoE (no snapshots; 18.9–20.5 t/s short, near-ties differ from q8/llama)
+
+# Qwen4 IQ3_XXS oracle / reference path (unchanged)
 .\target\release\inferdna2.exe run S:\qwen4\qwen4-35b-iq3\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --prompt "The capital of France is" --raw --max-new 8 --token-ids --dump-logits
-$env:INF_QWEN4_QSA_KV='f16'; .\target\release\inferdna2.exe run <qwen4> --prompt "The capital of France is" --raw --max-new 8
-$env:INF_SNAP_DEBUG='1'; .\target\release\inferdna2.exe serve <qwen4> --ctx 4096 --port 8080
-$env:INF_QWEN4_HOST_QSA='1'; .\target\release\inferdna2.exe run <qwen4> --prompt "…" --raw --max-new 8   # reference attention
+$env:INF_SNAP_DEBUG='1'; .\target\release\inferdna2.exe serve <qwen4-iq3> --ctx 4096 --port 8080
+$env:INF_QWEN4_HOST_QSA='1'; .\target\release\inferdna2.exe run <qwen4-iq3> --prompt "…" --raw --max-new 8   # f32 reference attention
 
 # femto-mini (CPU reference; slow)
 .\target\release\inferdna2.exe gguf S:\qwen4\femto-mini-1.0_26B.gguf

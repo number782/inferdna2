@@ -1,0 +1,163 @@
+#version 460
+// Device-decided fused routed-expert gate+up+SwiGLU for Q6_K experts (Qwen4
+// Q6_K packs: 256 experts x gate/up/down Q6_K). Each wave32 computes one row r
+// of gate and the matching row r of up for expert e = gl_WorkGroupID.z, sharing
+// the x slice, applies SiLU(gate)*up, and writes X slot e row r directly.
+// Device-decided: per-layer meta offsets (bindings W, X, O, M); 256-thread WG
+// = 8 rows/WG; grid x = ceil(out_dim/8), z = 8 experts.
+//
+// Q6_K per-(row, superblock, sub, call) math is the same as gemv_q6_k: the 16
+// tasks per 256-value block (4 sub * 4 calls) are distributed over the 32
+// lanes, so all lanes are active and gate/up share every x load. Only the
+// per-row summation order across lanes differs (subgroupAdd instead of
+// per-lane block loop then subgroupAdd), within f32 rounding.
+layout(local_size_x = 256) in;
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(set = 0, binding = 3) readonly buffer M { uint meta[]; };
+layout(push_constant) uniform PC {
+    uint meta_off;
+    uint gate_b;    // byte offset from gate matrix start to up matrix (e.ag)
+    uint in_dim;
+    uint out_dim;   // ff: rows per matrix (gate r, up r)
+    uint o_base;    // float offset of expert X slots
+    uint o_stride;  // floats per expert X slot (X_SLOT)
+};
+uint w8(uint b) {
+    return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xFFu;
+}
+uint w16(uint b) {
+    return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xFFFFu;
+}
+float wh(uint b) {
+    return unpackHalf2x16(w16(b)).x;
+}
+int s8(uint b) {
+    uint v = w8(b);
+    return int(v) - (v >= 128u ? 256 : 0);
+}
+uint pack4(uint a, uint b, uint sh) {
+    return sh == 0u ? a : ((a >> sh) | (b << ((32u - sh) & 31u)));
+}
+void q6_dot4(uint qa, uint qb, uint qh, vec4 x0, vec4 x1, vec4 x2, vec4 x3,
+             float d, float s1, float s2, float s3, float s4, inout float acc) {
+    uint qlb0, qlb1, qhb;
+    int q1, q2, q3, q4;
+    qlb0 = qa & 0xFFu;
+    qlb1 = qb & 0xFFu;
+    qhb = qh & 0xFFu;
+    q1 = int((qlb0 & 0x0Fu) | (((qhb >> 0u) & 3u) << 4)) - 32;
+    q2 = int((qlb1 & 0x0Fu) | (((qhb >> 2u) & 3u) << 4)) - 32;
+    q3 = int((qlb0 >> 4u) | (((qhb >> 4u) & 3u) << 4)) - 32;
+    q4 = int((qlb1 >> 4u) | (((qhb >> 6u) & 3u) << 4)) - 32;
+    acc += d * (s1 * float(q1) * x0.x + s2 * float(q2) * x1.x
+              + s3 * float(q3) * x2.x + s4 * float(q4) * x3.x);
+    qlb0 = (qa >> 8u) & 0xFFu;
+    qlb1 = (qb >> 8u) & 0xFFu;
+    qhb = (qh >> 8u) & 0xFFu;
+    q1 = int((qlb0 & 0x0Fu) | (((qhb >> 0u) & 3u) << 4)) - 32;
+    q2 = int((qlb1 & 0x0Fu) | (((qhb >> 2u) & 3u) << 4)) - 32;
+    q3 = int((qlb0 >> 4u) | (((qhb >> 4u) & 3u) << 4)) - 32;
+    q4 = int((qlb1 >> 4u) | (((qhb >> 6u) & 3u) << 4)) - 32;
+    acc += d * (s1 * float(q1) * x0.y + s2 * float(q2) * x1.y
+              + s3 * float(q3) * x2.y + s4 * float(q4) * x3.y);
+    qlb0 = (qa >> 16u) & 0xFFu;
+    qlb1 = (qb >> 16u) & 0xFFu;
+    qhb = (qh >> 16u) & 0xFFu;
+    q1 = int((qlb0 & 0x0Fu) | (((qhb >> 0u) & 3u) << 4)) - 32;
+    q2 = int((qlb1 & 0x0Fu) | (((qhb >> 2u) & 3u) << 4)) - 32;
+    q3 = int((qlb0 >> 4u) | (((qhb >> 4u) & 3u) << 4)) - 32;
+    q4 = int((qlb1 >> 4u) | (((qhb >> 6u) & 3u) << 4)) - 32;
+    acc += d * (s1 * float(q1) * x0.z + s2 * float(q2) * x1.z
+              + s3 * float(q3) * x2.z + s4 * float(q4) * x3.z);
+    qlb0 = qa >> 24u;
+    qlb1 = qb >> 24u;
+    qhb = qh >> 24u;
+    q1 = int((qlb0 & 0x0Fu) | (((qhb >> 0u) & 3u) << 4)) - 32;
+    q2 = int((qlb1 & 0x0Fu) | (((qhb >> 2u) & 3u) << 4)) - 32;
+    q3 = int((qlb0 >> 4u) | (((qhb >> 4u) & 3u) << 4)) - 32;
+    q4 = int((qlb1 >> 4u) | (((qhb >> 6u) & 3u) << 4)) - 32;
+    acc += d * (s1 * float(q1) * x0.w + s2 * float(q2) * x1.w
+              + s3 * float(q3) * x2.w + s4 * float(q4) * x3.w);
+}
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint sg = gl_SubgroupID;
+    uint waves = gl_NumSubgroups;
+    uint eidx = gl_WorkGroupID.z;
+    uint n_used = meta[meta_off + 25u];
+    if (eidx >= n_used) return;
+    uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint wave = wg * waves + sg;
+    uint r = wave;
+    if (r >= out_dim) return;
+    uint nblocks = in_dim >> 8u;
+    uint row_bytes = nblocks * 210u;
+    uint wbase = meta[meta_off + eidx];
+    uint base_g = wbase + r * row_bytes;
+    uint base_u = wbase + gate_b + r * row_bytes;
+    float acc_g = 0.0;
+    float acc_u = 0.0;
+    uint total = nblocks * 16u;
+    for (uint t = lane; t < total; t += 32u) {
+        uint b = t >> 4u;
+        uint rem = t & 15u;
+        uint sub = rem >> 2u;
+        uint call = rem & 3u;
+        uint n = sub >> 1u;
+        uint hi = sub & 1u;
+        uint l_start = hi * 16u;
+        uint isv = hi;
+        uint boff = base_g + b * 210u;
+        uint uboff = base_u + b * 210u;
+        float dg = wh(boff + 208u);
+        float du = wh(uboff + 208u);
+        uint ql = boff + n * 64u + l_start + call * 4u;
+        uint qh = boff + 128u + n * 32u + l_start + call * 4u;
+        uint scn = boff + 192u + n * 8u + isv;
+        float s1 = float(s8(scn + 0u));
+        float s2 = float(s8(scn + 2u));
+        float s3 = float(s8(scn + 4u));
+        float s4 = float(s8(scn + 6u));
+        uint uql = uboff + n * 64u + l_start + call * 4u;
+        uint uqh = uboff + 128u + n * 32u + l_start + call * 4u;
+        uint uscn = uboff + 192u + n * 8u + isv;
+        float us1 = float(s8(uscn + 0u));
+        float us2 = float(s8(uscn + 2u));
+        float us3 = float(s8(uscn + 4u));
+        float us4 = float(s8(uscn + 6u));
+        uint eb = b * 256u + n * 128u + l_start + call * 4u;
+        uint e4 = eb >> 2u;
+        vec4 a0 = xv[e4 + 0u];
+        vec4 b0v = xv[e4 + 8u];
+        vec4 c0 = xv[e4 + 16u];
+        vec4 e0 = xv[e4 + 24u];
+        uint sh = (ql & 3u) << 3u;
+        uint wl0 = ql >> 2u;
+        uint wl1 = (ql + 32u) >> 2u;
+        uint whb = qh >> 2u;
+        uint l0 = w[wl0 + 0u], l1 = w[wl0 + 1u], l2 = w[wl0 + 2u], l3 = w[wl0 + 3u], l4 = w[wl0 + 4u];
+        uint m0 = w[wl1 + 0u], m1 = w[wl1 + 1u], m2 = w[wl1 + 2u], m3 = w[wl1 + 3u], m4 = w[wl1 + 4u];
+        uint h0 = w[whb + 0u], h1 = w[whb + 1u], h2 = w[whb + 2u], h3 = w[whb + 3u], h4 = w[whb + 4u];
+        q6_dot4(pack4(l0, l1, sh), pack4(m0, m1, sh), pack4(h0, h1, sh),
+                a0, b0v, c0, e0, dg, s1, s2, s3, s4, acc_g);
+        uint ush = (uql & 3u) << 3u;
+        uint uwl0 = uql >> 2u;
+        uint uwl1 = (uql + 32u) >> 2u;
+        uint uwhb = uqh >> 2u;
+        uint ul0 = w[uwl0 + 0u], ul1 = w[uwl0 + 1u], ul2 = w[uwl0 + 2u], ul3 = w[uwl0 + 3u], ul4 = w[uwl0 + 4u];
+        uint um0 = w[uwl1 + 0u], um1 = w[uwl1 + 1u], um2 = w[uwl1 + 2u], um3 = w[uwl1 + 3u], um4 = w[uwl1 + 4u];
+        uint uh0 = w[uwhb + 0u], uh1 = w[uwhb + 1u], uh2 = w[uwhb + 2u], uh3 = w[uwhb + 3u], uh4 = w[uwhb + 4u];
+        q6_dot4(pack4(ul0, ul1, ush), pack4(um0, um1, ush), pack4(uh0, uh1, ush),
+                a0, b0v, c0, e0, du, us1, us2, us3, us4, acc_u);
+    }
+    acc_g = subgroupAdd(acc_g);
+    acc_u = subgroupAdd(acc_u);
+    if (lane == 0u) {
+        float g = acc_g / (1.0 + exp(-acc_g));
+        o[o_base + eidx * o_stride + r] = g * acc_u;
+    }
+}

@@ -2,17 +2,36 @@
 
 Current-state reference for the `qwen4exp` backend. Round history and raw measurements: [M6_ROUNDS.md §2.86–2.116](../HISTORY/M6_ROUNDS.md), [QWEN4_ORACLE.md](../HISTORY/QWEN4_ORACLE.md), and the round 107–112 handoffs under [tools/ref/](../../tools/ref/round111_handoff.md).
 
-> **Other Qwen4 packs (e.g. `Qwen4-35B-A3B-UD-Q6_K_XL`)**: this page's optimized
-> GPU-decided path was built for the mixed IQ3_XXS recipe below. Packs whose
-> routed experts are **Q6_K** load but fail on the default GPU-MoE path
-> (`record_moe_gpu: layer 0 routed gate type Q6_K unsupported`). They run via
-> the host-decided fallback with `INF_QWEN4_HOST_MOE=1 INF_QWEN4_CACHE_SLOTS=32`
-> (ctx 131072 works through host QSA) at ~18–19 tok/s decode (ctx 4096) /
-> ~15 tok/s (ctx 131072) on the RX 6600M, vs ~20.5 tok/s for a forked llama.cpp
-> MTP setup; no GPU QSA/snapshots/MTP/batch prefill in that fallback. See
-> [qwen4_q6xl_replication.md](../../tools/ref/qwen4_q6xl_replication.md) for
-> measurements, caveats and the follow-up list (Q6_K GPU-MoE kernels, Qwen4 MTP,
-> host-MoE snapshots).
+> **Standard pack now `Qwen4-35B-A3B-UD-Q6_K_XL` (2026-12-28).** The section
+> below documents the original validated **IQ3_XXS** recipe/oracle. The Q6_K
+> pack now runs on the default GPU-decided path: new `gemv_q6k_gateup_dev` /
+> `gemv_q6k_down_dev` kernels support Q6_K routed experts in `record_moe_gpu`
+> (GPU QSA, full-state snapshots/prefix reuse, batch-prefill eligibility).
+> **Q8_0 PLE key/value** (84→22 MiB; `gemv_q8_0`) makes GPU PLE + GPU QSA fit
+> with 36–37 cache slots. Standard: `tools/ref/qwen4_serve.ps1 -Ctx 4096`
+> (36 slots quiet = 17.5 tok/s; 37 opportunistic if it fits = 17.9; falls back
+> 32/24; rejects host-PLE/QSA/CPU fallbacks) or
+> `inferdna2 serve <Q6_K_XL shard1> --ctx 4096` (auto 32 = 16.8 tok/s).
+> `INF_QWEN4_CACHE_SLOTS=36` → **17.5 tok/s** short decode (57.0 ms; 5.89 GiB,
+> quiet desktop); 37 → 17.9 when it fits (a launcher test at free=6996 MB saw
+> 37 fail QSA and retry 36); 32 → 16.8; **38 fails** (CPU fallback);
+> p61 cold prefill ~3 s, repeat **0 ms** cached=61; gen ~19.8 tok/s after
+> repeat. `--ctx 32768` with 24 slots keeps GPU QSA (400 MiB);
+> above 32768 falls back to f32 host QSA (valid reference, slower; no
+> snapshots). **QSA K/V caveat:** default q8_0 differs from f32/f16 at near-ties
+> (`Germany` first-token f32/F16 `Ġ__` 16.2404 vs `ĠBerlin` 16.2220; q8 flips
+> to Berlin, matching llama q4_0). Host f32 QSA matches GPU f16 to
+> max|Δlogit|=0.00185; no host-QSA bug. `INF_QWEN4_QSA_KV=f16` is the
+> near-lossless option (+50 MiB at ctx4096 → 36 slots). Decode is GPU-compute
+> bound: MoE cache DMA is hidden (`MOE_NODMA` 58.3 vs 55.7 ms); serial layers
+> ~1.1–1.2 ms each, head ~3 ms, PLE 0.05 ms (host fallback 10 ms). MTP: math/acceptance validated
+> (France 69 %, Germany 93 %, Python 65 %; `mtpcheck` on branch `q4-mtp`), GPU
+> draft + batched verify pending. `INF_QWEN4_CPU_SHARE=1` is opt-in research
+> (no speed win yet; 17.4–17.5 tok/s). `INF_QWEN4_HOST_MOE=1` = f32 host QSA +
+> host MoE, no snapshots, 32 slots 18.9–19.5 / 38 slots 20.5 tok/s short,
+> long-pos slower; use for A/B only. Full report:
+> [qwen4_q6xl_standard_report.md](../../tools/ref/qwen4_q6xl_standard_report.md),
+> [q4_bench_report.md](../../tools/ref/q4_bench_report.md).
 
 ## At a glance
 

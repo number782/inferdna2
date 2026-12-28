@@ -1,0 +1,154 @@
+# qwen4_serve.ps1 — standard launcher for Qwen4-35B-A3B-UD-Q6_K_XL on inferdna2.
+#
+# Default path is the validated **GPU-decided** Q6_K engine: Q6_K GPU MoE
+# kernels + GPU QSA (q8_0 K/V) + full-state snapshots/prefix reuse. The launcher:
+#   1. picks a safe INF_QWEN4_CACHE_SLOTS for the requested --ctx and free VRAM,
+#   2. starts `inferdna2 serve` with an explicit --ctx,
+#   3. watches stderr for the silent CPU fallback (`init failed ... keeping CPU
+#      path`) and for an unexpected GPU-QSA allocation fallback (ctx <= 32768),
+#      retrying with fewer slots (never serving from the 0.3 tok/s CPU ref),
+#   4. waits for /health, prints the URL and expected numbers,
+#   5. only ever stops the child it started itself.
+#
+#   .\qwen4_serve.ps1 -DryRun
+#   .\qwen4_serve.ps1                                  # ctx 4096, auto slots, port 8080
+#   .\qwen4_serve.ps1 -Slots 37                        # quiet desktop: 16.9 tok/s short decode
+#   .\qwen4_serve.ps1 -Ctx 32768 -Slots 24             # GPU QSA 400 MiB
+#   .\qwen4_serve.ps1 -QsaKv f16 -Slots 36             # near-lossless f32/f16 near-ties
+#   .\qwen4_serve.ps1 -Ctx 131072                      # host f32 QSA fallback (slower, no snapshots)
+#
+# Notes: ctx > 32768 has no GPU QSA (QSA_MAX_CTX=32768); it falls back to f32
+# host QSA (valid reference, slower at long positions, no snapshots). MTP is
+# not wired yet; see tools/ref/qwen4_q6xl_standard_report.md and
+# tools/ref/q4_bench_report.md for measurements and caveats.
+param(
+    [string]$Model = "c:\llm\Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
+    [string]$Binary = "S:\work\inf\target\release\inferdna2.exe",
+    [int]$Ctx = 4096,
+    [int]$Port = 8080,
+    [string]$Slots = "auto",           # auto | 24 | 32 | 36 | 37
+    [ValidateSet("q8_0", "f16")][string]$QsaKv = "q8_0",
+    [string]$HostAddr = "127.0.0.1",
+    [string]$LogDir = (Join-Path $PSScriptRoot "logs"),
+    [switch]$AllowHostQsa,             # accept f32 host-QSA fallback even for ctx <= 32768
+    [switch]$DryRun
+)
+$ErrorActionPreference = "Stop"
+
+function Get-FreeVramMb {
+    try {
+        $s = (Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage' -ErrorAction Stop).CounterSamples |
+            Where-Object { $_.InstanceName -match '129d1|phys_0' } |
+            Sort-Object CookedValue -Descending | Select-Object -First 1
+        $used = [math]::Round($s.CookedValue / 1MB)
+        return @{ Used = $used; Free = 8192 - $used }
+    } catch { return @{ Used = $null; Free = $null } }
+}
+
+# Measured model GPU footprints (Q6_K_XL, Q8 PLE + q8 QSA, ~1.0-1.2 GiB desktop):
+#   24 slots ~5.2 GiB, 32 slots ~5.55 GiB, 36 slots ~5.9 GiB, 37 slots ~6.0 GiB.
+#   37 slots fits only on a quiet desktop (free >= ~6.6 GiB before load); 38
+#   fails (CPU fallback) even on a quiet desktop. ctx 32768 adds ~350 MiB QSA.
+function Pick-Candidates([string]$req, [int]$ctx, [int]$freeMb) {
+    if ($req -ne "auto") {
+        $n = [int]$req
+        $list = @($n)
+        if ($n -ge 36) { $list += @(32, 24) }
+        elseif ($n -gt 24) { $list += @(24) }
+        return $list
+    }
+    if ($ctx -gt 32768) {
+        # host QSA: keep 32 slots for cache hits when possible
+        if ($freeMb -eq $null) { return @(32, 24) }
+        if ($freeMb -ge 6200) { return @(32, 24) }
+        if ($freeMb -ge 5400) { return @(24) }
+        return @(24)
+    }
+    if ($ctx -gt 16384) {
+        # GPU QSA state ~400 MiB at 32768: 24 slots is the safe fit; 32 may fit quiet
+        if ($freeMb -ne $null -and $freeMb -ge 6600) { return @(32, 24) }
+        return @(24)
+    }
+    if ($ctx -gt 4096) {
+        if ($freeMb -ne $null -and $freeMb -ge 6900) { return @(36, 32, 24) }
+        if ($freeMb -ne $null -and $freeMb -ge 6300) { return @(32, 24) }
+        return @(24, 32)
+    }
+    if ($freeMb -eq $null) { return @(32, 24) }
+    if ($freeMb -ge 7100) { return @(37, 36, 32, 24) }
+    if ($freeMb -ge 6400) { return @(36, 32, 24) }
+    if ($freeMb -ge 5900) { return @(32, 24) }
+    if ($freeMb -ge 5200) { return @(24) }
+    return @(24)
+}
+
+if (-not (Test-Path $Binary)) { Write-Error "[qwen4] binary not found: $Binary"; exit 1 }
+if (-not (Test-Path $Model)) { Write-Error "[qwen4] model not found: $Model"; exit 1 }
+
+$vram = Get-FreeVramMb
+$candidates = Pick-Candidates $Slots $Ctx $vram.Free
+if ($candidates.Count -eq 0) { $candidates = @(24) }
+
+$env:INF_QWEN4_HOST_MOE = $null       # standard = GPU-decided Q6_K MoE + GPU QSA
+$env:INF_QWEN4_HOST_QSA = $null
+$env:INF_QWEN4_CPU_SHARE = $null      # opt-in research only
+if ($QsaKv -eq "f16") { $env:INF_QWEN4_QSA_KV = "f16" }
+else { $env:INF_QWEN4_QSA_KV = $null }
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+
+Write-Host ("[qwen4] binary : {0}" -f $Binary)
+Write-Host ("[qwen4] model  : {0}" -f $Model)
+Write-Host ("[qwen4] config : ctx={0} qsa_kv={1} slot_candidates=[{2}] free_vram={3} MB" -f $Ctx, $QsaKv, ($candidates -join ","), $vram.Free)
+if ($Ctx -gt 32768) {
+    Write-Host "[qwen4] note: ctx > 32768 has no GPU QSA; using f32 host QSA (valid reference, slower at long positions, no snapshots)."
+}
+if ($DryRun) { exit 0 }
+
+$env:INF_QWEN4_CACHE_SLOTS = "$($candidates[0])"
+$url = "http://{0}:{1}" -f $HostAddr, $Port
+foreach ($slots in $candidates) {
+    $env:INF_QWEN4_CACHE_SLOTS = "$slots"
+    $errLog = Join-Path $LogDir ("qwen4_ctx{0}_s{1}_qsa{2}.stderr.log" -f $Ctx, $slots, $QsaKv)
+    $outLog = Join-Path $LogDir ("qwen4_ctx{0}_s{1}_qsa{2}.stdout.log" -f $Ctx, $slots, $QsaKv)
+    Remove-Item $errLog, $outLog -ErrorAction SilentlyContinue
+    $argsList = @("serve", $Model, "--ctx", "$Ctx", "--port", "$Port")
+    $proc = Start-Process -FilePath $Binary -ArgumentList $argsList -PassThru -NoNewWindow `
+        -RedirectStandardError $errLog -RedirectStandardOutput $outLog
+    Write-Host ("[qwen4] launched pid={0} slots={1} log={2}" -f $proc.Id, $slots, $errLog)
+
+    $ready = $false; $bad = $null; $qsaHost = $false; $qsaAllocOk = $false; $loadS = $null
+    $deadline = (Get-Date).AddSeconds(180)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 500
+        if ($proc.HasExited) { $bad = "exited rc=$($proc.ExitCode)"; break }
+        $txt = if (Test-Path $errLog) { Get-Content $errLog -Raw -ErrorAction SilentlyContinue } else { "" }
+        if ($txt -match 'init failed|CPU reference backend|keeping CPU path') { $bad = "GPU init failed -> CPU fallback"; break }
+        if ($txt -match 'PLE pipeline init failed') { $bad = "GPU PLE state alloc failed -> 10 ms/token host PLE fallback"; break }
+        if ($txt -match 'ready in ([0-9.]+)s') { $loadS = [double]$Matches[1] }
+        if ($txt -match 'QSA GPU attention: ctx=\d+, \d+ MiB') { $qsaAllocOk = $true }
+        if ($txt -match 'QSA GPU attention: state alloc failed') { $qsaHost = $true }
+        if ($Ctx -le 32768 -and $qsaHost -and -not $AllowHostQsa) { $bad = "GPU QSA state alloc failed -> host f32 QSA fallback"; break }
+        if ($qsaAllocOk -or $Ctx -gt 32768 -or ($AllowHostQsa -and $qsaHost)) {
+            try {
+                $h = Invoke-RestMethod -Uri ("{0}/health" -f $url) -TimeoutSec 2
+                if ($h.status -eq "ok") { $ready = $true; break }
+            } catch { }
+        }
+    }
+    if ($ready -and -not $bad) {
+        $exp = if ($slots -ge 37) { "~17.9 tok/s short decode (55.7 ms/step)" } elseif ($slots -ge 36) { "~17.5 tok/s short decode (57.0 ms/step)" } elseif ($slots -ge 32) { "~16.8 tok/s short decode (59.6 ms/step)" } else { "~14-16 tok/s short decode" }
+        if ($Ctx -gt 32768) { $exp = "host f32 QSA; slower at long positions; no snapshots" }
+        Write-Host ("[qwen4] READY {0}  pid={1} slots={2} ctx={3} qsa={4} load={5}s" -f $url, $proc.Id, $slots, $Ctx, $(if ($qsaAllocOk) { "gpu-" + $QsaKv } else { "host-f32" }), $loadS)
+        Write-Host ("[qwen4] expected: {0}; p61 cold prefill ~3 s, repeat cached=61 (~0 ms); snapshot prefix reuse ON." -f $exp)
+        Write-Host ("[qwen4] caveat: near-tie prompts can differ between q8_0 (llama-like) and f32/f16; use -QsaKv f16 -Slots 36 for f16.")
+        Write-Host ("[qwen4] Ctrl+C stops this wrapper; server PID {0} (stop with: Stop-Process -Id {0})" -f $proc.Id)
+        Wait-Process -Id $proc.Id
+        exit 0
+    }
+    Write-Warning ("[qwen4] slots={0} failed: {1}" -f $slots, $bad)
+    if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+    if ($bad -like "exited rc=*") { exit 1 }
+    Start-Sleep -Seconds 2
+}
+Write-Error "[qwen4] could not start GPU path; refusing to serve from the CPU reference. Close GPU apps or try -Slots 24 / -Ctx 4096."
+exit 1
