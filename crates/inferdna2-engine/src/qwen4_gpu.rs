@@ -775,6 +775,24 @@ struct MtpDenseGpu {
     x_host: Buffer,
     o: Buffer,
     qsa: Option<MtpQsaGpu>,
+    /// Own scratch for the MTP GPU draft (residual streams, mHC read/combine
+    /// intermediates, QSA input/output). All device-local except `res_host`.
+    res: Buffer,
+    res_host: Buffer,
+    xn: Buffer,
+    proj: Buffer,
+    lo: Buffer,
+    gate: Buffer,
+    mix: Buffer,
+    inj: Buffer,
+    wo_in: Buffer,
+    wo_out: Buffer,
+    norm_set_attn: vk::DescriptorSet,
+    norm_set_ffn: vk::DescriptorSet,
+    combine_attn: vk::DescriptorSet,
+    combine_ffn: vk::DescriptorSet,
+    mhc_lo_set: vk::DescriptorSet,
+    mhc_mixed_set: vk::DescriptorSet,
 }
 
 #[cfg(feature = "qwen4-mtp")]
@@ -995,7 +1013,29 @@ impl MtpDenseGpu {
             out_dim,
         }).collect();
         let qsa = MtpQsaGpu::open(vk, kernels, qsa_norms, qsa_rope_inv, mtp_layer).ok();
-        Ok(Self { wb, mats, x, x_host, o, qsa })
+        let mhc_dim = 4 * 2048;
+        let res = alloc_f32(vk, mhc_dim as u64, false)?;
+        let res_host = alloc_f32(vk, mhc_dim as u64, true)?;
+        let xn = alloc_f32(vk, mhc_dim as u64, false)?;
+        let proj = alloc_f32(vk, 260, false)?;
+        let lo = alloc_f32(vk, 256, false)?;
+        let gate = alloc_f32(vk, mhc_dim as u64, false)?;
+        let mix = alloc_f32(vk, 2048, false)?;
+        let inj = alloc_f32(vk, 4, false)?;
+        let wo_in = alloc_f32(vk, 4096, false)?;
+        let wo_out = alloc_f32(vk, 2048, false)?;
+        let norm_off = (mtp_layer * 768) as u64;
+        let norm_set_attn = mk_set(vk, &kernels.mhc_norm, &[(&res, 0), (qsa_norms, norm_off), (&xn, 0)]);
+        let norm_set_ffn = mk_set(vk, &kernels.mhc_norm, &[(&res, 0), (qsa_norms, norm_off + 8192), (&xn, 0)]);
+        let combine_attn = mk_set(vk, &kernels.mhc_combine, &[(&res, 0), (&wo_out, 0), (&inj, 0)]);
+        let combine_ffn = mk_set(vk, &kernels.mhc_combine, &[(&res, 0), (&mix, 0), (&inj, 0)]);
+        let mhc_lo_set = mk_set(vk, &kernels.mhc_lo, &[(&proj, 0), (&lo, 0), (&inj, 0)]);
+        let mhc_mixed_set = mk_set(vk, &kernels.mhc_mixed, &[(&xn, 0), (&gate, 0), (&mix, 0)]);
+        Ok(Self {
+            wb, mats, x, x_host, o, qsa,
+            res, res_host, xn, proj, lo, gate, mix, inj, wo_in, wo_out,
+            norm_set_attn, norm_set_ffn, combine_attn, combine_ffn, mhc_lo_set, mhc_mixed_set,
+        })
     }
 
     /// `eh_proj [4096, 2048] @ concat(e_norm, h_norm[s])` for one stream.
