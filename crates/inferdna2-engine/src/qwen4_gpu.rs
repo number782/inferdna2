@@ -1433,6 +1433,115 @@ impl MtpDenseGpu {
         Ok(())
     }
 
+    /// Diagnostic: upload host `attn_mix` (2048 f32) directly into `self.mix`,
+    /// run only the MTP QSA step, and return the updated residual on host.
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn draft_qsa_only(
+        &self, vk: &Vulkan, kernels: &FwdKernels, cmd: vk::CommandBuffer,
+        res_in: &[f32], attn_mix: &[f32], ffn_inject: &[f32],
+        pos: u32, theta_bits: u32, eps_bits: u32, mtp_layer: usize,
+    ) -> Result<Vec<f32>, String> {
+        let qsa = self.qsa.as_ref().ok_or("MTP QSA state missing")?;
+        // Upload attn_mix to host staging, copy to device mix.
+        unsafe {
+            let p = vk.map_raw(&self.x_host) as *mut f32;
+            std::ptr::copy_nonoverlapping(attn_mix.as_ptr(), p, attn_mix.len().min(4096));
+            vk.unmap(&self.x_host);
+        }
+        vk.reset_cmd(cmd);
+        vk.begin_cmd(cmd);
+        unsafe { vk.device.cmd_copy_buffer(
+            cmd, self.x_host.buffer, self.mix.buffer,
+            &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 2048 * 4 }],
+        ) };
+        barrier(vk, cmd);
+        qsa.step(vk, kernels, cmd, &self.mats, mtp_layer, pos, theta_bits, eps_bits, &self.wo_in)?;
+        // Host does combine(attn) + ffn_mHC + moe + combine, using res_in.
+        vk.end_cmd(cmd);
+        let fence = vk.create_fence();
+        vk.submit_wait(vk.compute.handle, cmd, fence);
+        unsafe { vk.device.destroy_fence(fence, None) };
+        // Read qsa.attn via res_host
+        vk.reset_cmd(cmd);
+        vk.begin_cmd(cmd);
+        unsafe { vk.device.cmd_copy_buffer(
+            cmd, qsa.attn.buffer, self.res_host.buffer,
+            &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 4096 * 4 }],
+        ) };
+        unsafe { vk.device.cmd_pipeline_barrier(
+            cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier { src_access_mask: vk::AccessFlags::TRANSFER_WRITE, dst_access_mask: vk::AccessFlags::HOST_READ, ..Default::default() }],
+            &[], &[],
+        ) };
+        vk.end_cmd(cmd);
+        let fence = vk.create_fence();
+        vk.submit_wait(vk.compute.handle, cmd, fence);
+        unsafe { vk.device.destroy_fence(fence, None) };
+        let mut attn = vec![0f32; 4096];
+        unsafe {
+            let p = vk.map_raw(&self.res_host) as *const f32;
+            std::ptr::copy_nonoverlapping(p, attn.as_mut_ptr(), 4096);
+            vk.unmap(&self.res_host);
+        }
+        eprintln!("[mtp-cmp] gpu_qsa_only attn0={:.5}", attn[0]);
+        if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+            vk.reset_cmd(cmd);
+            vk.begin_cmd(cmd);
+            unsafe { vk.device.cmd_copy_buffer(
+                cmd, qsa.khist.buffer, self.res_host.buffer,
+                &[vk::BufferCopy { src_offset: 8 * 144 * 4, dst_offset: 0, size: 36 * 4 }],
+            ) };
+            unsafe { vk.device.cmd_pipeline_barrier(
+                cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier { src_access_mask: vk::AccessFlags::TRANSFER_WRITE, dst_access_mask: vk::AccessFlags::HOST_READ, ..Default::default() }],
+                &[], &[],
+            ) };
+            vk.end_cmd(cmd);
+            let fence = vk.create_fence();
+            vk.submit_wait(vk.compute.handle, cmd, fence);
+            unsafe { vk.device.destroy_fence(fence, None) };
+            let mut kv = vec![0u32; 36];
+            unsafe {
+                let p = vk.map_raw(&self.res_host) as *const u32;
+                std::ptr::copy_nonoverlapping(p, kv.as_mut_ptr(), 36);
+                vk.unmap(&self.res_host);
+            }
+            let d = f32::from_bits(kv[0]);
+            let q0 = (kv[1] & 0xFF) as i8 as f32;
+            eprintln!("[mtp-cmp] gpu khist cell0 d={:.5} q0={} dq0={:.5}", d, q0, d * q0);
+        }
+        if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+            vk.reset_cmd(cmd);
+            vk.begin_cmd(cmd);
+            unsafe { vk.device.cmd_copy_buffer(
+                cmd, qsa.khist.buffer, self.res_host.buffer,
+                &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 36 * 4 }],
+            ) };
+            unsafe { vk.device.cmd_pipeline_barrier(
+                cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier { src_access_mask: vk::AccessFlags::TRANSFER_WRITE, dst_access_mask: vk::AccessFlags::HOST_READ, ..Default::default() }],
+                &[], &[],
+            ) };
+            vk.end_cmd(cmd);
+            let fence = vk.create_fence();
+            vk.submit_wait(vk.compute.handle, cmd, fence);
+            unsafe { vk.device.destroy_fence(fence, None) };
+            let mut kv = vec![0u32; 36];
+            unsafe {
+                let p = vk.map_raw(&self.res_host) as *const u32;
+                std::ptr::copy_nonoverlapping(p, kv.as_mut_ptr(), 36);
+                vk.unmap(&self.res_host);
+            }
+            let d = f32::from_bits(kv[0]);
+            let q0 = (kv[1] & 0xFF) as i8 as f32;
+            eprintln!("[mtp-cmp] gpu khist cell0 d={:.5} q0={} dq0={:.5}", d, q0, d * q0);
+        }
+        Ok(res_in.to_vec())
+    }
+
     /// `eh_proj [4096, 2048] @ concat(e_norm, h_norm[s])` for one stream.
     fn eh_proj(&self, vk: &Vulkan, kernels: &FwdKernels, cmd: vk::CommandBuffer, inp: &[f32]) -> Result<Vec<f32>, String> {
         unsafe {
@@ -4615,6 +4724,18 @@ impl Qwen4Gpu {
     }
     /// Upload `hvec` then dispatch GPU draft head + argmax in one submit
     /// (8 B readback). Returns None if the GPU head is unavailable.
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn mtp_qsa_only(
+        &self, res_in: &[f32], attn_mix: &[f32], ffn_inject: &[f32],
+        pos: u32, theta_bits: u32, eps_bits: u32, n_layer: usize,
+    ) -> Option<Result<Vec<f32>, String>> {
+        let dense = self.mtp_head.as_ref()?.dense.as_ref()?;
+        Some(dense.draft_qsa_only(
+            &self.vk, &self.kernels, self.cmd,
+            res_in, attn_mix, ffn_inject, pos, theta_bits, eps_bits, n_layer,
+        ))
+    }
+
     #[cfg(feature = "qwen4-mtp")]
     pub fn mtp_qsa_advance(
         &self,

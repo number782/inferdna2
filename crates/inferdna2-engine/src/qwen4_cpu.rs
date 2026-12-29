@@ -2080,6 +2080,22 @@ impl Qwen4Cpu {
         let mtp = self.mtp.as_mut().ok_or("Qwen4 MTP not enabled")?;
         // Fast path: GPU head + on-device argmax means we can skip the 248k
         // logits readback and return only the drafted token id (8 B).
+        // Diagnostic: run host mHC attn read + GPU QSA only, compare attn0.
+        if std::env::var("INF_QWEN4_MTP_GPU_HOST_MHC")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            if let Some(gpu) = &self.gpu {
+                let (e_norm, h_norm) = mtp.nextn_norm_inputs(token, h_in)?;
+                let tmp = mtp.forward_for_compare(h_in, token, pos, &e_norm, &h_norm);
+                let amix = mtp.last_attn_mix.clone();
+                let _ = gpu.mtp_qsa_only(
+                    &tmp, &amix, &vec![], pos as u32,
+                    mtp.mtp_theta().to_bits(), mtp.mtp_eps().to_bits(), mtp.n_layer(),
+                );
+                return Ok(());
+            }
+        }
         let gpu_draft = std::env::var("INF_QWEN4_MTP_GPU_DRAFT")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);

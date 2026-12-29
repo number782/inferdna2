@@ -353,6 +353,8 @@ pub struct Qwen4Mtp {
     tok_embd: RawMat,
     out_mat: RawMat,
     st: MtpState,
+    #[cfg(feature = "qwen4-mtp")]
+    pub last_attn_mix: Vec<f32>,
 }
 
 impl Qwen4Mtp {
@@ -466,6 +468,8 @@ impl Qwen4Mtp {
             tok_embd,
             out_mat,
             st,
+            #[cfg(feature = "qwen4-mtp")]
+            last_attn_mix: Vec::new(),
             g,
         };
         eprintln!(
@@ -545,6 +549,7 @@ impl Qwen4Mtp {
         if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
             eprintln!("[mtp-cmp] host attn_mix0={:.5}", attn_mix.mixed[0]);
         }
+        self.last_attn_mix = attn_mix.mixed.clone();
         let qsa_shape = QsaAttnShape {
             hidden, n_head: self.n_head, n_kv: self.n_kv, hd: self.hd,
             idx_h: self.q4.indexer_heads as usize, idx_dim: self.q4.indexer_key_len as usize,
@@ -569,6 +574,15 @@ impl Qwen4Mtp {
         let moe_out = self.moe(&ffn_mix.mixed).unwrap_or_else(|_| vec![0f32; hidden]);
         mhc_combine(&mut res, &moe_out, &ffn_mix.inject, hc, hidden);
         res
+    }
+
+    /// Host mHC attn read (`mixed` vector) for the GPU QSA-only diagnostic.
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn host_attn_mix(&self, res: &[f32]) -> Vec<f32> {
+        mhc_mix_par(
+            res, self.hc, self.hidden, &self.hc_attn_norm, &self.hc_attn_down,
+            self.lo_rank, &self.hc_attn_up, self.eps, qwen4_threads(),
+        ).mixed
     }
 
     pub fn nextn_norm_inputs(&self, token: u32, h_in: &[f32]) -> Result<(Vec<f32>, Vec<f32>), String> {
