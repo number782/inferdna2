@@ -2579,7 +2579,7 @@ impl Session {
                 // Verify the draft block in one target forward pass.
                 let base = kv_tokens.len() as u32;
                 let t_verify = Instant::now();
-                let lds = match self.runner.verify_drafts(&drafts) {
+                let (lds, verify_snaps) = match self.runner.verify_drafts_with_snaps(&drafts) {
                     Ok(v) => v,
                     Err(e) => {
                         self.reset_state();
@@ -2718,16 +2718,40 @@ impl Session {
                 // Qwen4 MTP rollback: restore the pre-verify snapshot and feed
                 // only the accepted drafts (no rejected-suffix contamination,
                 // no full prefix replay).
+                // Fast rollback: restore the snapshot captured mid-verify at
+                // the accepted prefix (or at `next` if it was already fed as a
+                // draft), avoiding 1-3 full `decode_token` replay steps.
                 #[cfg(feature = "qwen4-mtp")]
-                if let Some(snap) = q4_snap {
-                    if let Err(e) = self.runner.qwen4_restore(&snap) {
-                        self.reset_state();
-                        return Err(format!("Qwen4 MTP rollback restore: {e}"));
-                    }
-                    for &t in &drafts[..keep_drafts] {
-                        if let Err(e) = self.runner.decode_token(t) {
+                let mut snap_hit = false;
+                #[cfg(feature = "qwen4-mtp")]
+                if !verify_snaps.is_empty() {
+                    let idx = if keep_drafts < drafts.len() && next == drafts[keep_drafts] {
+                        keep_drafts
+                    } else {
+                        keep_drafts.saturating_sub(1)
+                    };
+                    if idx < verify_snaps.len() {
+                        if let Err(e) = self.runner.qwen4_restore(&verify_snaps[idx]) {
                             self.reset_state();
-                            return Err(format!("Qwen4 MTP rollback decode: {e}"));
+                            return Err(format!("Qwen4 MTP verify-snap restore: {e}"));
+                        }
+                        if idx == keep_drafts {
+                            snap_hit = true;
+                        }
+                    }
+                }
+                #[cfg(feature = "qwen4-mtp")]
+                if !snap_hit {
+                    if let Some(snap) = q4_snap {
+                        if let Err(e) = self.runner.qwen4_restore(&snap) {
+                            self.reset_state();
+                            return Err(format!("Qwen4 MTP rollback restore: {e}"));
+                        }
+                        for &t in &drafts[..keep_drafts] {
+                            if let Err(e) = self.runner.decode_token(t) {
+                                self.reset_state();
+                                return Err(format!("Qwen4 MTP rollback decode: {e}"));
+                            }
                         }
                     }
                 }
@@ -2758,9 +2782,15 @@ impl Session {
                 if emitted <= r {
                     break;
                 }
-                if let Err(e) = self.runner.decode_token(next) {
-                    self.reset_state();
-                    return Err(e);
+                #[cfg(feature = "qwen4-mtp")]
+                let skip_feed = snap_hit;
+                #[cfg(not(feature = "qwen4-mtp"))]
+                let skip_feed = false;
+                if !skip_feed {
+                    if let Err(e) = self.runner.decode_token(next) {
+                        self.reset_state();
+                        return Err(e);
+                    }
                 }
                 let t_feed_end = t_step.elapsed().as_secs_f64() * 1000.0;
                 if dbg {

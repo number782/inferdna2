@@ -253,6 +253,15 @@ impl Runner<'_> {
     /// Speculative verification: run `drafts` as one batch and return target
     /// logits after each drafted token. Caller must roll back `set_pos` past any
     /// rejected suffix.
+    pub fn verify_drafts_with_snaps(
+        &mut self, drafts: &[u32],
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<u8>>), String> {
+        match self {
+            #[cfg(feature = "qwen4-mtp")]
+            Runner::Qwen4(e) => e.verify_drafts_with_snaps(drafts),
+            _ => Ok((self.verify_drafts(drafts)?, Vec::new())),
+        }
+    }
     pub fn verify_drafts(&mut self, drafts: &[u32]) -> Result<Vec<Vec<f32>>, String> {
         match self {
             Runner::Dense(e) => e.verify_drafts(drafts),

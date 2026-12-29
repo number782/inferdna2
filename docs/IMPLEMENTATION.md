@@ -128,6 +128,15 @@ each triggering `mtp_qsa_advance`). To beat non-spec, draft+rollback must drop
 by ~3.5× (GPU MoE for `blk.40` + incremental snapshot avoiding replay).
 `--spec mtp` therefore stays feature-gated.
 
+Additional opt-in experiments (all greedy-exact, all measured slower on this
+hardware, off by default):
+- `INF_QWEN4_MTP_GPU_MOE=1`: GPU `blk.40` shared + top-8 routed Q8_0 experts
+  (`MtpMoeGpu`); 6.2 vs 7.1 tok/s (52.9% vs 73.3% acceptance) due to 9 GPU
+  submits per draft and minor GEMV numeric drift.
+- `INF_QWEN4_MTP_VERIFY_SNAPS=1`: capture `snapshot_state()` after each verify
+  token and restore the accepted prefix directly; 4.9 vs 6.6 tok/s because each
+  full recurrent-state snapshot costs ~40 ms, more than the replay it saves.
+
 ## 5. Long prompts and >32k
 
 ```powershell
