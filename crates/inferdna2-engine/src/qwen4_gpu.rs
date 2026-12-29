@@ -760,6 +760,7 @@ struct MtpQsaGpu {
     prep_set: vk::DescriptorSet,
     select_set: vk::DescriptorSet,
     attend_set: vk::DescriptorSet,
+    o: Buffer,
     tmp: Buffer,
     sel: Buffer,
     attn: Buffer,
@@ -793,6 +794,9 @@ struct MtpDenseGpu {
     combine_ffn: vk::DescriptorSet,
     mhc_lo_set: vk::DescriptorSet,
     mhc_mixed_set: vk::DescriptorSet,
+    /// Cached GEMV sets reading `x` (4096 f32 QSA inputs or MTP eh_proj
+    /// concat vector) and writing `o` (2048 f32).
+    gemv_sets: std::cell::RefCell<std::collections::HashMap<(GgmlType, u32), vk::DescriptorSet>>,
 }
 
 #[cfg(feature = "qwen4-mtp")]
@@ -957,6 +961,7 @@ impl MtpHeadGpu {
         }
         Ok(out)
     }
+
 }
 
 #[cfg(feature = "qwen4-mtp")]
@@ -1035,7 +1040,24 @@ impl MtpDenseGpu {
             wb, mats, x, x_host, o, qsa,
             res, res_host, xn, proj, lo, gate, mix, inj, wo_in, wo_out,
             norm_set_attn, norm_set_ffn, combine_attn, combine_ffn, mhc_lo_set, mhc_mixed_set,
+            gemv_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
         })
+    }
+
+    fn gemv_set(&self, vk: &Vulkan, kernels: &FwdKernels, mat: &MatRef) -> vk::DescriptorSet {
+        let key = (mat.ty, mat.out_dim);
+        if let Some(&s) = self.gemv_sets.borrow().get(&key) {
+            return s;
+        }
+        let k = match mat.ty {
+            GgmlType::Q8_0 => &kernels.gemv_q8k0,
+            GgmlType::BF16 => &kernels.gemv_bf16,
+            GgmlType::F32 => &kernels.gemv_f32,
+            _ => &kernels.gemv_q8k0,
+        };
+        let s = mk_set(vk, k, &[(&self.wb.buf, 0), (&self.x, 0), (&self.o, 0)]);
+        self.gemv_sets.borrow_mut().insert(key, s);
+        s
     }
 
     /// `eh_proj [4096, 2048] @ concat(e_norm, h_norm[s])` for one stream.
@@ -1103,14 +1125,17 @@ impl MtpQsaGpu {
         let khist = alloc_bytes(vk, kbytes)?;
         let vhist = alloc_bytes(vk, kbytes)?;
         let pool = alloc_bytes(vk, pbytes)?;
-        let tmp = alloc_f32(vk, 8192, false)?;
+        // O slots 0..4: idx_q(512) + idx_k(128) + qg(8192) + kraw(512) + vraw(512)
+        // = 5 * O_SLOT (12288) f32. Tmp holds qrows(512) + qn(4096) + gate(4096).
+        let o = alloc_f32(vk, (5 * O_SLOT) as u64, false)?;
+        let tmp = alloc_f32(vk, 8704, false)?;
         let sel = alloc_f32(vk, (QSA_TOPK + QSA_KPOOL) as u64 * 4, false)?;
         let attn = alloc_f32(vk, (QSA_NH * QSA_HD) as u64, false)?;
         let prep_kernel = if qsa_kv_f16() { &kernels.qsa_prep_f16 } else { &kernels.qsa_prep };
         let prep_set = mk_set(
             vk,
             prep_kernel,
-            &[(&tmp, 0), (&khist, 0), (&vhist, 0), (&pool, 0), (&tmp, 0), (qsa_norms, 0), (qsa_rope_inv, 0)],
+            &[(&o, 0), (&khist, 0), (&vhist, 0), (&pool, 0), (&tmp, 0), (qsa_norms, 0), (qsa_rope_inv, 0)],
         );
         let select_set = mk_set(vk, &kernels.qsa_select, &[(&tmp, 0), (&pool, 0), (&sel, 0)]);
         let attend_kernel = if qsa_kv_f16() { &kernels.qsa_attend_f16 } else { &kernels.qsa_attend };
@@ -1120,7 +1145,7 @@ impl MtpQsaGpu {
             &[(&tmp, 0), (&khist, 0), (&vhist, 0), (&sel, 0), (&attn, 0)],
         );
         eprintln!("[qwen4-mtp] own QSA GPU state: ctx {ctx} (layer {mtp_layer})");
-        Ok(Self { khist, vhist, pool, prep_set, select_set, attend_set, tmp, sel, attn })
+        Ok(Self { khist, vhist, pool, prep_set, select_set, attend_set, o, tmp, sel, attn })
     }
 }
 
