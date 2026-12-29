@@ -1571,6 +1571,10 @@ impl MtpDenseGpu {
                 cmd, qsa.khist.buffer, self.res_host.buffer,
                 &[vk::BufferCopy { src_offset: 8 * 144 * 4, dst_offset: 0, size: 36 * 4 }],
             ) };
+            unsafe { vk.device.cmd_copy_buffer(
+                cmd, qsa.vhist.buffer, self.res_host.buffer,
+                &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 36 * 4 }],
+            ) };
             unsafe { vk.device.cmd_pipeline_barrier(
                 cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST,
                 vk::DependencyFlags::empty(),
@@ -1589,7 +1593,7 @@ impl MtpDenseGpu {
             }
             let d = f32::from_bits(kv[0]);
             let q0 = (kv[1] & 0xFF) as i8 as f32;
-            eprintln!("[mtp-cmp] gpu khist cell0 d={:.5} q0={} dq0={:.5}", d, q0, d * q0);
+            eprintln!("[mtp-cmp] gpu khist cell0 d={:.5} q0={} dq0={:.5}; vhist cell0 d={:.5} q0={} dq0={:.5}", d, q0, d * q0, f32::from_bits(kv[0]), (kv[1] & 0xFF) as i8 as f32, f32::from_bits(kv[0]) * ((kv[1] & 0xFF) as i8 as f32));
         }
         if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
             vk.reset_cmd(cmd);
@@ -1758,7 +1762,7 @@ impl MtpQsaGpu {
             vk, cmd, self.prep_set,
             &push_u32s(&[
                 mtp_layer as u32, 0, pos, Self::CTX as u32,
-                (mtp_layer * 768) as u32, theta_bits, eps_bits, 1,
+                (mtp_layer * 768) as u32, theta_bits, eps_bits, 1, rope_pos,
             ]),
             [1, 1, 1],
         );
@@ -1810,7 +1814,7 @@ impl MtpQsaGpu {
             vk, cmd, self.prep_set,
             &push_u32s(&[
                 mtp_layer as u32, 0, pos, Self::CTX as u32,
-                (mtp_layer * 768) as u32, theta_bits, eps_bits, 1,
+                (mtp_layer * 768) as u32, theta_bits, eps_bits, 1, rope_pos,
             ]),
             [1, 1, 1],
         );

@@ -1220,10 +1220,7 @@ pub(crate) fn qsa_attention_pre(
         rope_partial(dst, pos, sh.n_rot.min(hd), sh.theta);
     }
     if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
-        static FIRST: std::sync::Once = std::sync::Once::new();
-        FIRST.call_once(|| {
-            eprintln!("[mtp-cmp] host qn0={:.5} gate0={:.5}", q_n[0], gate[0]);
-        });
+        eprintln!("[mtp-cmp] host qn0={:.5} gate0={:.5}", q_n[0], gate[0]);
     }
     let mut k_n = vec![0f32; nkv * hd];
     for kh in 0..nkv {
