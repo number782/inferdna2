@@ -31,7 +31,13 @@ fn decode_steps(tokens: usize, spec_drafted: usize) -> usize {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
+    let cmd0 = args.first().map(|s| s.as_str()).unwrap_or("help");
+    // Category help: `inferdna2 --help <category>` or `inferdna2 help <category>`
+    if cmd0 == "--help" || cmd0 == "-h" || cmd0 == "help" {
+        print_help(args.get(1).map(|s| s.as_str()).unwrap_or(""));
+        return;
+    }
+    let cmd = cmd0;
     let rest = if args.len() > 1 { &args[1..] } else { &[][..] };
     let result = match cmd {
         "info" => {
@@ -60,7 +66,7 @@ fn main() {
         "calibrate" => cmd_calibrate(rest),
         "serve" => cmd_serve(rest),
         _ => {
-            print_help();
+            println!("unknown command '{cmd}' (see inferdna2 --help)");
             Ok(())
         }
     };
@@ -70,9 +76,140 @@ fn main() {
     }
 }
 
-fn print_help() {
+fn print_help(category: &str) {
+    let c = category.to_ascii_lowercase();
+    match c.as_str() {
+        "muse" | "dflash" | "dflash2" => {
+            println!("Muse-Glimmer / DFlash2 options (run/chat/bench/serve):");
+            println!("  --ngl <n>                decoder layers on Vulkan (default 31 + GPU head; 0 = CPU; 40 = max fit)");
+            println!("  --mmproj <gguf>          vision tower for --image / image_url");
+            println!("  --image <path>           RGB image (repeatable; requires chat template, i.e. no --raw)");
+            println!("  --image-max-tokens <n>   smart_resize budget (default 1024)");
+            println!("  --spec draft --draft <dflash.gguf> --spec-k 14   DFlash2 greedy drafting (max blocks)");
+            println!("  --spec prompt            n-gram prompt lookup (greedy, Muse supported)");
+            println!("  env: INF_MUSE_THREADS, INF_MUSE_BATCH (default 16; 0/1 = token-by-token), INF_MUSE_PROF=1,");
+            println!("       INF_MUSE_Q8K=0 (raw f32 GPU activations), INF_MUSE_GPU_HEAD=0 (CPU Q5_K head),");
+            println!("       INF_MUSE_GPU_ATTN=0 / _MIN=n (default 64), INF_DFLASH_THREADS, INF_DFLASH_DEBUG=1");
+            println!("       INF_VISION_DUMP=<dir> (raw vision tensors), INF_MUSE_ECOQOS=1");
+            return;
+        }
+        "serve" | "server" | "http" => {
+            println!("serve options (OpenAI-compatible HTTP server):");
+            println!("  inferdna2 serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--model-id ID]");
+            println!("  --max-tokens <n>         default max_tokens (256)");
+            println!("  --think                  default thinking on");
+            println!("  --quiet                  suppress request logs");
+            println!("  --mmproj <gguf>          enable Muse vision image_url parts (data:/file://; no HTTP fetch)");
+            println!("  --image-max-tokens <n>   default 1024");
+            println!("  serve also accepts common model/spec/sampling flags (--ctx, --kv, --spec, --draft, --spec-k,");
+            println!("  --cpu-share, ...). Only greedy requests (temperature 0) use speculation.");
+            println!("  Endpoints: /health, /v1/models, /v1/chat/completions, /v1/completions, /slots, /metrics.");
+            println!("  Logs go to stdout by default; INF_SERVE_LOG_STDERR=1 restores stderr.");
+            return;
+        }
+        "run" => {
+            println!("run options (one-shot generation):");
+            println!("  inferdna2 run <model.gguf> [--prompt TEXT | --prompt-file PATH | --prompt-ids a,b,c | --ids-file PATH]");
+            println!("  --max-new <n>            generated tokens (default 8)");
+            println!("  --raw                    no chat template");
+            println!("  --think                  enable thinking mode in chat template");
+            println!("  --token-ids              print generated token ids");
+            println!("  --dump-logits            print top-5 logits after the prompt");
+            println!("  --stop <str> / --stop-id <n>   stop conditions (repeatable)");
+            println!("  --mmproj / --image / --image-max-tokens   Muse vision (see --help muse)");
+            println!("  Also accepts common model, spec and sampling flags (see --help common, --help spec).");
+            return;
+        }
+        "chat" | "repl" => {
+            println!("chat options (interactive multi-turn REPL):");
+            println!("  inferdna2 chat <model.gguf> [--max-new N (512)] [--think] [--raw]");
+            println!("  Sampling flags (--temp, --top-k, --top-p, --min-p, --repeat-penalty, --seed) and common flags.");
+            println!("  REPL commands: /exit, /quit, /clear, /think");
+            return;
+        }
+        "bench" | "profile" => {
+            println!("bench options (prefill/decode table):");
+            println!("  inferdna2 bench <model.gguf> [--prompt TEXT (repeatable)] [--max-new N (32)] [--runs N (2)]");
+            println!("  --raw / --chat            prompt wrapping");
+            println!("  --json                    JSON output (includes spec_drafted / spec_accepted)");
+            println!("  Also accepts --spec / --draft / --spec-k / --spec-ngram and common flags.");
+            return;
+        }
+        "qwen4" | "q4" | "mtp" | "mtpcheck" => {
+            println!("Qwen4-35B-A3B options (qwen4exp):");
+            println!("  inferdna2 q4 <model.gguf> [--ple-sample]      architecture / PLE sample dump");
+            println!("  inferdna2 mtpcheck <target.gguf> --mtp <mtp.gguf> [--prompt TEXT] [--prompt-ids a,b,c]");
+            println!("      [--max-new N (16)] [--ctx N (4096)] [--draft-k K (3)] [--debug]");
+            println!("      Qwen4 MTP draft math + greedy acceptance probe (host MTP; target path)");
+            println!("  run/chat/serve env (qwen4exp):");
+            println!("    INF_QWEN4_CACHE_SLOTS=n          expert cache slots/layer (up to 41 on 8 GB quiet)");
+            println!("    INF_QWEN4_HEAD_Q6=1              Q6_K output head (-117.5 MiB; int8 dot)");
+            println!("    INF_QWEN4_BATCH_CPU_MOE=0        restore GPU batch MoE (default grouped CPU mmap)");
+            println!("    INF_QWEN4_BATCH_HYBRID=1         row-split GDN MoE (odd rows CPU, even GPU)");
+            println!("    INF_QWEN4_QSA_KV=f16             near-lossless QSA K/V (default q8_0)");
+            println!("    INF_QWEN4_HOST_MOE=1 / CPU_SHARE=1 / QSA_HOST_Q8=0|1   fast-mode toggles");
+            println!("    --spec mtp --mtp <mtp.gguf>      opt-in native MTP (requires --features qwen4-mtp)");
+            println!("    INF_QWEN4_MTP_GPU_HEAD=0         host MTP head instead of GPU gemv_i8_q8k0");
+            return;
+        }
+        "spec" | "speculative" => {
+            println!("Speculative decoding options (greedy; run/chat/bench/serve):");
+            println!("  --spec <off|prompt|draft|auto|mtp>       default off");
+            println!("  --draft <model.gguf>                     dense or Muse DFlash2 draft model");
+            println!("  --mtp <mtp.gguf>                         Qwen4 native MTP blk.40 (feature qwen4-mtp)");
+            println!("  --spec-k <n>                             drafted tokens per step (1..=8 / 1..=15 mtp)");
+            println!("  --spec-ngram <n>                         prompt-lookup n-gram (default 3)");
+            println!("  env: INF_SPEC_DEBUG=1");
+            return;
+        }
+        "common" | "model" => {
+            println!("Common model flags (run/chat/bench/calibrate/serve):");
+            println!("  --ctx <n>                    KV cache length (default 16384 MoE / 4096 dense)");
+            println!("  --kv <q8|f16|q4>             KV cache format (default q8; q4 for 128K)");
+            println!("  --chunk <n>                  dense prefill chunk (default 128)");
+            println!("  --moe-chunk <n>              MoE grouped prefill chunk (default 512; 0 = sequential)");
+            println!("  --expert-cache-mib <n>       MoE VRAM cache budget (default 6144; auto-capped)");
+            println!("  --profile <path>             MoE expert profile JSON (default <model>.profile.json)");
+            println!("  --cpu-share <n>              CPU-share missed MoE experts on n threads (0 = off)");
+            println!("  --yarn-factor <f> / --yarn-orig-max <n> / --yarn-beta-fast|slow <f> / --yarn-mscale <f>");
+            println!("  --yarn-low <f> / --yarn-high <f> / --yarn-attn-factor <f> / --no-yarn");
+            println!("  --femto-gpu / --femto-cpu    inkling2_loop GPU (default) / CPU reference");
+            println!("  --dory-gpu / --dory-cpu      dory2 Vulkan (default) / CPU reference");
+            println!("  --loops <1..4>               dory2 loop count (default GGUF dory2.num_loops = 4)");
+            println!("  env: INF_SNAP_STRIDE, INF_SNAP_KEEP, INF_SNAP_DEBUG=1, INF_MOE_CACHE_FIT=1");
+            return;
+        }
+        "sampling" => {
+            println!("Sampling flags (run/chat/bench/serve where applicable):");
+            println!("  --temp <f>                   temperature (default 0 greedy; chat/serve 0.7)");
+            println!("  --top-k <n> / --top-p <f> / --min-p <f>");
+            println!("  --repeat-penalty <f> / --presence-penalty <f> / --frequency-penalty <f>");
+            println!("  --seed <n>                   sampling seed");
+            println!("  --stop <str> / --stop-id <n> stop conditions");
+            return;
+        }
+        "tools" | "inspect" | "diag" => {
+            println!("Inspection / diagnostic commands:");
+            println!("  inferdna2 info                         GPU device, queues, features, memory heaps");
+            println!("  inferdna2 m0                           M0 hardware-spike microbenchmarks");
+            println!("  inferdna2 gguf <model.gguf> [-v]       GGUF metadata + tensors");
+            println!("  inferdna2 q4 <model.gguf>              qwen4exp plan (alias: q4plan, qwen4exp)");
+            println!("  inferdna2 flow <model.gguf>            feature -> capability -> module flow (alias: plan)");
+            println!("  inferdna2 tok <model.gguf> <text...> [--chat] [--think] [--file PATH]");
+            println!("  inferdna2 calibrate <model.gguf> [--out PATH] [--max-new N] [--prompt TEXT | --prompts-file PATH]");
+            return;
+        }
+        "" | "--help" | "-h" | "help" | "all" => {}
+        other => {
+            println!("unknown help category '{other}'");
+            println!("categories: muse, serve, run, chat, bench, qwen4, spec, common, sampling, tools");
+            return;
+        }
+    }
     println!("inferdna2 â€” Vulkan inference engine for the RX 6600 XT");
     println!("usage:");
+    println!("  inferdna2 --help <category>    help by category: muse, serve, run, chat, bench,");
+    println!("                                qwen4, spec, common, sampling, tools");
     println!("  inferdna2 info                         show device, queues, features, memory heaps");
     println!("  inferdna2 m0                           run M0 hardware-spike microbenchmarks");
     println!("  inferdna2 gguf <model.gguf>            inspect a GGUF file or split GGUF set (metadata + tensors)");
