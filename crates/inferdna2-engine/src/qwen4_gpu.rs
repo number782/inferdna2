@@ -1238,6 +1238,7 @@ impl MtpDenseGpu {
         theta_bits: u32,
         eps_bits: u32,
         mtp_layer: usize,
+        rope_pos: u32,
     ) -> Result<(), String> {
         let qsa = self.qsa.as_ref().ok_or("MTP QSA state missing")?;
         self.eh_proj_all(vk, kernels, cmd, e_norm, h_norm)?;
@@ -1321,7 +1322,7 @@ impl MtpDenseGpu {
             }
             eprintln!("[mtp-cmp] gpu attn_mix0={:.5}", v[0]);
         }
-        qsa.step(vk, kernels, cmd, &self.mats, mtp_layer, pos, theta_bits, eps_bits, &self.wo_in)?;
+        qsa.step(vk, kernels, cmd, &self.mats, mtp_layer, pos, theta_bits, eps_bits, &self.wo_in, rope_pos)?;
         barrier(vk, cmd);
         if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
             unsafe { vk.device.cmd_pipeline_barrier(
@@ -1411,6 +1412,7 @@ impl MtpDenseGpu {
         theta_bits: u32,
         eps_bits: u32,
         mtp_layer: usize,
+        rope_pos: u32,
     ) -> Result<(), String> {
         let qsa = self.qsa.as_ref().ok_or("MTP QSA state missing")?;
         self.eh_proj_all(vk, kernels, cmd, e_norm, h_norm)?;
@@ -1425,7 +1427,7 @@ impl MtpDenseGpu {
         barrier(vk, cmd);
         kernels.mhc_mixed.dispatch(vk, cmd, self.mhc_mixed_set, &push_u32s(&[2048, 4]), [8, 1, 1]);
         barrier(vk, cmd);
-        qsa.prep_only(vk, kernels, cmd, &self.mats, mtp_layer, pos, theta_bits, eps_bits)?;
+        qsa.prep_only(vk, kernels, cmd, &self.mats, mtp_layer, pos, theta_bits, eps_bits, rope_pos)?;
         vk.end_cmd(cmd);
         let fence = vk.create_fence();
         vk.submit_wait(vk.compute.handle, cmd, fence);
@@ -1439,7 +1441,7 @@ impl MtpDenseGpu {
     pub fn draft_qsa_only(
         &self, vk: &Vulkan, kernels: &FwdKernels, cmd: vk::CommandBuffer,
         res_in: &[f32], attn_mix: &[f32], ffn_inject: &[f32],
-        pos: u32, theta_bits: u32, eps_bits: u32, mtp_layer: usize,
+        pos: u32, theta_bits: u32, eps_bits: u32, mtp_layer: usize, rope_pos: u32,
     ) -> Result<Vec<f32>, String> {
         let qsa = self.qsa.as_ref().ok_or("MTP QSA state missing")?;
         // Upload attn_mix to host staging, copy to device mix.
@@ -1455,7 +1457,7 @@ impl MtpDenseGpu {
             &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 2048 * 4 }],
         ) };
         barrier(vk, cmd);
-        qsa.step(vk, kernels, cmd, &self.mats, mtp_layer, pos, theta_bits, eps_bits, &self.wo_in)?;
+        qsa.step(vk, kernels, cmd, &self.mats, mtp_layer, pos, theta_bits, eps_bits, &self.wo_in, rope_pos)?;
         // Host does combine(attn) + ffn_mHC + moe + combine, using res_in.
         vk.end_cmd(cmd);
         let fence = vk.create_fence();
@@ -1483,6 +1485,59 @@ impl MtpDenseGpu {
             let p = vk.map_raw(&self.res_host) as *const f32;
             std::ptr::copy_nonoverlapping(p, attn.as_mut_ptr(), 4096);
             vk.unmap(&self.res_host);
+        }
+        eprintln!("[mtp-cmp] gpu_qsa_only attn0={:.5}", attn[0]);
+        if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+            vk.reset_cmd(cmd);
+            vk.begin_cmd(cmd);
+            unsafe { vk.device.cmd_copy_buffer(
+                cmd, qsa.tmp.buffer, self.res_host.buffer,
+                &[vk::BufferCopy { src_offset: 512 * 4, dst_offset: 0, size: 4 }],
+            ) };
+            unsafe { vk.device.cmd_copy_buffer(
+                cmd, qsa.tmp.buffer, self.res_host.buffer,
+                &[vk::BufferCopy { src_offset: 4608 * 4, dst_offset: 4, size: 4 }],
+            ) };
+            unsafe { vk.device.cmd_pipeline_barrier(
+                cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier { src_access_mask: vk::AccessFlags::TRANSFER_WRITE, dst_access_mask: vk::AccessFlags::HOST_READ, ..Default::default() }],
+                &[], &[],
+            ) };
+            vk.end_cmd(cmd);
+            let fence = vk.create_fence();
+            vk.submit_wait(vk.compute.handle, cmd, fence);
+            unsafe { vk.device.destroy_fence(fence, None) };
+            let mut qg = vec![0f32; 2];
+            unsafe {
+                let p = vk.map_raw(&self.res_host) as *const f32;
+                std::ptr::copy_nonoverlapping(p, qg.as_mut_ptr(), 2);
+                vk.unmap(&self.res_host);
+            }
+            eprintln!("[mtp-cmp] gpu qn0={:.5} gate0={:.5}", qg[0], qg[1]);
+            vk.reset_cmd(cmd);
+            vk.begin_cmd(cmd);
+            unsafe { vk.device.cmd_copy_buffer(
+                cmd, qsa.o.buffer, self.res_host.buffer,
+                &[vk::BufferCopy { src_offset: 2 * 12288 * 4, dst_offset: 0, size: 2 * 256 * 4 }],
+            ) };
+            unsafe { vk.device.cmd_pipeline_barrier(
+                cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier { src_access_mask: vk::AccessFlags::TRANSFER_WRITE, dst_access_mask: vk::AccessFlags::HOST_READ, ..Default::default() }],
+                &[], &[],
+            ) };
+            vk.end_cmd(cmd);
+            let fence = vk.create_fence();
+            vk.submit_wait(vk.compute.handle, cmd, fence);
+            unsafe { vk.device.destroy_fence(fence, None) };
+            let mut qgr = vec![0f32; 512];
+            unsafe {
+                let p = vk.map_raw(&self.res_host) as *const f32;
+                std::ptr::copy_nonoverlapping(p, qgr.as_mut_ptr(), 512);
+                vk.unmap(&self.res_host);
+            }
+            eprintln!("[mtp-cmp] gpu qg0={:.5} gate_raw0={:.5}", qgr[0], qgr[256]);
         }
         eprintln!("[mtp-cmp] gpu_qsa_only attn0={:.5}", attn[0]);
         if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
@@ -1666,6 +1721,7 @@ impl MtpQsaGpu {
         theta_bits: u32,
         eps_bits: u32,
         wo_in: &Buffer,
+        rope_pos: u32,
     ) -> Result<(), String> {
         let n_cells = pos + 1;
         let n_pool = n_cells / QSA_KPOOL as u32;
@@ -1720,6 +1776,7 @@ impl MtpQsaGpu {
         pos: u32,
         theta_bits: u32,
         eps_bits: u32,
+        rope_pos: u32,
     ) -> Result<(), String> {
         for (i, os) in [4usize, 5, 0, 1, 2].iter().enumerate() {
             dispatch_gemv(vk, kernels, cmd, self.proj_sets[i], &mats[*os], self.tab_word)?;
@@ -4710,11 +4767,12 @@ impl Qwen4Gpu {
         theta_bits: u32,
         eps_bits: u32,
         n_layer: usize,
+        rope_pos: u32,
     ) -> Option<Result<Vec<f32>, String>> {
         let dense = self.mtp_head.as_ref()?.dense.as_ref()?;
         Some(dense.draft_attn_stage(
             &self.vk, &self.kernels, self.cmd,
-            e_norm, h_norm, pos, theta_bits, eps_bits, n_layer,
+            e_norm, h_norm, pos, theta_bits, eps_bits, n_layer, rope_pos,
         ).map(|_| dense.read_res(&self.vk)))
     }
 
@@ -4727,12 +4785,12 @@ impl Qwen4Gpu {
     #[cfg(feature = "qwen4-mtp")]
     pub fn mtp_qsa_only(
         &self, res_in: &[f32], attn_mix: &[f32], ffn_inject: &[f32],
-        pos: u32, theta_bits: u32, eps_bits: u32, n_layer: usize,
+        pos: u32, theta_bits: u32, eps_bits: u32, n_layer: usize, rope_pos: u32,
     ) -> Option<Result<Vec<f32>, String>> {
         let dense = self.mtp_head.as_ref()?.dense.as_ref()?;
         Some(dense.draft_qsa_only(
             &self.vk, &self.kernels, self.cmd,
-            res_in, attn_mix, ffn_inject, pos, theta_bits, eps_bits, n_layer,
+            res_in, attn_mix, ffn_inject, pos, theta_bits, eps_bits, n_layer, rope_pos,
         ))
     }
 
@@ -4745,11 +4803,12 @@ impl Qwen4Gpu {
         theta_bits: u32,
         eps_bits: u32,
         n_layer: usize,
+        rope_pos: u32,
     ) -> Option<Result<(), String>> {
         let dense = self.mtp_head.as_ref()?.dense.as_ref()?;
         Some(dense.mtp_qsa_advance(
             &self.vk, &self.kernels, self.cmd,
-            e_norm, h_norm, pos, theta_bits, eps_bits, n_layer,
+            e_norm, h_norm, pos, theta_bits, eps_bits, n_layer, rope_pos,
         ))
     }
 

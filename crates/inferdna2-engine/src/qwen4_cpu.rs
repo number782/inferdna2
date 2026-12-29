@@ -364,6 +364,9 @@ pub struct Qwen4Cpu {
     /// `mtp_draft_next`; host MTP reference stores its state internally).
     #[cfg(feature = "qwen4-mtp")]
     mtp_chain_h: Option<Vec<f32>>,
+    /// MTP QSA history cell count (separate from target RoPE position).
+    #[cfg(feature = "qwen4-mtp")]
+    mtp_kv_pos: u32,
     max_ctx: usize,
     pub trace: bool,
 }
@@ -761,6 +764,8 @@ impl Qwen4Cpu {
             mtp_last_tok: 0,
             #[cfg(feature = "qwen4-mtp")]
             mtp_chain_h: None,
+            #[cfg(feature = "qwen4-mtp")]
+            mtp_kv_pos: 0,
             max_ctx: default_max_ctx,
             trace: std::env::var("INF_QWEN4_CPU_TRACE").is_ok(),
         };
@@ -1049,11 +1054,12 @@ impl Qwen4Cpu {
                     let pos = (self.tokens.len() - 1) as u32;
                     if let Ok((e_norm, h_norm)) = mtp.nextn_norm_inputs(token, &h) {
                         if let Some(r) = gpu.mtp_qsa_advance(
-                            &e_norm, &h_norm, pos,
-                            mtp.mtp_theta().to_bits(), mtp.mtp_eps().to_bits(), mtp.n_layer(),
+                            &e_norm, &h_norm, self.mtp_kv_pos,
+                            mtp.mtp_theta().to_bits(), mtp.mtp_eps().to_bits(), mtp.n_layer(), pos,
                         ) {
                             r?;
                         }
+                        self.mtp_kv_pos += 1;
                     }
                 }
             }
@@ -1168,6 +1174,8 @@ impl Qwen4Cpu {
         };
         self.tokens = tokens;
         self.last_logits.clear();
+        #[cfg(feature = "qwen4-mtp")]
+        { self.mtp_chain_h = None; self.mtp_kv_pos = 0; }
         self.gpu_dirty = false;
         if let Some(g) = &self.gpu {
             g.end_prefill();
@@ -2090,8 +2098,8 @@ impl Qwen4Cpu {
                 let tmp = mtp.forward_for_compare(h_in, token, pos, &e_norm, &h_norm);
                 let amix = mtp.last_attn_mix.clone();
                 let _ = gpu.mtp_qsa_only(
-                    &tmp, &amix, &vec![], pos as u32,
-                    mtp.mtp_theta().to_bits(), mtp.mtp_eps().to_bits(), mtp.n_layer(),
+                    &tmp, &amix, &vec![], 0,
+                    mtp.mtp_theta().to_bits(), mtp.mtp_eps().to_bits(), mtp.n_layer(), pos as u32,
                 );
                 return Ok(());
             }
@@ -2115,8 +2123,8 @@ impl Qwen4Cpu {
             if let Some(gpu) = &self.gpu {
                 let (e_norm, h_norm) = mtp.nextn_norm_inputs(token, h_in)?;
                 if let Some(res) = gpu.mtp_draft_attn_gpu(
-                    &e_norm, &h_norm, pos as u32,
-                    mtp.mtp_theta().to_bits(), mtp.mtp_eps().to_bits(), mtp.n_layer(),
+                    &e_norm, &h_norm, self.mtp_kv_pos,
+                    mtp.mtp_theta().to_bits(), mtp.mtp_eps().to_bits(), mtp.n_layer(), pos as u32,
                 ) {
                     let res = res?;
                     if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {

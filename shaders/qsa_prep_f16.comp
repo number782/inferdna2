@@ -12,7 +12,7 @@
 // Bindings: O, KHist(u32 words), VHist(u32 words), Pool(raw ring + pooled f32),
 //           Tmp(qrows, qn, gate), Norms(q_norm 256, k_norm 256, idx_q_norm 128,
 //           idx_k_norm 128), RopeInv(32).
-// Push 32 B: layer, slot, pos, ctx, norms_off, theta_bits, eps_bits, qsa_n.
+// Push 36 B: layer, slot, kv_pos, ctx, norms_off, theta_bits, eps_bits, qsa_n, rope_pos.
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer O { float o[]; };
 layout(set = 0, binding = 1) buffer KH { uint khist[]; };
@@ -30,6 +30,7 @@ layout(push_constant) uniform PC {
     uint theta_bits;
     uint eps_bits;
     uint qsa_n;
+    uint rope_pos;
 };
 const uint OSLOT = 12288u;
 const uint NH = 16u;
@@ -55,7 +56,7 @@ shared float s_red[256];
 void main() {
     uint tid = gl_LocalInvocationID.x;
     float eps = uintBitsToFloat(eps_bits);
-    float posf = float(pos);
+    float posf = float(rope_pos);
     uint maxpools = ctx / KPOOL;
     uint pooled_base = slot * maxpools * ID;
     uint raw_base = qsa_n * maxpools * ID + slot * KPOOL * ID;

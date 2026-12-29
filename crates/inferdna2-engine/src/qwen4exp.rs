@@ -1219,6 +1219,12 @@ pub(crate) fn qsa_attention_pre(
         }
         rope_partial(dst, pos, sh.n_rot.min(hd), sh.theta);
     }
+    if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| {
+            eprintln!("[mtp-cmp] host qn0={:.5} gate0={:.5}", q_n[0], gate[0]);
+        });
+    }
     let mut k_n = vec![0f32; nkv * hd];
     for kh in 0..nkv {
         let src = &kraw[kh * hd..(kh + 1) * hd];
@@ -1338,6 +1344,12 @@ pub(crate) fn qsa_attention_step_hist(
     let qg = matvec_rows(w.wq, nh * 2 * hd, hidden, x);
     let kraw = matvec_rows(w.wk, nkv * hd, hidden, x);
     let vraw = matvec_rows(w.wv, nkv * hd, hidden, x);
+    if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+        static ONCE_QG: std::sync::Once = std::sync::Once::new();
+        ONCE_QG.call_once(|| {
+            eprintln!("[mtp-cmp] host qg0={:.5} gate_raw0={:.5}", qg[0], qg[256]);
+        });
+    }
     let (attn, sel, mask, k_n, vraw) = qsa_attention_pre(
         &iq,
         &raw_key,

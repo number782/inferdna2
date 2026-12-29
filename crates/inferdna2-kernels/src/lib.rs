@@ -441,7 +441,7 @@ impl FwdKernels {
         gemv_iq_extra_batch_dev: vk.create_kernel(shaders::GEMV_IQ_EXTRA_BATCH_DEV, Some(32), 5, 36)?,
         gemv_q6k_gateup_dev: vk.create_kernel(shaders::GEMV_Q6K_GATEUP_DEV, Some(32), 4, 24)?,
         gemv_q6k_down_dev: vk.create_kernel(shaders::GEMV_Q6K_DOWN_DEV, Some(32), 4, 28)?,
-        qsa_prep: vk.create_kernel(shaders::QSA_PREP, None, 7, 32)?,
+        qsa_prep: vk.create_kernel(shaders::QSA_PREP, None, 7, 36)?,
     qsa_select: vk.create_kernel(shaders::QSA_SELECT, None, 3, 20)?,
     qsa_select_score: vk.create_kernel(shaders::QSA_SELECT_SCORE, None, 3, 16)?,
     qsa_select_topk: vk.create_kernel(shaders::QSA_SELECT_TOPK, None, 2, 16)?,
@@ -450,7 +450,7 @@ impl FwdKernels {
     qsa_attend_merge: vk.create_kernel(shaders::QSA_ATTEND_MERGE, None, 3, 16)?,
     qsa_attend_rows: vk.create_kernel(shaders::QSA_ATTEND_ROWS, Some(32), 5, 20)?,
     qsa_attend_rows_merge: vk.create_kernel(shaders::QSA_ATTEND_ROWS_MERGE, None, 3, 16)?,
-        qsa_prep_f16: vk.create_kernel(shaders::QSA_PREP_F16, None, 7, 32)?,
+        qsa_prep_f16: vk.create_kernel(shaders::QSA_PREP_F16, None, 7, 36)?,
         qsa_attend_f16: vk.create_kernel(shaders::QSA_ATTEND_F16, None, 5, 16)?,
         // Force wave32 subgroups: local 256 => 8 subgroups, one per query head.
         qsa_attend_gqa: vk.create_kernel(shaders::QSA_ATTEND_GQA, Some(32), 5, 16)?,
