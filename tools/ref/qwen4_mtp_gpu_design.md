@@ -30,6 +30,14 @@ requires `(l * 768)` as norms offset, so MTP needs its own `qsa_norms`
 region appended to the existing buffer (10th norm slot) — do **not** reuse
 a target layer's gamma. Steps 3–5 remain the critical path.
 
+Round 17 milestone: `qsa_norms` now has an extra 768-f32 slot at
+`l = n_layer = 40` packed from `blk.40.attn_q_norm/attn_k_norm/
+indexer.q_norm/indexer.k_norm` when `INF_QWEN4_MTP` is set
+(`[qwen4-mtp] QSA norms packed at norm slot 40`). This enables
+`qsa_prep` dispatch with `layer = 40` for the MTP QSA step using the
+existing norm descriptor layout. Remaining: own khist/vhist/pool buffers +
+descriptor sets (`ctx = 64`), then steps 3–5.
+
 ## Existing building blocks
 
 - `Qwen4Gpu` (Vulkan) already has: dense Q8_0/Q6_K/Q4_K/IQ GEMV, `mhc_norm`/`mhc_lo`/

@@ -2277,7 +2277,11 @@ impl Qwen4Gpu {
         let qsa_tmp = alloc_f32(&vk, 8704, false)?;
         let qsa_sel = alloc_f32(&vk, 2060, false)?;
         let qsa_attn = alloc_f32(&vk, (QSA_NH * QSA_HD) as u64, false)?;
-        let mut qsa_norms_bytes = vec![0u8; n_layer * 768 * 4];
+        #[cfg(feature = "qwen4-mtp")]
+        let qsa_norms_layers = n_layer + 1;
+        #[cfg(not(feature = "qwen4-mtp"))]
+        let qsa_norms_layers = n_layer;
+        let mut qsa_norms_bytes = vec![0u8; qsa_norms_layers * 768 * 4];
         let mut qsa_slots: Vec<Option<usize>> = vec![None; n_layer];
         let mut qsa_n = 0usize;
         for l in 0..n_layer {
@@ -2321,7 +2325,40 @@ impl Qwen4Gpu {
                     .copy_from_slice(&v.to_le_bytes());
             }
         }
-        let qsa_norms = alloc_bytes(&vk, (n_layer * 768 * 4) as u64)?;
+        #[cfg(feature = "qwen4-mtp")]
+        if let Some(path) = std::env::var("INF_QWEN4_MTP").ok() {
+            if let Ok(mg) = GgufSet::open(&path) {
+                let pre = format!("blk.{n_layer}.");
+                let qn = load_tensor_f32(&mg, &format!("{pre}attn_q_norm.weight"));
+                let kn = load_tensor_f32(&mg, &format!("{pre}attn_k_norm.weight"));
+                let iqn = load_tensor_f32(&mg, &format!("{pre}indexer.q_norm.weight"));
+                let ikn = load_tensor_f32(&mg, &format!("{pre}indexer.k_norm.weight"));
+                if let (Ok(qn), Ok(kn), Ok(iqn), Ok(ikn)) = (qn, kn, iqn, ikn) {
+                    if qn.len() == QSA_HD && kn.len() == QSA_HD
+                        && iqn.len() == QSA_IDX_DIM && ikn.len() == QSA_IDX_DIM
+                    {
+                        let base = n_layer * 768 * 4;
+                        for (i, v) in qn.iter().enumerate() {
+                            qsa_norms_bytes[base + i * 4..base + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                        for (i, v) in kn.iter().enumerate() {
+                            qsa_norms_bytes[base + (256 + i) * 4..base + (256 + i) * 4 + 4]
+                                .copy_from_slice(&v.to_le_bytes());
+                        }
+                        for (i, v) in iqn.iter().enumerate() {
+                            qsa_norms_bytes[base + (512 + i) * 4..base + (512 + i) * 4 + 4]
+                                .copy_from_slice(&v.to_le_bytes());
+                        }
+                        for (i, v) in ikn.iter().enumerate() {
+                            qsa_norms_bytes[base + (640 + i) * 4..base + (640 + i) * 4 + 4]
+                                .copy_from_slice(&v.to_le_bytes());
+                        }
+                        eprintln!("[qwen4-mtp] QSA norms packed at norm slot {n_layer}");
+                    }
+                }
+            }
+        }
+        let qsa_norms = alloc_bytes(&vk, qsa_norms_bytes.len() as u64)?;
         upload_bytes(&vk, &qsa_norms, &qsa_norms_bytes)?;
         let mut rope_bytes = vec![0u8; 32 * 4];
         for j in 0..32 {
