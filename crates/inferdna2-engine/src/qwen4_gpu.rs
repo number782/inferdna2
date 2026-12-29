@@ -766,6 +766,7 @@ struct MtpQsaGpu {
     attn: Buffer,
     proj_sets: Vec<vk::DescriptorSet>,
     wo_set: vk::DescriptorSet,
+    tab_word: u32,
 }
 
 /// GPU MTP draft stage for `blk.40` (step 3 of qwen4_mtp_gpu_design.md).
@@ -1177,20 +1178,70 @@ impl MtpQsaGpu {
         // (2048 f32) and writes into its O slot inside `qsa.o` at the element
         // offset `r * O_SLOT`; the weight offset is `mat.off` (bytes).
         let mut proj_sets = Vec::with_capacity(5);
-        for mat in [&mats[4], &mats[5], &mats[0], &mats[1], &mats[2]] {
+        for (os, mat) in [&mats[4], &mats[5], &mats[0], &mats[1], &mats[2]].iter().enumerate() {
             let k = match mat.ty {
                 GgmlType::BF16 => &kernels.gemv_bf16,
                 GgmlType::F32 => &kernels.gemv_f32,
                 _ => &kernels.gemv_q8k0,
             };
-            proj_sets.push(mk_set(vk, k, &[(&wb.buf, 0), (&mix, 0), (&o, 0)]));
+            let ooff = (os * O_SLOT * 4) as u64;
+            proj_sets.push(mk_set(vk, k, &[(&wb.buf, 0), (&mix, 0), (&o, ooff)]));
         }
         let wo_set = mk_set(vk, &kernels.gemv_q8k0, &[(&wb.buf, 0), (&attn, 0), (&wo_out, 0)]);
         eprintln!("[qwen4-mtp] own QSA GPU state: ctx {ctx} (layer {mtp_layer})");
         Ok(Self {
             khist, vhist, pool, prep_set, select_set, attend_set,
-            o, tmp, sel, attn, proj_sets, wo_set,
+            o, tmp, sel, attn, proj_sets, wo_set, tab_word: wb.tab_word,
         })
+    }
+
+    /// Full MTP QSA step: five input projections (from `mix` into O slots
+    /// 0..4), `qsa_prep` (layer = mtp_layer, slot 0), dense `qsa_select`,
+    /// `qsa_attend`, and `attn_output` -> `wo_out`.
+    fn step(
+        &self,
+        vk: &Vulkan,
+        kernels: &FwdKernels,
+        cmd: vk::CommandBuffer,
+        mats: &[MatRef],
+        mtp_layer: usize,
+        pos: u32,
+        theta_bits: u32,
+        eps_bits: u32,
+    ) -> Result<(), String> {
+        let n_cells = pos + 1;
+        let n_pool = n_cells / QSA_KPOOL as u32;
+        let n_sel = n_cells.min((QSA_TOPK + QSA_KPOOL - 1) as u32);
+        for (i, os) in [4usize, 5, 0, 1, 2].iter().enumerate() {
+            dispatch_gemv(vk, kernels, cmd, self.proj_sets[i], &mats[*os], self.tab_word)?;
+            barrier(vk, cmd);
+        }
+        kernels.qsa_prep.dispatch(
+            vk, cmd, self.prep_set,
+            &push_u32s(&[
+                mtp_layer as u32, 0, pos, Self::CTX as u32,
+                (mtp_layer * 768) as u32, theta_bits, eps_bits, 1,
+            ]),
+            [1, 1, 1],
+        );
+        barrier(vk, cmd);
+        kernels.qsa_select.dispatch(
+            vk, cmd, self.select_set,
+            &push_u32s(&[
+                n_cells, n_pool as u32, n_sel as u32, 0,
+                (1.0f32 / (QSA_IDX_DIM as f32).sqrt()).to_bits(),
+            ]),
+            [1, 1, 1],
+        );
+        barrier(vk, cmd);
+        kernels.qsa_attend.dispatch(
+            vk, cmd, self.attend_set,
+            &push_u32s(&[0, Self::CTX as u32, n_cells, n_sel as u32]),
+            [QSA_NH as u32, 1, 1],
+        );
+        barrier(vk, cmd);
+        dispatch_gemv(vk, kernels, cmd, self.wo_set, &mats[3], self.tab_word)?;
+        Ok(())
     }
 }
 
