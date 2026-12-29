@@ -768,6 +768,13 @@ struct MtpQsaGpu {
     wo_set: vk::DescriptorSet,
 }
 
+/// GPU MTP draft stage for `blk.40` (step 3 of qwen4_mtp_gpu_design.md).
+#[cfg(feature = "qwen4-mtp")]
+pub(crate) struct MtpDraftStage {
+    pub hnorm_set: vk::DescriptorSet,
+    pub wo_set: vk::DescriptorSet,
+}
+
 #[cfg(feature = "qwen4-mtp")]
 struct MtpDenseGpu {
     wb: WBuf,
@@ -799,6 +806,10 @@ struct MtpDenseGpu {
     /// Cached GEMV sets reading `x` (4096 f32 QSA inputs or MTP eh_proj
     /// concat vector) and writing `o` (2048 f32).
     gemv_sets: std::cell::RefCell<std::collections::HashMap<(GgmlType, u32), vk::DescriptorSet>>,
+    /// mhc_norm set for `nextn.hnorm` (F32 weights, hc=1 over 8192 f32).
+    hnorm_set: vk::DescriptorSet,
+    /// GEMV set for `attn_output [4096, 2048]` reading qsa.attn, writing wo_out.
+    wo_set: vk::DescriptorSet,
 }
 
 #[cfg(feature = "qwen4-mtp")]
@@ -1037,15 +1048,24 @@ impl MtpDenseGpu {
         let combine_ffn = mk_set(vk, &kernels.mhc_combine, &[(&res, 0), (&mix, 0), (&inj, 0)]);
         let mhc_lo_set = mk_set(vk, &kernels.mhc_lo, &[(&proj, 0), (&lo, 0), (&inj, 0)]);
         let mhc_mixed_set = mk_set(vk, &kernels.mhc_mixed, &[(&xn, 0), (&gate, 0), (&mix, 0)]);
+        let hnorm_off = mats[23].off as u64 * 4; // F32 element offset -> bytes
+        let hnorm_set = mk_set(vk, &kernels.mhc_norm, &[(&res, 0), (&wb.buf, hnorm_off), (&xn, 0)]);
         let qsa = MtpQsaGpu::open(
             vk, kernels, qsa_norms, qsa_rope_inv, mtp_layer,
             &wb, &mats, &mix, &wo_out,
         ).ok();
+        let hnorm_off = mats[23].off as u64 * 4; // F32 element offset -> bytes
+        let hnorm_set = mk_set(vk, &kernels.mhc_norm, &[(&res, 0), (&wb.buf, hnorm_off), (&xn, 0)]);
+        let wo_set = qsa.as_ref().map(|q| q.wo_set).unwrap_or_else(|| {
+            mk_set(vk, &kernels.gemv_q8k0, &[(&wb.buf, 0), (&res, 0), (&wo_out, 0)])
+        });
         Ok(Self {
             wb, mats, x, x_host, o, qsa,
             res, res_host, xn, proj, lo, gate, mix, inj, wo_in, wo_out,
             norm_set_attn, norm_set_ffn, combine_attn, combine_ffn, mhc_lo_set, mhc_mixed_set,
             gemv_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
+            hnorm_set,
+            wo_set,
         })
     }
 
