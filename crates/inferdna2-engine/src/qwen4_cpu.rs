@@ -1036,7 +1036,29 @@ impl Qwen4Cpu {
 
     /// Decode one token; leaves logits for the next position.
     pub fn decode_token(&mut self, token: u32) -> Result<(), String> {
-        self.step(token).map(|_| ())
+        self.step(token)?;
+        // Keep MTP QSA KV/pool in lockstep with accepted target tokens when
+        // the GPU MTP draft path is active (INF_QWEN4_MTP_GPU_DRAFT=1).
+        #[cfg(feature = "qwen4-mtp")]
+        if std::env::var("INF_QWEN4_MTP_GPU_DRAFT")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            if let (Some(gpu), Some(mtp)) = (&self.gpu, &self.mtp) {
+                if let Ok(h) = self.last_residual() {
+                    let pos = (self.tokens.len() - 1) as u32;
+                    if let Ok((e_norm, h_norm)) = mtp.nextn_norm_inputs(token, &h) {
+                        if let Some(r) = gpu.mtp_qsa_advance(
+                            &e_norm, &h_norm, pos,
+                            mtp.mtp_theta().to_bits(), mtp.mtp_eps().to_bits(), mtp.n_layer(),
+                        ) {
+                            r?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     // ---- round 111: full-state snapshots for prompt-prefix reuse ----
@@ -2081,6 +2103,15 @@ impl Qwen4Cpu {
                     mtp.mtp_theta().to_bits(), mtp.mtp_eps().to_bits(), mtp.n_layer(),
                 ) {
                     let res = res?;
+                    if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+                        let hr = mtp.forward_for_compare(h_in, token, pos, &e_norm, &h_norm);
+                        let mut md = 0f32;
+                        for i in 0..res.len().min(hr.len()) {
+                            md = md.max((res[i] - hr[i]).abs());
+                        }
+                        eprintln!("[mtp-gpu-compare] pos={pos} token={token} res_maxdiff={md:.4} res0_gpu={:.4} res0_host={:.4}",
+                            res[0], hr[0]);
+                    }
                     self.mtp_chain_h = Some(res.clone());
                     let hvec = mtp.moe_and_head(&res);
                     if need_logits {

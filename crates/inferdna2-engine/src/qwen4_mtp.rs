@@ -524,6 +524,47 @@ impl Qwen4Mtp {
     pub fn n_layer(&self) -> usize { self.el }
     /// Compute the two small `nextn` norm inputs for the GPU draft stage.
     #[cfg(feature = "qwen4-mtp")]
+    /// Host forward for comparing the GPU draft chain on identical norm inputs.
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn forward_for_compare(&mut self, h_in: &[f32], token: u32, pos: usize, e_norm: &[f32], h_norm: &[f32]) -> Vec<f32> {
+        let (hidden, hc, eps, lo_rank) = (self.hidden, self.hc, self.eps, self.lo_rank);
+        let nt = qwen4_threads();
+        let mut res = vec![0f32; hc * hidden];
+        for s in 0..hc {
+            let mut inp = Vec::with_capacity(2 * hidden);
+            inp.extend_from_slice(e_norm);
+            inp.extend_from_slice(&h_norm[s * hidden..(s + 1) * hidden]);
+            let o = matvec_f32_par(&self.eh_proj, hidden, 2 * hidden, &inp, nt);
+            res[s * hidden..(s + 1) * hidden].copy_from_slice(&o);
+        }
+        if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+            eprintln!("[mtp-cmp] host eh_proj len={} w0={:.5}", self.eh_proj.len(), self.eh_proj[0]);
+            eprintln!("[mtp-cmp] host eh_res0={:.4} eh_res1={:.4}", res[0], res[1]);
+        }
+        let attn_mix = mhc_mix_par(&res, hc, hidden, &self.hc_attn_norm, &self.hc_attn_down, lo_rank, &self.hc_attn_up, eps, nt);
+        let qsa_shape = QsaAttnShape {
+            hidden, n_head: self.n_head, n_kv: self.n_kv, hd: self.hd,
+            idx_h: self.q4.indexer_heads as usize, idx_dim: self.q4.indexer_key_len as usize,
+            kpool: self.q4.kpool as usize, top_k: self.q4.indexer_top_k as usize,
+            n_rot: self.n_rot, theta: self.theta, eps,
+        };
+        let (attn, _sel, _mask, knew, vraw) = qsa_attention_step_hist(
+            &attn_mix.mixed, pos, &self.st.k_hist, &self.st.v_hist, &mut self.st.pool,
+            &QsaAttnWeights {
+                wq: &self.attn_q, wk: &self.attn_k, wv: &self.attn_v, wo: &self.attn_o,
+                q_norm: &self.q_norm, k_norm: &self.k_norm, idx_q: &self.idx_q, idx_k: &self.idx_k,
+                idx_q_norm: &self.idx_q_norm, idx_k_norm: &self.idx_k_norm,
+            }, &qsa_shape,
+        );
+        self.st.k_hist.extend_from_slice(&knew);
+        self.st.v_hist.extend_from_slice(&vraw);
+        mhc_combine(&mut res, &attn, &attn_mix.inject, hc, hidden);
+        let ffn_mix = mhc_mix_par(&res, hc, hidden, &self.hc_ffn_norm, &self.hc_ffn_down, lo_rank, &self.hc_ffn_up, eps, nt);
+        let moe_out = self.moe(&ffn_mix.mixed).unwrap_or_else(|_| vec![0f32; hidden]);
+        mhc_combine(&mut res, &moe_out, &ffn_mix.inject, hc, hidden);
+        res
+    }
+
     pub fn nextn_norm_inputs(&self, token: u32, h_in: &[f32]) -> Result<(Vec<f32>, Vec<f32>), String> {
         let e = self.tok_embd.row(&self.g, token as usize)?;
         let e_norm = rmsnorm(&e, &self.enorm, self.eps);

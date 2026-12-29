@@ -1168,6 +1168,10 @@ impl MtpDenseGpu {
         let set = self.gemv_set(vk, kernels, &self.mats[15]);
         let mut inp = vec![0f32; 2 * hidden];
         inp[..hidden].copy_from_slice(&e_norm[..hidden]);
+        if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+            eprintln!("[mtp-cmp] gpu in_dim={} out_dim={} inp0={:.5} inp2048={:.5} e0={:.5}",
+                self.mats[15].in_dim, self.mats[15].out_dim, inp[0], inp[2048], e_norm[0]);
+        }
         for s in 0..hc {
             inp[hidden..].copy_from_slice(&h_norm[s * hidden..(s + 1) * hidden]);
             unsafe {
@@ -1231,6 +1235,15 @@ impl MtpDenseGpu {
     ) -> Result<(), String> {
         let qsa = self.qsa.as_ref().ok_or("MTP QSA state missing")?;
         self.eh_proj_all(vk, kernels, cmd, e_norm, h_norm)?;
+        if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+            let mut v = vec![0f32; 8];
+            unsafe {
+                let p = vk.map_raw(&self.res_host) as *const f32;
+                std::ptr::copy_nonoverlapping(p, v.as_mut_ptr(), 8);
+                vk.unmap(&self.res_host);
+            }
+            eprintln!("[mtp-cmp] gpu eh_res0={:.4} eh_res1={:.4}", v[0], v[1]);
+        }
         barrier(vk, cmd);
         kernels.mhc_norm.dispatch(vk, cmd, self.norm_set_attn, &push_u32s(&[2048, 4, eps_bits]), [4, 1, 1]);
         barrier(vk, cmd);
@@ -1286,6 +1299,42 @@ impl MtpDenseGpu {
             vk.unmap(&self.res_host);
         }
         out
+    }
+
+    /// Advance the MTP QSA KV/pool state by one target token (catch-up or
+    /// lockstep). Runs eh_proj -> mHC attn read -> MTP QSA projections +
+    /// qsa_prep, without select/attend/wo/MoE or head.
+    pub fn mtp_qsa_advance(
+        &self,
+        vk: &Vulkan,
+        kernels: &FwdKernels,
+        cmd: vk::CommandBuffer,
+        e_norm: &[f32],
+        h_norm: &[f32],
+        pos: u32,
+        theta_bits: u32,
+        eps_bits: u32,
+        mtp_layer: usize,
+    ) -> Result<(), String> {
+        let qsa = self.qsa.as_ref().ok_or("MTP QSA state missing")?;
+        self.eh_proj_all(vk, kernels, cmd, e_norm, h_norm)?;
+        barrier(vk, cmd);
+        kernels.mhc_norm.dispatch(vk, cmd, self.norm_set_attn, &push_u32s(&[2048, 4, eps_bits]), [4, 1, 1]);
+        barrier(vk, cmd);
+        dispatch_gemv(vk, kernels, cmd, self.mhc_down_set, &self.mats[6], self.wb.tab_word)?;
+        barrier(vk, cmd);
+        kernels.mhc_lo.dispatch(vk, cmd, self.mhc_lo_set, &push_u32s(&[256, 4, (1.0f32 / 4.0).to_bits()]), [1, 1, 1]);
+        barrier(vk, cmd);
+        dispatch_gemv(vk, kernels, cmd, self.mhc_up_set, &self.mats[7], self.wb.tab_word)?;
+        barrier(vk, cmd);
+        kernels.mhc_mixed.dispatch(vk, cmd, self.mhc_mixed_set, &push_u32s(&[2048, 4]), [8, 1, 1]);
+        barrier(vk, cmd);
+        qsa.prep_only(vk, kernels, cmd, &self.mats, mtp_layer, pos, theta_bits, eps_bits)?;
+        vk.end_cmd(cmd);
+        let fence = vk.create_fence();
+        vk.submit_wait(vk.compute.handle, cmd, fence);
+        unsafe { vk.device.destroy_fence(fence, None) };
+        Ok(())
     }
 
     /// `eh_proj [4096, 2048] @ concat(e_norm, h_norm[s])` for one stream.
@@ -1454,6 +1503,33 @@ impl MtpQsaGpu {
         Ok(())
     }
 
+    /// Advance MTP QSA KV/pool state by one token (projections + qsa_prep
+    /// only; no select/attend/wo). `mix` holds the mHC attn-read vector.
+    pub fn prep_only(
+        &self,
+        vk: &Vulkan,
+        kernels: &FwdKernels,
+        cmd: vk::CommandBuffer,
+        mats: &[MatRef],
+        mtp_layer: usize,
+        pos: u32,
+        theta_bits: u32,
+        eps_bits: u32,
+    ) -> Result<(), String> {
+        for (i, os) in [4usize, 5, 0, 1, 2].iter().enumerate() {
+            dispatch_gemv(vk, kernels, cmd, self.proj_sets[i], &mats[*os], self.tab_word)?;
+            barrier(vk, cmd);
+        }
+        kernels.qsa_prep.dispatch(
+            vk, cmd, self.prep_set,
+            &push_u32s(&[
+                mtp_layer as u32, 0, pos, Self::CTX as u32,
+                (mtp_layer * 768) as u32, theta_bits, eps_bits, 1,
+            ]),
+            [1, 1, 1],
+        );
+        Ok(())
+    }
 }
 
 fn table_words() -> Vec<u32> {
@@ -4443,6 +4519,23 @@ impl Qwen4Gpu {
     }
     /// Upload `hvec` then dispatch GPU draft head + argmax in one submit
     /// (8 B readback). Returns None if the GPU head is unavailable.
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn mtp_qsa_advance(
+        &self,
+        e_norm: &[f32],
+        h_norm: &[f32],
+        pos: u32,
+        theta_bits: u32,
+        eps_bits: u32,
+        n_layer: usize,
+    ) -> Option<Result<(), String>> {
+        let dense = self.mtp_head.as_ref()?.dense.as_ref()?;
+        Some(dense.mtp_qsa_advance(
+            &self.vk, &self.kernels, self.cmd,
+            e_norm, h_norm, pos, theta_bits, eps_bits, n_layer,
+        ))
+    }
+
     #[cfg(feature = "qwen4-mtp")]
     pub fn mtp_head_argmax_for(&self, hvec: &[f32]) -> Option<u32> {
         let m = self.mtp_head.as_ref()?;
