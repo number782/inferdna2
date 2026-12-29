@@ -367,6 +367,9 @@ pub struct Qwen4Cpu {
     /// MTP QSA history cell count (separate from target RoPE position).
     #[cfg(feature = "qwen4-mtp")]
     mtp_kv_pos: u32,
+    /// Target residuals per prompt row for MTP QSA catch-up.
+    #[cfg(feature = "qwen4-mtp")]
+    mtp_prompt_res: Vec<Vec<f32>>,
     max_ctx: usize,
     pub trace: bool,
 }
@@ -766,6 +769,8 @@ impl Qwen4Cpu {
             mtp_chain_h: None,
             #[cfg(feature = "qwen4-mtp")]
             mtp_kv_pos: 0,
+            #[cfg(feature = "qwen4-mtp")]
+            mtp_prompt_res: Vec::new(),
             max_ctx: default_max_ctx,
             trace: std::env::var("INF_QWEN4_CPU_TRACE").is_ok(),
         };
@@ -990,6 +995,17 @@ impl Qwen4Cpu {
             } else {
                 self.gpu_dirty = true;
             }
+            #[cfg(feature = "qwen4-mtp")]
+            if std::env::var("INF_QWEN4_MTP_GPU_DRAFT")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+            {
+                let dim = hc * hidden;
+                let gpu = self.gpu.as_ref().ok_or("prefill_batch: GPU missing")?;
+                for r in 0..m {
+                    self.mtp_prompt_res.push(gpu.finish_batch_res_row(r, dim)?);
+                }
+            }
             let done = off + m;
             while si < snap_after.len() && snap_after[si] == done {
                 self.sync_gpu_before_host()?;
@@ -1005,6 +1021,34 @@ impl Qwen4Cpu {
 
     fn prefill_batch(&mut self, ids: &[u32]) -> Result<(), String> {
         self.prefill_batch_snap(ids, &[])?;
+        Ok(())
+    }
+
+    #[cfg(feature = "qwen4-mtp")]
+    fn mtp_qsa_catchup(&mut self, ids: &[u32]) -> Result<(), String> {
+        let hdim = self.cfg.hidden as usize * self.q4.hc_count as usize;
+        if self.mtp_prompt_res.len() < ids.len() {
+            return Err(format!(
+                "mtp_qsa_catchup: {} residuals < {} prompt tokens",
+                self.mtp_prompt_res.len(), ids.len()));
+        }
+        let zeros = vec![0f32; hdim];
+        for q in 0..ids.len() {
+            let h_in = if q == 0 { &zeros } else { &self.mtp_prompt_res[q - 1] };
+            let (e_norm, h_norm) = self.mtp.as_mut().ok_or("MTP not enabled")?
+                .nextn_norm_inputs(ids[q], h_in)?;
+            let mtp = self.mtp.as_mut().ok_or("MTP not enabled")?;
+            let gpu = self.gpu.as_ref().ok_or("GPU missing")?;
+            if let Some(r) = gpu.mtp_qsa_advance(
+                &e_norm, &h_norm, q as u32,
+                mtp.mtp_theta().to_bits(), mtp.mtp_eps().to_bits(), mtp.n_layer(), q as u32,
+            ) {
+                r?;
+            }
+        }
+        self.mtp_kv_pos = ids.len() as u32;
+        self.mtp_prompt_res.clear();
+        eprintln!("[qwen4-mtp] QSA GPU catch-up over {} prompt tokens", ids.len());
         Ok(())
     }
 
@@ -1175,7 +1219,7 @@ impl Qwen4Cpu {
         self.tokens = tokens;
         self.last_logits.clear();
         #[cfg(feature = "qwen4-mtp")]
-        { self.mtp_chain_h = None; self.mtp_kv_pos = 0; }
+        { self.mtp_chain_h = None; self.mtp_kv_pos = 0; self.mtp_prompt_res.clear(); }
         self.gpu_dirty = false;
         if let Some(g) = &self.gpu {
             g.end_prefill();
@@ -1299,7 +1343,15 @@ impl Qwen4Cpu {
         // Round-130: layer-major batch prefill when eligible; snapshot
         // boundaries are honoured by clamping chunks to them.
         if self.batch_prefill_eligible(ids) {
-            return self.prefill_batch_snap(ids, snap_after);
+            self.prefill_batch_snap(ids, snap_after)?;
+            #[cfg(feature = "qwen4-mtp")]
+            if std::env::var("INF_QWEN4_MTP_GPU_DRAFT")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+            {
+                self.mtp_qsa_catchup(ids)?;
+            }
+            return Ok(Vec::new());
         }
         if !self.supports_state_snapshot() {
             self.prefill(ids)?;

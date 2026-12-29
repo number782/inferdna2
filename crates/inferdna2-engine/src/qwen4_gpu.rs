@@ -4825,6 +4825,47 @@ impl Qwen4Gpu {
         ))
     }
 
+    /// Read host-visible `batch_res_host` row `r` (`dim` f32).
+    pub fn batch_res_row(&self, r: usize, dim: usize) -> Vec<f32> {
+        let mut out = vec![0f32; dim];
+        unsafe {
+            let p = self.vk.map_raw(&self.batch_res_host) as *const f32;
+            std::ptr::copy_nonoverlapping(p.add(r * dim), out.as_mut_ptr(), dim);
+            self.vk.unmap(&self.batch_res_host);
+        }
+        out
+    }
+
+    /// Copy device `batch_res[r]` to `batch_res_host` and return its f32 row
+    /// (post-layer combined residual, used to catch MTP QSA up over the prompt).
+    pub fn finish_batch_res_row(&self, r: usize, dim: usize) -> Result<Vec<f32>, String> {
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        unsafe { self.vk.device.cmd_copy_buffer(
+            self.cmd, self.batch_res[r].buffer, self.batch_res_host.buffer,
+            &[vk::BufferCopy {
+                src_offset: 0,
+                dst_offset: (r * dim * 4) as u64,
+                size: (dim * 4) as u64,
+            }],
+        ) };
+        unsafe { self.vk.device.cmd_pipeline_barrier(
+            self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier {
+                src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                dst_access_mask: vk::AccessFlags::HOST_READ,
+                ..Default::default()
+            }],
+            &[], &[],
+        ) };
+        self.vk.end_cmd(self.cmd);
+        let fence = self.vk.create_fence();
+        self.vk.submit_wait(self.vk.compute.handle, self.cmd, fence);
+        unsafe { self.vk.device.destroy_fence(fence, None) };
+        Ok(self.batch_res_row(r, dim))
+    }
+
     #[cfg(feature = "qwen4-mtp")]
     pub fn mtp_qsa_advance(
         &self,

@@ -98,7 +98,11 @@ MTP implementation steps (in `crates/inferdna2-engine/src/qwen4_gpu.rs`,
    host `Qwen4Mtp::moe_and_head` does FFN/MoE + `hc_head` mix; GPU head +
    argmax finishes the draft.
 6. `MtpDenseGpu::mtp_qsa_advance` (`prep_only`) runs on each accepted target
-   token in `Qwen4Cpu::decode_token` to keep MTP QSA in lockstep.
+   token in `Qwen4Cpu::decode_token` to keep MTP QSA in lockstep. At the end of
+   batch prefill (`INF_QWEN4_BATCH=1`), `mtp_qsa_catchup` reads each row's
+   post-layer residual from `batch_res` and advances MTP QSA over the prompt
+   (`h_0=0`, `h_q=residual[q-1]`, `rope_pos=kv_pos=q`), lifting draft acceptance
+   from 34.8% to 55.0% on `"2+2"`.
 7. `session.rs` verifies the draft block with `Qwen4Cpu::verify_drafts`,
    enforces greedy argmax acceptance, and rolls back via `Q4SN`
    `snapshot_state`/`restore_state` + accepted-token decode.
@@ -109,10 +113,11 @@ Diagnostics: `INF_QWEN4_MTP_GPU_HEAD=0` (host head),
 `INF_QWEN4_MTP_GPU_COMPARE=1` (host-vs-GPU draft residual diff),
 `INF_SPEC_DEBUG=1` (per-round draft/verify ms).
 
-Known incomplete: GPU draft `eh_proj` currently diverges from host
-(`INF_QWEN4_MTP_GPU_COMPARE` max diff ~18.7), MTP QSA prompt catch-up is not
-implemented, and `verify_drafts` is still sequential rather than batched.
-Consequently `--spec mtp` remains slower than non-spec and is feature-gated.
+Known incomplete: `qsa_prep` (q/gate/K/V) and `eh_proj` now match host
+bit-for-bit under `INF_QWEN4_MTP_GPU_COMPARE`; remaining residual diff (~9)
+comes from MTP QSA history/rounding, and `verify_drafts` is still sequential
+rather than batched. At 36 slots, `"2+2"` draft acceptance is 55% but
+`--spec mtp` is 5.4 tok/s vs 15.6 tok/s non-spec, so it stays feature-gated.
 
 ## 5. Long prompts and >32k
 
