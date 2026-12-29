@@ -728,6 +728,129 @@ pub struct Qwen4Gpu {
     prefill_phase: std::cell::Cell<bool>,
     prefill_admit: std::cell::Cell<u32>,
     pub calls: std::cell::Cell<u64>,
+    /// GPU-native MTP draft head (`blk.40`) loaded via `--mtp`; only the
+    /// `output.weight` (Q8_0) is staged on device to replace the 470 ms host
+    /// head matvec in `Qwen4Mtp::forward`.
+    #[cfg(feature = "qwen4-mtp")]
+    mtp_head: Option<MtpHeadGpu>,
+}
+
+#[cfg(feature = "qwen4-mtp")]
+struct MtpHeadGpu {
+    wb: WBuf,
+    set: vk::DescriptorSet,
+    off: u32,
+    in_dim: u32,
+    out_dim: u32,
+    hx: Buffer,
+    hx_host: Buffer,
+    ho: Buffer,
+}
+
+#[cfg(feature = "qwen4-mtp")]
+impl MtpHeadGpu {
+    fn open(vk: &Vulkan, kernels: &FwdKernels, path: &str) -> Result<Self, String> {
+        let g = GgufSet::open(path).map_err(|e| format!("MTP head open {path}: {e}"))?;
+        let t = g
+            .tensor("output.weight")
+            .ok_or("MTP head: missing output.weight")?;
+        if t.ty != GgmlType::Q8_0 {
+            return Err(format!("MTP head: output.weight must be Q8_0, got {}", t.ty.name()));
+        }
+        let b = g
+            .tensor_bytes("output.weight")
+            .ok_or("MTP head: cannot read output.weight")?;
+        let in_dim = *t.dims.first().ok_or("MTP head: bad output.weight dims")? as u32;
+        let out_dim = *t.dims.get(1).ok_or("MTP head: bad output.weight dims")? as u32;
+        let hx = alloc_f32(vk, in_dim as u64, false)?;
+        let hx_host = alloc_f32(vk, in_dim as u64, true)?;
+        let ho = alloc_f32(vk, out_dim as u64, true)?;
+        let (wb, offs) = build_weight_buffer(vk, kernels, &[b], &hx, &ho, &ho)?;
+        let set = mk_set(vk, &kernels.gemv_i8_q8k0, &[(&wb.buf, 0), (&hx, 0), (&ho, 0)]);
+        eprintln!(
+            "[qwen4-mtp] GPU head: {} ({}x{}, {:.1} MiB)",
+            path,
+            out_dim,
+            in_dim,
+            b.len() as f64 / (1024.0 * 1024.0)
+        );
+        Ok(Self {
+            wb,
+            set,
+            off: offs[0] as u32,
+            in_dim,
+            out_dim,
+            hx,
+            hx_host,
+            ho,
+        })
+    }
+
+    /// Replace the host ~465 ms Q8_0 head matvec with the int8-dot
+    /// `gemv_i8_q8k0` kernel (16 rows/WG, same as the target lm_head).
+    fn logits(
+        &self,
+        vk: &Vulkan,
+        kernels: &FwdKernels,
+        cmd: vk::CommandBuffer,
+        x: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        unsafe {
+            let p = vk.map_raw(&self.hx_host) as *mut f32;
+            std::ptr::copy_nonoverlapping(x.as_ptr(), p, x.len().min(self.in_dim as usize));
+            vk.unmap(&self.hx_host);
+        }
+        vk.reset_cmd(cmd);
+        vk.begin_cmd(cmd);
+        #[cfg(feature = "qwen4-mtp")]
+        let _ = kernels;
+        unsafe { vk.device.cmd_copy_buffer(
+            cmd,
+            self.hx_host.buffer,
+            self.hx.buffer,
+            &[vk::BufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                size: self.in_dim as u64 * 4,
+            }],
+        ) };
+        barrier(vk, cmd);
+        kernels.gemv_i8_q8k0.dispatch(
+            vk,
+            cmd,
+            self.set,
+            &push_u32s(&[self.off, self.in_dim, self.out_dim]),
+            [(self.out_dim / 16).max(1), 1, 1],
+        );
+        // Make the SHADER_WRITE visible to the host before queue submission
+        // completes (the copy->GEMV barrier above is COMPUTE->COMPUTE only).
+        unsafe {
+            vk.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier {
+                    src_access_mask: vk::AccessFlags::SHADER_WRITE,
+                    dst_access_mask: vk::AccessFlags::HOST_READ,
+                    ..Default::default()
+                }],
+                &[],
+                &[],
+            );
+        }
+        vk.end_cmd(cmd);
+        let fence = vk.create_fence();
+        vk.submit_wait(vk.compute.handle, cmd, fence);
+        unsafe { vk.device.destroy_fence(fence, None) };
+        let mut out = vec![0f32; self.out_dim as usize];
+        unsafe {
+            let p = vk.map_raw(&self.ho) as *const f32;
+            std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), out.len());
+            vk.unmap(&self.ho);
+        }
+        Ok(out)
+    }
 }
 
 fn table_words() -> Vec<u32> {
@@ -1286,6 +1409,17 @@ impl Qwen4Gpu {
         } else {
             None
         };
+        #[cfg(feature = "qwen4-mtp")]
+        let mtp_head = std::env::var("INF_QWEN4_MTP")
+            .ok()
+            .filter(|_| std::env::var("INF_QWEN4_MTP_GPU_HEAD").map(|v| v != "0").unwrap_or(true))
+            .and_then(|p| match MtpHeadGpu::open(&vk, &kernels, &p) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    eprintln!("[qwen4-mtp] GPU head disabled ({e})");
+                    None
+                }
+            });
         let gdn_blk_dev = alloc_f32(&vk, hidden as u64, false)?;
         let moe_out_dev = alloc_f32(&vk, hidden as u64, false)?;
         let mhc_combine_moe_set = mk_set(
@@ -2223,6 +2357,8 @@ impl Qwen4Gpu {
             prefill_phase: std::cell::Cell::new(false),
             prefill_admit: std::cell::Cell::new(4),
             calls: std::cell::Cell::new(0),
+            #[cfg(feature = "qwen4-mtp")]
+            mtp_head,
         })
     }
 
@@ -3633,6 +3769,17 @@ impl Qwen4Gpu {
             self.vk.unmap(b);
         }
         v
+    }
+
+    /// GPU-accelerated Q8_0 draft head for `--spec mtp` (replaces the ~470 ms
+    /// host matvec with a single `gemv_i8_q8k0` dispatch).
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn mtp_head_logits(&self, hvec: &[f32]) -> Option<Result<Vec<f32>, String>> {
+        self.mtp_head.as_ref().map(|m| m.logits(&self.vk, &self.kernels, self.cmd, hvec))
+    }
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn has_mtp_head(&self) -> bool {
+        self.mtp_head.is_some()
     }
 
     /// Debug: download the per-layer MoE meta (round 106). Must only be called

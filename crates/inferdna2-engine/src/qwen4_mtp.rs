@@ -295,6 +295,9 @@ pub struct MtpForward {
     pub h: Vec<f32>,
     /// Draft logits `[vocab]` when requested.
     pub logits: Vec<f32>,
+    /// Head-mixer output `[hidden]` for an external GPU head matvec.
+    #[cfg(feature = "qwen4-mtp")]
+    pub hvec: Vec<f32>,
 }
 
 /// Standalone Qwen4 MTP draft engine (host reference path).
@@ -486,6 +489,15 @@ impl Qwen4Mtp {
         );
     }
 
+    /// Host fallback for the draft head (used when no GPU MTP head is loaded).
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn head_logits(&self, hvec: &[f32]) -> Vec<f32> {
+        let nt = qwen4_threads();
+        let t = std::time::Instant::now();
+        let o = self.out_mat.matvec(&self.g, None, hvec, nt).unwrap_or_default();
+        o
+    }
+
     fn moe(&self, x: &[f32]) -> Result<Vec<f32>, String> {
         let (hidden, ff, n_experts, n_used) = (self.hidden, self.ff, self.n_experts, self.n_used);
         let nt = qwen4_threads();
@@ -651,7 +663,7 @@ impl Qwen4Mtp {
         let moe_out = self.moe(&ffn_mix.mixed)?;
         mhc_combine(&mut res, &moe_out, &ffn_mix.inject, hc, hidden);
         // 5) Optional draft head: hc_head mixer -> shared output.weight.
-        let logits = if need_logits {
+        let hvec = if need_logits {
             let hvec = mhc_head_mix_par(
                 &res,
                 hc,
@@ -663,11 +675,24 @@ impl Qwen4Mtp {
                 eps,
                 nt,
             );
-            self.out_mat.matvec(&self.g, None, &hvec, nt)?
+            Some(hvec)
         } else {
-            Vec::new()
+            None
         };
-        Ok(MtpForward { h: res, logits })
+        #[cfg(feature = "qwen4-mtp")]
+        let (logits, hvec) = (Vec::new(), hvec.unwrap_or_default());
+        #[cfg(not(feature = "qwen4-mtp"))]
+        let (logits, hvec) = if let Some(hvec) = hvec {
+            (self.out_mat.matvec(&self.g, None, &hvec, nt)?, Vec::new())
+        } else {
+            (Vec::<f32>::new(), Vec::<f32>::new())
+        };
+        Ok(MtpForward {
+            h: res,
+            logits,
+            #[cfg(feature = "qwen4-mtp")]
+            hvec,
+        })
     }
 
     fn snapshot_state(&self) -> MtpState {

@@ -349,6 +349,10 @@ pub struct Qwen4Cpu {
     last_res: Vec<f32>,
     #[cfg(feature = "qwen4-mtp")]
     mtp: Option<Qwen4Mtp>,
+    /// Optional GPU draft head (from `gpu.mtp_head_logits`); replaces the
+    /// 470 ms host Q8_0 head matvec when available.
+    #[cfg(feature = "qwen4-mtp")]
+    mtp_gpu_head: bool,
     max_ctx: usize,
     pub trace: bool,
 }
@@ -736,6 +740,8 @@ impl Qwen4Cpu {
             last_res: Vec::new(),
             #[cfg(feature = "qwen4-mtp")]
             mtp: None,
+            #[cfg(feature = "qwen4-mtp")]
+            mtp_gpu_head: false,
             max_ctx: default_max_ctx,
             trace: std::env::var("INF_QWEN4_CPU_TRACE").is_ok(),
         };
@@ -2013,6 +2019,7 @@ impl Qwen4Cpu {
     #[cfg(feature = "qwen4-mtp")]
     pub fn enable_mtp(&mut self, path: impl AsRef<std::path::Path>) -> Result<(), String> {
         self.mtp = Some(Qwen4Mtp::open(&self.cfg, path)?);
+        self.mtp_gpu_head = self.gpu.as_ref().map(|g| g.has_mtp_head()).unwrap_or(false);
         Ok(())
     }
 
@@ -2030,7 +2037,20 @@ impl Qwen4Cpu {
         need_logits: bool,
     ) -> Result<Vec<f32>, String> {
         let mtp = self.mtp.as_mut().ok_or("Qwen4 MTP not enabled")?;
-        Ok(mtp.forward(h_in, token, pos, need_logits)?.logits)
+        let out = mtp.forward(h_in, token, pos, need_logits)?;
+        if need_logits && self.mtp_gpu_head {
+            if let Some(gpu) = &self.gpu {
+                if let Some(lg) = gpu.mtp_head_logits(&out.hvec) {
+                    let lg = lg?;
+                    return Ok(lg);
+                }
+            }
+        }
+        if need_logits {
+            let lg = mtp.head_logits(&out.hvec);
+            return Ok(lg);
+        }
+        Ok(out.logits)
     }
 
     #[cfg(feature = "qwen4-mtp")]

@@ -883,6 +883,14 @@ impl Session {
         }
         let native_ctx = cfg.context_length.max(1);
         let ctx = o.ctx.unwrap_or(16384).max(1).min(native_ctx);
+        #[cfg(feature = "qwen4-mtp")]
+        if matches!(o.spec_mode, SpecMode::Mtp) {
+            if let Some(path) = o.mtp_model.as_deref() {
+                // Qwen4Gpu::open reads INF_QWEN4_MTP to size/load the GPU
+                // draft head before the host engine is constructed.
+                unsafe { std::env::set_var("INF_QWEN4_MTP", path) };
+            }
+        }
         let mut eng = Qwen4Cpu::open_with_ctx(model, ctx as usize)?;
         eng.set_max_ctx(ctx as usize);
         #[cfg(feature = "qwen4-mtp")]
@@ -892,7 +900,6 @@ impl Session {
                 .as_deref()
                 .ok_or("--spec mtp requires --mtp <mtp.gguf> for qwen4exp")?;
             eng.enable_mtp(path)?;
-            unsafe { std::env::set_var("INF_QWEN4_MTP", path) };
         }
         #[cfg(not(feature = "qwen4-mtp"))]
         if matches!(o.spec_mode, SpecMode::Mtp) {
