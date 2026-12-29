@@ -6,6 +6,12 @@ snapshot rollback + feed ~120–180 ms/round → **5.5–6.1 tok/s** vs **15.6�
 non-spec. Strata on the same RX 6600M gets 37.9 tok/s with `--mtp blk.40 --spec 3`.
 Goal: beat non-spec by moving the remaining draft stages and the verify onto the GPU.
 
+Round 14 milestone (`d222bd4`): added on-device `q35_argmax` after the GPU
+head (`INF_QWEN4_MTP_GPU_ARGMAX=1`), cutting the per-draft readback from
+1 MB logits to 8 bytes: `"2+2"` 4.4 → **6.5 tok/s** (225.8 → 154.1 ms/step),
+greedy exact on Germany/France/2+2. Verified that argmax must be dispatched
+in the same submit right after `gemv_i8_q8k0` on `MtpHeadGpu::ho`.
+
 ## Existing building blocks
 
 - `Qwen4Gpu` (Vulkan) already has: dense Q8_0/Q6_K/Q4_K/IQ GEMV, `mhc_norm`/`mhc_lo`/
