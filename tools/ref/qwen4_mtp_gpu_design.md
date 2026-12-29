@@ -38,6 +38,13 @@ indexer.q_norm/indexer.k_norm` when `INF_QWEN4_MTP` is set
 existing norm descriptor layout. Remaining: own khist/vhist/pool buffers +
 descriptor sets (`ctx = 64`), then steps 3–5.
 
+Round 18 milestone: `MtpQsaGpu::open` allocates the MTP's **own**
+`khist`/`vhist`/`pool` (`ctx = 64`, ~0.1 MiB), `tmp`, `sel`, `attn` buffers
+and cached `qsa_prep` / `qsa_select` / `qsa_attend` descriptor sets
+(`[qwen4-mtp] own QSA GPU state: ctx 64 (layer 40)`). This completes step 2
+of the GPU draft plan; steps 3–5 (GPU draft orchestration, batched target
+verify, parity/speed gate) remain.
+
 ## Existing building blocks
 
 - `Qwen4Gpu` (Vulkan) already has: dense Q8_0/Q6_K/Q4_K/IQ GEMV, `mhc_norm`/`mhc_lo`/

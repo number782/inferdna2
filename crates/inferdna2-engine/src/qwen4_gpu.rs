@@ -746,8 +746,23 @@ struct MtpHeadGpu {
     hx_host: Buffer,
     ho: Buffer,
     argmax_out: Buffer,
-    /// Dense `blk.40` weights (Q8_0 / F32, ~57 MiB) for GPU draft stages.
+    /// Dense `blk.40` weights (Q8_0 / F32, ~57 MiB) and own QSA state.
     dense: Option<MtpDenseGpu>,
+}
+
+/// MTP blk.40 QSA state: own KV/pool buffers (ctx 64), prep + select + attend
+/// descriptor sets reusing the target QSA shaders with `layer = n_layer` (40).
+#[cfg(feature = "qwen4-mtp")]
+struct MtpQsaGpu {
+    khist: Buffer,
+    vhist: Buffer,
+    pool: Buffer,
+    prep_set: vk::DescriptorSet,
+    select_set: vk::DescriptorSet,
+    attend_set: vk::DescriptorSet,
+    tmp: Buffer,
+    sel: Buffer,
+    attn: Buffer,
 }
 
 #[cfg(feature = "qwen4-mtp")]
@@ -759,11 +774,19 @@ struct MtpDenseGpu {
     x: Buffer,
     x_host: Buffer,
     o: Buffer,
+    qsa: Option<MtpQsaGpu>,
 }
 
 #[cfg(feature = "qwen4-mtp")]
 impl MtpHeadGpu {
-    fn open(vk: &Vulkan, kernels: &FwdKernels, path: &str) -> Result<Self, String> {
+    fn open(
+        vk: &Vulkan,
+        kernels: &FwdKernels,
+        path: &str,
+        qsa_norms: &Buffer,
+        qsa_rope_inv: &Buffer,
+        mtp_layer: usize,
+    ) -> Result<Self, String> {
         let g = GgufSet::open(path).map_err(|e| format!("MTP head open {path}: {e}"))?;
         let t = g
             .tensor("output.weight")
@@ -790,7 +813,7 @@ impl MtpHeadGpu {
             in_dim,
             b.len() as f64 / (1024.0 * 1024.0)
         );
-        let dense = match MtpDenseGpu::open(vk, kernels, &g) {
+        let dense = match MtpDenseGpu::open(vk, kernels, &g, qsa_norms, qsa_rope_inv, mtp_layer) {
             Ok(d) => Some(d),
             Err(e) => {
                 eprintln!("[qwen4-mtp] GPU dense staging failed ({e}); host dense fallback");
@@ -920,7 +943,14 @@ impl MtpHeadGpu {
 
 #[cfg(feature = "qwen4-mtp")]
 impl MtpDenseGpu {
-    fn open(vk: &Vulkan, kernels: &FwdKernels, g: &GgufSet) -> Result<Self, String> {
+    fn open(
+        vk: &Vulkan,
+        kernels: &FwdKernels,
+        g: &GgufSet,
+        qsa_norms: &Buffer,
+        qsa_rope_inv: &Buffer,
+        mtp_layer: usize,
+    ) -> Result<Self, String> {
         let mut parts: Vec<Vec<u8>> = Vec::new();
         let mut info: Vec<(GgmlType, u32, u32)> = Vec::new();
         let names = [
@@ -964,7 +994,8 @@ impl MtpDenseGpu {
             in_dim,
             out_dim,
         }).collect();
-        Ok(Self { wb, mats, x, x_host, o })
+        let qsa = MtpQsaGpu::open(vk, kernels, qsa_norms, qsa_rope_inv, mtp_layer).ok();
+        Ok(Self { wb, mats, x, x_host, o, qsa })
     }
 
     /// `eh_proj [4096, 2048] @ concat(e_norm, h_norm[s])` for one stream.
@@ -1010,6 +1041,46 @@ impl MtpDenseGpu {
             vk.unmap(&self.o);
         }
         Ok(out)
+    }
+}
+
+#[cfg(feature = "qwen4-mtp")]
+impl MtpQsaGpu {
+    const CTX: usize = 64;
+
+    fn open(
+        vk: &Vulkan,
+        kernels: &FwdKernels,
+        qsa_norms: &Buffer,
+        qsa_rope_inv: &Buffer,
+        mtp_layer: usize,
+    ) -> Result<Self, String> {
+        let ctx = Self::CTX;
+        let maxpools = ctx / QSA_KPOOL;
+        let kvw = if qsa_kv_f16() { QSA_NKV * (QSA_HD / 2) } else { QSA_KVW };
+        let kbytes = (ctx * kvw * 4) as u64; // slot 0 only
+        let pbytes = ((maxpools * QSA_IDX_DIM + QSA_KPOOL * QSA_IDX_DIM) * 4) as u64;
+        let khist = alloc_bytes(vk, kbytes)?;
+        let vhist = alloc_bytes(vk, kbytes)?;
+        let pool = alloc_bytes(vk, pbytes)?;
+        let tmp = alloc_f32(vk, 8192, false)?;
+        let sel = alloc_f32(vk, (QSA_TOPK + QSA_KPOOL) as u64 * 4, false)?;
+        let attn = alloc_f32(vk, (QSA_NH * QSA_HD) as u64, false)?;
+        let prep_kernel = if qsa_kv_f16() { &kernels.qsa_prep_f16 } else { &kernels.qsa_prep };
+        let prep_set = mk_set(
+            vk,
+            prep_kernel,
+            &[(&tmp, 0), (&khist, 0), (&vhist, 0), (&pool, 0), (&tmp, 0), (qsa_norms, 0), (qsa_rope_inv, 0)],
+        );
+        let select_set = mk_set(vk, &kernels.qsa_select, &[(&tmp, 0), (&pool, 0), (&sel, 0)]);
+        let attend_kernel = if qsa_kv_f16() { &kernels.qsa_attend_f16 } else { &kernels.qsa_attend };
+        let attend_set = mk_set(
+            vk,
+            attend_kernel,
+            &[(&tmp, 0), (&khist, 0), (&vhist, 0), (&sel, 0), (&attn, 0)],
+        );
+        eprintln!("[qwen4-mtp] own QSA GPU state: ctx {ctx} (layer {mtp_layer})");
+        Ok(Self { khist, vhist, pool, prep_set, select_set, attend_set, tmp, sel, attn })
     }
 }
 
@@ -1569,17 +1640,6 @@ impl Qwen4Gpu {
         } else {
             None
         };
-        #[cfg(feature = "qwen4-mtp")]
-        let mtp_head = std::env::var("INF_QWEN4_MTP")
-            .ok()
-            .filter(|_| std::env::var("INF_QWEN4_MTP_GPU_HEAD").map(|v| v != "0").unwrap_or(true))
-            .and_then(|p| match MtpHeadGpu::open(&vk, &kernels, &p) {
-                Ok(h) => Some(h),
-                Err(e) => {
-                    eprintln!("[qwen4-mtp] GPU head disabled ({e})");
-                    None
-                }
-            });
         let gdn_blk_dev = alloc_f32(&vk, hidden as u64, false)?;
         let moe_out_dev = alloc_f32(&vk, hidden as u64, false)?;
         let mhc_combine_moe_set = mk_set(
@@ -2367,6 +2427,17 @@ impl Qwen4Gpu {
         }
         let qsa_rope_inv = alloc_bytes(&vk, 32 * 4)?;
         upload_bytes(&vk, &qsa_rope_inv, &rope_bytes)?;
+        #[cfg(feature = "qwen4-mtp")]
+        let mtp_head = std::env::var("INF_QWEN4_MTP")
+            .ok()
+            .filter(|_| std::env::var("INF_QWEN4_MTP_GPU_HEAD").map(|v| v != "0").unwrap_or(true))
+            .and_then(|p| match MtpHeadGpu::open(&vk, &kernels, &p, &qsa_norms, &qsa_rope_inv, n_layer) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    eprintln!("[qwen4-mtp] GPU head disabled ({e})");
+                    None
+                }
+            });
         let poll = super::PollSync::new(&vk);
         eprintln!(
             "[qwen4-gpu] ready in {:.1}s: arena {:.2} GiB ({} tensors), scratch {:.1} MiB, cache {:.0} MiB ({} slots/layer), head {} MiB, shared {} MiB, dense {:.0} MiB",
