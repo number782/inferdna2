@@ -1054,6 +1054,7 @@ impl MtpDenseGpu {
         let qsa = MtpQsaGpu::open(
             vk, kernels, qsa_norms, qsa_rope_inv, mtp_layer,
             &wb, &mats, &mix, &wo_out,
+            &wo_in,
         ).ok();
         let hnorm_off = mats[23].off as u64 * 4; // F32 element offset -> bytes
         let hnorm_set = mk_set(vk, &kernels.mhc_norm, &[(&res, 0), (&wb.buf, hnorm_off), (&xn, 0)]);
@@ -1146,6 +1147,7 @@ impl MtpQsaGpu {
         mats: &[MatRef],
         mix: &Buffer,
         wo_out: &Buffer,
+        wo_in: &Buffer,
     ) -> Result<Self, String> {
         let ctx = Self::CTX;
         let maxpools = ctx / QSA_KPOOL;
@@ -1187,7 +1189,7 @@ impl MtpQsaGpu {
             let ooff = (os * O_SLOT * 4) as u64;
             proj_sets.push(mk_set(vk, k, &[(&wb.buf, 0), (&mix, 0), (&o, ooff)]));
         }
-        let wo_set = mk_set(vk, &kernels.gemv_q8k0, &[(&wb.buf, 0), (&attn, 0), (&wo_out, 0)]);
+        let wo_set = mk_set(vk, &kernels.gemv_q8k0, &[(&wb.buf, 0), (&wo_in, 0), (&wo_out, 0)]);
         eprintln!("[qwen4-mtp] own QSA GPU state: ctx {ctx} (layer {mtp_layer})");
         Ok(Self {
             khist, vhist, pool, prep_set, select_set, attend_set,
@@ -1208,6 +1210,7 @@ impl MtpQsaGpu {
         pos: u32,
         theta_bits: u32,
         eps_bits: u32,
+        wo_in: &Buffer,
     ) -> Result<(), String> {
         let n_cells = pos + 1;
         let n_pool = n_cells / QSA_KPOOL as u32;
@@ -1240,9 +1243,16 @@ impl MtpQsaGpu {
             [QSA_NH as u32, 1, 1],
         );
         barrier(vk, cmd);
+        // Copy qsa.attn -> wo_in before the attn_output GEMV.
+        unsafe { vk.device.cmd_copy_buffer(
+            cmd, self.attn.buffer, wo_in.buffer,
+            &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: (QSA_NH * QSA_HD * 4) as u64 }],
+        ) };
+        barrier(vk, cmd);
         dispatch_gemv(vk, kernels, cmd, self.wo_set, &mats[3], self.tab_word)?;
         Ok(())
     }
+
 }
 
 fn table_words() -> Vec<u32> {
