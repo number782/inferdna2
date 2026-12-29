@@ -1089,9 +1089,12 @@ impl Qwen4Cpu {
         // Keep MTP QSA KV/pool in lockstep with accepted target tokens when
         // the GPU MTP draft path is active (INF_QWEN4_MTP_GPU_DRAFT=1).
         #[cfg(feature = "qwen4-mtp")]
-        if std::env::var("INF_QWEN4_MTP_GPU_DRAFT")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
+        if std::env::var("INF_QWEN4_MTP_LOCKSTEP")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+            && std::env::var("INF_QWEN4_MTP_GPU_DRAFT")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
         {
             if let (Some(gpu), Some(mtp)) = (&self.gpu, &self.mtp) {
                 if let Ok(h) = self.last_residual() {
