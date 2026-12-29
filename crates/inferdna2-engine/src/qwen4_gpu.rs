@@ -809,8 +809,20 @@ struct MtpDenseGpu {
     gemv_sets: std::cell::RefCell<std::collections::HashMap<(GgmlType, u32), vk::DescriptorSet>>,
     /// mhc_norm set for `nextn.hnorm` (F32 weights, hc=1 over 8192 f32).
     hnorm_set: vk::DescriptorSet,
-    /// GEMV set for `attn_output [4096, 2048]` reading qsa.attn, writing wo_out.
+    /// GEMV set for `attn_output [4096, 2048]` reading `wo_in`, writing `wo_out`.
     wo_set: vk::DescriptorSet,
+    /// Cached GEMV sets for `hc_attn_down` / `hc_attn_up` / `hc_ffn_down` /
+    /// `hc_ffn_up`, reading `proj`/`lo` and writing `gate`/`mix`.
+    mhc_down_set: vk::DescriptorSet,
+    mhc_up_set: vk::DescriptorSet,
+    /// GEMV set for `nextn.hc_head_down` / `hc_head_up` reading xn/lo and writing proj/gate.
+    head_down_set: vk::DescriptorSet,
+    head_up_set: vk::DescriptorSet,
+    /// GEMV sets for `ffn_gate_shexp` / `ffn_up_shexp` / `ffn_down_shexp`
+    /// reading `x` (2048) / `wo_in` (512) and writing `o` / `wo_out`.
+    sh_gate_set: vk::DescriptorSet,
+    sh_up_set: vk::DescriptorSet,
+    sh_down_set: vk::DescriptorSet,
 }
 
 #[cfg(feature = "qwen4-mtp")]
@@ -869,6 +881,50 @@ impl MtpHeadGpu {
             argmax_out,
             dense,
         })
+    }
+
+    fn upload_hx(&self, vk: &Vulkan, x: &[f32]) {
+        unsafe {
+            let p = vk.map_raw(&self.hx_host) as *mut f32;
+            std::ptr::copy_nonoverlapping(x.as_ptr(), p, x.len().min(self.in_dim as usize));
+            vk.unmap(&self.hx_host);
+        }
+    }
+
+    fn head_and_argmax(&self, vk: &Vulkan, kernels: &FwdKernels, cmd: vk::CommandBuffer) -> u32 {
+        vk.reset_cmd(cmd);
+        vk.begin_cmd(cmd);
+        unsafe { vk.device.cmd_copy_buffer(
+            cmd, self.hx_host.buffer, self.hx.buffer,
+            &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: self.in_dim as u64 * 4 }],
+        ) };
+        barrier(vk, cmd);
+        kernels.gemv_i8_q8k0.dispatch(
+            vk, cmd, self.set,
+            &push_u32s(&[self.off, self.in_dim, self.out_dim]),
+            [(self.out_dim / 16).max(1), 1, 1],
+        );
+        barrier(vk, cmd);
+        kernels.q35_argmax.dispatch(
+            vk, cmd, self.argmax_set,
+            &push_u32s(&[self.out_dim, 0]), [1, 1, 1],
+        );
+        unsafe { vk.device.cmd_pipeline_barrier(
+            cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier { src_access_mask: vk::AccessFlags::SHADER_WRITE, dst_access_mask: vk::AccessFlags::HOST_READ, ..Default::default() }],
+            &[], &[],
+        ) };
+        vk.end_cmd(cmd);
+        let fence = vk.create_fence();
+        vk.submit_wait(vk.compute.handle, cmd, fence);
+        unsafe { vk.device.destroy_fence(fence, None) };
+        unsafe {
+            let p = vk.map_raw(&self.argmax_out) as *const u32;
+            let t = p.read();
+            vk.unmap(&self.argmax_out);
+            t
+        }
     }
 
     /// Greedy argmax on device: reads only 8 bytes (token id + max logit)
@@ -1049,18 +1105,25 @@ impl MtpDenseGpu {
         let combine_ffn = mk_set(vk, &kernels.mhc_combine, &[(&res, 0), (&mix, 0), (&inj, 0)]);
         let mhc_lo_set = mk_set(vk, &kernels.mhc_lo, &[(&proj, 0), (&lo, 0), (&inj, 0)]);
         let mhc_mixed_set = mk_set(vk, &kernels.mhc_mixed, &[(&xn, 0), (&gate, 0), (&mix, 0)]);
-        let hnorm_off = mats[23].off as u64 * 4; // F32 element offset -> bytes
-        let hnorm_set = mk_set(vk, &kernels.mhc_norm, &[(&res, 0), (&wb.buf, hnorm_off), (&xn, 0)]);
         let qsa = MtpQsaGpu::open(
             vk, kernels, qsa_norms, qsa_rope_inv, mtp_layer,
             &wb, &mats, &mix, &wo_out,
             &wo_in,
         ).ok();
-        let hnorm_off = mats[23].off as u64 * 4; // F32 element offset -> bytes
+        // `MatRef.off` is already a byte offset into `wb.buf` (F32 weights are
+        // stored raw in the weight buffer), so do NOT multiply by 4.
+        let hnorm_off = mats[23].off as u64;
         let hnorm_set = mk_set(vk, &kernels.mhc_norm, &[(&res, 0), (&wb.buf, hnorm_off), (&xn, 0)]);
         let wo_set = qsa.as_ref().map(|q| q.wo_set).unwrap_or_else(|| {
             mk_set(vk, &kernels.gemv_q8k0, &[(&wb.buf, 0), (&res, 0), (&wo_out, 0)])
         });
+        let mhc_down_set = mk_set(vk, &kernels.gemv_q8k0, &[(&wb.buf, 0), (&xn, 0), (&proj, 0)]);
+        let mhc_up_set = mk_set(vk, &kernels.gemv_q8k0, &[(&wb.buf, 0), (&lo, 0), (&gate, 0)]);
+        let head_down_set = mk_set(vk, &kernels.gemv_q8k0, &[(&wb.buf, 0), (&xn, 0), (&proj, 0)]);
+        let head_up_set = mk_set(vk, &kernels.gemv_q8k0, &[(&wb.buf, 0), (&lo, 0), (&gate, 0)]);
+        let sh_gate_set = mk_set(vk, &kernels.gemv_q8k0, &[(&wb.buf, 0), (&x, 0), (&o, 0)]);
+        let sh_up_set = mk_set(vk, &kernels.gemv_q8k0, &[(&wb.buf, 0), (&x, 0), (&o, 0)]);
+        let sh_down_set = mk_set(vk, &kernels.gemv_q8k0, &[(&wb.buf, 0), (&wo_in, 0), (&wo_out, 0)]);
         Ok(Self {
             wb, mats, x, x_host, o, qsa,
             res, res_host, xn, proj, lo, gate, mix, inj, wo_in, wo_out,
@@ -1068,6 +1131,13 @@ impl MtpDenseGpu {
             gemv_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
             hnorm_set,
             wo_set,
+            mhc_down_set,
+            mhc_up_set,
+            head_down_set,
+            head_up_set,
+            sh_gate_set,
+            sh_up_set,
+            sh_down_set,
         })
     }
 
@@ -1085,6 +1155,137 @@ impl MtpDenseGpu {
         let s = mk_set(vk, k, &[(&self.wb.buf, 0), (&self.x, 0), (&self.o, 0)]);
         self.gemv_sets.borrow_mut().insert(key, s);
         s
+    }
+
+    /// GPU `eh_proj` for all 4 mHC streams, writing into `self.res` (device).
+    /// `e_norm` [hidden], `h_norm` [hc*hidden] are computed on host (tiny).
+    fn eh_proj_all(
+        &self, vk: &Vulkan, kernels: &FwdKernels, cmd: vk::CommandBuffer,
+        e_norm: &[f32], h_norm: &[f32],
+    ) -> Result<(), String> {
+        let hidden = 2048usize;
+        let hc = 4usize;
+        let set = self.gemv_set(vk, kernels, &self.mats[15]);
+        let mut inp = vec![0f32; 2 * hidden];
+        inp[..hidden].copy_from_slice(&e_norm[..hidden]);
+        for s in 0..hc {
+            inp[hidden..].copy_from_slice(&h_norm[s * hidden..(s + 1) * hidden]);
+            unsafe {
+                let p = vk.map_raw(&self.x_host) as *mut f32;
+                std::ptr::copy_nonoverlapping(inp.as_ptr(), p, inp.len());
+                vk.unmap(&self.x_host);
+            }
+            vk.reset_cmd(cmd);
+            vk.begin_cmd(cmd);
+            unsafe { vk.device.cmd_copy_buffer(
+                cmd, self.x_host.buffer, self.x.buffer,
+                &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: (inp.len() * 4) as u64 }],
+            ) };
+            barrier(vk, cmd);
+            dispatch_gemv(vk, kernels, cmd, set, &self.mats[15], self.wb.tab_word)?;
+            unsafe { vk.device.cmd_pipeline_barrier(
+                cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier { src_access_mask: vk::AccessFlags::SHADER_WRITE, dst_access_mask: vk::AccessFlags::HOST_READ, ..Default::default() }],
+                &[], &[],
+            ) };
+            vk.end_cmd(cmd);
+            let fence = vk.create_fence();
+            vk.submit_wait(vk.compute.handle, cmd, fence);
+            unsafe { vk.device.destroy_fence(fence, None) };
+            let mut row = vec![0f32; hidden];
+            unsafe {
+                let p = vk.map_raw(&self.o) as *const f32;
+                std::ptr::copy_nonoverlapping(p, row.as_mut_ptr(), hidden);
+                vk.unmap(&self.o);
+            }
+            unsafe {
+                let p = vk.map_raw(&self.res_host) as *mut f32;
+                std::ptr::copy_nonoverlapping(row.as_ptr(), p.add(s * hidden), hidden);
+                vk.unmap(&self.res_host);
+            }
+        }
+        vk.reset_cmd(cmd);
+        vk.begin_cmd(cmd);
+        unsafe { vk.device.cmd_copy_buffer(
+            cmd, self.res_host.buffer, self.res.buffer,
+            &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: (hc * hidden * 4) as u64 }],
+        ) };
+        Ok(())
+    }
+
+    /// GPU MTP draft attention stage: eh_proj (4 streams) -> mHC attn read ->
+    /// MTP QSA (own state) -> combine -> mHC FFN read. Leaves `mix` ready for
+    /// MoE and `res_host` holding the updated residual streams.
+    pub fn draft_attn_stage(
+        &self,
+        vk: &Vulkan,
+        kernels: &FwdKernels,
+        cmd: vk::CommandBuffer,
+        e_norm: &[f32],
+        h_norm: &[f32],
+        pos: u32,
+        theta_bits: u32,
+        eps_bits: u32,
+        mtp_layer: usize,
+    ) -> Result<(), String> {
+        let qsa = self.qsa.as_ref().ok_or("MTP QSA state missing")?;
+        self.eh_proj_all(vk, kernels, cmd, e_norm, h_norm)?;
+        barrier(vk, cmd);
+        kernels.mhc_norm.dispatch(vk, cmd, self.norm_set_attn, &push_u32s(&[2048, 4, eps_bits]), [4, 1, 1]);
+        barrier(vk, cmd);
+        dispatch_gemv(vk, kernels, cmd, self.mhc_down_set, &self.mats[6], self.wb.tab_word)?;
+        barrier(vk, cmd);
+        kernels.mhc_lo.dispatch(vk, cmd, self.mhc_lo_set, &push_u32s(&[256, 4, (1.0f32 / 4.0).to_bits()]), [1, 1, 1]);
+        barrier(vk, cmd);
+        dispatch_gemv(vk, kernels, cmd, self.mhc_up_set, &self.mats[7], self.wb.tab_word)?;
+        barrier(vk, cmd);
+        kernels.mhc_mixed.dispatch(vk, cmd, self.mhc_mixed_set, &push_u32s(&[2048, 4]), [8, 1, 1]);
+        barrier(vk, cmd);
+        qsa.step(vk, kernels, cmd, &self.mats, mtp_layer, pos, theta_bits, eps_bits, &self.wo_in)?;
+        barrier(vk, cmd);
+        kernels.mhc_combine.dispatch(vk, cmd, self.combine_attn, &push_u32s(&[2048, 4, eps_bits]), [8, 4, 1]);
+        barrier(vk, cmd);
+        kernels.mhc_norm.dispatch(vk, cmd, self.norm_set_ffn, &push_u32s(&[2048, 4, eps_bits]), [4, 1, 1]);
+        barrier(vk, cmd);
+        dispatch_gemv(vk, kernels, cmd, self.mhc_down_set, &self.mats[8], self.wb.tab_word)?;
+        barrier(vk, cmd);
+        kernels.mhc_lo.dispatch(vk, cmd, self.mhc_lo_set, &push_u32s(&[256, 4, (1.0f32 / 4.0).to_bits()]), [1, 1, 1]);
+        barrier(vk, cmd);
+        dispatch_gemv(vk, kernels, cmd, self.mhc_up_set, &self.mats[9], self.wb.tab_word)?;
+        barrier(vk, cmd);
+        kernels.mhc_mixed.dispatch(vk, cmd, self.mhc_mixed_set, &push_u32s(&[2048, 4]), [8, 1, 1]);
+        vk.end_cmd(cmd);
+        let fence = vk.create_fence();
+        vk.submit_wait(vk.compute.handle, cmd, fence);
+        unsafe { vk.device.destroy_fence(fence, None) };
+        vk.reset_cmd(cmd);
+        vk.begin_cmd(cmd);
+        unsafe { vk.device.cmd_copy_buffer(
+            cmd, self.res.buffer, self.res_host.buffer,
+            &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: (4 * 2048 * 4) as u64 }],
+        ) };
+        unsafe { vk.device.cmd_pipeline_barrier(
+            cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier { src_access_mask: vk::AccessFlags::TRANSFER_WRITE, dst_access_mask: vk::AccessFlags::HOST_READ, ..Default::default() }],
+            &[], &[],
+        ) };
+        vk.end_cmd(cmd);
+        let fence = vk.create_fence();
+        vk.submit_wait(vk.compute.handle, cmd, fence);
+        unsafe { vk.device.destroy_fence(fence, None) };
+        Ok(())
+    }
+
+    pub fn read_res(&self, vk: &Vulkan) -> Vec<f32> {
+        let mut out = vec![0f32; 4 * 2048];
+        unsafe {
+            let p = vk.map_raw(&self.res_host) as *const f32;
+            std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), out.len());
+            vk.unmap(&self.res_host);
+        }
+        out
     }
 
     /// `eh_proj [4096, 2048] @ concat(e_norm, h_norm[s])` for one stream.
@@ -4216,10 +4417,39 @@ impl Qwen4Gpu {
     pub fn mtp_head_logits(&self, hvec: &[f32]) -> Option<Result<Vec<f32>, String>> {
         self.mtp_head.as_ref().map(|m| m.logits(&self.vk, &self.kernels, self.cmd, hvec))
     }
+    /// GPU `blk.40` draft attention stage (eh_proj -> mHC -> QSA -> mHC FFN
+    /// read). Returns the updated residual streams `[hc, hidden]` for host
+    /// MoE + hc_head mix, or None if GPU MTP dense state is unavailable.
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn mtp_draft_attn_gpu(
+        &self,
+        e_norm: &[f32],
+        h_norm: &[f32],
+        pos: u32,
+        theta_bits: u32,
+        eps_bits: u32,
+        n_layer: usize,
+    ) -> Option<Result<Vec<f32>, String>> {
+        let dense = self.mtp_head.as_ref()?.dense.as_ref()?;
+        Some(dense.draft_attn_stage(
+            &self.vk, &self.kernels, self.cmd,
+            e_norm, h_norm, pos, theta_bits, eps_bits, n_layer,
+        ).map(|_| dense.read_res(&self.vk)))
+    }
+
     #[cfg(feature = "qwen4-mtp")]
     pub fn has_mtp_head(&self) -> bool {
         self.mtp_head.is_some()
     }
+    /// Upload `hvec` then dispatch GPU draft head + argmax in one submit
+    /// (8 B readback). Returns None if the GPU head is unavailable.
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn mtp_head_argmax_for(&self, hvec: &[f32]) -> Option<u32> {
+        let m = self.mtp_head.as_ref()?;
+        m.upload_hx(&self.vk, hvec);
+        Some(m.head_and_argmax(&self.vk, &self.kernels, self.cmd))
+    }
+
     /// On-device greedy argmax over the MTP draft logits (8 B readback).
     #[cfg(feature = "qwen4-mtp")]
     pub fn mtp_head_argmax(&self) -> Option<u32> {

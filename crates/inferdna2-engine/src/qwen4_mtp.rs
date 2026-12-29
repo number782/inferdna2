@@ -306,6 +306,7 @@ pub struct Qwen4Mtp {
     q4: Qwen4Config,
     hidden: usize,
     hc: usize,
+    el: usize,
     n_head: usize,
     n_kv: usize,
     hd: usize,
@@ -420,6 +421,7 @@ impl Qwen4Mtp {
             q4,
             hidden,
             hc,
+            el,
             n_head: target_cfg.n_heads as usize,
             n_kv: target_cfg.n_kv_heads as usize,
             hd: target_cfg.head_dim as usize,
@@ -487,6 +489,46 @@ impl Qwen4Mtp {
             self.eps,
             self.idx_k_norm.clone(),
         );
+    }
+
+    /// Host FFN mHC read -> MoE -> combine -> hc_head mix, given the updated
+    /// residual streams from the GPU draft attention stage. Returns `hvec`
+    /// for the draft head (`output.weight`).
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn moe_and_head(&self, res: &[f32]) -> Vec<f32> {
+        let nt = qwen4_threads();
+        let (hidden, hc, eps, lo_rank) = (self.hidden, self.hc, self.eps, self.lo_rank);
+        let ffn_mix = mhc_mix_par(
+            res, hc, hidden, &self.hc_ffn_norm, &self.hc_ffn_down,
+            lo_rank, &self.hc_ffn_up, eps, nt,
+        );
+        let mut out = res.to_vec();
+        let moe_out = self.moe(&ffn_mix.mixed).unwrap_or_else(|_| vec![0f32; hidden]);
+        mhc_combine(&mut out, &moe_out, &ffn_mix.inject, hc, hidden);
+        mhc_head_mix_par(
+            &out, hc, hidden, &self.head_norm, &self.head_down,
+            lo_rank, &self.head_up, eps, nt,
+        )
+    }
+
+    /// Public accessors for the small host-side nextn norm inputs.
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn nextn_enorm(&self) -> &[f32] { &self.enorm }
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn nextn_hnorm(&self) -> &[f32] { &self.hnorm }
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn mtp_theta(&self) -> f32 { self.theta }
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn mtp_eps(&self) -> f32 { self.eps }
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn n_layer(&self) -> usize { self.el }
+    /// Compute the two small `nextn` norm inputs for the GPU draft stage.
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn nextn_norm_inputs(&self, token: u32, h_in: &[f32]) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let e = self.tok_embd.row(&self.g, token as usize)?;
+        let e_norm = rmsnorm(&e, &self.enorm, self.eps);
+        let h_norm = rmsnorm(h_in, &self.hnorm, self.eps);
+        Ok((e_norm, h_norm))
     }
 
     /// Host fallback for the draft head (used when no GPU MTP head is loaded).

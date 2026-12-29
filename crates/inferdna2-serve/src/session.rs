@@ -2507,19 +2507,29 @@ impl Session {
                                     as usize;
                                 let mut tok = x0;
                                 for j in 0..m {
-                                    let lg = if j == 0 {
-                                        self.runner.mtp_draft_first(tok)
-                                    } else {
-                                        self.runner.mtp_draft_next(base + j as u32, tok)
-                                    };
-                                    let lg = match lg {
-                                        Ok(v) => v,
-                                        Err(e) => {
-                                            self.reset_state();
-                                            return Err(format!("MTP draft: {e}"));
+                                    let nt = if let Some(r) = self.runner.mtp_qwen4_draft(j == 0, base + j as u32, tok) {
+                                        match r {
+                                            Ok(t) => t,
+                                            Err(e) => {
+                                                self.reset_state();
+                                                return Err(format!("MTP draft: {e}"));
+                                            }
                                         }
+                                    } else {
+                                        let lg = if j == 0 {
+                                            self.runner.mtp_draft_first(tok)
+                                        } else {
+                                            self.runner.mtp_draft_next(base + j as u32, tok)
+                                        };
+                                        let lg = match lg {
+                                            Ok(v) => v,
+                                            Err(e) => {
+                                                self.reset_state();
+                                                return Err(format!("MTP draft: {e}"));
+                                            }
+                                        };
+                                        argmax(&lg)
                                     };
-                                    let nt = argmax(&lg);
                                     drafts.push(nt);
                                     tok = nt;
                                 }

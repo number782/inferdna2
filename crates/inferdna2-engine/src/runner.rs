@@ -339,6 +339,20 @@ impl Runner<'_> {
         }
     }
     /// Chained MTP draft forward at `pos` using the previous MTP hidden output.
+    /// Qwen4 MTP draft returning the drafted token id directly (no 248k-logits
+    /// vector round-trip); None for other backends.
+    pub fn mtp_qwen4_draft(&mut self, first: bool, pos: u32, token: u32) -> Option<Result<u32, String>> {
+        match self {
+            #[cfg(feature = "qwen4-mtp")]
+            Runner::Qwen4(e) => Some(if first {
+                e.mtp_draft_token(token)
+            } else {
+                e.mtp_draft_next_token(pos, token)
+            }),
+            _ => None,
+        }
+    }
+
     pub fn mtp_draft_next(&mut self, pos: u32, token: u32) -> Result<Vec<f32>, String> {
         match self {
             #[cfg(feature = "qwen4-mtp")]
