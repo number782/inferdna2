@@ -12,6 +12,13 @@ head (`INF_QWEN4_MTP_GPU_ARGMAX=1`), cutting the per-draft readback from
 greedy exact on Germany/France/2+2. Verified that argmax must be dispatched
 in the same submit right after `gemv_i8_q8k0` on `MtpHeadGpu::ho`.
 
+Round 15 milestone: `MtpDenseGpu::open` now stages **all 27 dense `blk.40`
+tensors (56.8 MiB)** in VRAM alongside the 515.3 MiB MTP head (`mats[0..27]`
+available via `Qwen4Gpu::mtp_dense_mats()`), with a graceful host-dense
+fallback if staging fails. This completes step 1 of the GPU draft plan;
+steps 2–5 (own MTP QSA state, GPU draft orchestration, batched verify,
+parity/speed gate) remain.
+
 ## Existing building blocks
 
 - `Qwen4Gpu` (Vulkan) already has: dense Q8_0/Q6_K/Q4_K/IQ GEMV, `mhc_norm`/`mhc_lo`/

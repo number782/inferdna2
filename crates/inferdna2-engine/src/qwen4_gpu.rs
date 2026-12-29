@@ -728,9 +728,8 @@ pub struct Qwen4Gpu {
     prefill_phase: std::cell::Cell<bool>,
     prefill_admit: std::cell::Cell<u32>,
     pub calls: std::cell::Cell<u64>,
-    /// GPU-native MTP draft head (`blk.40`) loaded via `--mtp`; only the
-    /// `output.weight` (Q8_0) is staged on device to replace the 470 ms host
-    /// head matvec in `Qwen4Mtp::forward`.
+    /// GPU-native MTP draft block (`blk.40`) loaded via `--mtp`: dense weights
+    /// and Q8_0 output head staged on device.
     #[cfg(feature = "qwen4-mtp")]
     mtp_head: Option<MtpHeadGpu>,
 }
@@ -747,6 +746,19 @@ struct MtpHeadGpu {
     hx_host: Buffer,
     ho: Buffer,
     argmax_out: Buffer,
+    /// Dense `blk.40` weights (Q8_0 / F32, ~57 MiB) for GPU draft stages.
+    dense: Option<MtpDenseGpu>,
+}
+
+#[cfg(feature = "qwen4-mtp")]
+struct MtpDenseGpu {
+    wb: WBuf,
+    /// Index of every dense `blk.40` tensor (excluding the 3 routed experts
+    /// and the output head) for host-side `Qwen4Mtp` dequant reference.
+    mats: Vec<MatRef>,
+    x: Buffer,
+    x_host: Buffer,
+    o: Buffer,
 }
 
 #[cfg(feature = "qwen4-mtp")]
@@ -778,6 +790,13 @@ impl MtpHeadGpu {
             in_dim,
             b.len() as f64 / (1024.0 * 1024.0)
         );
+        let dense = match MtpDenseGpu::open(vk, kernels, &g) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                eprintln!("[qwen4-mtp] GPU dense staging failed ({e}); host dense fallback");
+                None
+            }
+        };
         Ok(Self {
             wb,
             set,
@@ -789,6 +808,7 @@ impl MtpHeadGpu {
             hx_host,
             ho,
             argmax_out,
+            dense,
         })
     }
 
@@ -893,6 +913,101 @@ impl MtpHeadGpu {
             let p = vk.map_raw(&self.ho) as *const f32;
             std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), out.len());
             vk.unmap(&self.ho);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(feature = "qwen4-mtp")]
+impl MtpDenseGpu {
+    fn open(vk: &Vulkan, kernels: &FwdKernels, g: &GgufSet) -> Result<Self, String> {
+        let mut parts: Vec<Vec<u8>> = Vec::new();
+        let mut info: Vec<(GgmlType, u32, u32)> = Vec::new();
+        let names = [
+            "blk.40.attn_q.weight", "blk.40.attn_k.weight", "blk.40.attn_v.weight",
+            "blk.40.attn_output.weight",
+            "blk.40.indexer.q_proj.weight", "blk.40.indexer.k_proj.weight",
+            "blk.40.hc_attn_down_inject.weight", "blk.40.hc_attn_up.weight",
+            "blk.40.hc_ffn_down_inject.weight", "blk.40.hc_ffn_up.weight",
+            "blk.40.ffn_gate_inp.weight",
+            "blk.40.ffn_gate_shexp.weight", "blk.40.ffn_up_shexp.weight",
+            "blk.40.ffn_down_shexp.weight", "blk.40.nextn.eh_proj.weight",
+            "blk.40.nextn.hc_head_down.weight", "blk.40.nextn.hc_head_up.weight",
+        ];
+        for name in names {
+            push_dense(g, &mut parts, &mut info, name)?;
+        }
+        // 1-D norm vectors are dequantized separately (small F32 tensors).
+        let norm_names = [
+            "blk.40.attn_q_norm.weight", "blk.40.attn_k_norm.weight",
+            "blk.40.indexer.q_norm.weight", "blk.40.indexer.k_norm.weight",
+            "blk.40.hc_attn_norm.weight", "blk.40.hc_ffn_norm.weight",
+            "blk.40.nextn.enorm.weight", "blk.40.nextn.hnorm.weight",
+            "blk.40.nextn.hc_head_norm.weight",
+            "blk.40.ffn_gate_inp_shexp.weight",
+        ];
+        for name in norm_names {
+            let b = g.tensor_bytes(name).ok_or_else(|| format!("missing {name}"))?;
+            parts.push(b.to_vec());
+            info.push((GgmlType::F32, b.len() as u32 / 4, 1));
+        }
+        let x = alloc_f32(vk, 4096, true)?;
+        let o = alloc_f32(vk, 2048, true)?;
+        let x_host = alloc_f32(vk, 4096, true)?;
+        let refs: Vec<&[u8]> = parts.iter().map(|p| p.as_slice()).collect();
+        let (wb, offs) = build_weight_buffer(vk, kernels, &refs, &x, &o, &o)?;
+        let mib: f64 = parts.iter().map(|p| p.len() as f64).sum::<f64>() / 1048576.0;
+        eprintln!("[qwen4-mtp] GPU dense weights: {:.1} MiB ({} tensors)", mib, parts.len());
+        let mats = offs.iter().zip(info.iter()).map(|(&off, &(ty, in_dim, out_dim))| MatRef {
+            off: off as u32,
+            ty,
+            in_dim,
+            out_dim,
+        }).collect();
+        Ok(Self { wb, mats, x, x_host, o })
+    }
+
+    /// `eh_proj [4096, 2048] @ concat(e_norm, h_norm[s])` for one stream.
+    fn eh_proj(&self, vk: &Vulkan, kernels: &FwdKernels, cmd: vk::CommandBuffer, inp: &[f32]) -> Result<Vec<f32>, String> {
+        unsafe {
+            let p = vk.map_raw(&self.x_host) as *mut f32;
+            std::ptr::copy_nonoverlapping(inp.as_ptr(), p, inp.len().min(4096));
+            vk.unmap(&self.x_host);
+        }
+        vk.reset_cmd(cmd);
+        vk.begin_cmd(cmd);
+        unsafe { vk.device.cmd_copy_buffer(
+            cmd,
+            self.x_host.buffer,
+            self.x.buffer,
+            &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: inp.len() as u64 * 4 }],
+        ) };
+        barrier(vk, cmd);
+        // GEMV reads x from `x` and writes to `o` (both host-visible here).
+        let set = mk_set(vk, &kernels.gemv_q8k0, &[(&self.wb.buf, 0), (&self.x, 0), (&self.o, 0)]);
+        dispatch_gemv(vk, kernels, cmd, set, &self.mats[15], self.wb.tab_word)?;
+        unsafe { vk.device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier {
+                src_access_mask: vk::AccessFlags::SHADER_WRITE,
+                dst_access_mask: vk::AccessFlags::HOST_READ,
+                ..Default::default()
+            }],
+            &[],
+            &[],
+        ) };
+        vk.end_cmd(cmd);
+        let fence = vk.create_fence();
+        vk.submit_wait(vk.compute.handle, cmd, fence);
+        unsafe { vk.device.destroy_fence(fence, None) };
+        let mut out = vec![0f32; self.mats[15].out_dim as usize];
+        unsafe {
+            let p = vk.map_raw(&self.o) as *const f32;
+            std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), out.len());
+            vk.unmap(&self.o);
         }
         Ok(out)
     }
@@ -3832,6 +3947,10 @@ impl Qwen4Gpu {
         self.mtp_head
             .as_ref()
             .map(|m| m.argmax(&self.vk, &self.kernels, self.cmd))
+    }
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn mtp_dense_mats(&self) -> Option<&[MatRef]> {
+        self.mtp_head.as_ref()?.dense.as_ref().map(|d| d.mats.as_slice())
     }
 
     /// Debug: download the per-layer MoE meta (round 106). Must only be called
