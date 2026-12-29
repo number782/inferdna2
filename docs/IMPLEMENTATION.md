@@ -119,8 +119,14 @@ comes from MTP QSA history/rounding. `INF_QWEN4_MTP_BATCH_VERIFY=1` enables a
 greedy-exact batched target verify (`finish_head_row` for rows 0..n-2); A/B
 at 36 slots `"2+2"` showed **4.6 tok/s batched vs 5.8 tok/s sequential**
 (3×248k logits readback dominates), so it stays opt-in/off by default.
-At 36 slots, `"2+2"` draft acceptance is 55% but `--spec mtp` is ~5.4 tok/s
-vs 15.6 tok/s non-spec, so it stays feature-gated.
+At 36 slots, `"2+2"` (32 tokens, GPU draft + prompt catch-up) A/B over
+`--spec-k`: **k=1: 6.5 tok/s (61.1% accepted)**, k=2: 6.3 tok/s (59.5%),
+k=3: 5.6 tok/s (47.8%); non-spec baseline 15.6 tok/s. Per-round cost at k=3:
+draft ~128 ms (4 drafts ≈ 32 ms each), verify ~246–393 ms (sequential target
+steps), rollback/replay ~124–139 ms (`Q4SN` restore + accepted-token decode,
+each triggering `mtp_qsa_advance`). To beat non-spec, draft+rollback must drop
+by ~3.5× (GPU MoE for `blk.40` + incremental snapshot avoiding replay).
+`--spec mtp` therefore stays feature-gated.
 
 ## 5. Long prompts and >32k
 
