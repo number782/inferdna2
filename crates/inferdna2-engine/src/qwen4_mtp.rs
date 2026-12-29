@@ -585,6 +585,34 @@ impl Qwen4Mtp {
         ).mixed
     }
 
+    /// Compute FFN mHC read, expert router top-k, and shared-expert gate for
+    /// the GPU MoE draft path.
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn mtp_moe_inputs(&self, res: &[f32]) -> (Vec<f32>, Vec<usize>, Vec<f32>, f32) {
+        let nt = qwen4_threads();
+        let ffn_mix = mhc_mix_par(
+            res, self.hc, self.hidden, &self.hc_ffn_norm, &self.hc_ffn_down,
+            self.lo_rank, &self.hc_ffn_up, self.eps, nt,
+        );
+        let logits = matvec_f32_par(&self.router, self.n_experts, self.hidden, &ffn_mix.mixed, nt);
+        let (ids, ws) = topk_softmax_rows(&logits, self.n_used);
+        let mut dot = 0f32;
+        for i in 0..self.hidden { dot += ffn_mix.mixed[i] * self.shexp_gate_inp[i]; }
+        let gate = 1.0 / (1.0 + (-dot).exp());
+        (ffn_mix.inject, ids, ws, gate)
+    }
+
+    /// Combine GPU MoE output with the FFN mHC inject and run `hc_head` mix.
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn mtp_head_after_moe(&self, res: &[f32], inject: &[f32], moe_out: &[f32]) -> Vec<f32> {
+        let mut out = res.to_vec();
+        mhc_combine(&mut out, moe_out, inject, self.hc, self.hidden);
+        mhc_head_mix_par(
+            &out, self.hc, self.hidden, &self.head_norm, &self.head_down,
+            self.lo_rank, &self.head_up, self.eps, qwen4_threads(),
+        )
+    }
+
     pub fn nextn_norm_inputs(&self, token: u32, h_in: &[f32]) -> Result<(Vec<f32>, Vec<f32>), String> {
         let e = self.tok_embd.row(&self.g, token as usize)?;
         let e_norm = rmsnorm(&e, &self.enorm, self.eps);

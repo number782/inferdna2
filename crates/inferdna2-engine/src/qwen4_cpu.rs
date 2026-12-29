@@ -2192,7 +2192,17 @@ impl Qwen4Cpu {
                             res[0], hr[0]);
                     }
                     self.mtp_chain_h = Some(res.clone());
-                    let hvec = mtp.moe_and_head(&res);
+                    let hvec = if std::env::var("INF_QWEN4_MTP_GPU_MOE")
+                        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                        .unwrap_or(false)
+                    {
+                        let (inject, ids, ws, sh_gate) = mtp.mtp_moe_inputs(&res);
+                        let moe = gpu.mtp_moe_gpu(&ids, &ws, sh_gate)
+                            .ok_or("INF_QWEN4_MTP_GPU_MOE=1 but GPU MoE not staged")??;
+                        mtp.mtp_head_after_moe(&res, &inject, &moe)
+                    } else {
+                        mtp.moe_and_head(&res)
+                    };
                     if need_logits {
                         self.mtp_last_tok = if let Some(t) = gpu.mtp_head_argmax_for(&hvec) {
                             t

@@ -823,6 +823,31 @@ struct MtpDenseGpu {
     sh_gate_set: vk::DescriptorSet,
     sh_up_set: vk::DescriptorSet,
     sh_down_set: vk::DescriptorSet,
+    /// GPU MTP MoE staging (opt-in INF_QWEN4_MTP_GPU_MOE=1).
+    mtp_moe: Option<MtpMoeGpu>,
+}
+
+#[cfg(feature = "qwen4-mtp")]
+struct MtpMoeGpu {
+    g: GgufSet,
+    exp_w: Buffer,
+    exp_w_host: Buffer,
+    exp_g: Buffer,
+    exp_u: Buffer,
+    exp_h: Buffer,
+    exp_o: Buffer,
+    exp_o_host: Buffer,
+    exp_bytes: usize,
+    gate_set: vk::DescriptorSet,
+    up_set: vk::DescriptorSet,
+    down_set: vk::DescriptorSet,
+    silu_set: vk::DescriptorSet,
+    sh_g_buf: Buffer,
+    sh_u_buf: Buffer,
+    sh_d_buf: Buffer,
+    sh_g_set: vk::DescriptorSet,
+    sh_u_set: vk::DescriptorSet,
+    sh_d_set: vk::DescriptorSet,
 }
 
 #[cfg(feature = "qwen4-mtp")]
@@ -830,6 +855,7 @@ impl MtpHeadGpu {
     fn open(
         vk: &Vulkan,
         kernels: &FwdKernels,
+        cmd: vk::CommandBuffer,
         path: &str,
         qsa_norms: &Buffer,
         qsa_rope_inv: &Buffer,
@@ -861,7 +887,7 @@ impl MtpHeadGpu {
             in_dim,
             b.len() as f64 / (1024.0 * 1024.0)
         );
-        let dense = match MtpDenseGpu::open(vk, kernels, &g, qsa_norms, qsa_rope_inv, mtp_layer) {
+        let dense = match MtpDenseGpu::open(vk, kernels, &g, path, cmd, qsa_norms, qsa_rope_inv, mtp_layer) {
             Ok(d) => Some(d),
             Err(e) => {
                 eprintln!("[qwen4-mtp] GPU dense staging failed ({e}); host dense fallback");
@@ -1035,11 +1061,174 @@ impl MtpHeadGpu {
 }
 
 #[cfg(feature = "qwen4-mtp")]
+fn mtp_stage_weight(vk: &Vulkan, bytes: &[u8]) -> Result<Buffer, String> {
+    let d = alloc_f32(vk, ((bytes.len() + 3) / 4) as u64, false)?;
+    upload_bytes(vk, &d, bytes)?;
+    Ok(d)
+}
+
+#[cfg(feature = "qwen4-mtp")]
+impl MtpMoeGpu {
+    fn open(
+        vk: &Vulkan, kernels: &FwdKernels, mtp_path: &str, mix: &Buffer,
+    ) -> Result<Self, String> {
+        let g = GgufSet::open(std::path::Path::new(mtp_path))?;
+        let mut exp_bytes = 0usize;
+        for name in ["blk.40.ffn_gate_exps.weight", "blk.40.ffn_up_exps.weight", "blk.40.ffn_down_exps.weight"] {
+            let t = g.tensor(name).ok_or_else(|| format!("MTP MoE: missing {name}"))?;
+            let (be, bb) = t.ty.block_layout().ok_or("MTP MoE: bad expert type")?;
+            let ne = t.dims.get(2).copied().unwrap_or(1) as usize;
+            let per = (t.n_elements as usize / ne) / (be as usize) * (bb as usize);
+            exp_bytes = exp_bytes.max(per);
+        }
+        let exp_w = alloc_f32(vk, ((exp_bytes as u64 + 3) / 4), false)?;
+        let exp_w_host = alloc_f32(vk, ((exp_bytes as u64 + 3) / 4), true)?;
+        let exp_g = alloc_f32(vk, 512, false)?;
+        let exp_u = alloc_f32(vk, 512, false)?;
+        let exp_h = alloc_f32(vk, 512, false)?;
+        let exp_o = alloc_f32(vk, 2048, false)?;
+        let exp_o_host = alloc_f32(vk, 2048, true)?;
+        let sh_g_buf = mtp_stage_weight(vk, g.tensor_bytes("blk.40.ffn_gate_shexp.weight")
+            .ok_or("missing ffn_gate_shexp")?)?;
+        let sh_u_buf = mtp_stage_weight(vk, g.tensor_bytes("blk.40.ffn_up_shexp.weight")
+            .ok_or("missing ffn_up_shexp")?)?;
+        let sh_d_buf = mtp_stage_weight(vk, g.tensor_bytes("blk.40.ffn_down_shexp.weight")
+            .ok_or("missing ffn_down_shexp")?)?;
+        let gate_set = mk_set(vk, &kernels.gemv_q8k0, &[(&exp_w, 0), (mix, 0), (&exp_g, 0)]);
+        let up_set = mk_set(vk, &kernels.gemv_q8k0, &[(&exp_w, 0), (mix, 0), (&exp_u, 0)]);
+        let down_set = mk_set(vk, &kernels.gemv_q8k0, &[(&exp_w, 0), (&exp_h, 0), (&exp_o, 0)]);
+        let silu_set = mk_set(vk, &kernels.silu_mul, &[(&exp_g, 0), (&exp_u, 0), (&exp_h, 0)]);
+        let sh_g_set = mk_set(vk, &kernels.gemv_q8k0, &[(&sh_g_buf, 0), (mix, 0), (&exp_g, 0)]);
+        let sh_u_set = mk_set(vk, &kernels.gemv_q8k0, &[(&sh_u_buf, 0), (mix, 0), (&exp_u, 0)]);
+        let sh_d_set = mk_set(vk, &kernels.gemv_q8k0, &[(&sh_d_buf, 0), (&exp_h, 0), (&exp_o, 0)]);
+        eprintln!("[qwen4-mtp] GPU MoE staging: {} bytes/expert", exp_bytes);
+        Ok(Self {
+            g, exp_w, exp_w_host, exp_g, exp_u, exp_h, exp_o, exp_o_host, exp_bytes,
+            gate_set, up_set, down_set, silu_set,
+            sh_g_buf, sh_u_buf, sh_d_buf, sh_g_set, sh_u_set, sh_d_set,
+        })
+    }
+
+    fn expert_bytes(&self, e: usize) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String> {
+        let slice = |name: &str| -> Result<Vec<u8>, String> {
+            let t = self.g.tensor(name).ok_or_else(|| format!("missing {name}"))?;
+            let d = self.g.tensor_bytes(name).ok_or_else(|| format!("cannot read {name}"))?;
+            let ne = t.dims.get(2).copied().unwrap_or(1) as usize;
+            let per = d.len() / ne;
+            Ok(d[e * per..(e + 1) * per].to_vec())
+        };
+        Ok((
+            slice("blk.40.ffn_gate_exps.weight")?,
+            slice("blk.40.ffn_up_exps.weight")?,
+            slice("blk.40.ffn_down_exps.weight")?,
+        ))
+    }
+
+    /// Run shared expert + routed top-k experts on GPU; returns 2048 f32 MoE output.
+    fn forward(
+        &self, vk: &Vulkan, kernels: &FwdKernels, cmd: vk::CommandBuffer,
+        ids: &[usize], ws: &[f32], sh_gate: f32, tab_word: u32,
+    ) -> Result<Vec<f32>, String> {
+        let m = |in_dim, out_dim| MatRef { ty: GgmlType::Q8_0, off: 0, in_dim, out_dim };
+        let mut out = vec![0f32; 2048];
+        vk.reset_cmd(cmd);
+        vk.begin_cmd(cmd);
+        dispatch_gemv(vk, kernels, cmd, self.sh_g_set, &m(2048, 512), tab_word)?;
+        barrier(vk, cmd);
+        dispatch_gemv(vk, kernels, cmd, self.sh_u_set, &m(2048, 512), tab_word)?;
+        barrier(vk, cmd);
+        kernels.silu_mul.dispatch(vk, cmd, self.silu_set, &push_u32s(&[512]), [8, 1, 1]);
+        barrier(vk, cmd);
+        dispatch_gemv(vk, kernels, cmd, self.sh_d_set, &m(512, 2048), tab_word)?;
+        self.read_o(vk, cmd, &mut out, sh_gate);
+        for (&e, &w) in ids.iter().zip(ws.iter()) {
+            let (gb, ub, db) = self.expert_bytes(e)?;
+            vk.reset_cmd(cmd);
+            vk.begin_cmd(cmd);
+            self.stage(vk, cmd, &gb);
+            barrier(vk, cmd);
+            dispatch_gemv(vk, kernels, cmd, self.gate_set, &m(2048, 512), tab_word)?;
+            barrier(vk, cmd);
+            self.stage(vk, cmd, &ub);
+            barrier(vk, cmd);
+            dispatch_gemv(vk, kernels, cmd, self.up_set, &m(2048, 512), tab_word)?;
+            barrier(vk, cmd);
+            kernels.silu_mul.dispatch(vk, cmd, self.silu_set, &push_u32s(&[512]), [8, 1, 1]);
+            barrier(vk, cmd);
+            self.stage(vk, cmd, &db);
+            barrier(vk, cmd);
+            dispatch_gemv(vk, kernels, cmd, self.down_set, &m(512, 2048), tab_word)?;
+            self.read_o(vk, cmd, &mut out, w);
+        }
+        Ok(out)
+    }
+
+    fn stage(&self, vk: &Vulkan, cmd: vk::CommandBuffer, bytes: &[u8]) {
+        unsafe {
+            let p = vk.map_raw(&self.exp_w_host) as *mut u8;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            vk.unmap(&self.exp_w_host);
+        }
+        unsafe { vk.device.cmd_copy_buffer(cmd, self.exp_w_host.buffer, self.exp_w.buffer,
+            &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes.len() as u64 }]) };
+    }
+
+    fn read_o(&self, vk: &Vulkan, cmd: vk::CommandBuffer, out: &mut [f32], weight: f32) {
+        unsafe { vk.device.cmd_pipeline_barrier(
+            cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier { src_access_mask: vk::AccessFlags::SHADER_WRITE, dst_access_mask: vk::AccessFlags::TRANSFER_READ, ..Default::default() }],
+            &[], &[],
+        ) };
+        unsafe { vk.device.cmd_copy_buffer(cmd, self.exp_o.buffer, self.exp_o_host.buffer,
+            &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: (out.len() * 4) as u64 }]) };
+        unsafe { vk.device.cmd_pipeline_barrier(
+            cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier { src_access_mask: vk::AccessFlags::TRANSFER_WRITE, dst_access_mask: vk::AccessFlags::HOST_READ, ..Default::default() }],
+            &[], &[],
+        ) };
+        vk.end_cmd(cmd);
+        let fence = vk.create_fence();
+        vk.submit_wait(vk.compute.handle, cmd, fence);
+        unsafe { vk.device.destroy_fence(fence, None) };
+        let mut v = vec![0f32; out.len()];
+        unsafe {
+            let p = vk.map_raw(&self.exp_o_host) as *const f32;
+            std::ptr::copy_nonoverlapping(p, v.as_mut_ptr(), out.len());
+            vk.unmap(&self.exp_o_host);
+        }
+        for i in 0..out.len() { out[i] += weight * v[i]; }
+    }
+}
+
+#[cfg(feature = "qwen4-mtp")]
+fn gpu_mtp_router(router: &[f32], x: &[f32], n_exp: usize, n_used: usize) -> (Vec<usize>, Vec<f32>) {
+    let mut logits = vec![0f32; n_exp];
+    for e in 0..n_exp {
+        let mut s = 0f32;
+        let off = e * x.len();
+        for i in 0..x.len() { s += router[off + i] * x[i]; }
+        logits[e] = s;
+    }
+    let mut order: Vec<usize> = (0..n_exp).collect();
+    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+    let top = &order[..n_used];
+    let mx = logits[top[0]];
+    let mut es = Vec::with_capacity(n_used);
+    let mut e_sum = 0f32;
+    for &e in top { let v = (logits[e] - mx).exp(); es.push(v); e_sum += v; }
+    (top.to_vec(), es.iter().map(|v| v / e_sum).collect())
+}
+
+#[cfg(feature = "qwen4-mtp")]
 impl MtpDenseGpu {
     fn open(
         vk: &Vulkan,
         kernels: &FwdKernels,
         g: &GgufSet,
+        mtp_path: &str,
+        cmd: vk::CommandBuffer,
         qsa_norms: &Buffer,
         qsa_rope_inv: &Buffer,
         mtp_layer: usize,
@@ -1130,6 +1319,17 @@ impl MtpDenseGpu {
         let sh_gate_set = mk_set(vk, &kernels.gemv_q8k0, &[(&wb.buf, 0), (&x, 0), (&o, 0)]);
         let sh_up_set = mk_set(vk, &kernels.gemv_q8k0, &[(&wb.buf, 0), (&x, 0), (&o, 0)]);
         let sh_down_set = mk_set(vk, &kernels.gemv_q8k0, &[(&wb.buf, 0), (&wo_in, 0), (&wo_out, 0)]);
+        let mtp_moe = if std::env::var("INF_QWEN4_MTP_GPU_MOE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            match MtpMoeGpu::open(vk, kernels, mtp_path, &mix) {
+                Ok(m) => Some(m),
+                Err(e) => { eprintln!("[qwen4-mtp] GPU MoE staging failed ({e}); host MoE"); None }
+            }
+        } else {
+            None
+        };
         Ok(Self {
             wb, mats, x, x_host, o, qsa,
             res, res_host, xn, proj, lo, gate, mix, inj, wo_in, wo_out,
@@ -1144,6 +1344,7 @@ impl MtpDenseGpu {
             sh_gate_set,
             sh_up_set,
             sh_down_set,
+            mtp_moe,
         })
     }
 
@@ -1623,6 +1824,15 @@ impl MtpDenseGpu {
             eprintln!("[mtp-cmp] gpu khist cell0 d={:.5} q0={} dq0={:.5}", d, q0, d * q0);
         }
         Ok(res_in.to_vec())
+    }
+
+    /// GPU MTP MoE: runs `mix` (device) through shared + top-k routed experts.
+    pub fn moe_gpu(
+        &self, vk: &Vulkan, kernels: &FwdKernels, cmd: vk::CommandBuffer,
+        ids: &[usize], ws: &[f32], sh_gate: f32,
+    ) -> Result<Vec<f32>, String> {
+        let m = self.mtp_moe.as_ref().ok_or("MTP GPU MoE not staged")?;
+        m.forward(vk, kernels, cmd, ids, ws, sh_gate, self.wb.tab_word)
     }
 
     /// `eh_proj [4096, 2048] @ concat(e_norm, h_norm[s])` for one stream.
@@ -3172,7 +3382,7 @@ impl Qwen4Gpu {
         let mtp_head = std::env::var("INF_QWEN4_MTP")
             .ok()
             .filter(|_| std::env::var("INF_QWEN4_MTP_GPU_HEAD").map(|v| v != "0").unwrap_or(true))
-            .and_then(|p| match MtpHeadGpu::open(&vk, &kernels, &p, &qsa_norms, &qsa_rope_inv, n_layer) {
+            .and_then(|p| match MtpHeadGpu::open(&vk, &kernels, cmd, &p, &qsa_norms, &qsa_rope_inv, n_layer) {
                 Ok(h) => Some(h),
                 Err(e) => {
                     eprintln!("[qwen4-mtp] GPU head disabled ({e})");
@@ -4867,6 +5077,14 @@ impl Qwen4Gpu {
     }
     /// Upload `hvec` then dispatch GPU draft head + argmax in one submit
     /// (8 B readback). Returns None if the GPU head is unavailable.
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn mtp_moe_gpu(
+        &self, ids: &[usize], ws: &[f32], sh_gate: f32,
+    ) -> Option<Result<Vec<f32>, String>> {
+        let dense = self.mtp_head.as_ref()?.dense.as_ref()?;
+        Some(dense.moe_gpu(&self.vk, &self.kernels, self.cmd, ids, ws, sh_gate))
+    }
+
     #[cfg(feature = "qwen4-mtp")]
     pub fn mtp_qsa_only(
         &self, res_in: &[f32], attn_mix: &[f32], ffn_inject: &[f32],
