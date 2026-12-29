@@ -567,6 +567,15 @@ GPU draft + batched Qwen4 verify (dense/MoE/head + GDN/QSA rollback) and
     16/16 exact at 2.0 tok/s. This confirms the rollback path is exact; the
     remaining gap is purely the host draft latency (~466 ms/round), which a
     GPU `blk.40` draft engine + batched verify must eliminate.
+    **Round-13 GPU draft head**: `MtpHeadGpu` stages the MTP `output.weight`
+    (515.3 MiB Q8_0) in VRAM and replaces the 465–560 ms host head matvec
+    with `gemv_i8_q8k0` (logits max|Δ| 0.0518 / rms 0.00992 vs host f32,
+    same top token). At 32 slots, `"2+2"` 16 tokens: **2.2 → 5.8 tok/s**
+    (447 → 172 ms/step, greedy 16/16 exact); Germany 32 tokens:
+    **5.5 tok/s** (181.9 ms/step, 65.7% accept, greedy 32/32 exact) vs
+    17.7 non-spec. Remaining ~100 ms/round is host QSA/MoE/eh_proj + snapshot
+    rollback; a full GPU `blk.40` draft + batched verify is still required to
+    beat non-spec. `INF_QWEN4_MTP_GPU_HEAD=0` restores the host head.
 3. **Cold prefill — TARGET MET (round 20)**: grouped multi-row CPU MoE
    (`ExpertQ6KQ8Rows`, mmap experts, BATCH_M=15) is **default-on** for the
    batch prefill path (`INF_QWEN4_BATCH_CPU_MOE=0` restores GPU batch).
