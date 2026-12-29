@@ -19,6 +19,17 @@ fallback if staging fails. This completes step 1 of the GPU draft plan;
 steps 2–5 (own MTP QSA state, GPU draft orchestration, batched verify,
 parity/speed gate) remain.
 
+Step 2 note (verified by reading `qsa_prep.comp` and `prepare_qsa`): the GPU
+QSA kernels can be reused directly for MTP's own KV/pool with `ctx = 64`
+(~0.1 MiB per state buffer), providing `o_buf` slots 0..4 = idx_q(512),
+idx_k(128), qg(8192), kraw(512), vraw(512) via the existing `gemv_q8k0`
+kernels on `mats[0..5]`, followed by `qsa_prep` (norms_off = MTP's own
+packed norms for q/k/idx_q/idx_k), `qsa_select` (dense at <= 2051 cells),
+`qsa_attend_gqa`, and `attn_output` (`mats[3]`). Key caveat: `qsa_prep`
+requires `(l * 768)` as norms offset, so MTP needs its own `qsa_norms`
+region appended to the existing buffer (10th norm slot) — do **not** reuse
+a target layer's gamma. Steps 3–5 remain the critical path.
+
 ## Existing building blocks
 
 - `Qwen4Gpu` (Vulkan) already has: dense Q8_0/Q6_K/Q4_K/IQ GEMV, `mhc_norm`/`mhc_lo`/
