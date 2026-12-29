@@ -104,3 +104,32 @@ verify, parity/speed gate) remain.
 - `session.rs` rollback currently restores a `Q4SN` snapshot and decodes the
   accepted drafts one-by-one; folding that into the batched verify path avoids
   another ~120 ms/round.
+
+## Current status (round 36, main `354ef0b`)
+
+All 5 steps of the original plan have been implemented behind the opt-in
+`qwen4-mtp` feature, with exact greedy parity on Germany/France/`"2+2"` at
+`--spec-k 1,2,3` and 217/0/44 tests at every checkpoint:
+
+| Step | Landed | Result |
+|---|---|---|
+| 1. Stage `blk.40` dense (56.8 MiB) + head (515.3 MiB) + slot-40 QSA norms | `f8acee9`, `f344b96`, `e3fdb9a` | `eh_proj` and `qsa_prep` (q/gate/K/V) bit-exact vs host under `INF_QWEN4_MTP_GPU_COMPARE` |
+| 2. Own MTP QSA state (`ctx=64`) + `rope_pos` split from KV cell index | `8eedbe5`, `1f37c32`, `8f47af5` | target QSA parity unchanged; MTP `qsa_prep` K/V matches host to q8_0 rounding |
+| 3. GPU draft chain (eh_proj → mHC → QSA → combine → mHC FFN read → host/GPU MoE → head+argmax), chained draft token ids, prompt catch-up | `6feee20`, `1357b9a`, `76f603c` | acceptance 34.8% → 55–73% |
+| 4. Batched target verify (`finish_head_row`) | `710ffd2` | greedy-exact, **4.6 vs 5.8 tok/s** (3×248k logits readback dominates) |
+| 5. Speed gate | — | **NOT MET**: best `--spec mtp` **6.6 tok/s** (k=1) vs **15.6 tok/s** non-spec at 36 slots |
+
+Opt-in experiments measured slower (kept off by default):
+`INF_QWEN4_MTP_BATCH_VERIFY=1`, `INF_QWEN4_MTP_GPU_MOE=1`
+(6.2 vs 7.1 tok/s), `INF_QWEN4_MTP_VERIFY_SNAPS=1` (4.9 vs 6.6 tok/s;
+`snapshot_state()` ~40 ms > replay it saves). `INF_QWEN4_MTP_LOCKSTEP=0`
+showed lockstep `mtp_qsa_advance` costs only ~3 ms/token.
+
+Per-round cost at k=1 (36 slots, `"2+2"`): draft ~40–90 ms (2 drafts),
+verify ~160–260 ms (2–3 sequential target steps), rollback/replay ~120–160 ms
+(Q4SN restore + 1–2 accepted-token `decode_token` calls). Each accepted draft
+is computed **twice** (verify + replay). To beat 15.6 tok/s, the remaining
+path is **device-resident Q4SN checkpoints** (restore via device→device copy,
+~0.1 ms instead of ~40 ms host round-trip) so rollback skips replay entirely,
+combined with a single fused verify+head pass that returns target argmaxes
+without 3×248k logits readback.
