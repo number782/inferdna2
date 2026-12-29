@@ -98,7 +98,7 @@ $env:INF_QWEN4_CACHE_SLOTS='36'; .\target\release\inferdna2.exe run $q6 --prompt
 $env:INF_QWEN4_BATCH_HYBRID='1'; $env:INF_QWEN4_CACHE_SLOTS='41'; .\target\release\inferdna2.exe run $q6 --prompt "…" --raw --max-new 8   # row-split hybrid GDN MoE (odd rows CPU, even rows GPU cache, overlapped; QSA all-GPU); p257 11.57 s, p617 27.63 s; INF_QWEN4_BATCH_HYBRID_MOD=3 for 1/3 CPU
 # Qwen4 native MTP (opt-in feature, slower than baseline; requires --features qwen4-mtp build):
 cargo build --release -p inferdna2-cli --features qwen4-mtp
-.\target\release\inferdna2.exe run $q6 --spec mtp --mtp 'c:\llm\mtp-Qwen4-35B-A3B-Q8_0.gguf' --spec-k 2 --prompt "The answer to 2+2 is" --raw --max-new 16   # ~1-2 tok/s (host draft 466 ms/round); rollback via prefix replay; greedy-only
+.\target\release\inferdna2.exe run $q6 --spec mtp --mtp 'c:\llm\mtp-Qwen4-35B-A3B-Q8_0.gguf' --spec-k 2 --prompt "The answer to 2+2 is" --raw --max-new 16   # ~6.5 tok/s (GPU head + argmax; host draft ~150 ms/round); Q4SN snapshot rollback; greedy-only; add $env:INF_QWEN4_MTP_GPU_ARGMAX='1' for 8 B argmax readback
 $env:INF_QWEN4_HEAD_Q6='1'; .\target\release\inferdna2.exe run $q6 --prompt "The capital of Germany is" --raw --max-new 8   # Q6_K output head (Q8_0→Q6_K): 515→398 MiB, −117.5 MiB; ids identical; +3.5–6.5 s load
 .\target\release\inferdna2.exe mtpcheck $q6 --mtp c:\llm\mtp-Qwen4-35B-A3B-Q8_0.gguf --prompt "The capital of France is" --max-new 16   # MTP math/acceptance probe (host reference; --spec mtp not wired yet)
 
@@ -396,7 +396,7 @@ Behaviour and limits:
   repeat restored 28/28, B repeat 28/28, A turn-2 35/53 cached, same content;
   restores ~16 ms, saves ~37–47 ms.
 - **Speculation:** greedy (`temperature 0`) requests only; Muse DFlash2
-  disables prefix reuse; prompt-lookup reuses; `--spec mtp` qwen35 only.
+  disables prefix reuse; prompt-lookup reuses; `--spec mtp` qwen35 + opt-in Qwen4 (`qwen4-mtp` feature).
 - **Vision:** Muse only; `image_url` accepts `data:image/...;base64,`,
   `file://`, or a local path; **no HTTP fetch** server-side.
 - **Not implemented / closed (round 134):** general JSON Schema beyond the
@@ -404,8 +404,10 @@ Behaviour and limits:
   `patternProperties`, tuple items, `not` on objects/arrays, `uniqueItems`
   objects/arrays); arbitrary grammar / tool-call grammar; Qwen4 effort-high
   and Qwen3.5 think-turn history (template scaffold evidence); multi-user
-  auth/rate limiting; Qwen4 MTP/DFlash2 (blk.40 464 MiB 41st layer + batched
-  verify; no local oracle — research backlog), Qwen4 grouped/async MoE and
+  auth/rate limiting; Qwen4 DFlash2 and MTP speed (blk.40 opt-in feature wired
+  with GPU head/argmax + Q4SN rollback, but still ~6.5 tok/s vs 15.6 non-spec —
+  GPU draft `eh_proj` divergence + prompt catch-up + batched verify remain),
+  Qwen4 grouped/async MoE and
   multi-row mHC-down kernel, cache slots >90 (hard u32 4 GiB cap); Muse
   draft-on-GPU (VRAM 1.75 GB > free ~1.2 GB), faster IQ3_XXS GEMM variants
   (all tested parity-clean but slower/noise); Qwen35-MoE batched MTP
@@ -513,8 +515,9 @@ The full set is large; the ones worth knowing (defaults in parentheses):
   >90 are **blocked by the hard u32 4 GiB−1 MiB cache offset cap** (clamp 90;
   4060 MiB/90 slots × 40 layers); raising needs u64/segmented offsets across
   MatRef/WBuf/kernels. Grouped/async MoE and multi-row mHC-down kernel are
-  not implemented (see `qwen4_batch_r133.md`); Qwen4 MTP/DFlash2 not wired
-  (research backlog: 41st layer `blk.40`, batched verify, no local oracle).
+  not implemented (see `qwen4_batch_r133.md`); Qwen4 MTP opt-in `qwen4-mtp`
+  feature wired (GPU blk.40 head/argmax + Q4SN rollback; still slower than
+  non-spec — see `docs/IMPLEMENTATION.md`), DFlash2 not wired.
 - `INF_QWEN4_HOST_QSA=1` — reference host QSA attention (+ GPU MoE; no
   snapshots); `INF_QWEN4_HOST_MOE=1` — r105 host top-k/cache path
   (bit-exact reference; no GPU QSA); `INF_QWEN4_GPU_TRACE=1` — old host path
