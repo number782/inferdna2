@@ -1254,6 +1254,12 @@ impl MtpDenseGpu {
         kernels.mhc_norm.dispatch(vk, cmd, self.norm_set_attn, &push_u32s(&[2048, 4, eps_bits]), [4, 1, 1]);
         barrier(vk, cmd);
         if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+            unsafe { vk.device.cmd_pipeline_barrier(
+                cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier { src_access_mask: vk::AccessFlags::SHADER_WRITE, dst_access_mask: vk::AccessFlags::TRANSFER_READ, ..Default::default() }],
+                &[], &[],
+            ) };
             unsafe { vk.device.cmd_copy_buffer(
                 cmd, self.xn.buffer, self.res_host.buffer,
                 &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 16 }],
@@ -1272,6 +1278,12 @@ impl MtpDenseGpu {
         kernels.mhc_lo.dispatch(vk, cmd, self.mhc_lo_set, &push_u32s(&[256, 4, (1.0f32 / 4.0).to_bits()]), [1, 1, 1]);
         barrier(vk, cmd);
         if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+            unsafe { vk.device.cmd_pipeline_barrier(
+                cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier { src_access_mask: vk::AccessFlags::SHADER_WRITE, dst_access_mask: vk::AccessFlags::TRANSFER_READ, ..Default::default() }],
+                &[], &[],
+            ) };
             unsafe { vk.device.cmd_copy_buffer(
                 cmd, self.proj.buffer, self.res_host.buffer,
                 &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 16 }],
@@ -1290,6 +1302,12 @@ impl MtpDenseGpu {
         kernels.mhc_mixed.dispatch(vk, cmd, self.mhc_mixed_set, &push_u32s(&[2048, 4]), [8, 1, 1]);
         barrier(vk, cmd);
         if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+            unsafe { vk.device.cmd_pipeline_barrier(
+                cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier { src_access_mask: vk::AccessFlags::SHADER_WRITE, dst_access_mask: vk::AccessFlags::TRANSFER_READ, ..Default::default() }],
+                &[], &[],
+            ) };
             unsafe { vk.device.cmd_copy_buffer(
                 cmd, self.mix.buffer, self.res_host.buffer,
                 &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 16 }],
@@ -1306,9 +1324,21 @@ impl MtpDenseGpu {
         qsa.step(vk, kernels, cmd, &self.mats, mtp_layer, pos, theta_bits, eps_bits, &self.wo_in)?;
         barrier(vk, cmd);
         if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+            unsafe { vk.device.cmd_pipeline_barrier(
+                cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier { src_access_mask: vk::AccessFlags::SHADER_WRITE, dst_access_mask: vk::AccessFlags::TRANSFER_READ, ..Default::default() }],
+                &[], &[],
+            ) };
             unsafe { vk.device.cmd_copy_buffer(
                 cmd, qsa.attn.buffer, self.res_host.buffer,
                 &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 16 }],
+            ) };
+            unsafe { vk.device.cmd_pipeline_barrier(
+                cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier { src_access_mask: vk::AccessFlags::SHADER_WRITE, dst_access_mask: vk::AccessFlags::TRANSFER_READ, ..Default::default() }],
+                &[], &[],
             ) };
             unsafe { vk.device.cmd_copy_buffer(
                 cmd, qsa.tmp.buffer, self.res_host.buffer,
