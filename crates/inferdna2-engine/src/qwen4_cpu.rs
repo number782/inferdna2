@@ -353,6 +353,13 @@ pub struct Qwen4Cpu {
     /// 470 ms host Q8_0 head matvec when available.
     #[cfg(feature = "qwen4-mtp")]
     mtp_gpu_head: bool,
+    /// On-device greedy argmax after `mtp_head_logits` (8 B readback).
+    #[cfg(feature = "qwen4-mtp")]
+    mtp_gpu_argmax: bool,
+    /// Token drafted by the previous `mtp_forward` (fast path returns ids
+    /// directly instead of a 248k-logits vector).
+    #[cfg(feature = "qwen4-mtp")]
+    mtp_last_tok: u32,
     max_ctx: usize,
     pub trace: bool,
 }
@@ -742,6 +749,12 @@ impl Qwen4Cpu {
             mtp: None,
             #[cfg(feature = "qwen4-mtp")]
             mtp_gpu_head: false,
+            #[cfg(feature = "qwen4-mtp")]
+            mtp_gpu_argmax: std::env::var("INF_QWEN4_MTP_GPU_ARGMAX")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            #[cfg(feature = "qwen4-mtp")]
+            mtp_last_tok: 0,
             max_ctx: default_max_ctx,
             trace: std::env::var("INF_QWEN4_CPU_TRACE").is_ok(),
         };
@@ -2035,35 +2048,49 @@ impl Qwen4Cpu {
         token: u32,
         pos: usize,
         need_logits: bool,
-    ) -> Result<Vec<f32>, String> {
+    ) -> Result<(), String> {
         let mtp = self.mtp.as_mut().ok_or("Qwen4 MTP not enabled")?;
-        let out = mtp.forward(h_in, token, pos, need_logits)?;
+        // Fast path: GPU head + on-device argmax means we can skip the 248k
+        // logits readback and return only the drafted token id (8 B).
+        if need_logits && self.mtp_gpu_head && self.mtp_gpu_argmax {
+            if let Some(gpu) = &self.gpu {
+                if let Some(t) = gpu.mtp_head_argmax() {
+                    self.mtp_last_tok = t;
+                    return Ok(());
+                }
+            }
+        }
+        let out = mtp.forward(h_in, token, pos, need_logits && !self.mtp_gpu_head)?;
         if need_logits && self.mtp_gpu_head {
             if let Some(gpu) = &self.gpu {
                 if let Some(lg) = gpu.mtp_head_logits(&out.hvec) {
                     let lg = lg?;
-                    return Ok(lg);
+                    self.mtp_last_tok = argmax(&lg);
+                    return Ok(());
                 }
             }
         }
         if need_logits {
             let lg = mtp.head_logits(&out.hvec);
-            return Ok(lg);
+            self.mtp_last_tok = argmax(&lg);
+            return Ok(());
         }
-        Ok(out.logits)
+        Ok(())
     }
 
     #[cfg(feature = "qwen4-mtp")]
     pub fn mtp_draft_first(&mut self, token: u32) -> Result<Vec<f32>, String> {
         let h = self.last_residual()?;
         let pos = self.tokens.len();
-        self.mtp_forward(&h, token, pos, true)
+        self.mtp_forward(&h, token, pos, true)?;
+        Ok(vec![self.mtp_last_tok as f32])
     }
 
     #[cfg(feature = "qwen4-mtp")]
     pub fn mtp_draft_next(&mut self, pos: u32, token: u32) -> Result<Vec<f32>, String> {
         let h = self.last_residual()?;
-        self.mtp_forward(&h, token, pos as usize, true)
+        self.mtp_forward(&h, token, pos as usize, true)?;
+        Ok(vec![self.mtp_last_tok as f32])
     }
 
     /// Verify `drafts` (target next token + chained MTP drafts) with the

@@ -1,0 +1,67 @@
+# Qwen4 `blk.40` GPU MTP draft + batched verify — implementation plan
+
+Measured round 13 (32 slots, `--spec mtp --spec-k 2`, `qwen4-mtp` feature):
+host draft 148–170 ms/round (head now on GPU), sequential verify 162–204 ms/round,
+snapshot rollback + feed ~120–180 ms/round → **5.5–6.1 tok/s** vs **15.6–17.7 tok/s**
+non-spec. Strata on the same RX 6600M gets 37.9 tok/s with `--mtp blk.40 --spec 3`.
+Goal: beat non-spec by moving the remaining draft stages and the verify onto the GPU.
+
+## Existing building blocks
+
+- `Qwen4Gpu` (Vulkan) already has: dense Q8_0/Q6_K/Q4_K/IQ GEMV, `mhc_norm`/`mhc_lo`/
+  `mhc_mixed`/`mhc_combine`, QSA prep/select/attend (`qsa_layer_gpu`), GDN pipeline,
+  GPU-decided MoE (`record_moe_gpu`, `moe_select`, `moe_cache_copy`, `gemv_q6k_gateup_dev`,
+  `gemv_q6k_down_dev`), ring command buffers, `Q4SN` snapshots (`snapshot_state`/
+  `restore_state`), and `MtpHeadGpu` (`gemv_i8_q8k0`, 515.3 MiB Q8_0 head on device).
+- `Qwen4Cpu` has the grouped CPU MoE (`ExpertQ6KQ8Rows`) and batched layer path
+  (`gdn_layer_batch_gpu`, `qsa_layer_batch_gpu`), plus exact `Q4SN` rollback in
+  `session.rs`.
+- `Qwen4Mtp` (host reference, `qwen4_mtp.rs`) defines exact `blk.40` math:
+  `enorm`/`hnorm` → `eh_proj [4096,2048]` per hc stream → mHC attn read →
+  QSA attention with **own** KV/pool → mHC combine → mHC FFN read → 256-expert
+  top-8 Q8_0 MoE + shared expert → mHC combine → `hc_head` mix → `out_mat` (on GPU).
+
+## Implementation steps (in dependency order)
+
+1. **MTP GPU weight staging (`MtpBlockGpu`)** — load the ~197 MiB of dense
+   `blk.40.*` Q8_0/F32/BF16 tensors (`attn_q/k/v/output`, `q/k_norm`,
+   `indexer.q/k_proj`, `hc_attn_*`, `hc_ffn_*`, `nextn.eh_proj`, `nextn.hc_head_*`,
+   router, shared experts) into a device-local `WBuf` with descriptor sets; keep
+   the three 272 MiB routed-expert tensors mmap'd on the host (or imported arena).
+   VRAM cost ~197 MiB dense + 515 MiB head + ~50 MiB own QSA state = ~760 MiB;
+   fits at 28–32 cache slots on an 8 GB RX 6600M. Extend `MtpHeadGpu::open` to
+   open the whole block.
+2. **MTP QSA state** — allocate own `khist`/`vhist`/`pool` using the existing
+   `qsa_prep`/`qsa_select_score`/`qsa_select_topk`/`qsa_attend_rows` kernels and
+   descriptor sets, sized `max_drafts` (<= 16) rather than ctx (a few MiB).
+   Reuse `QsaGpu` layout with `slot = 0` dedicated to MTP; `pos` is the MTP
+   draft chain position (0..15), **not** the target position.
+3. **Host-orchestrated GPU draft round** — execute `nextn` norms + `eh_proj`
+   (`gemv_q8k0`/`gemv_i8_q8k0` per stream), `mhc_stage` with MTP gamma/down/up,
+   MTP QSA prep/select/attend + `attn_output` + combine, `mhc_stage` for FFN,
+   router + grouped MTP top-8 Q8_0 experts (AMD `sdot4` / CPU-share pool can
+   stay for the 256 experts initially) + shared expert, combine, `hc_head` mix,
+   and `MtpHeadGpu` logits. Chained drafts reuse the returned `h` residual on
+   device without host round-trips; only the argmax token id per draft is read
+   back (~4 B/step), not the 248,320-logit vector (currently ~1 MB readback).
+4. **Batched target verify** — feed `[anchor] + drafts` (`<= 16` rows) through
+   `gdn_layer_batch_gpu` / `qsa_layer_batch_gpu` / `batch_cpu_moe_*` or
+   `record_moe_gpu` for `k` rows, compute logits for all `k` rows in one head
+   pass, and return `lds[0..k]`. Extend `Qwen4Cpu::verify_drafts` to call this
+   instead of `step()` in a loop (now 3 sequential 64 ms steps = ~180 ms).
+   Keep the existing `Q4SN` snapshot rollback in `session.rs` (exact greedy).
+5. **Validate parity & speed** — greedy ids must match non-spec on Germany,
+   France, `"2+2"` at `--spec-k 1,2,3` (32 tokens each); measure tok/s at 32
+   slots vs 15.6 non-spec. Only then enable `qwen4-mtp` by default.
+
+## Risk notes
+
+- MTP Q8_0 expert dot order differs slightly from host f32; `gemv_i8_q8k0`
+  head showed max|Δ| 0.0518 / rms 0.00992 without changing greedy ids on tested
+  prompts; verify near-ties (Germany margin 0.018) after each stage.
+- The 197 MiB dense + 515 MiB head + ~50 MiB own QSA pushes 41 slots down to
+  ~28–32 slots; benchmark both cache hit rate and draft speed to pick the
+  net-best configuration (Strata uses 538 GPU experts and 1.04 GiB cache).
+- `session.rs` rollback currently restores a `Q4SN` snapshot and decodes the
+  accepted drafts one-by-one; folding that into the batched verify path avoids
+  another ~120 ms/round.

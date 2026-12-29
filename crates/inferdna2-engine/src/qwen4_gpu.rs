@@ -739,12 +739,14 @@ pub struct Qwen4Gpu {
 struct MtpHeadGpu {
     wb: WBuf,
     set: vk::DescriptorSet,
+    argmax_set: vk::DescriptorSet,
     off: u32,
     in_dim: u32,
     out_dim: u32,
     hx: Buffer,
     hx_host: Buffer,
     ho: Buffer,
+    argmax_out: Buffer,
 }
 
 #[cfg(feature = "qwen4-mtp")]
@@ -767,6 +769,8 @@ impl MtpHeadGpu {
         let ho = alloc_f32(vk, out_dim as u64, true)?;
         let (wb, offs) = build_weight_buffer(vk, kernels, &[b], &hx, &ho, &ho)?;
         let set = mk_set(vk, &kernels.gemv_i8_q8k0, &[(&wb.buf, 0), (&hx, 0), (&ho, 0)]);
+        let argmax_out = alloc_f32(vk, 2, true)?;
+        let argmax_set = mk_set(vk, &kernels.q35_argmax, &[(&ho, 0), (&ho, 0), (&argmax_out, 0)]);
         eprintln!(
             "[qwen4-mtp] GPU head: {} ({}x{}, {:.1} MiB)",
             path,
@@ -777,13 +781,54 @@ impl MtpHeadGpu {
         Ok(Self {
             wb,
             set,
+            argmax_set,
             off: offs[0] as u32,
             in_dim,
             out_dim,
             hx,
             hx_host,
             ho,
+            argmax_out,
         })
+    }
+
+    /// Greedy argmax on device: reads only 8 bytes (token id + max logit)
+    /// back to the host instead of the 1 MB `[vocab]` logits vector.
+    fn argmax(&self, vk: &Vulkan, kernels: &FwdKernels, cmd: vk::CommandBuffer) -> u32 {
+        vk.reset_cmd(cmd);
+        vk.begin_cmd(cmd);
+        kernels.q35_argmax.dispatch(
+            vk,
+            cmd,
+            self.argmax_set,
+            &push_u32s(&[self.out_dim, 0]),
+            [1, 1, 1],
+        );
+        unsafe {
+            vk.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier {
+                    src_access_mask: vk::AccessFlags::SHADER_WRITE,
+                    dst_access_mask: vk::AccessFlags::HOST_READ,
+                    ..Default::default()
+                }],
+                &[],
+                &[],
+            );
+        }
+        vk.end_cmd(cmd);
+        let fence = vk.create_fence();
+        vk.submit_wait(vk.compute.handle, cmd, fence);
+        unsafe { vk.device.destroy_fence(fence, None) };
+        unsafe {
+            let p = vk.map_raw(&self.argmax_out) as *const u32;
+            let t = p.read();
+            vk.unmap(&self.argmax_out);
+            t
+        }
     }
 
     /// Replace the host ~465 ms Q8_0 head matvec with the int8-dot
@@ -3780,6 +3825,13 @@ impl Qwen4Gpu {
     #[cfg(feature = "qwen4-mtp")]
     pub fn has_mtp_head(&self) -> bool {
         self.mtp_head.is_some()
+    }
+    /// On-device greedy argmax over the MTP draft logits (8 B readback).
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn mtp_head_argmax(&self) -> Option<u32> {
+        self.mtp_head
+            .as_ref()
+            .map(|m| m.argmax(&self.vk, &self.kernels, self.cmd))
     }
 
     /// Debug: download the per-layer MoE meta (round 106). Must only be called
