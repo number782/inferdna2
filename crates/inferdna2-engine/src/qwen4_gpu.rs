@@ -4686,6 +4686,60 @@ impl Qwen4Gpu {
     /// (`moe_out_dev`, `mhc_inj`) into the device residual -> head mHC read
     /// (cached norm, head down -> `mhc_lo` -> head up -> `mhc_mixed`) ->
     /// lm_head GEMV into `o_buf`; returns `logits[vocab]`.
+    /// Compute logits for batch row `r` whose final MoE combine already ran
+    /// (`batch_res[r]` holds the combined residual); skips the pre-head combine.
+    pub fn finish_head_row(&self, r: usize) -> Result<Vec<f32>, String> {
+        let hidden = self.gdn_hidden;
+        let hc = self.mhc_hc;
+        let lo_rank = self.mhc_lo_rank;
+        let vocab = self.o_cap;
+        let eps_bits = self.mhc_eps.to_bits();
+        let dim = hidden * hc * 4;
+        self.vk.reset_cmd(self.cmd);
+        self.vk.begin_cmd(self.cmd);
+        unsafe { self.vk.device.cmd_copy_buffer(
+            self.cmd, self.batch_res[r].buffer, self.mhc_res.buffer,
+            &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: dim as u64 }],
+        ) };
+        barrier(&self.vk, self.cmd);
+        self.kernels.mhc_norm.dispatch(
+            &self.vk, self.cmd, self.mhc_head_norm_set,
+            &push_u32s(&[hidden as u32, hc as u32, eps_bits]),
+            [hc as u32, 1, 1],
+        );
+        barrier(&self.vk, self.cmd);
+        dispatch_gemv(&self.vk, &self.kernels, self.cmd,
+            self.head_down_set, &self.head_down, self.dense.tab_word)?;
+        barrier(&self.vk, self.cmd);
+        self.kernels.mhc_lo.dispatch(&self.vk, self.cmd, self.mhc_lo_set,
+            &push_u32s(&[lo_rank as u32, hc as u32, (1.0f32 / hc as f32).to_bits()]),
+            [lo_rank.div_ceil(256) as u32, 1, 1]);
+        barrier(&self.vk, self.cmd);
+        dispatch_gemv(&self.vk, &self.kernels, self.cmd,
+            self.head_up_set, &self.head_up, self.dense.tab_word)?;
+        barrier(&self.vk, self.cmd);
+        self.kernels.mhc_mixed.dispatch(&self.vk, self.cmd, self.mhc_mixed_set,
+            &push_u32s(&[hidden as u32, hc as u32]),
+            [hidden.div_ceil(256) as u32, 1, 1]);
+        barrier(&self.vk, self.cmd);
+        if let Some(i8set) = self.head_i8_set {
+            let i8k = if self.head_mat.ty == GgmlType::Q6_K {
+                &self.kernels.gemv_i8_q6k
+            } else {
+                &self.kernels.gemv_i8_q8k0
+            };
+            i8k.dispatch(&self.vk, self.cmd, i8set,
+                &push_u32s(&[self.head_mat.off, self.head_mat.in_dim, self.head_mat.out_dim]),
+                [(self.head_mat.out_dim / 16).max(1), 1, 1]);
+        } else {
+            dispatch_gemv(&self.vk, &self.kernels, self.cmd,
+                self.head_x_set, &self.head_mat, self.head.tab_word)?;
+        }
+        self.poll.finish(&self.vk, self.cmd, self.fence);
+        self.calls.set(self.calls.get() + 4);
+        Ok(self.read_host(&self.o_buf, vocab))
+    }
+
     pub fn finish_head(&self) -> Result<Vec<f32>, String> {
         let hidden = self.gdn_hidden;
         let hc = self.mhc_hc;

@@ -115,9 +115,12 @@ Diagnostics: `INF_QWEN4_MTP_GPU_HEAD=0` (host head),
 
 Known incomplete: `qsa_prep` (q/gate/K/V) and `eh_proj` now match host
 bit-for-bit under `INF_QWEN4_MTP_GPU_COMPARE`; remaining residual diff (~9)
-comes from MTP QSA history/rounding, and `verify_drafts` is still sequential
-rather than batched. At 36 slots, `"2+2"` draft acceptance is 55% but
-`--spec mtp` is 5.4 tok/s vs 15.6 tok/s non-spec, so it stays feature-gated.
+comes from MTP QSA history/rounding. `INF_QWEN4_MTP_BATCH_VERIFY=1` enables a
+greedy-exact batched target verify (`finish_head_row` for rows 0..n-2); A/B
+at 36 slots `"2+2"` showed **4.6 tok/s batched vs 5.8 tok/s sequential**
+(3×248k logits readback dominates), so it stays opt-in/off by default.
+At 36 slots, `"2+2"` draft acceptance is 55% but `--spec mtp` is ~5.4 tok/s
+vs 15.6 tok/s non-spec, so it stays feature-gated.
 
 ## 5. Long prompts and >32k
 

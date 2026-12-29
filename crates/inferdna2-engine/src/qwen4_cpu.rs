@@ -2260,11 +2260,35 @@ impl Qwen4Cpu {
     /// afterwards (`reset` + `prefill`) — no partial snapshot rollback.
     #[cfg(feature = "qwen4-mtp")]
     pub fn verify_drafts(&mut self, drafts: &[u32]) -> Result<Vec<Vec<f32>>, String> {
+        if std::env::var("INF_QWEN4_MTP_BATCH_VERIFY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+            && self.gpu.is_some()
+            && drafts.len() >= 2
+        {
+            return self.verify_drafts_batched(drafts);
+        }
         let mut out = Vec::with_capacity(drafts.len());
         for &d in drafts {
             let lg = self.step(d)?;
             out.push(lg);
         }
+        Ok(out)
+    }
+
+    /// Batched target verify: process `[drafts]` in one layer-major batch
+    /// prefill and compute logits for every row (last row from `finish_head`,
+    /// earlier rows from `finish_head_row` over their combined residuals).
+    #[cfg(feature = "qwen4-mtp")]
+    fn verify_drafts_batched(&mut self, drafts: &[u32]) -> Result<Vec<Vec<f32>>, String> {
+        let n = drafts.len();
+        self.prefill_with_snapshots(drafts, &[])?;
+        let gpu = self.gpu.as_ref().ok_or("verify_drafts_batched: GPU missing")?;
+        let mut out = Vec::with_capacity(n);
+        for r in 0..n.saturating_sub(1) {
+            out.push(gpu.finish_head_row(r)?);
+        }
+        out.push(self.last_logits.clone());
         Ok(out)
     }
 }
