@@ -1098,13 +1098,19 @@ impl MtpDenseGpu {
         let inj = alloc_f32(vk, 4, false)?;
         let wo_in = alloc_f32(vk, 4096, false)?;
         let wo_out = alloc_f32(vk, 2048, false)?;
-        let norm_off = (mtp_layer * 768) as u64;
-        let norm_set_attn = mk_set(vk, &kernels.mhc_norm, &[(&res, 0), (qsa_norms, norm_off), (&xn, 0)]);
-        let norm_set_ffn = mk_set(vk, &kernels.mhc_norm, &[(&res, 0), (qsa_norms, norm_off + 8192), (&xn, 0)]);
+        // mHC norm gammas are F32 vectors in `wb.buf` (norm_names[4]/[5] ->
+        // mats[21]/[22]), NOT the QSA norms in `qsa_norms`.
+        let norm_set_attn = mk_set(vk, &kernels.mhc_norm, &[(&res, 0), (&wb.buf, mats[21].off as u64), (&xn, 0)]);
+        let norm_set_ffn = mk_set(vk, &kernels.mhc_norm, &[(&res, 0), (&wb.buf, mats[22].off as u64), (&xn, 0)]);
         let combine_attn = mk_set(vk, &kernels.mhc_combine, &[(&res, 0), (&wo_out, 0), (&inj, 0)]);
         let combine_ffn = mk_set(vk, &kernels.mhc_combine, &[(&res, 0), (&mix, 0), (&inj, 0)]);
         let mhc_lo_set = mk_set(vk, &kernels.mhc_lo, &[(&proj, 0), (&lo, 0), (&inj, 0)]);
         let mhc_mixed_set = mk_set(vk, &kernels.mhc_mixed, &[(&xn, 0), (&gate, 0), (&mix, 0)]);
+        if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+            for (i, m) in mats.iter().enumerate() {
+                eprintln!("[mtp-cmp] mat[{i}] ty={} in={} out={} off={}", m.ty.name(), m.in_dim, m.out_dim, m.off);
+            }
+        }
         let qsa = MtpQsaGpu::open(
             vk, kernels, qsa_norms, qsa_rope_inv, mtp_layer,
             &wb, &mats, &mix, &wo_out,
@@ -1112,7 +1118,7 @@ impl MtpDenseGpu {
         ).ok();
         // `MatRef.off` is already a byte offset into `wb.buf` (F32 weights are
         // stored raw in the weight buffer), so do NOT multiply by 4.
-        let hnorm_off = mats[23].off as u64;
+        let hnorm_off = mats[24].off as u64;
         let hnorm_set = mk_set(vk, &kernels.mhc_norm, &[(&res, 0), (&wb.buf, hnorm_off), (&xn, 0)]);
         let wo_set = qsa.as_ref().map(|q| q.wo_set).unwrap_or_else(|| {
             mk_set(vk, &kernels.gemv_q8k0, &[(&wb.buf, 0), (&res, 0), (&wo_out, 0)])
@@ -1165,12 +1171,12 @@ impl MtpDenseGpu {
     ) -> Result<(), String> {
         let hidden = 2048usize;
         let hc = 4usize;
-        let set = self.gemv_set(vk, kernels, &self.mats[15]);
+        let set = self.gemv_set(vk, kernels, &self.mats[14]);
         let mut inp = vec![0f32; 2 * hidden];
         inp[..hidden].copy_from_slice(&e_norm[..hidden]);
         if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
             eprintln!("[mtp-cmp] gpu in_dim={} out_dim={} inp0={:.5} inp2048={:.5} e0={:.5}",
-                self.mats[15].in_dim, self.mats[15].out_dim, inp[0], inp[2048], e_norm[0]);
+                self.mats[14].in_dim, self.mats[14].out_dim, inp[0], inp[2048], e_norm[0]);
         }
         for s in 0..hc {
             inp[hidden..].copy_from_slice(&h_norm[s * hidden..(s + 1) * hidden]);
@@ -1186,7 +1192,7 @@ impl MtpDenseGpu {
                 &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: (inp.len() * 4) as u64 }],
             ) };
             barrier(vk, cmd);
-            dispatch_gemv(vk, kernels, cmd, set, &self.mats[15], self.wb.tab_word)?;
+            dispatch_gemv(vk, kernels, cmd, set, &self.mats[14], self.wb.tab_word)?;
             unsafe { vk.device.cmd_pipeline_barrier(
                 cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST,
                 vk::DependencyFlags::empty(),
@@ -1247,16 +1253,76 @@ impl MtpDenseGpu {
         barrier(vk, cmd);
         kernels.mhc_norm.dispatch(vk, cmd, self.norm_set_attn, &push_u32s(&[2048, 4, eps_bits]), [4, 1, 1]);
         barrier(vk, cmd);
+        if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+            unsafe { vk.device.cmd_copy_buffer(
+                cmd, self.xn.buffer, self.res_host.buffer,
+                &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 16 }],
+            ) };
+            barrier(vk, cmd);
+            let mut v = vec![0f32; 4];
+            unsafe {
+                let p = vk.map_raw(&self.res_host) as *const f32;
+                std::ptr::copy_nonoverlapping(p, v.as_mut_ptr(), 4);
+                vk.unmap(&self.res_host);
+            }
+            eprintln!("[mtp-cmp] gpu xn0={:.5} xn1={:.5}", v[0], v[1]);
+        }
         dispatch_gemv(vk, kernels, cmd, self.mhc_down_set, &self.mats[6], self.wb.tab_word)?;
         barrier(vk, cmd);
         kernels.mhc_lo.dispatch(vk, cmd, self.mhc_lo_set, &push_u32s(&[256, 4, (1.0f32 / 4.0).to_bits()]), [1, 1, 1]);
         barrier(vk, cmd);
+        if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+            unsafe { vk.device.cmd_copy_buffer(
+                cmd, self.proj.buffer, self.res_host.buffer,
+                &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 16 }],
+            ) };
+            barrier(vk, cmd);
+            let mut v = vec![0f32; 4];
+            unsafe {
+                let p = vk.map_raw(&self.res_host) as *const f32;
+                std::ptr::copy_nonoverlapping(p, v.as_mut_ptr(), 4);
+                vk.unmap(&self.res_host);
+            }
+            eprintln!("[mtp-cmp] gpu proj0={:.5} proj1={:.5}", v[0], v[1]);
+        }
         dispatch_gemv(vk, kernels, cmd, self.mhc_up_set, &self.mats[7], self.wb.tab_word)?;
         barrier(vk, cmd);
         kernels.mhc_mixed.dispatch(vk, cmd, self.mhc_mixed_set, &push_u32s(&[2048, 4]), [8, 1, 1]);
         barrier(vk, cmd);
+        if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+            unsafe { vk.device.cmd_copy_buffer(
+                cmd, self.mix.buffer, self.res_host.buffer,
+                &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 16 }],
+            ) };
+            barrier(vk, cmd);
+            let mut v = vec![0f32; 4];
+            unsafe {
+                let p = vk.map_raw(&self.res_host) as *const f32;
+                std::ptr::copy_nonoverlapping(p, v.as_mut_ptr(), 4);
+                vk.unmap(&self.res_host);
+            }
+            eprintln!("[mtp-cmp] gpu attn_mix0={:.5}", v[0]);
+        }
         qsa.step(vk, kernels, cmd, &self.mats, mtp_layer, pos, theta_bits, eps_bits, &self.wo_in)?;
         barrier(vk, cmd);
+        if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+            unsafe { vk.device.cmd_copy_buffer(
+                cmd, qsa.attn.buffer, self.res_host.buffer,
+                &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 16 }],
+            ) };
+            unsafe { vk.device.cmd_copy_buffer(
+                cmd, qsa.tmp.buffer, self.res_host.buffer,
+                &[vk::BufferCopy { src_offset: 512 * 4, dst_offset: 64, size: 16 }],
+            ) };
+            barrier(vk, cmd);
+            let mut v = vec![0f32; 20];
+            unsafe {
+                let p = vk.map_raw(&self.res_host) as *const f32;
+                std::ptr::copy_nonoverlapping(p, v.as_mut_ptr(), 20);
+                vk.unmap(&self.res_host);
+            }
+            eprintln!("[mtp-cmp] gpu attn0={:.5} qn0={:.5} qn1={:.5}", v[0], v[16], v[17]);
+        }
         kernels.mhc_combine.dispatch(vk, cmd, self.combine_attn, &push_u32s(&[2048, 4, eps_bits]), [8, 4, 1]);
         barrier(vk, cmd);
         kernels.mhc_norm.dispatch(vk, cmd, self.norm_set_ffn, &push_u32s(&[2048, 4, eps_bits]), [4, 1, 1]);
@@ -1355,7 +1421,7 @@ impl MtpDenseGpu {
         barrier(vk, cmd);
         // GEMV reads x from `x` and writes to `o` (both host-visible here).
         let set = mk_set(vk, &kernels.gemv_q8k0, &[(&self.wb.buf, 0), (&self.x, 0), (&self.o, 0)]);
-        dispatch_gemv(vk, kernels, cmd, set, &self.mats[15], self.wb.tab_word)?;
+        dispatch_gemv(vk, kernels, cmd, set, &self.mats[14], self.wb.tab_word)?;
         unsafe { vk.device.cmd_pipeline_barrier(
             cmd,
             vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -1373,7 +1439,7 @@ impl MtpDenseGpu {
         let fence = vk.create_fence();
         vk.submit_wait(vk.compute.handle, cmd, fence);
         unsafe { vk.device.destroy_fence(fence, None) };
-        let mut out = vec![0f32; self.mats[15].out_dim as usize];
+        let mut out = vec![0f32; self.mats[14].out_dim as usize];
         unsafe {
             let p = vk.map_raw(&self.o) as *const f32;
             std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), out.len());

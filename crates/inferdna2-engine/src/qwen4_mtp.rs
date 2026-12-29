@@ -542,6 +542,9 @@ impl Qwen4Mtp {
             eprintln!("[mtp-cmp] host eh_res0={:.4} eh_res1={:.4}", res[0], res[1]);
         }
         let attn_mix = mhc_mix_par(&res, hc, hidden, &self.hc_attn_norm, &self.hc_attn_down, lo_rank, &self.hc_attn_up, eps, nt);
+        if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+            eprintln!("[mtp-cmp] host attn_mix0={:.5}", attn_mix.mixed[0]);
+        }
         let qsa_shape = QsaAttnShape {
             hidden, n_head: self.n_head, n_kv: self.n_kv, hd: self.hd,
             idx_h: self.q4.indexer_heads as usize, idx_dim: self.q4.indexer_key_len as usize,
@@ -558,6 +561,9 @@ impl Qwen4Mtp {
         );
         self.st.k_hist.extend_from_slice(&knew);
         self.st.v_hist.extend_from_slice(&vraw);
+        if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+            eprintln!("[mtp-cmp] host attn0={:.5} knew0={:.5} vraw0={:.5}", attn[0], knew[0], vraw[0]);
+        }
         mhc_combine(&mut res, &attn, &attn_mix.inject, hc, hidden);
         let ffn_mix = mhc_mix_par(&res, hc, hidden, &self.hc_ffn_norm, &self.hc_ffn_down, lo_rank, &self.hc_ffn_up, eps, nt);
         let moe_out = self.moe(&ffn_mix.mixed).unwrap_or_else(|_| vec![0f32; hidden]);
