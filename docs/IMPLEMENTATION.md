@@ -1,0 +1,124 @@
+# inferdna2 — implementation steps
+
+Build, run, and verification steps for the current codebase. See
+[CLI_OPTIONS.md](CLI_OPTIONS.md) for every command-line flag and
+[MODELS/qwen4.md](MODELS/qwen4.md) for the Qwen4-35B-A3B UD-Q6_K_XL model.
+
+## 1. Build
+
+```powershell
+cd S:\work\inf
+$env:INF_GLSLANG = 'S:\work\inf\tools\glslang\bin\glslang.exe'
+cargo build --release -p inferdna2-cli -j 4
+cargo test --release --workspace -j 4
+```
+
+Optional Qwen4 native MTP feature (off by default):
+
+```powershell
+cargo build --release -p inferdna2-cli --features qwen4-mtp -j 4
+cargo test --release --workspace --features inferdna2-cli/qwen4-mtp -j 4
+```
+
+Packaged end-user binary + README: `enduser/inferdna2.exe` and
+`enduser/README.txt`.
+
+## 2. Inspect GPU and model
+
+```powershell
+.\target\release\inferdna2.exe info
+.\target\release\inferdna2.exe gguf 'c:\llm\Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf'
+.\target\release\inferdna2.exe tok 'c:\llm\Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf' --file prompt.txt
+```
+
+## 3. Run Qwen4-35B-A3B UD-Q6_K_XL
+
+Two shards: `c:\llm\Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf` (pass shard 1;
+shard 2 is loaded automatically).
+
+```powershell
+$q6 = 'c:\llm\Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf'
+$env:INF_QWEN4_CACHE_SLOTS = '36'
+.\target\release\inferdna2.exe run $q6 --prompt "The capital of Germany is" --raw --max-new 32 --token-ids --ctx 4096
+```
+
+Default batch prefill uses grouped CPU mmap MoE (`ExpertQ6KQ8Rows`,
+`BATCH_M=15`): p257 9.78 s / p617 22.38 s at 36 slots.
+`INF_QWEN4_BATCH_CPU_MOE=0` restores the GPU batch path (13.26 / 38.56 s);
+`INF_QWEN4_BATCH_HYBRID=1` splits GDN rows CPU/GPU (10.65 / 25.01 s).
+
+Optional head and KV controls:
+
+| Env | Effect |
+|---|---|
+| `INF_QWEN4_HEAD_Q6=1` | Q8_0→Q6_K output head (515.3→397.9 MiB, int8 dot) |
+| `INF_QWEN4_QSA_KV=f16` | near-lossless QSA K/V (default q8_0) |
+| `INF_QWEN4_CACHE_SLOTS=36..41` | expert cache slots/layer (41 quiet; 38 with Q6 head) |
+
+Serve (status logs to stdout; `INF_SERVE_LOG_STDERR=1` for stderr):
+
+```powershell
+$env:INF_QWEN4_CACHE_SLOTS = '41'
+.\target\release\inferdna2.exe serve $q6 --ctx 4096 --port 8080
+# GET http://127.0.0.1:8080/health
+```
+
+## 4. Native Qwen4 MTP (`blk.40`) — work in progress
+
+MTP math probe (host reference, no GPU draft):
+
+```powershell
+.\target\release\inferdna2.exe mtpcheck $q6 --mtp 'c:\llm\mtp-Qwen4-35B-A3B-Q8_0.gguf' --prompt "The capital of Germany is" --max-new 32 --draft-k 3
+```
+
+Speculative run with the `qwen4-mtp` feature:
+
+```powershell
+$env:INF_QWEN4_CACHE_SLOTS = '36'
+$env:INF_QWEN4_MTP_GPU_ARGMAX = '1'
+.\target\release\inferdna2.exe run $q6 --spec mtp --mtp 'c:\llm\mtp-Qwen4-35B-A3B-Q8_0.gguf' --spec-k 2 --prompt "The answer to 2+2 is" --raw --max-new 16 --token-ids
+```
+
+MTP implementation steps (in `crates/inferdna2-engine/src/qwen4_gpu.rs`,
+`qwen4_cpu.rs`, `qwen4_mtp.rs`, `runner.rs`, and
+`crates/inferdna2-serve/src/session.rs`):
+
+1. `--mtp <path>` sets `INF_QWEN4_MTP` before `Qwen4Gpu::open` so the GPU
+   stages `blk.40` dense weights (56.8 MiB, `MtpDenseGpu`) and `output.weight`
+   (515.3 MiB Q8_0, `MtpHeadGpu`), plus the slot-40 QSA norms.
+2. `MtpQsaGpu::open` allocates MTP's own `khist`/`vhist`/`pool` (`ctx=64`),
+   `o` (5×`O_SLOT`), `tmp`, `sel`, `attn`, and cached descriptor sets for the
+   5 QSA input projections + `wo`.
+3. `MtpHeadGpu::head_and_argmax` dispatches `gemv_i8_q8k0` + `q35_argmax`
+   and reads 8 bytes (token id + max logit).
+4. `Runner::mtp_qwen4_draft` in `session.rs` returns drafted token ids
+   directly; `Qwen4Cpu::mtp_chain_h` carries the chained draft residual.
+5. `MtpDenseGpu::draft_attn_stage` (`INF_QWEN4_MTP_GPU_DRAFT=1`) runs GPU
+   `eh_proj` → mHC attn read → `MtpQsaGpu::step` → combine → mHC FFN read;
+   host `Qwen4Mtp::moe_and_head` does FFN/MoE + `hc_head` mix; GPU head +
+   argmax finishes the draft.
+6. `MtpDenseGpu::mtp_qsa_advance` (`prep_only`) runs on each accepted target
+   token in `Qwen4Cpu::decode_token` to keep MTP QSA in lockstep.
+7. `session.rs` verifies the draft block with `Qwen4Cpu::verify_drafts`,
+   enforces greedy argmax acceptance, and rolls back via `Q4SN`
+   `snapshot_state`/`restore_state` + accepted-token decode.
+
+Diagnostics: `INF_QWEN4_MTP_GPU_HEAD=0` (host head),
+`INF_QWEN4_MTP_GPU_ARGMAX=1` (8 B argmax readback),
+`INF_QWEN4_MTP_GPU_DRAFT=1` (GPU draft attention),
+`INF_QWEN4_MTP_GPU_COMPARE=1` (host-vs-GPU draft residual diff),
+`INF_SPEC_DEBUG=1` (per-round draft/verify ms).
+
+Known incomplete: GPU draft `eh_proj` currently diverges from host
+(`INF_QWEN4_MTP_GPU_COMPARE` max diff ~18.7), MTP QSA prompt catch-up is not
+implemented, and `verify_drafts` is still sequential rather than batched.
+Consequently `--spec mtp` remains slower than non-spec and is feature-gated.
+
+## 5. Long prompts and >32k
+
+```powershell
+.\target\release\inferdna2.exe run $q6 --prompt-file long_prompt.txt --raw --max-new 32 --ctx 40960
+```
+
+`tok --file` counts tokens without loading the GPU. ctx 40960 with 36 slots
+uses 500 MiB q8_0 QSA state; f16 QSA needs 850 MiB (~32 slots).

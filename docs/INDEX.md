@@ -11,6 +11,8 @@ record, useful for "why/how did we get here", not for current state).
 |---|---|
 | know what works today, how fast, what's missing | [STATUS.md](STATUS.md) |
 | build/run/serve models, flags, env vars, troubleshooting | [OPERATIONS.md](OPERATIONS.md) |
+| see every CLI option in one place | [CLI_OPTIONS.md](CLI_OPTIONS.md) |
+| follow the exact build/run/verify steps | [IMPLEMENTATION.md](IMPLEMENTATION.md) |
 | understand one model family | [MODELS/qwen3.md](MODELS/qwen3.md), [MODELS/qwen35.md](MODELS/qwen35.md), [MODELS/qwen4.md](MODELS/qwen4.md), [MODELS/muse.md](MODELS/muse.md), [MODELS/femto.md](MODELS/femto.md) |
 | understand the engine internals | [ARCHITECTURE.md](ARCHITECTURE.md) (+ [DECISIONS.md](DECISIONS.md)) |
 | add a new architecture / reusable component | [ENGINE_FLOW.md](ENGINE_FLOW.md) |
@@ -27,6 +29,8 @@ record, useful for "why/how did we get here", not for current state).
 | [../README.md](../README.md) | landing page: what the engine is, model matrix, quick start, docs map | a new model family or major capability lands |
 | [STATUS.md](STATUS.md) | current model/capability matrix, performance table, known limitations, recent milestones, next steps | every round that changes models/perf/limits |
 | [OPERATIONS.md](OPERATIONS.md) | build prerequisites, CLI command reference, serving API, defaults, model paths, environment variables, troubleshooting | flags/env/endpoints change |
+| [CLI_OPTIONS.md](CLI_OPTIONS.md) | standalone reference of every CLI command, category help and flag/env var | flags/help change |
+| [IMPLEMENTATION.md](IMPLEMENTATION.md) | concrete build/run/verify steps for current implementations (Qwen4, MTP, long prompts) | implementation steps change |
 | [MODELS/](MODELS/) | per-model architecture, usage, measured performance, memory, correctness/oracle, limits, source map | a model's numbers, flags or limits change |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | stable engine design: crates, Vulkan layer, expert cache/scheduler, KV/attention, kernels, server/CLI, performance model | structural/design change |
 | [DECISIONS.md](DECISIONS.md) | compact ADR table (ADR-1…48): decision + outcome + link | a new ADR |

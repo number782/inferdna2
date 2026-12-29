@@ -25,6 +25,7 @@ HELP BY CATEGORY
   .\inferdna2.exe --help common    shared model flags
   .\inferdna2.exe --help sampling  sampling flags
   .\inferdna2.exe --help tools     info / gguf / tok / calibrate
+  (Repo docs/CLI_OPTIONS.md lists every option in one place.)
 
 COMMANDS
 --------
