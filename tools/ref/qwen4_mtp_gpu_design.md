@@ -133,3 +133,12 @@ path is **device-resident Q4SN checkpoints** (restore via device→device copy,
 ~0.1 ms instead of ~40 ms host round-trip) so rollback skips replay entirely,
 combined with a single fused verify+head pass that returns target argmaxes
 without 3×248k logits readback.
+
+Round 37 cross-prompt verification (36 slots, k=1, 32 tokens,
+`INF_QWEN4_BATCH=1`, `INF_QWEN4_MTP_GPU_DRAFT=1`):
+- `"The capital of Germany is"`: MTP **7.2 tok/s** (71.9% accepted) vs non-spec **20.0 tok/s**; greedy ids exact.
+- `"The capital of France is"`: MTP **7.3 tok/s** (68.8% accepted) vs non-spec **19.9 tok/s**; greedy ids exact.
+- `"The answer to 2+2 is"`: MTP **6.6 tok/s** (61.1% accepted) vs non-spec **15.6 tok/s**; greedy ids exact.
+
+Improvement from round 13 (1.8 tok/s) to round 37 (6.6–7.3 tok/s) is ~4×,
+with exact greedy parity, but the speed gate (>non-spec) is still ~2.7× away.
