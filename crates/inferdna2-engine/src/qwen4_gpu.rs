@@ -764,6 +764,8 @@ struct MtpQsaGpu {
     tmp: Buffer,
     sel: Buffer,
     attn: Buffer,
+    proj_sets: Vec<vk::DescriptorSet>,
+    wo_set: vk::DescriptorSet,
 }
 
 #[cfg(feature = "qwen4-mtp")]
@@ -1011,13 +1013,12 @@ impl MtpDenseGpu {
         let (wb, offs) = build_weight_buffer(vk, kernels, &refs, &x, &o, &o)?;
         let mib: f64 = parts.iter().map(|p| p.len() as f64).sum::<f64>() / 1048576.0;
         eprintln!("[qwen4-mtp] GPU dense weights: {:.1} MiB ({} tensors)", mib, parts.len());
-        let mats = offs.iter().zip(info.iter()).map(|(&off, &(ty, in_dim, out_dim))| MatRef {
+        let mats: Vec<MatRef> = offs.iter().zip(info.iter()).map(|(&off, &(ty, in_dim, out_dim))| MatRef {
             off: off as u32,
             ty,
             in_dim,
             out_dim,
         }).collect();
-        let qsa = MtpQsaGpu::open(vk, kernels, qsa_norms, qsa_rope_inv, mtp_layer).ok();
         let mhc_dim = 4 * 2048;
         let res = alloc_f32(vk, mhc_dim as u64, false)?;
         let res_host = alloc_f32(vk, mhc_dim as u64, true)?;
@@ -1036,6 +1037,10 @@ impl MtpDenseGpu {
         let combine_ffn = mk_set(vk, &kernels.mhc_combine, &[(&res, 0), (&mix, 0), (&inj, 0)]);
         let mhc_lo_set = mk_set(vk, &kernels.mhc_lo, &[(&proj, 0), (&lo, 0), (&inj, 0)]);
         let mhc_mixed_set = mk_set(vk, &kernels.mhc_mixed, &[(&xn, 0), (&gate, 0), (&mix, 0)]);
+        let qsa = MtpQsaGpu::open(
+            vk, kernels, qsa_norms, qsa_rope_inv, mtp_layer,
+            &wb, &mats, &mix, &wo_out,
+        ).ok();
         Ok(Self {
             wb, mats, x, x_host, o, qsa,
             res, res_host, xn, proj, lo, gate, mix, inj, wo_in, wo_out,
@@ -1116,6 +1121,10 @@ impl MtpQsaGpu {
         qsa_norms: &Buffer,
         qsa_rope_inv: &Buffer,
         mtp_layer: usize,
+        wb: &WBuf,
+        mats: &[MatRef],
+        mix: &Buffer,
+        wo_out: &Buffer,
     ) -> Result<Self, String> {
         let ctx = Self::CTX;
         let maxpools = ctx / QSA_KPOOL;
@@ -1144,8 +1153,24 @@ impl MtpQsaGpu {
             attend_kernel,
             &[(&tmp, 0), (&khist, 0), (&vhist, 0), (&sel, 0), (&attn, 0)],
         );
+        // Cached GEMV sets for the five MTP QSA projections. Each reads mix
+        // (2048 f32) and writes into its O slot inside `qsa.o` at the element
+        // offset `r * O_SLOT`; the weight offset is `mat.off` (bytes).
+        let mut proj_sets = Vec::with_capacity(5);
+        for mat in [&mats[4], &mats[5], &mats[0], &mats[1], &mats[2]] {
+            let k = match mat.ty {
+                GgmlType::BF16 => &kernels.gemv_bf16,
+                GgmlType::F32 => &kernels.gemv_f32,
+                _ => &kernels.gemv_q8k0,
+            };
+            proj_sets.push(mk_set(vk, k, &[(&wb.buf, 0), (&mix, 0), (&o, 0)]));
+        }
+        let wo_set = mk_set(vk, &kernels.gemv_q8k0, &[(&wb.buf, 0), (&attn, 0), (&wo_out, 0)]);
         eprintln!("[qwen4-mtp] own QSA GPU state: ctx {ctx} (layer {mtp_layer})");
-        Ok(Self { khist, vhist, pool, prep_set, select_set, attend_set, o, tmp, sel, attn })
+        Ok(Self {
+            khist, vhist, pool, prep_set, select_set, attend_set,
+            o, tmp, sel, attn, proj_sets, wo_set,
+        })
     }
 }
 
