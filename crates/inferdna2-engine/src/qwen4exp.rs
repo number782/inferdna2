@@ -1238,6 +1238,10 @@ pub(crate) fn qsa_attention_pre(
             dst[d] = src[d] * r * k_norm[d];
         }
         rope_partial(dst, pos, sh.n_rot.min(hd), sh.theta);
+        if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() && kh == 0 {
+            eprintln!("[mtp-cmp] host kraw0={:.5} k_norm0={:.5} kn_postrope0={:.5}",
+                kraw[0], k_norm[0], dst[0]);
+        }
     }
     let kv_n = nkv * hd;
     let emu_q8 = host_qsa_q8_emulation();

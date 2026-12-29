@@ -1538,6 +1538,30 @@ impl MtpDenseGpu {
                 vk.unmap(&self.res_host);
             }
             eprintln!("[mtp-cmp] gpu qg0={:.5} gate_raw0={:.5}", qgr[0], qgr[256]);
+            // 3*O_SLOT = kraw; qsa_norms is not bound here, read norms slot 40 from hc_norm_gpu? skip
+            vk.reset_cmd(cmd);
+            vk.begin_cmd(cmd);
+            unsafe { vk.device.cmd_copy_buffer(
+                cmd, qsa.o.buffer, self.res_host.buffer,
+                &[vk::BufferCopy { src_offset: 3 * 12288 * 4, dst_offset: 0, size: 4 }],
+            ) };
+            unsafe { vk.device.cmd_pipeline_barrier(
+                cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier { src_access_mask: vk::AccessFlags::TRANSFER_WRITE, dst_access_mask: vk::AccessFlags::HOST_READ, ..Default::default() }],
+                &[], &[],
+            ) };
+            vk.end_cmd(cmd);
+            let fence = vk.create_fence();
+            vk.submit_wait(vk.compute.handle, cmd, fence);
+            unsafe { vk.device.destroy_fence(fence, None) };
+            let mut kr = vec![0f32; 1];
+            unsafe {
+                let p = vk.map_raw(&self.res_host) as *const f32;
+                std::ptr::copy_nonoverlapping(p, kr.as_mut_ptr(), 1);
+                vk.unmap(&self.res_host);
+            }
+            eprintln!("[mtp-cmp] gpu kraw0={:.5}", kr[0]);
         }
         eprintln!("[mtp-cmp] gpu_qsa_only attn0={:.5}", attn[0]);
         if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
@@ -3122,6 +3146,9 @@ impl Qwen4Gpu {
                         for (i, v) in ikn.iter().enumerate() {
                             qsa_norms_bytes[base + (640 + i) * 4..base + (640 + i) * 4 + 4]
                                 .copy_from_slice(&v.to_le_bytes());
+                        }
+                        if std::env::var_os("INF_QWEN4_MTP_GPU_COMPARE").is_some() {
+                            eprintln!("[mtp-cmp] packed kn0={:.5} qn0={:.5} base={} theta={}", kn[0], qn[0], base, qsa.theta);
                         }
                         eprintln!("[qwen4-mtp] QSA norms packed at norm slot {n_layer}");
                     }
