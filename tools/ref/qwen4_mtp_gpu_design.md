@@ -142,3 +142,12 @@ Round 37 cross-prompt verification (36 slots, k=1, 32 tokens,
 
 Improvement from round 13 (1.8 tok/s) to round 37 (6.6–7.3 tok/s) is ~4×,
 with exact greedy parity, but the speed gate (>non-spec) is still ~2.7× away.
+
+Round 39 (`5c2119a`): disabled MTP adaptive draft-window growth by default
+(`INF_MTP_ADAPTIVE=1` restores it), matching the RDNA2 dead-ends finding
+(`cx/mtp-adaptive`: −7.01% on gfx1030). Greedy-exact A/B at 36 slots, 32
+tokens: `"2+2"` 6.6 → **8.5 tok/s**, Germany 7.2 → **8.8**, France 7.3 → **8.9**.
+**Still ~2× slower than our non-spec baseline (15.6–20.0 tok/s) and only 22%
+of Strata's 37.9 tok/s.** Not a pass. The remaining work is architectural:
+fused verify + device-resident checkpoints so accepted drafts are never
+recomputed during rollback.
