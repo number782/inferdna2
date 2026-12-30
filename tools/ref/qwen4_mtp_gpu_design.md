@@ -159,3 +159,30 @@ enabled starved the 515 MiB GPU MTP head (`vkAllocateMemory` failed → host
 (100% acceptance, exact greedy ids). Plain end-user invocation (`--spec mtp
 --mtp ... --spec-k 1`, default 32 slots, no env tuning) gives **6.0 tok/s**
 vs non-spec 20.0 tok/s. Still far short of Strata's 37.9 tok/s.
+
+## Honest assessment at round 50
+
+Round 42 (`67a28fe`): skip `Q4SN` restore + replay on full acceptance
+(verify already fed accepted drafts). Best verified tuning (36 slots,
+`--spec-k 1`, `INF_QWEN4_BATCH=1`, `INF_QWEN4_MTP_GPU_DRAFT=1`,
+`INF_QWEN4_CACHE_SLOTS=36`) with exact greedy parity: **12.4 / 12.2 / 10.4
+tok/s** on Germany / France / `"2+2"` vs **20.0 / 19.9 / 15.6 tok/s**
+non-spec and **37.9 tok/s** Strata on the same RX 6600M. That is ~7× faster
+than our starting 1.8 tok/s host-draft MTP, but **fails the goal**: still
+~1.6× slower than our own non-spec baseline and ~3× slower than Strata.
+
+Why the remaining gap is structural, not a missing flag or tuning knob:
+- k=1 emits ~2 tokens per round at the cost of **3 target compute steps**
+  (verify `x0`, verify `x1`, feed `next` ≈ 150 ms) plus ~50 ms draft;
+  non-spec does 2 target steps for 2 tokens (≈ 100 ms).
+- Rejected rounds (~5–40%) still pay `Q4SN` restore (~40 ms host copy) plus
+  replay of accepted drafts; device-resident snapshot attempts hung.
+- Batched verify, GPU MoE, on-device argmax, verify-time snapshots, and
+  next-token pipelining were all implemented and measured **slower or
+  parity-broken** on this hardware (see `docs/IMPLEMENTATION.md`).
+
+Passing the goal requires the Strata-style fused GPU path: verify both
+drafted tokens in one GPU layer-major pass, compute target argmaxes on device
+without 248k logits readback, and keep device-resident checkpoints so
+accepted drafts are never recomputed. That is a large rewrite beyond the
+opt-in `qwen4-mtp` work landed here. The feature stays opt-in/off by default.
