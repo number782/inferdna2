@@ -57,3 +57,5 @@ NOTES
     shard 2 is loaded automatically.
   - Native Qwen4 MTP requires a build with --features qwen4-mtp and
     --spec mtp --mtp <mtp.gguf>; it is opt-in/off by default.
+  - DeepSeek-V4-Flash (3-shard GGUF) runs on a CPU mmap'd reference backend;
+    pass shard 1 and expect ~20 s/token (INF_DS4_PROF=1 for layer trace).
