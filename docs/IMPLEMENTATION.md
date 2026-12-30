@@ -166,3 +166,16 @@ uses 500 MiB q8_0 QSA state; f16 QSA needs 850 MiB (~32 slots).
 `INF_QWEN4_Q4K_TO_Q6K=1` converts Q4_K/Q5_K routed experts to Q6_K on load
 for `record_moe_gpu`/`batch_cpu_moe`; this inflates the arena 19.9 → 24.6 GiB
 and leaves only 12 cache slots (7.4 tok/s), so it is opt-in/off by default.
+
+## 7. Dory2 / Muse-Glimmer / femto-mini notes
+
+- **Dory2**: `S:\qwen4\Dory2.0-4B-Q8_0.gguf` (4.39 GB) exceeds the 32-bit
+  GLSL weight-offset limit; `Dory2Gpu::open` converts the required Q8_0 tail
+  to Q6_K on load (parallel; ~14 s startup, 17.1 tok/s, exact CPU parity).
+  `INF_DORY_Q8_CONVERT_ALL=1` converts all Q8_0 tensors (~29 s startup,
+  19.6 tok/s). Other `INF_DORY_*` knobs were slower/parity-changing.
+- **Muse-Glimmer**: GGUFs in `S:\qwen4\muse glimmer`; default `--ngl 31`
+  gives 3.9 tok/s (~259 ms/step) and is faster/parity-clean vs `--ngl 40/52`,
+  `INF_MUSE_Q8K=0`.
+- **femto-mini**: GPU default, 17.4 tok/s at 16-gen ctx128 with 3082 expert
+  cache slots.
