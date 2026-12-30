@@ -122,7 +122,19 @@ function addMsg(role, text, img) {
   const t = document.createElement('div'); t.textContent = text || '';
   body.appendChild(t);
   el.append(av, body); stream.appendChild(el); stream.scrollTop = stream.scrollHeight;
-  return {el, t, body, raw: text || ''};
+  const m = {el, t, body, raw: text || ''};
+  if (role === 'assistant') {
+    body.innerHTML = '';
+    const r = document.createElement('div'); r.className = 'role'; r.textContent = 'inferdna2';
+    const d = document.createElement('details'); d.className = 'think'; d.open = true;
+    const s = document.createElement('summary'); s.textContent = '▸ thinking';
+    const b = document.createElement('div'); b.className = 'thinkbody';
+    d.append(s, b); d.style.display = 'none';
+    const a = document.createElement('div'); a.className = 'answer';
+    body.append(r, d, a);
+    m.thinkBox = d; m.thinkText = b; m.t = a;
+  }
+  return m;
 }
 // Inkling/femto chat template emits <|message_model|><|content_thinking|>...
 // <|end_message|><|message_model|><|content_text|>...<|end_message|>.
@@ -145,18 +157,11 @@ function parseMarked(raw) {
 function renderAssistant(msg, raw) {
   msg.raw = raw;
   const p = parseMarked(raw);
-  msg.body.innerHTML = '';
-  const r = document.createElement('div'); r.className = 'role'; r.textContent = 'inferdna2';
-  msg.body.appendChild(r);
-  if (p.think) {
-    const d = document.createElement('details'); d.className = 'think';
-    const s = document.createElement('summary'); s.textContent = '▸ thinking';
-    const b = document.createElement('div'); b.className = 'thinkbody'; b.textContent = p.think;
-    d.append(s, b); msg.body.appendChild(d);
-  }
-  const t = document.createElement('div'); t.className = 'answer'; t.textContent = p.answer;
-  msg.body.appendChild(t);
-  msg.t = t;
+  // Update text in place so the <details> open/closed state survives every
+  // streaming delta and thinking is visible live as it arrives.
+  msg.thinkText.textContent = p.think;
+  msg.thinkBox.style.display = p.think ? '' : 'none';
+  msg.t.textContent = p.answer;
   stream.scrollTop = stream.scrollHeight;
 }
 function setHealth(ok, msg) {
