@@ -448,6 +448,14 @@ impl Runner<'_> {
         }
     }
     #[cfg(feature = "qwen4-mtp")]
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn qwen4_snapshot_dev(&mut self) -> Result<Vec<u8>, String> {
+        match self { Runner::Qwen4(e) => e.snapshot_dev(), _ => Err("qwen4 only".into()) }
+    }
+    #[cfg(feature = "qwen4-mtp")]
+    pub fn qwen4_restore_dev(&mut self, hdr: &[u8]) -> Result<(), String> {
+        match self { Runner::Qwen4(e) => e.restore_dev(hdr), _ => Err("qwen4 only".into()) }
+    }
     pub fn qwen4_restore(&mut self, snap: &[u8]) -> Result<(), String> {
         match self {
             Runner::Qwen4(e) => e.restore_state(snap),

@@ -2196,11 +2196,19 @@ impl Session {
                 // restore it and decode only the accepted prefix (O(snapshot),
                 // no full prefix replay).
                 #[cfg(feature = "qwen4-mtp")]
+                let q4_dev_snap = std::env::var("INF_QWEN4_MTP_DEV_SNAP")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true);
+                #[cfg(feature = "qwen4-mtp")]
                 let q4_snap: Option<Vec<u8>> =
                     if matches!(self.spec_mode, SpecMode::Mtp)
                         && matches!(self.runner, Runner::Qwen4(_))
                     {
-                        Some(self.runner.qwen4_snapshot()?)
+                        Some(if q4_dev_snap {
+                            self.runner.qwen4_snapshot_dev()?
+                        } else {
+                            self.runner.qwen4_snapshot()?
+                        })
                     } else {
                         None
                     };
@@ -2753,7 +2761,12 @@ impl Session {
                 #[cfg(feature = "qwen4-mtp")]
                 if !snap_hit && !skip_restore {
                     if let Some(snap) = q4_snap {
-                        if let Err(e) = self.runner.qwen4_restore(&snap) {
+                        let res = if q4_dev_snap {
+                            self.runner.qwen4_restore_dev(&snap)
+                        } else {
+                            self.runner.qwen4_restore(&snap)
+                        };
+                        if let Err(e) = res {
                             self.reset_state();
                             return Err(format!("Qwen4 MTP rollback restore: {e}"));
                         }

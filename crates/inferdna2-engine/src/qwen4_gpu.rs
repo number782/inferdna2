@@ -533,6 +533,9 @@ pub struct Qwen4Gpu {
     qsa_attempted: std::cell::Cell<usize>,
     /// Reusable host-visible staging buffer for full-state snapshots/restores.
     snap_buf: Option<Buffer>,
+    snap_dev: Option<Buffer>,
+    snap_cmd: vk::CommandBuffer,
+    snap_pool: vk::CommandPool,
     wo_qsa_sets: std::cell::RefCell<std::collections::HashMap<u8, vk::DescriptorSet>>,
     x_buf: Buffer,
     o_buf: Buffer,
@@ -2221,6 +2224,8 @@ impl Qwen4Gpu {
         const RING: usize = 8;
         let cmds = vk.allocate_command_buffers(pool, 2 + RING as u32);
         let cmd = cmds[0];
+        let snap_pool = vk.create_command_pool(vk.compute.family);
+        let snap_cmd = vk.allocate_command_buffers(snap_pool, 1)[0];
         let moe_cmd = cmds[1];
         let ring_cmds: Vec<vk::CommandBuffer> = cmds[2..].to_vec();
         let fence = vk.create_fence();
@@ -3454,6 +3459,9 @@ impl Qwen4Gpu {
             qsa_ctx: std::cell::Cell::new(0),
             qsa_attempted: std::cell::Cell::new(0),
             snap_buf: None,
+            snap_dev: None,
+            snap_cmd,
+            snap_pool,
             wo_qsa_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
             x_buf,
             o_buf,
@@ -6668,6 +6676,177 @@ impl Qwen4Gpu {
     /// Restore a snapshot produced by `snapshot_state`; returns the token
     /// sequence so the host can restore `Qwen4Cpu::tokens`. All device state is
     /// written back via the staging buffer and fenced before returning.
+    /// Device-resident Q4SN checkpoint: all recurrent-state regions copied in
+    /// one submit into a device-local buffer (no host round-trip).
+    pub fn snapshot_dev(&mut self, tokens: &[u32]) -> Result<Vec<u8>, String> {
+        if !self.supports_snapshot() {
+            return Err("Qwen4 snapshot_dev requires GPU MoE + GPU QSA".into());
+        }
+        let pos = tokens.len();
+        let (ctx, kvw, maxpools) = {
+            let st = self.qsa_state.borrow();
+            let q = st.as_ref().unwrap();
+            (q.ctx, if q.fmt == 1 { QSA_NKV * (QSA_HD / 2) } else { QSA_KVW }, q.maxpools)
+        };
+        if pos > ctx { return Err("Qwen4 snapshot_dev pos > ctx".into()); }
+        let qsa_layers: Vec<usize> = self.qsa_slots.iter().filter_map(|s| *s).collect();
+        let gdn_layers: Vec<usize> = (0..self.gdn_sets.len()).filter(|&l| self.gdn_sets[l].is_some()).collect();
+        let conv_b = self.gdn_conv_stride as u64 * 4;
+        let delta_b = self.gdn_delta_stride as u64 * 4;
+        let ple_bytes = self.ple.as_ref().map(|p| p.hist.size).unwrap_or(0);
+        let kv_used = pos as u64 * kvw as u64 * 4;
+        let pool_used = (pos / QSA_KPOOL) as u64 * QSA_IDX_DIM as u64 * 4;
+        let raw_b = (QSA_KPOOL * QSA_IDX_DIM * 4) as u64;
+        let total = gdn_layers.len() as u64 * (conv_b + delta_b)
+            + ple_bytes
+            + if kv_used > 0 { 2 * qsa_layers.len() as u64 * kv_used } else { 0 }
+            + qsa_layers.len() as u64 * (pool_used + raw_b);
+        // Fixed generous capacity (worst-case ctx=4096) so pos growth never
+        // triggers a second device allocation.
+        let need = align_up(total.max(128 * 1024 * 1024), 4096);
+        if let Some(b) = &self.snap_dev {
+            if b.size < need { self.snap_dev = None; }
+        }
+        if self.snap_dev.is_none() {
+            self.snap_dev = Some(self.vk.create_buffer(
+                need,
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )?);
+            eprintln!("[qwen4-mtp] device snapshot buffer {:.1} MiB", need as f64 / 1048576.0);
+        }
+        let dev = self.snap_dev.as_ref().unwrap();
+        let st = self.qsa_state.borrow();
+        let q = st.as_ref().unwrap();
+        let mut groups: Vec<(&Buffer, Vec<(u64, u64)>)> = Vec::new();
+        if !gdn_layers.is_empty() {
+            groups.push((&self.gdn_conv_state, gdn_layers.iter().map(|&l| (l as u64 * conv_b, conv_b)).collect()));
+            groups.push((&self.gdn_delta_state, gdn_layers.iter().map(|&l| (l as u64 * delta_b, delta_b)).collect()));
+        }
+        if ple_bytes > 0 { groups.push((&self.ple.as_ref().unwrap().hist, vec![(0, ple_bytes)])); }
+        if kv_used > 0 {
+            let cell_bytes = ctx as u64 * kvw as u64 * 4;
+            let kregions: Vec<(u64, u64)> = qsa_layers.iter().map(|&slot| (slot as u64 * cell_bytes, kv_used)).collect();
+            groups.push((&q.khist, kregions.clone()));
+            groups.push((&q.vhist, kregions));
+        }
+        let mut pool_regions: Vec<(u64, u64)> = Vec::new();
+        if pool_used > 0 {
+            let pooled_stride = maxpools as u64 * QSA_IDX_DIM as u64 * 4;
+            for &slot in &qsa_layers { pool_regions.push((slot as u64 * pooled_stride, pool_used)); }
+        }
+        let raw_base = self.qsa_n as u64 * maxpools as u64 * QSA_IDX_DIM as u64 * 4;
+        let raw_stride = (QSA_KPOOL * QSA_IDX_DIM * 4) as u64;
+        for &slot in &qsa_layers { pool_regions.push((raw_base + slot as u64 * raw_stride, raw_b)); }
+        if !pool_regions.is_empty() { groups.push((&q.pool, pool_regions)); }
+        self.vk.reset_cmd(self.snap_cmd);
+        self.vk.begin_cmd(self.snap_cmd);
+        unsafe { self.vk.device.cmd_pipeline_barrier(
+            self.snap_cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier { src_access_mask: vk::AccessFlags::MEMORY_WRITE, dst_access_mask: vk::AccessFlags::TRANSFER_READ, ..Default::default() }],
+            &[], &[],
+        ) };
+        let mut off = 0u64;
+        for (src, regions) in &groups {
+            for &(so, len) in regions {
+                if len == 0 { continue; }
+                assert!(off + len <= dev.size, "snap_dev overflow {} > {}", off + len, dev.size);
+                unsafe { self.vk.device.cmd_copy_buffer(self.snap_cmd, src.buffer, dev.buffer,
+                    &[vk::BufferCopy { src_offset: so, dst_offset: off, size: len }]) };
+                off += len;
+            }
+        }
+        self.vk.end_cmd(self.snap_cmd);
+        let fence = self.vk.create_fence();
+        self.vk.submit_wait(self.vk.compute.handle, self.snap_cmd, fence);
+        unsafe { self.vk.device.destroy_fence(fence, None) };
+        let mut hdr = Vec::new();
+        for w in [Q4_SNAP_MAGIC, Q4_SNAP_VERSION, pos as u32, tokens.len() as u32] {
+            hdr.extend_from_slice(&w.to_le_bytes());
+        }
+        for &t in tokens { hdr.extend_from_slice(&t.to_le_bytes()); }
+        Ok(hdr)
+    }
+
+    /// Restore a `snapshot_dev` checkpoint via one device->device submit.
+    pub fn restore_dev(&mut self, hdr: &[u8]) -> Result<Vec<u32>, String> {
+        if hdr.len() < 16 || self.snap_dev.is_none() {
+            return Err("Qwen4 restore_dev: missing device snapshot".into());
+        }
+        let rd = |i: usize| -> u32 { u32::from_le_bytes(hdr[i * 4..i * 4 + 4].try_into().unwrap()) };
+        if rd(0) != Q4_SNAP_MAGIC || rd(1) != Q4_SNAP_VERSION {
+            return Err("Qwen4 restore_dev: header mismatch".into());
+        }
+        let pos = rd(2) as usize;
+        let n_tokens = rd(3) as usize;
+        let tokens: Vec<u32> = (0..n_tokens).map(|i| rd(4 + i)).collect();
+        if tokens.len() != pos { return Err("Qwen4 restore_dev: token/pos mismatch".into()); }
+        let (ctx, kvw, maxpools) = {
+            let st = self.qsa_state.borrow();
+            let q = st.as_ref().unwrap();
+            (q.ctx, if q.fmt == 1 { QSA_NKV * (QSA_HD / 2) } else { QSA_KVW }, q.maxpools)
+        };
+        if pos > ctx { return Err("Qwen4 restore_dev: pos > ctx".into()); }
+        let qsa_layers: Vec<usize> = self.qsa_slots.iter().filter_map(|s| *s).collect();
+        let gdn_layers: Vec<usize> = (0..self.gdn_sets.len()).filter(|&l| self.gdn_sets[l].is_some()).collect();
+        let conv_b = self.gdn_conv_stride as u64 * 4;
+        let delta_b = self.gdn_delta_stride as u64 * 4;
+        let ple_bytes = self.ple.as_ref().map(|p| p.hist.size).unwrap_or(0);
+        let kv_used = pos as u64 * kvw as u64 * 4;
+        let pool_used = (pos / QSA_KPOOL) as u64 * QSA_IDX_DIM as u64 * 4;
+        let raw_b = (QSA_KPOOL * QSA_IDX_DIM * 4) as u64;
+        let dev = self.snap_dev.as_ref().unwrap();
+        let st = self.qsa_state.borrow();
+        let q = st.as_ref().unwrap();
+        let mut groups: Vec<(&Buffer, Vec<(u64, u64)>)> = Vec::new();
+        if !gdn_layers.is_empty() {
+            groups.push((&self.gdn_conv_state, gdn_layers.iter().map(|&l| (l as u64 * conv_b, conv_b)).collect()));
+            groups.push((&self.gdn_delta_state, gdn_layers.iter().map(|&l| (l as u64 * delta_b, delta_b)).collect()));
+        }
+        if ple_bytes > 0 { groups.push((&self.ple.as_ref().unwrap().hist, vec![(0, ple_bytes)])); }
+        if kv_used > 0 {
+            let cell_bytes = ctx as u64 * kvw as u64 * 4;
+            let kregions: Vec<(u64, u64)> = qsa_layers.iter().map(|&slot| (slot as u64 * cell_bytes, kv_used)).collect();
+            groups.push((&q.khist, kregions.clone()));
+            groups.push((&q.vhist, kregions));
+        }
+        let mut pool_regions: Vec<(u64, u64)> = Vec::new();
+        if pool_used > 0 {
+            let pooled_stride = maxpools as u64 * QSA_IDX_DIM as u64 * 4;
+            for &slot in &qsa_layers { pool_regions.push((slot as u64 * pooled_stride, pool_used)); }
+        }
+        let raw_base = self.qsa_n as u64 * maxpools as u64 * QSA_IDX_DIM as u64 * 4;
+        let raw_stride = (QSA_KPOOL * QSA_IDX_DIM * 4) as u64;
+        for &slot in &qsa_layers { pool_regions.push((raw_base + slot as u64 * raw_stride, raw_b)); }
+        if !pool_regions.is_empty() { groups.push((&q.pool, pool_regions)); }
+        self.vk.reset_cmd(self.snap_cmd);
+        self.vk.begin_cmd(self.snap_cmd);
+        let mut off = 0u64;
+        for (dst, regions) in &groups {
+            for &(do_, len) in regions {
+                if len == 0 { continue; }
+                assert!(off + len <= dev.size, "restore_dev overflow");
+                unsafe { self.vk.device.cmd_copy_buffer(self.snap_cmd, dev.buffer, dst.buffer,
+                    &[vk::BufferCopy { src_offset: off, dst_offset: do_, size: len }]) };
+                off += len;
+            }
+        }
+        unsafe { self.vk.device.cmd_pipeline_barrier(
+            self.snap_cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier { src_access_mask: vk::AccessFlags::TRANSFER_WRITE, dst_access_mask: vk::AccessFlags::MEMORY_READ, ..Default::default() }],
+            &[], &[],
+        ) };
+        self.vk.end_cmd(self.snap_cmd);
+        let fence = self.vk.create_fence();
+        self.vk.submit_wait(self.vk.compute.handle, self.snap_cmd, fence);
+        unsafe { self.vk.device.destroy_fence(fence, None) };
+        Ok(tokens)
+    }
+
     pub fn restore_state(&mut self, data: &[u8]) -> Result<Vec<u32>, String> {
         if (!self.gpu_moe_on() && !host_moe_gpu_qsa_mode())
             || !self.qsa_on.get()
