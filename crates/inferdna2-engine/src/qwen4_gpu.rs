@@ -2899,13 +2899,52 @@ impl Qwen4Gpu {
             {
                 let name = format!("blk.{l}.{suffix}");
                 let t = g.tensor(&name).ok_or_else(|| format!("missing {name}"))?;
-                let data = g.tensor_bytes(&name).ok_or_else(|| format!("cannot read {name}"))?;
-                mm[k] = data.as_ptr() as usize;
-                ty[k] = t.ty;
-                if t.byte_size % n_experts as u64 != 0 {
-                    return Err(format!("{name}: byte_size {} not divisible by {n_experts}", t.byte_size));
+                let raw = g.tensor_bytes(&name).ok_or_else(|| format!("cannot read {name}"))?;
+                // Q4_K routed experts are converted to Q6_K on load so the
+                // existing Q6_K GPU dev-cache and batch CPU MoE fast paths
+                // work on Q4_K_XL packs (e.g. trunk40-Qwen4-35B-A3B-UD-Q4_K_XL).
+                let q4k_convert = matches!(t.ty, GgmlType::Q4_K | GgmlType::Q5_K)
+                    && t.dims.len() == 3
+                    && std::env::var("INF_QWEN4_Q4K_TO_Q6K")
+                        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                        .unwrap_or(false);
+                let owned: Vec<u8>;
+                let data: &[u8] = if q4k_convert {
+                    let in_dim = t.dims[0] as usize;
+                    let rows = t.dims[1] as usize * n_experts;
+                    let rb = t.ty.block_layout().unwrap().1 as usize * (in_dim / 256);
+                    let mut conv = Vec::with_capacity(rows * (in_dim / 256) * 210);
+                    let nt = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(16);
+                    let chunk = rows.div_ceil(nt);
+                    let parts: Vec<Vec<u8>> = std::thread::scope(|sc| {
+                        (0..nt).map(|ci| sc.spawn(move || {
+                            let r0 = ci * chunk;
+                            let r1 = (r0 + chunk).min(rows);
+                            let mut out = Vec::with_capacity((r1 - r0) * (in_dim / 256) * 210);
+                            let mut tmp = vec![0f32; in_dim];
+                            for r in r0..r1 {
+                                dequantize_row(t.ty, &raw[r * rb..(r + 1) * rb], &mut tmp)
+                                    .expect("Q4_K dequant");
+                                quantize_q6_k_row(&tmp, &mut out);
+                            }
+                            out
+                        })).collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+                    for p in parts { conv.extend_from_slice(&p); }
+                    owned = conv;
+                    if k == 0 && l == 0 {
+                        eprintln!("[qwen4-gpu] converting routed Q4_K experts to Q6_K on load");
+                    }
+                    &owned
+                } else {
+                    raw
+                };
+                mm[k] = if q4k_convert { 0 } else { raw.as_ptr() as usize };
+                ty[k] = if q4k_convert { GgmlType::Q6_K } else { t.ty };
+                if data.len() % n_experts != 0 {
+                    return Err(format!("{name}: byte_size {} not divisible by {n_experts}", data.len()));
                 }
-                per[k] = t.byte_size / n_experts as u64;
+                per[k] = (data.len() / n_experts) as u64;
                 let host = unsafe {
                     VirtualAlloc(std::ptr::null_mut(), data.len(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
                 } as *mut u8;
@@ -2915,6 +2954,7 @@ impl Qwen4Gpu {
                 unsafe {
                     std::ptr::copy_nonoverlapping(data.as_ptr(), host, data.len());
                 }
+                if q4k_convert { mm[k] = host as usize; }
                 match vk.import_host_buffer(
                     host as *mut c_void,
                     data.len() as u64,

@@ -153,3 +153,16 @@ hardware, off by default):
 
 `tok --file` counts tokens without loading the GPU. ctx 40960 with 36 slots
 uses 500 MiB q8_0 QSA state; f16 QSA needs 850 MiB (~32 slots).
+
+## 6. Qwen4 quant compatibility (measured on RX 6600M)
+
+| Model | Fast GPU MoE path | Measured non-spec tok/s | MTP tok/s |
+|---|---|---|---|
+| `Qwen4-35B-A3B-UD-Q6_K_XL` (2-shard) | Q6_K routed, `batch_cpu_moe` + `record_moe_gpu` | 20.0 (32 tok) / 23.3 (256) | 15.9 (64) / 17.3 (256) |
+| `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`S:\qwen4\qwen4-35b-iq3`) | IQ2_XXS/IQ3_S routed, `record_moe_gpu` IQ path (no `INF_QWEN4_BATCH=1`) | 25.2 (64 tok) | 16.3 (64) |
+| `Qwen4-35B-A3B-UD-Q4_K_XL` (2-shard) | requires `INF_QWEN4_HOST_MOE=1` (Q4_K/Q5_K routed unsupported on GPU) | 18.0 (32 tok) | — |
+| `C:\strata\model\trunk40-Qwen4-35B-A3B-UD-Q4_K_XL.gguf` | incompatible (Strata's own tensor names, e.g. `blk.0.attn_qkv_gate.weight`) | — | — |
+
+`INF_QWEN4_Q4K_TO_Q6K=1` converts Q4_K/Q5_K routed experts to Q6_K on load
+for `record_moe_gpu`/`batch_cpu_moe`; this inflates the arena 19.9 → 24.6 GiB
+and leaves only 12 cache slots (7.4 tok/s), so it is opt-in/off by default.
