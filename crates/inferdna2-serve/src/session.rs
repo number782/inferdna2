@@ -2726,6 +2726,11 @@ impl Session {
                 // Fast rollback: restore the snapshot captured mid-verify at
                 // the accepted prefix (or at `next` if it was already fed as a
                 // draft), avoiding 1-3 full `decode_token` replay steps.
+                // Full-acceptance fast path: `verify_drafts` already fed every
+                // accepted draft in order, so the target/draft KV is already at
+                // `base + keep_drafts` — no Q4SN restore and no replay needed.
+                #[cfg(feature = "qwen4-mtp")]
+                let skip_restore = keep_drafts == k;
                 #[cfg(feature = "qwen4-mtp")]
                 let mut snap_hit = false;
                 #[cfg(feature = "qwen4-mtp")]
@@ -2746,7 +2751,7 @@ impl Session {
                     }
                 }
                 #[cfg(feature = "qwen4-mtp")]
-                if !snap_hit {
+                if !snap_hit && !skip_restore {
                     if let Some(snap) = q4_snap {
                         if let Err(e) = self.runner.qwen4_restore(&snap) {
                             self.reset_state();
