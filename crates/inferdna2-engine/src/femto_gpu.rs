@@ -2072,6 +2072,10 @@ pub struct FemtoGpuForward {
     /// submission (phase2(i) + phase1(i+1) in one submit_wait). `forward`
     /// flushes it before any non-layer section (bank copies, output head).
     pending_phase2: std::cell::Cell<bool>,
+    /// Pre-projected image embedding rows `(start_pos, [n][hidden] f32)` to
+    /// inject after the entry `token_embd_norm` (text-only, so media bypasses
+    /// that norm). Empty when no vision input is installed.
+    image_ranges: Vec<(usize, Vec<f32>)>,
 }
 
 fn femto_expect(g: &Gguf, name: &str, ty: GgmlType, dims: &[u64]) -> Result<(), String> {
@@ -2913,12 +2917,32 @@ impl FemtoGpuForward {
             }),
             cache_trace,
             pending_phase2: std::cell::Cell::new(false),
+            image_ranges: Vec::new(),
         })
     }
 
     /// Effective K/V capacity after the VRAM-budget clamp (<= requested ctx).
     pub fn ctx_cap(&self) -> u32 {
         self.ctx as u32
+    }
+
+    /// Install pre-projected image embedding rows at absolute positions
+    /// (empty vec clears). Media rows bypass `token_embd_norm` (text-only).
+    pub fn set_image_embeddings(&mut self, ranges: Vec<(usize, Vec<f32>)>) {
+        self.image_ranges = ranges;
+    }
+
+    fn image_row(&self, pos: usize) -> Option<&[f32]> {
+        let hidden = self.cfg.hidden as usize;
+        for (start, data) in &self.image_ranges {
+            if pos >= *start {
+                let off = (pos - *start).saturating_mul(hidden);
+                if off + hidden <= data.len() {
+                    return Some(&data[off..off + hidden]);
+                }
+            }
+        }
+        None
     }
 
     /// Number of expert slices the VRAM cache can hold.
@@ -3480,20 +3504,29 @@ impl FemtoGpuForward {
             .map(|v| v != "0")
             .unwrap_or(false);
         // ---- embedding: latent Q3_K row -> inverse FWHT D(H z) -> norm ----
-        gpu.begin();
-        let cmd = gpu.cmd();
-        gpu.rec_q3k_row(
-            cmd,
-            s.q3k_row,
-            self.w.token_embd + token * self.emb_row_bytes,
-            hidden / 256,
-        );
-        gpu.barrier();
-        gpu.record_fwht_block(cmd, s.embed_inv, hidden / 256, 256, true);
-        gpu.barrier();
-        gpu.rec_rmsnorm(cmd, s.rms_emb, hidden, 1, hidden, 0, self.w.tok_norm, 0, eps);
-        gpu.barrier();
-        gpu.submit();
+        if let Some(row) = self.image_row(self.pos) {
+            // Pre-projected vision row: bypass token embedding and its
+            // text-only `token_embd_norm`, loading directly into `a.cur`.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(row.as_ptr() as *const u8, row.len() * 4)
+            };
+            gpu.upload_regions(&[(&a.cur, 0, bytes)])?;
+        } else {
+            gpu.begin();
+            let cmd = gpu.cmd();
+            gpu.rec_q3k_row(
+                cmd,
+                s.q3k_row,
+                self.w.token_embd + token * self.emb_row_bytes,
+                hidden / 256,
+            );
+            gpu.barrier();
+            gpu.record_fwht_block(cmd, s.embed_inv, hidden / 256, 256, true);
+            gpu.barrier();
+            gpu.rec_rmsnorm(cmd, s.rms_emb, hidden, 1, hidden, 0, self.w.tok_norm, 0, eps);
+            gpu.barrier();
+            gpu.submit();
+        }
         let t_emb = t_tok.elapsed();
         self.pending_phase2.set(false);
         let mut block_count = 0u32;

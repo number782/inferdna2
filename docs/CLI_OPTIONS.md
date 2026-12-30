@@ -1,4 +1,4 @@
-# inferdna2 CLI options
+﻿# inferdna2 CLI options
 
 Generated from `inferdna2 --help` and category help. Build: `cargo build --release -p inferdna2-cli`.
 
@@ -22,32 +22,24 @@ usage:
   inferdna2 bench <model.gguf> [opts]    prefill/decode benchmark table (alias: profile; reports spec stats)
   inferdna2 calibrate <model.gguf>       collect MoE routing histogram -> <model>.profile.json
   inferdna2 serve <model.gguf> [opts]    OpenAI-compatible HTTP server
+
+common model flags (run/chat/bench/calibrate/serve):
+      --ctx <n>                    KV cache length in tokens (default 16384 MoE / 4096 dense)
+      --kv <q8|f16|q4>             KV cache format (default q8; q4 for 128K)
 ```
 
-For flags, see the category sections below (`common`, `sampling`, `spec`, `run`,
-`chat`, `bench`, `serve`, `muse`, `qwen4`, `tools`).
+For flags, see the category sections below (`common`, `sampling`, `spec`, `run`, `chat`, `bench`, `serve`, `muse`, `qwen4`, `tools`).
 
 <details>
 <summary>Full default help (verbose, all flags in one list)</summary>
 
-```text
-common model flags (run/chat/bench/calibrate/serve):
-      --ctx <n>                    KV cache length in tokens (default 16384 MoE / 4096 dense)
-      --kv <q8|f16|q4>             KV cache format (default q8; q4 for 128K)
-      --chunk <n>                  dense prefill chunk size in tokens (default 128)
-      --moe-chunk <n>              MoE grouped-prefill chunk in tokens (default 512; 0 = token-by-token)
-      --expert-cache-mib <n>       MoE expert VRAM cache budget in MiB (default 6144; auto-capped to fit VRAM)
-                                   (auto-reduced to fit the VRAM budget; minimum ~1130 MiB;
-                                   env INF_MOE_CACHE_FIT=1 raises the request to the current VRAM-budget fit)
-                                   6144 -> 69-70 slots/layer on Qwen3-30B IQ3_XXS, 41 slots on Q4_K_M (auto-capped)
-                                   qwen35moe uses INF_Q35MOE_CACHE_MB (default 4096; max 4096 due 4 GiB offsets;
-                                   oversized requests reduce in 256 MiB steps)
-```
+
+</details>
 
 ## muse
 ```text
 Muse-Glimmer / DFlash2 options (run/chat/bench/serve):
-  --ngl <n>                decoder layers on Vulkan (default 31 + GPU head; 0 = CPU; 40 = max fit)
+  --ngl <n>                decoder layers on Vulkan (default 32 + GPU head; 0 = CPU; 40 = max fit)
   --mmproj <gguf>          vision tower for --image / image_url
   --image <path>           RGB image (repeatable; requires chat template, i.e. no --raw)
   --image-max-tokens <n>   smart_resize budget (default 1024)
@@ -125,8 +117,6 @@ Qwen4-35B-A3B options (qwen4exp):
     INF_QWEN4_MTP_GPU_DRAFT=1        GPU blk.40 draft attention + lockstep QSA advance
     INF_QWEN4_MTP_GPU_COMPARE=1      host-vs-GPU MTP draft residual diagnostics
 ```
-
-</details>
 
 ## spec
 ```text

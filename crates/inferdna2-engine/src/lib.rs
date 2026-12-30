@@ -27,6 +27,7 @@ mod muse_cpu;
 mod muse_gpu;
 mod muse_dflash;
 mod muse_vision;
+mod femto_vision;
 mod qwen35;
 mod qwen35moe;
 mod qwen4exp;
@@ -51,6 +52,7 @@ pub use muse_vision::{
     decode_image_bytes, expand_image_placeholders, load_image_rgb, smart_resize, MuseVision,
     VisionEmbeddings, IMAGE_END_TOKEN, IMAGE_PATCH_TOKEN, IMAGE_START_TOKEN,
 };
+pub use femto_vision::{FemtoVision, FEMTO_IMAGE_END_TOKEN, FEMTO_IMAGE_PATCH_TOKEN, FEMTO_IMAGE_START_TOKEN, expand_femto_image_placeholders};
 pub use muse_dflash::{MuseDraft, DFLASH_TAP_ROW};
 pub use qwen35::Qwen35Engine;
 pub use qwen35moe::Qwen35MoeEngine;

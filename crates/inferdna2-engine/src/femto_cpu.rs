@@ -90,6 +90,9 @@ pub struct FemtoCpu {
     /// CPU-only (the GPU path reports `supports_state_snapshot() == false` and
     /// the session replays prefixes instead of restoring).
     gpu: Option<FemtoGpuForward>,
+    /// Pre-projected image embedding rows `(start_pos, rows)` injected after
+    /// `token_embd_norm` (text-only); empty when no image input is installed.
+    image_ranges: Vec<(usize, Vec<f32>)>,
 }
 
 // ------------------------------------------------------------------ small math
@@ -992,7 +995,12 @@ impl Ctx<'_> {
         Ok(out)
     }
 
-    fn forward(&self, st: &mut FemtoState, token: u32) -> Result<Vec<f32>, String> {
+    fn forward(
+        &self,
+        st: &mut FemtoState,
+        token: u32,
+        image_emb: Option<&[f32]>,
+    ) -> Result<Vec<f32>, String> {
         let hidden = self.cfg.hidden as usize;
         let eps = self.cfg.rms_eps;
         let n_phys = self.ik.n_phys_layers as usize;
@@ -1002,9 +1010,20 @@ impl Ctx<'_> {
         let t_all = if self.trace { Some(Instant::now()) } else { None };
 
         // embedding: latent row lookup + inverse Hadamard + token_embd_norm
-        let emb = self.embed_row(token)?;
-        let tok_norm = self.get_f32("token_embd_norm.weight")?;
-        let mut cur = rms_norm(&emb, Some(&tok_norm), eps);
+        // Media rows are pre-projected and bypass `token_embd_norm` (text-only).
+        let mut cur = if let Some(row) = image_emb {
+            if row.len() != hidden {
+                return Err(format!(
+                    "femto: image embedding row has {} floats, expected {hidden}",
+                    row.len()
+                ));
+            }
+            row.to_vec()
+        } else {
+            let emb = self.embed_row(token)?;
+            let tok_norm = self.get_f32("token_embd_norm.weight")?;
+            rms_norm(&emb, Some(&tok_norm), eps)
+        };
 
         let mut blocks: Vec<Vec<f32>> = Vec::new();
         // prelude layers 0..start (all physical when non-looped: start = end = 0)
@@ -1163,6 +1182,7 @@ impl FemtoCpu {
                         last_logits: Vec::new(),
                         trace,
                         gpu: Some(fwd),
+                        image_ranges: Vec::new(),
                     });
                 }
                 Err(e) => {
@@ -1422,6 +1442,7 @@ impl FemtoCpu {
             last_logits: Vec::new(),
             trace,
             gpu: None,
+            image_ranges: Vec::new(),
         })
     }
 
@@ -1433,6 +1454,7 @@ impl FemtoCpu {
                 self.ctx, self.state.pos
             ));
         }
+        let image_emb = self.image_row(self.state.pos).map(|r| r.to_vec());
         // Disjoint field borrows: immutable weights/config + mutable state.
         let ctx = Ctx {
             g: &self.g,
@@ -1443,11 +1465,12 @@ impl FemtoCpu {
             nthreads: self.nthreads,
             trace: self.trace,
         };
-        ctx.forward(&mut self.state, token)
+        ctx.forward(&mut self.state, token, image_emb.as_deref())
     }
 
     pub fn prefill(&mut self, ids: &[u32]) -> Result<(), String> {
         if let Some(gpu) = self.gpu.as_mut() {
+            gpu.set_image_embeddings(self.image_ranges.clone());
             gpu.prefill(ids)?;
             self.last_logits = gpu.logits();
             return Ok(());
@@ -1461,6 +1484,7 @@ impl FemtoCpu {
 
     pub fn decode_token(&mut self, token: u32) -> Result<(), String> {
         if let Some(gpu) = self.gpu.as_mut() {
+            gpu.set_image_embeddings(self.image_ranges.clone());
             gpu.decode_token(token)?;
             self.last_logits = gpu.logits();
             return Ok(());
@@ -1468,6 +1492,26 @@ impl FemtoCpu {
         let logits = self.step(token)?;
         self.last_logits = logits;
         Ok(())
+    }
+
+    /// Install pre-projected image embeddings at absolute text positions
+    /// (empty vec clears). Each tuple is `(start_pos, rows)` with
+    /// `rows.len() = n_rows * hidden` f32, injected after `token_embd_norm`.
+    pub fn set_image_embeddings(&mut self, ranges: Vec<(usize, Vec<f32>)>) {
+        self.image_ranges = ranges;
+    }
+
+    fn image_row(&self, pos: usize) -> Option<&[f32]> {
+        let hidden = self.cfg.hidden as usize;
+        for (start, data) in &self.image_ranges {
+            if pos >= *start {
+                let off = (pos - *start).saturating_mul(hidden);
+                if off + hidden <= data.len() {
+                    return Some(&data[off..off + hidden]);
+                }
+            }
+        }
+        None
     }
 
     pub fn logits(&self) -> Vec<f32> {

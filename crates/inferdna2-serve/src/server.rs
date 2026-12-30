@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use inferdna2_engine::{
-    decode_image_bytes, expand_image_placeholders, MuseVision, SamplingParams, VisionEmbeddings,
+    decode_image_bytes, expand_femto_image_placeholders, expand_image_placeholders, FemtoVision,
+    MuseVision, SamplingParams, VisionEmbeddings,
 };
 use inferdna2_tokenizer::{ChatMessage, FunctionCall, Tokenizer, ToolCall};
 use serde_json::{Value, json};
@@ -133,7 +134,49 @@ impl ServerState {
     }
 }
 
-#[derive(Clone)]
+/// Vision tower selected by the mmproj's `clip.vision.projector_type`.
+enum VisionTower {
+    Muse(MuseVision),
+    Femto(FemtoVision),
+}
+
+impl VisionTower {
+    fn config_summary(&self) -> String {
+        match self {
+            Self::Muse(v) => v.config_summary(),
+            Self::Femto(v) => v.config_summary(),
+        }
+    }
+    fn dims(&self) -> usize {
+        match self {
+            Self::Muse(_) => 6656,
+            Self::Femto(_) => 2304,
+        }
+    }
+    fn encode_rgb(
+        &self,
+        rgb: &[u8],
+        w: usize,
+        h: usize,
+        max_tokens: usize,
+    ) -> Result<VisionEmbeddings, String> {
+        match self {
+            Self::Muse(v) => v.encode_rgb(rgb, w, h, max_tokens),
+            Self::Femto(v) => v.encode_rgb(rgb, w, h, max_tokens),
+        }
+    }
+    fn expand_placeholders(
+        &self,
+        tokens: Vec<u32>,
+        images: &[VisionEmbeddings],
+    ) -> Result<(Vec<u32>, Vec<(usize, Vec<f32>)>), String> {
+        match self {
+            Self::Muse(_) => expand_image_placeholders(tokens, images),
+            Self::Femto(_) => expand_femto_image_placeholders(tokens, images),
+        }
+    }
+}
+
 struct Shared {
     model_id: String,
     /// Model ids discoverable in the model's directory (`*.gguf` file stems); the
@@ -146,7 +189,7 @@ struct Shared {
     default_think: bool,
     default_max_tokens: usize,
     quiet: bool,
-    vision: Option<Arc<MuseVision>>,
+    vision: Option<Arc<VisionTower>>,
     image_max_tokens: usize,
     image_cache: Arc<Mutex<HashMap<(usize, u64), Arc<VisionEmbeddings>>>>,
     /// Assistant token-id history for multi-turn prompt reuse (round 131):
@@ -259,12 +302,25 @@ pub fn run_server(opts: ServerOpts) -> Result<(), String> {
     let cfg = sess.cfg.clone();
     let vision = match &opts.mmproj {
         Some(p) => {
-            if cfg.arch != "muse-glimmer" && cfg.arch != "muse_glimmer" {
-                return Err("serve --mmproj is supported only for the muse-glimmer architecture".into());
-            }
-            let v = MuseVision::open(p)?;
-            srv_log!("[serve] vision mmproj {} ({})", p, v.config_summary());
-            Some(Arc::new(v))
+            let mg = inferdna2_gguf::Gguf::open(p)
+                .map_err(|e| format!("open mmproj {p}: {e}"))?;
+            let proj = mg.get_str("clip.vision.projector_type").unwrap_or("");
+            let tower = match proj {
+                "inkling2v" if matches!(cfg.arch.as_str(), "inkling2_loop" | "inkling2") => {
+                    VisionTower::Femto(FemtoVision::open(p)?)
+                }
+                "muse-glimmer-1.5" if matches!(cfg.arch.as_str(), "muse-glimmer" | "muse_glimmer") => {
+                    VisionTower::Muse(MuseVision::open(p)?)
+                }
+                other => {
+                    return Err(format!(
+                        "serve --mmproj projector_type '{other}' is unsupported for architecture '{}' (expected inkling2v for inkling2_loop or muse-glimmer-1.5 for muse-glimmer)",
+                        cfg.arch
+                    ))
+                }
+            };
+            srv_log!("[serve] vision mmproj {} ({})", p, tower.config_summary());
+            Some(Arc::new(tower))
         }
         None => None,
     };
@@ -1257,10 +1313,11 @@ fn image_from_url(sh: &Shared, url: &str) -> Result<Arc<VisionEmbeddings>, Strin
     let t0 = Instant::now();
     let emb = Arc::new(vision.encode_rgb(&rgb, w, h, sh.image_max_tokens)?);
     srv_log!(
-        "[serve] image {}x{} -> {} emb (6656 dims) in {:.1} s",
+        "[serve] image {}x{} -> {} emb ({} dims) in {:.1} s",
         w,
         h,
         emb.n_out,
+        vision.dims(),
         t0.elapsed().as_secs_f64()
     );
     let mut cache = sh
@@ -3961,9 +4018,12 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
     let (prompt, image_ranges) = if images.is_empty() {
         (prompt, Vec::new())
     } else {
-        match expand_image_placeholders(prompt, &images) {
-            Ok(v) => v,
-            Err(e) => return send_error(stream, 400, &e),
+        match &sh.vision {
+            Some(v) => match v.expand_placeholders(prompt, &images) {
+                Ok(v) => v,
+                Err(e) => return send_error(stream, 400, &e),
+            },
+            None => return send_error(stream, 400, "image input requires `serve --mmproj <mmproj.gguf>`"),
         }
     };
     let params = build_params(&v, sh, json_object, json_schema, logit_bias);
@@ -4016,9 +4076,12 @@ fn handle_chat(stream: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), S
             let (p, ranges) = if images.is_empty() {
                 (ids, Vec::new())
             } else {
-                match expand_image_placeholders(ids, &images) {
-                    Ok(v) => v,
-                    Err(e) => return send_error(stream, 400, &e),
+                match &sh.vision {
+                    Some(v) => match v.expand_placeholders(ids, &images) {
+                        Ok(v) => v,
+                        Err(e) => return send_error(stream, 400, &e),
+                    },
+                    None => return send_error(stream, 400, "image input requires `serve --mmproj <mmproj.gguf>`"),
                 }
             };
             prompts.push((p, ranges));

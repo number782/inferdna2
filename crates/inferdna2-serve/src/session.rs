@@ -1294,7 +1294,7 @@ impl Session {
                         .ok()
                         .and_then(|v| v.parse::<u32>().ok())
                 })
-                .unwrap_or(31);
+                .unwrap_or(32);
             Runner::MuseCpu(MuseCpu::new_with_ngl(g, ctx, ngl as usize)?)
         } else if is_qwen35 {
             // Vulkan hybrid engine by default; the validated CPU forward is the

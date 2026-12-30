@@ -174,8 +174,12 @@ and leaves only 12 cache slots (7.4 tok/s), so it is opt-in/off by default.
   to Q6_K on load (parallel; ~14 s startup, 17.1 tok/s, exact CPU parity).
   `INF_DORY_Q8_CONVERT_ALL=1` converts all Q8_0 tensors (~29 s startup,
   19.6 tok/s). Other `INF_DORY_*` knobs were slower/parity-changing.
-- **Muse-Glimmer**: GGUFs in `S:\qwen4\muse glimmer`; default `--ngl 31`
-  gives 3.9 tok/s (~259 ms/step) and is faster/parity-clean vs `--ngl 40/52`,
-  `INF_MUSE_Q8K=0`.
+- **Muse-Glimmer**: GGUFs in `S:\qwen4\muse glimmer`; default `--ngl 32` +
+  32 CPU threads gives **4.1–4.2 tok/s (241 ms/step)** with exact greedy ids
+  (vs 3.9 / 259 ms at `--ngl 31` + 16 threads). `--ngl 34/35` flips a near-tie;
+  `INF_MUSE_Q8K=0` is slower. Vision mmproj works via `--mmproj`/`--image`.
 - **femto-mini**: GPU default, 17.4 tok/s at 16-gen ctx128 with 3082 expert
-  cache slots.
+  cache slots. `inkling2v` vision supported via
+  `--mmproj S:\qwen4\mmproj-femto-mini-1.0_26B-Q8_0.gguf --image <png>`
+  (run/chat) and `image_url` (serve); 23 vision blocks, 2x2 spatial merge,
+  projector to 2304 dims, `<|content_image|>` placeholder expansion.

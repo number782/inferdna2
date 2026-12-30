@@ -4,8 +4,8 @@
 mod m0;
 
 use inferdna2_engine::{
-    argmax, evaluate_mtp, expand_image_placeholders, KvFormat, MoeStats, MuseVision, Qwen4Cpu,
-    Qwen4Mtp, SamplingParams, VisionEmbeddings,
+    argmax, evaluate_mtp, expand_femto_image_placeholders, expand_image_placeholders, FemtoVision,
+    KvFormat, MoeStats, MuseVision, Qwen4Cpu, Qwen4Mtp, SamplingParams, VisionEmbeddings,
 };
 use inferdna2_gguf::{Gguf, GgufSet, GgmlType, Value};
 use inferdna2_serve::server::{ServerOpts, run_server};
@@ -81,7 +81,7 @@ fn print_help(category: &str) {
     match c.as_str() {
         "muse" | "dflash" | "dflash2" => {
             println!("Muse-Glimmer / DFlash2 options (run/chat/bench/serve):");
-            println!("  --ngl <n>                decoder layers on Vulkan (default 31 + GPU head; 0 = CPU; 40 = max fit)");
+            println!("  --ngl <n>                decoder layers on Vulkan (default 32 + GPU head; 0 = CPU; 40 = max fit)");
             println!("  --mmproj <gguf>          vision tower for --image / image_url");
             println!("  --image <path>           RGB image (repeatable; requires chat template, i.e. no --raw)");
             println!("  --image-max-tokens <n>   smart_resize budget (default 1024)");
@@ -266,7 +266,7 @@ fn print_help(category: &str) {
     println!("      --cpu-share <n>              CPU-share missed MoE experts on n worker threads (0 = off; Q4_K/Q6_K layers)");
     println!("                                   e.g. --cpu-share 4: default max 1 miss/layer; INF_CPU_SHARE_MIN/MAX override");
     println!("      --ngl <n>                    Muse-Glimmer: offload the first n decoder layers' projections/FFN (and LM head)");
-    println!("                                   to Vulkan; default 31 + GPU head (greedy VRAM fit; matches CPU ids on the");
+    println!("                                   to Vulkan; default 32 + GPU head (greedy VRAM fit; matches CPU ids on the");
     println!("                                   short/24-token checks), 0 = CPU-only; --ngl 40 uses the max layers that fit");
     println!("                                   (~36 + CPU head at ctx 4096 with VRAM KV; f32-vs-Q8_K near-ties may flip);");
     println!("                                   attention+KV run on the GPU for ctx >= 64 (host attention below that for");
@@ -286,10 +286,10 @@ fn print_help(category: &str) {
     println!("      --stop-id <n>                stop token id (repeatable; run/chat)");
     println!();
     println!("run-specific flags:");
-    println!("      --mmproj <mmproj.gguf>       Muse-Glimmer-1.5 vision tower (clip, projector muse-glimmer-1.5)");
-    println!("      --image <path>               RGB image (PNG/JPEG, repeatable) to encode and feed at <|patch|>");
-    println!("                                   (run/chat; requires chat template, i.e. no --raw; Muse CPU only)");
-    println!("      --image-max-tokens <n>       smart_resize budget in merged 28px cells (default 1024; 896x896 -> 1024 emb)");
+    println!("      --mmproj <mmproj.gguf>       vision tower (clip; projector muse-glimmer-1.5 or inkling2v)");
+    println!("      --image <path>               RGB image (PNG/JPEG, repeatable) to encode and inject into the prompt");
+    println!("                                   (run/chat; requires chat template, i.e. no --raw; Muse / inkling2_loop)");
+    println!("      --image-max-tokens <n>       smart_resize budget in merged cells (default 1024; capped by mmproj)");
 println!("      --prompt <text>              prompt text (default: \"Hello\")");
 println!("      --prompt-file <path>         read prompt text from a UTF-8 file (long prompts)");
     println!("      --prompt-ids <a,b,c>         bypass tokenizer; feed these token ids");
@@ -331,7 +331,7 @@ println!("      --prompt-file <path>         read prompt text from a UTF-8 file 
     println!("      --prompt <text> (repeatable), --prompts-file <path> (one prompt per line).");
     println!("serve-specific flags: --host <addr> (127.0.0.1), --port <n> (8080), --model-id <id>,");
     println!("      --max-tokens <n> (256), --think (default thinking on), --quiet.");
-    println!("      --mmproj <mmproj.gguf> enables Muse vision image_url parts (data: base64/,");
+    println!("      --mmproj <mmproj.gguf> enables vision image_url parts (data: base64/,");
     println!("      file:///local path; no HTTP fetch) in /v1/chat/completions; --image-max-tokens <n> (1024).");
     println!("      serve also accepts the model/spec flags above: --spec prompt|draft|auto");
     println!("      [--draft <gguf>] [--spec-k n], --ctx, --threads, ...; greedy requests only");
@@ -748,17 +748,61 @@ fn cmd_tok(args: &[String]) -> Result<(), String> {
 
 // ------------------------------------------------------------------ run
 
-fn encode_muse_images(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisionKind {
+    Muse,
+    Femto,
+}
+
+fn detect_vision_kind(mmproj: &str, arch: &str) -> Result<VisionKind, String> {
+    let g = Gguf::open(mmproj)
+        .map_err(|e| format!("open mmproj {mmproj}: {e}"))?;
+    let proj = g.get_str("clip.vision.projector_type").unwrap_or("");
+    let kind = match proj {
+        "inkling2v" => VisionKind::Femto,
+        "muse-glimmer-1.5" => VisionKind::Muse,
+        other => {
+            return Err(format!(
+                "mmproj projector_type '{other}' unsupported (expected inkling2v or muse-glimmer-1.5)"
+            ))
+        }
+    };
+    let ok = match kind {
+        VisionKind::Muse => matches!(arch, "muse-glimmer" | "muse_glimmer"),
+        VisionKind::Femto => matches!(arch, "inkling2_loop" | "inkling2"),
+    };
+    if !ok {
+        return Err(format!(
+            "mmproj projector '{proj}' does not match architecture '{arch}'"
+        ));
+    }
+    Ok(kind)
+}
+
+fn encode_images(
     mmproj: &str,
     paths: &[String],
     max_tokens: usize,
-) -> Result<Vec<VisionEmbeddings>, String> {
-    let model = MuseVision::open(mmproj)?;
-    eprintln!(
-        "[vision] mmproj {} ({})",
-        mmproj,
-        model.config_summary()
-    );
+    arch: &str,
+) -> Result<(Vec<VisionEmbeddings>, VisionKind), String> {
+    let kind = detect_vision_kind(mmproj, arch)?;
+    enum Model {
+        Muse(MuseVision),
+        Femto(FemtoVision),
+    }
+    let (model, summary, dims) = match kind {
+        VisionKind::Muse => {
+            let m = MuseVision::open(mmproj)?;
+            let s = m.config_summary();
+            (Model::Muse(m), s, 6656)
+        }
+        VisionKind::Femto => {
+            let m = FemtoVision::open(mmproj)?;
+            let s = m.config_summary();
+            (Model::Femto(m), s, 2304)
+        }
+    };
+    eprintln!("[vision] mmproj {mmproj} ({summary})");
     let mut out = Vec::with_capacity(paths.len());
     for p in paths {
         let t0 = Instant::now();
@@ -766,9 +810,12 @@ fn encode_muse_images(
             let (_, w, h) = inferdna2_engine::load_image_rgb(std::path::Path::new(p))?;
             (w, h)
         };
-        let emb = model.encode_file(std::path::Path::new(p), max_tokens)?;
+        let emb = match &model {
+            Model::Muse(m) => m.encode_file(std::path::Path::new(p), max_tokens)?,
+            Model::Femto(m) => m.encode_file(std::path::Path::new(p), max_tokens)?,
+        };
         eprintln!(
-            "[vision] {}: {}x{} -> {}x{} px, {}x{} patches, {} image embeddings (6656 dims) in {:.1} s",
+            "[vision] {}: {}x{} -> {}x{} px, {}x{} patches, {} image embeddings ({dims} dims) in {:.1} s",
             p,
             w,
             h,
@@ -779,9 +826,30 @@ fn encode_muse_images(
             emb.n_out,
             t0.elapsed().as_secs_f64()
         );
+        if std::env::var_os("INF_VISION_PROGRESS").is_some() && !emb.embeddings.is_empty() {
+            let mn = emb.embeddings.iter().cloned().fold(f32::INFINITY, f32::min);
+            let mx = emb.embeddings.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let rms = (emb.embeddings.iter().map(|&v| v * v as f32).sum::<f32>()
+                / emb.embeddings.len() as f32).sqrt();
+            eprintln!(
+                "[vision] projected min={mn:.5} max={mx:.5} rms={rms:.5} first8={:?}",
+                &emb.embeddings[..8.min(emb.embeddings.len())]
+            );
+        }
         out.push(emb);
     }
-    Ok(out)
+    Ok((out, kind))
+}
+
+fn expand_vision_placeholders(
+    tokens: Vec<u32>,
+    images: &[VisionEmbeddings],
+    kind: VisionKind,
+) -> Result<(Vec<u32>, Vec<(usize, Vec<f32>)>), String> {
+    match kind {
+        VisionKind::Muse => expand_image_placeholders(tokens, images),
+        VisionKind::Femto => expand_femto_image_placeholders(tokens, images),
+    }
 }
 
 /// One-shot `run`/`bench` prefill never reuses prefix snapshots, yet the
@@ -924,14 +992,14 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         if raw {
             return Err("--image requires chat-template rendering (remove --raw)".into());
         }
-        if cfg.arch != "muse-glimmer" && cfg.arch != "muse_glimmer" {
-            return Err("--image is supported only for the muse-glimmer architecture".into());
+        if !matches!(cfg.arch.as_str(), "muse-glimmer" | "muse_glimmer" | "inkling2_loop" | "inkling2") {
+            return Err("--image is supported only for the muse-glimmer and inkling2_loop architectures".into());
         }
         let mm = mmproj
             .as_deref()
             .ok_or("--image requires --mmproj <mmproj.gguf>")?;
         let text = prompt.unwrap_or_else(|| "Describe this image.".to_string());
-        let imgs = encode_muse_images(mm, &image_paths, image_max_tokens)?;
+        let (imgs, kind) = encode_images(mm, &image_paths, image_max_tokens, &cfg.arch)?;
         if std::env::var_os("INF_VISION_ONLY").is_some() {
             return Ok(());
         }
@@ -944,7 +1012,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             }],
             think,
         )?;
-        let (ids, ranges) = expand_image_placeholders(base, &imgs)?;
+        let (ids, ranges) = expand_vision_placeholders(base, &imgs, kind)?;
         image_ranges = ranges;
         ids
     } else {
@@ -1510,14 +1578,17 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
     );
     eprintln!("[chat] commands: /exit /quit /clear /think ; Ctrl-C or EOF exits");
     let mut image_data: Vec<VisionEmbeddings> = Vec::new();
+    let mut vision_kind = VisionKind::Muse;
     if !image_paths.is_empty() {
-        if cfg.arch != "muse-glimmer" && cfg.arch != "muse_glimmer" {
-            return Err("--image is supported only for the muse-glimmer architecture".into());
+        if !matches!(cfg.arch.as_str(), "muse-glimmer" | "muse_glimmer" | "inkling2_loop" | "inkling2") {
+            return Err("--image is supported only for the muse-glimmer and inkling2_loop architectures".into());
         }
         let mm = mmproj
             .as_deref()
             .ok_or("--image requires --mmproj <mmproj.gguf>")?;
-        image_data = encode_muse_images(mm, &image_paths, image_max_tokens)?;
+        let (imgs, kind) = encode_images(mm, &image_paths, image_max_tokens, &cfg.arch)?;
+        image_data = imgs;
+        vision_kind = kind;
     }
     let mut history: Vec<ChatMessage> = Vec::new();
     let stdin = std::io::stdin();
@@ -1568,7 +1639,7 @@ fn cmd_chat(args: &[String]) -> Result<(), String> {
                     let _ = sess.runner.set_image_embeddings(Vec::new());
                     base
                 } else {
-                    match expand_image_placeholders(base, &image_data) {
+                    match expand_vision_placeholders(base, &image_data, vision_kind) {
                         Ok((ids, ranges)) => {
                             if let Err(e) = sess.runner.set_image_embeddings(ranges) {
                                 eprintln!("[chat] image wiring error: {e}");

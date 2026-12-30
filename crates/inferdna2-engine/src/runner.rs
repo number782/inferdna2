@@ -554,16 +554,20 @@ impl Runner<'_> {
     }
 
     /// Install image embeddings at absolute text positions for the next
-    /// prefill (Muse CPU backend only). `ranges` is `(start_pos, rows)` with
-    /// `rows.len()` a multiple of the model hidden size.
+    /// prefill (Muse and Inkling-2/femto backends). `ranges` is
+    /// `(start_pos, rows)` with `rows.len()` a multiple of the model hidden size.
     pub fn set_image_embeddings(&mut self, ranges: Vec<(usize, Vec<f32>)>) -> Result<(), String> {
         match self {
             Runner::MuseCpu(e) => {
                 e.set_image_embeddings(ranges);
                 Ok(())
             }
+            Runner::FemtoCpu(e) => {
+                e.set_image_embeddings(ranges);
+                Ok(())
+            }
             _ if ranges.is_empty() => Ok(()),
-            _ => Err("image embeddings are supported only on the Muse CPU backend".into()),
+            _ => Err("image embeddings are supported only on the Muse and inkling2_loop backends".into()),
         }
     }
 }

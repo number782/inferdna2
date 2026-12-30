@@ -15,7 +15,7 @@ QUICK START (PowerShell in this folder)
 
 HELP BY CATEGORY
 ----------------
-  .\inferdna2.exe --help muse      Muse-Glimmer / DFlash2 / vision
+  .\inferdna2.exe --help muse      Muse-Glimmer / DFlash2 / vision (Muse + femto mmproj)
   .\inferdna2.exe --help serve     HTTP server options
   .\inferdna2.exe --help run       one-shot generation
   .\inferdna2.exe --help chat      interactive REPL
