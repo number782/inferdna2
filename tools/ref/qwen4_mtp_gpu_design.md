@@ -210,3 +210,18 @@ every round costs more than the ~10–40% rejection replays it saves; kept off.
 non-spec and 37.9 Strata. The remaining gap is the host-orchestrated target
 verify (3 target steps + 1 draft per ~2 emitted tokens) and 63 MiB Q4SN
 state copies; beating non-spec requires a fused GPU verify+head pipeline.
+
+## Round 58 update: lazy f32 expert cache
+
+`5f06822` caches dequantized Q8_0 `blk.40` expert gate/up/down f32 rows
+(`Mutex<HashMap<expert, (Arc<Vec<f32>>, ...)>>`) on first selection;
+`matvec_f32_par` then runs on cached f32 rows. Steady-state `draft_ms` fell
+from ~53 to ~32–36 ms for 2 drafts. Greedy-exact A/B at 36 slots, 32 tokens:
+**14.6 / 14.7 / 11.9 tok/s** (Germany / France / `"2+2"`), 14.9 tok/s over
+64 tokens on Germany. k=2 remains worse (10.9 tok/s over 64 tokens).
+
+**Still fails the goal:** ~1.35× below our non-spec baseline (20.0 tok/s) and
+~2.6× below Strata (37.9 tok/s). Steady-state per-round is now draft ~34 ms
++ verify ~85 ms (2 sequential target steps) + rest ~40 ms ≈ 160 ms per 3
+tokens (~53 ms/token vs non-spec 50 ms/token); the remaining gap is cold
+start, rejection rounds, and the extra draft/next-feed compute.
