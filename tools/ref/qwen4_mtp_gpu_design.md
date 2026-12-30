@@ -151,3 +151,11 @@ tokens: `"2+2"` 6.6 → **8.5 tok/s**, Germany 7.2 → **8.8**, France 7.3 → *
 of Strata's 37.9 tok/s.** Not a pass. The remaining work is architectural:
 fused verify + device-resident checkpoints so accepted drafts are never
 recomputed during rollback.
+
+Round 41 (`INF_QWEN4_MTP` slot cap): requesting 41 cache slots with MTP
+enabled starved the 515 MiB GPU MTP head (`vkAllocateMemory` failed → host
+248k-logits head fallback: Germany **3.6 tok/s**). Capping MTP cache slots to
+36 reserves headroom for the MTP head and restores **9.3 tok/s** on Germany
+(100% acceptance, exact greedy ids). Plain end-user invocation (`--spec mtp
+--mtp ... --spec-k 1`, default 32 slots, no env tuning) gives **6.0 tok/s**
+vs non-spec 20.0 tok/s. Still far short of Strata's 37.9 tok/s.

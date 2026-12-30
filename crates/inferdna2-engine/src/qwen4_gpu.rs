@@ -2989,9 +2989,17 @@ impl Qwen4Gpu {
             align_up(t, ALIGN)
         };
         let per_slot_bytes = |slots: usize| -> u64 { cache_data_for(slots) + table_bytes };
+        // Reserve ~0.6 GiB for the MTP head + dense blk.40 before sizing the
+        // expert cache; otherwise 41 slots starves the MTP GPU head and forces
+        // the slow 248k-logits host head fallback (3.6 tok/s vs 8.8 tok/s).
+        let mtp_slot_cap = if std::env::var_os("INF_QWEN4_MTP").is_some() {
+            36usize
+        } else {
+            CACHE_SLOTS_MAX
+        };
         let mut slots = match slots_env {
             Some(s) => {
-                let req = s.clamp(1, CACHE_SLOTS_MAX);
+                let req = s.clamp(1, mtp_slot_cap);
                 let mut s = req;
                 while s > 1 && cache_data_for(s) > CACHE_MAX_U32_BYTES {
                     s -= 1;
