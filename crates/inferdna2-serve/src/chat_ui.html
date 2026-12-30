@@ -173,8 +173,7 @@ async function refresh() {
   try {
     const h = await fetch('/health').then(r => r.json());
     setHealth(true, h.status === 'ok' ? 'online' : h.status);
-    const ms = await fetch('/v1/models').then(r => r.json()).catch(() => ({data: []}));
-    const id = (ms.data && ms.data[0] && ms.data[0].id) || h.model || '—';
+    const id = h.model || '—';
     $('model').textContent = id;
     $('sideModel').textContent = id;
     const sl = await fetch('/slots').then(r => r.json()).catch(() => null);

@@ -393,33 +393,10 @@ pub fn run_server(opts: ServerOpts) -> Result<(), String> {
         .spawn(move || worker_loop(send, job_rx, worker_state))
         .map_err(|e| format!("spawn worker: {e}"))?;
 
-    let mut models: Vec<String> = Vec::new();
-    if let Some(dir) = std::path::Path::new(&opts.model).parent() {
-        let dir = if dir.as_os_str().is_empty() {
-            std::path::Path::new(".")
-        } else {
-            dir
-        };
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.extension()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.eq_ignore_ascii_case("gguf"))
-                    == Some(true)
-                {
-                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                        models.push(stem.to_string());
-                    }
-                }
-            }
-        }
-    }
-    models.sort();
-    models.dedup();
-    if !models.contains(&opts.model_id) {
-        models.insert(0, opts.model_id.clone());
-    }
+    // Only the model actually loaded by this serve process is exposed;
+    // scanning sibling GGUFs (drafts, mmproj, other models) made /v1/models
+    // advertise models that cannot be selected or served.
+    let models = vec![opts.model_id.clone()];
     let shared = Arc::new(Shared {
         model_id: opts.model_id.clone(),
         models,
