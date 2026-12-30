@@ -118,14 +118,15 @@ Diagnostics: `INF_QWEN4_MTP_GPU_HEAD=0` (host head),
 `INF_QWEN4_MTP_GPU_COMPARE=1` (host-vs-GPU draft residual diff),
 `INF_SPEC_DEBUG=1` (per-round draft/verify ms).
 
-Known status (greedy-exact on Germany/France/`"2+2"` at 36 slots, 32 tokens,
-k=1, tuned env above): **12.4 / 12.2 / 10.4 tok/s** vs **20.0 / 19.9 / 15.6**
-non-spec and **37.9 tok/s Strata** reference. Plain invocation (default 32
-slots, no env tuning) gives 6.0 tok/s. Per-round at k=1: draft ~40–60 ms,
-verify ~90–130 ms (2 sequential target steps), `decode_token(next)` ~50 ms,
-rejection-path restore+replay ~90–130 ms (~5–40% of rounds). `--spec mtp`
-therefore stays feature-gated. To beat non-spec/approach Strata needs a fused
-GPU verify + replay-free device-resident checkpoints.
+Known status (greedy-exact on Germany/France/`"2+2"` at 36 slots, 64 tokens,
+k=1, tuned env above): **15.9 / 14.7 / 12.7 tok/s** vs **20.0 / 19.9 / 15.6**
+non-spec and **37.9 tok/s Strata** reference. Over 256 tokens on Germany:
+**17.3 tok/s MTP (95.5% accepted)** vs **23.3 tok/s non-spec**. Plain
+invocation (default 32 slots, no env tuning) gives 6.0 tok/s. Device-resident
+Q4SN checkpoints (128 MiB VRAM, default on) + lazy f32 expert cache + early
+exit on known rejection cut per-round cost to draft ~34 ms + verify ~85 ms +
+`decode_token(next)` ~42 ms ≈ 160 ms per 3 tokens. `--spec mtp` therefore
+stays feature-gated; beating non-spec requires a fused GPU verify+head path.
 
 Additional opt-in experiments (all greedy-exact, all measured slower on this
 hardware, off by default):
@@ -138,6 +139,11 @@ hardware, off by default):
 - `INF_QWEN4_MTP_GPU_MOE=1` / `INF_QWEN4_MTP_BATCH_VERIFY=1` /
   `INF_MTP_PIPELINE=1` / coalesced snapshot staging / on-device verify argmax:
   all measured slower or parity-broken; see `tools/ref/qwen4_mtp_gpu_design.md`.
+- `INF_QWEN4_MTP_VERIFY_SNAPS=1` (slotted device snapshots per verify step):
+  greedy-exact but 9.9 vs 14.3 tok/s (63 MiB copy every round > saved replays).
+- `INF_MTP_EARLY_EXIT=0` disables early-exit verify (default on: 15.2 → 15.9
+  tok/s on Germany over 64 tokens); `INF_QWEN4_MTP_EXPERT_CACHE=0` disables the
+  lazy f32 expert cache (default on: 13.9 → 14.6 tok/s).
 
 ## 5. Long prompts and >32k
 
