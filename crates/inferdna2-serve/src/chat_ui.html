@@ -260,10 +260,9 @@ async function send() {
     const toks = compTok || Math.ceil(full.trim().split(/\s+/).filter(Boolean).length * 1.3);
     if (full && toks > 0) {
       reply.metrics.innerHTML = '';
-      const n = document.createElement('span'); n.textContent = `${toks} tokens · `;
+      const n = document.createElement('span'); n.textContent = `${toks} tokens in ${dt.toFixed(1)} s - `;
       const sp = document.createElement('b'); sp.textContent = `${(toks / Math.max(dt, 0.01)).toFixed(1)} tok/s`;
-      const d = document.createElement('span'); d.textContent = ` · ${dt.toFixed(1)} s`;
-      reply.metrics.append(n, sp, d);
+      reply.metrics.append(n, sp);
     }
     history.push({role:'assistant', content: full});
     const n = full.trim() ? full.trim().split(/\s+/).length : 0;
