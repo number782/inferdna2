@@ -1068,10 +1068,11 @@ fn dequant_mxfp4(data: &[u8], out: &mut [f32]) -> Result<(), String> {
     }
     for b in 0..nb {
         let blk = &data[b * 17..(b + 1) * 17];
-        let scale = if blk[16] == 0 { 0.0 } else { 2f32.powi(blk[16] as i32 - 127) };
+        // GGUF MXFP4 block: e8m0 shared scale byte first, then 16 packed nibbles.
+        let scale = if blk[0] == 0 { 0.0 } else { 2f32.powi(blk[0] as i32 - 127) };
         let o = &mut out[b * 32..(b + 1) * 32];
         for i in 0..32 {
-            let byte = blk[i >> 1];
+            let byte = blk[1 + (i >> 1)];
             let nib = if (i & 1) == 0 { byte & 0x0F } else { byte >> 4 };
             let s = (nib >> 3) as usize;
             o[i] = if s != 0 { -E2M1[(nib & 7) as usize] } else { E2M1[(nib & 7) as usize] } * scale;
@@ -1716,8 +1717,8 @@ mod tests {
         assert_eq!(GgmlType::MXFP4.block_layout(), Some((32, 17)));
         // One MXFP4 block: e8m0=127 -> scale 1.0; nibbles [0,1,2,3,4,5,6,7, 8..15].
         let mut blk = vec![0u8; 17];
-        for i in 0..16 { blk[i] = (((2 * i + 1) & 15) as u8) << 4 | ((2 * i) & 15) as u8; }
-        blk[16] = 127;
+        blk[0] = 127;
+        for i in 0..16 { blk[1 + i] = (((2 * i + 1) & 15) as u8) << 4 | ((2 * i) & 15) as u8; }
         let mut out = vec![0f32; 32];
         dequantize_row(GgmlType::MXFP4, &blk, &mut out).unwrap();
         let e2m1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
