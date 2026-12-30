@@ -48,6 +48,8 @@ label{font-size:11px;color:var(--dim);font-family:var(--mono);display:flex;align
 .think summary{cursor:pointer;padding:6px 10px;font-family:var(--mono);font-size:11px;letter-spacing:1px;text-transform:uppercase;color:var(--dim)}
 .think summary:hover{color:var(--cyan)}
 .thinkbody{padding:0 10px 8px;color:var(--dim);font-size:12.5px;line-height:1.5;white-space:pre-wrap;border-top:1px solid var(--line);padding-top:7px}
+.metrics{margin-top:9px;padding-top:7px;border-top:1px dashed var(--line);font-family:var(--mono);font-size:11px;color:var(--dim);text-align:left}
+.metrics b{color:var(--cyan);font-weight:600}
 .role{font-family:var(--mono);font-size:10px;letter-spacing:1.5px;text-transform:uppercase;color:var(--dim);margin-bottom:5px}
 .msg.user .role{color:var(--amber)}
 .msg.assistant .role{color:var(--cyan)}
@@ -132,8 +134,9 @@ function addMsg(role, text, img) {
     const b = document.createElement('div'); b.className = 'thinkbody';
     d.append(s, b); d.style.display = 'none';
     const a = document.createElement('div'); a.className = 'answer';
-    body.append(r, d, a);
-    m.thinkBox = d; m.thinkText = b; m.t = a;
+    const mt = document.createElement('div'); mt.className = 'metrics';
+    body.append(r, d, a, mt);
+    m.thinkBox = d; m.thinkText = b; m.t = a; m.metrics = mt;
   }
   return m;
 }
@@ -233,6 +236,7 @@ async function send() {
     }
     const reader = res.body.getReader(), dec = new TextDecoder();
     let buf = '', full = '';
+    let compTok = 0;
     while (true) {
       const {value, done} = await reader.read();
       if (done) break;
@@ -245,14 +249,23 @@ async function send() {
         if (data === '[DONE]') continue;
         try {
           const j = JSON.parse(data);
+          if (j.usage && j.usage.completion_tokens) compTok = j.usage.completion_tokens;
           const d = j.choices && j.choices[0] && j.choices[0].delta;
           if (d && d.content) { full += d.content; renderAssistant(reply, full); }
         } catch (_) {}
       }
     }
     renderAssistant(reply, full);
-    history.push({role:'assistant', content: full});
     const dt = (performance.now() - t0) / 1000;
+    const toks = compTok || Math.ceil(full.trim().split(/\s+/).filter(Boolean).length * 1.3);
+    if (full && toks > 0) {
+      reply.metrics.innerHTML = '';
+      const n = document.createElement('span'); n.textContent = `${toks} tokens · `;
+      const sp = document.createElement('b'); sp.textContent = `${(toks / Math.max(dt, 0.01)).toFixed(1)} tok/s`;
+      const d = document.createElement('span'); d.textContent = ` · ${dt.toFixed(1)} s`;
+      reply.metrics.append(n, sp, d);
+    }
+    history.push({role:'assistant', content: full});
     const n = full.trim() ? full.trim().split(/\s+/).length : 0;
     $('stats').textContent = full ? `${n} words / ${dt.toFixed(1)} s` : '';
     if (!full) reply.t.textContent = '(empty response)';
