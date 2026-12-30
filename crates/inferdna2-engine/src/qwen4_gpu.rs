@@ -2104,7 +2104,7 @@ fn build_weight_buffer(
 /// to fit a 38th expert-cache slot (~98 MiB short at 37 slots). Scale/group
 /// layout matches `dequant_q6_k`: scales[16] cover consecutive 16-value
 /// groups; ql carries low nibbles and qh the high 2 bits.
-fn quantize_q6_k_row(x: &[f32], out: &mut Vec<u8>) {
+pub(crate) fn quantize_q6_k_row(x: &[f32], out: &mut Vec<u8>) {
     let nb = x.len() / 256;
     for b in 0..nb {
         let xb = &x[b * 256..(b + 1) * 256];

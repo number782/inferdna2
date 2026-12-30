@@ -454,32 +454,63 @@ impl Dory2Gpu {
         let mut vmap: HashMap<String, usize> = HashMap::new();
         let mut q_total = 0u64;
         let mut v_total = 0u64;
-        for t in &g.tensors {
+        // Q8_0 packs (Dory2.0-4B-Q8_0.gguf, 4.39 GB) exceed the 32-bit
+        // `Mat.off` / GLSL byte-offset limit. Convert Q8_0 tensors to Q6_K on
+        // load (4.39 -> ~3.4 GB) and use the mature Q6_K kernels.
+        let convert_q8 = std::env::var("INF_DORY_Q8_TO_Q6K")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let to_q6k = convert_q8 && g.tensors.iter().any(|t| t.ty == GgmlType::Q8_0);
+        if to_q6k {
+            eprintln!("[dory2-gpu] converting Q8_0 weights to Q6_K (32-bit offset limit)");
+        }
+        let q6k_bytes: Vec<Vec<u8>> = g.tensors.iter().map(|t| {
+            if !to_q6k || t.ty != GgmlType::Q8_0 {
+                return Vec::new();
+            }
+            let raw = g.tensor_bytes(&t.name).unwrap_or(&[]);
+            let in_dim = t.dims[0] as usize;
+            let rows = (t.n_elements as usize) / in_dim;
+            let rb = in_dim / 32 * 34;
+            let mut out = Vec::with_capacity(rows * (in_dim / 256) * 210);
+            let mut tmp = vec![0f32; in_dim];
+            for r in 0..rows {
+                dequantize_row(GgmlType::Q8_0, &raw[r * rb..(r + 1) * rb], &mut tmp)
+                    .expect("dory2 Q8_0 dequant");
+                crate::qwen4_gpu::quantize_q6_k_row(&tmp, &mut out);
+            }
+            out
+        }).collect();
+        for (ti, t) in g.tensors.iter().enumerate() {
             match t.ty {
                 GgmlType::F32 => {
                     v_total = align_up(v_total, 256);
                     vmap.insert(t.name.clone(), (v_total / 4) as usize);
                     v_total += t.byte_size;
                 }
-                GgmlType::Q4_K | GgmlType::Q6_K => {
+                GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0 => {
+                    let bytes = if to_q6k && t.ty == GgmlType::Q8_0 { q6k_bytes[ti].len() as u64 } else { t.byte_size };
                     q_total = align_up(q_total, 256);
                     if t.dims.len() < 2 {
                         return Err(format!("dory2 GPU: quantized tensor {} is not 2-D", t.name));
+                    }
+                    if q_total + bytes > u32::MAX as u64 {
+                        return Err(format!("dory2 GPU: weight arena {} exceeds 32-bit offset limit", q_total + bytes));
                     }
                     qmap.insert(
                         t.name.clone(),
                         Mat {
                             off: q_total as u32,
-                            ty: t.ty,
+                            ty: if to_q6k && t.ty == GgmlType::Q8_0 { GgmlType::Q6_K } else { t.ty },
                             in_dim: t.dims[0] as u32,
                             out_dim: t.dims[1] as u32,
                         },
                     );
-                    q_total += t.byte_size;
+                    q_total += bytes;
                 }
                 other => {
                     return Err(format!(
-                        "dory2 GPU: tensor '{}' has unsupported quant {} (supported: Q4_K/Q6_K/F32; use the niruai Q4_K_M pack)",
+                        "dory2 GPU: tensor '{}' has unsupported quant {} (supported: Q4_K/Q6_K/Q8_0/F32)",
                         t.name,
                         other.name()
                     ));
@@ -490,10 +521,13 @@ impl Dory2Gpu {
         let vk = Vulkan::new()?;
         let weights = crate::alloc_bytes(&vk, q_total.max(4))?;
         let vecs = crate::alloc_bytes(&vk, v_total.max(4))?;
-        for t in &g.tensors {
-            let bytes = g
-                .tensor_bytes(&t.name)
-                .ok_or_else(|| format!("dory2 GPU: cannot read tensor {}", t.name))?;
+        for (ti, t) in g.tensors.iter().enumerate() {
+            let bytes: &[u8] = if to_q6k && t.ty == GgmlType::Q8_0 {
+                &q6k_bytes[ti]
+            } else {
+                g.tensor_bytes(&t.name)
+                    .ok_or_else(|| format!("dory2 GPU: cannot read tensor {}", t.name))?
+            };
             match t.ty {
                 GgmlType::F32 => {
                     let off = vmap[&t.name] as u64 * 4;
@@ -786,6 +820,7 @@ impl Dory2Gpu {
                 1
             }
             GgmlType::Q4_K => 0,
+            GgmlType::Q8_0 => 4,
             t => return Err(format!("dory2 GPU: unsupported output.weight type {}", t.name())),
         };
         let head_set = {
@@ -793,7 +828,8 @@ impl Dory2Gpu {
                 0 => &kernels.gemv_q4k,
                 1 => &kernels.gemv_q4k_r4,
                 2 => &kernels.gemv_q6k,
-                _ => &kernels.gemv_q6k_r2,
+                3 => &kernels.gemv_q6k_r2,
+                _ => &kernels.gemv_q8k0,
             };
             crate::mk_set(
                 &vk,
@@ -1601,6 +1637,7 @@ impl Dory2Gpu {
             GgmlType::Q4_K => 0,
             GgmlType::Q6_K if r4_on && m.out_dim % 2 == 0 && m.in_dim % 512 == 0 => 3,
             GgmlType::Q6_K => 2,
+            GgmlType::Q8_0 => 4,
             t => return Err(format!("dory2 GPU: unsupported matmul quant {}", t.name())),
         };
         let key = (kind, qx as u32, o as u32);
@@ -1609,7 +1646,8 @@ impl Dory2Gpu {
                 0 => &self.kernels.gemv_q4k,
                 1 => &self.kernels.gemv_q4k_r4,
                 2 => &self.kernels.gemv_q6k,
-                _ => &self.kernels.gemv_q6k_r2,
+                3 => &self.kernels.gemv_q6k_r2,
+                _ => &self.kernels.gemv_q8k0,
             };
             let set = crate::mk_set(
                 &self.vk,
@@ -1627,6 +1665,7 @@ impl Dory2Gpu {
         let total = match kind {
             0 | 2 => out_dim,
             1 => out_dim.div_ceil(32).max(1),
+            4 => out_dim,
             _ => out_dim.div_ceil(2).max(1),
         };
         let gx = total.min(2048).max(1);
@@ -1636,6 +1675,11 @@ impl Dory2Gpu {
             0 => self.kernels.gemv_q4k.dispatch(&self.vk, self.cmd, set, &pc, [gx, gy, 1]),
             1 => self.kernels.gemv_q4k_r4.dispatch(&self.vk, self.cmd, set, &pc, [gx, gy, 1]),
             2 => self.kernels.gemv_q6k.dispatch(&self.vk, self.cmd, set, &pc, [gx, gy, 1]),
+            4 => {
+                self.kernels
+                    .gemv_q8k0
+                    .dispatch(&self.vk, self.cmd, set, &pc, [gx, gy, 1]);
+            }
             _ => self.kernels.gemv_q6k_r2.dispatch(&self.vk, self.cmd, set, &pc, [gx, gy, 1]),
         }
         // A GEMV output may overwrite the cached quantized source region.
@@ -1752,6 +1796,12 @@ impl Dory2Gpu {
                     let gx = m.out_dim.div_ceil(32).max(1);
                     self.kernels
                         .gemm_q6k
+                        .dispatch(&self.vk, self.cmd, set, &pc, [gx, gy, 1]);
+                }
+                GgmlType::Q8_0 => {
+                    let gx = m.out_dim.div_ceil(64).max(1);
+                    self.kernels
+                        .gemm_q8_0_n64
                         .dispatch(&self.vk, self.cmd, set, &pc, [gx, gy, 1]);
                 }
                 t => {
@@ -2203,6 +2253,7 @@ impl Dory2Gpu {
         let total = match self.head_kind {
             0 | 2 => outm.out_dim,
             1 => outm.out_dim.div_ceil(32).max(1),
+            4 => outm.out_dim,
             _ => outm.out_dim.div_ceil(2).max(1),
         };
         let gx = total.min(2048).max(1);
@@ -2212,6 +2263,11 @@ impl Dory2Gpu {
             0 => self.kernels.gemv_q4k.dispatch(&self.vk, self.cmd, self.head_set, &pc, [gx, gy, 1]),
             1 => self.kernels.gemv_q4k_r4.dispatch(&self.vk, self.cmd, self.head_set, &pc, [gx, gy, 1]),
             2 => self.kernels.gemv_q6k.dispatch(&self.vk, self.cmd, self.head_set, &pc, [gx, gy, 1]),
+            4 => {
+                self.kernels
+                    .gemv_q8k0
+                    .dispatch(&self.vk, self.cmd, self.head_set, &pc, [gx, gy, 1]);
+            }
             _ => self.kernels.gemv_q6k_r2.dispatch(&self.vk, self.cmd, self.head_set, &pc, [gx, gy, 1]),
         }
     }

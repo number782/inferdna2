@@ -19,6 +19,7 @@ pub struct FwdKernels {
     pub gemv_q6k: Kernel,
     /// Q8_0 GEMV (round 22: attn_k in MoE IQ3_XXS recipes).
     pub gemv_q8k0: Kernel,
+    pub gemm_q8_0_n64: Kernel,
     /// Q5_K GEMV (IQ3_XXS recipe token embeddings / tied lm_head), wave32/row.
     pub gemv_q5k: Kernel,
     /// IQ2_S / IQ3_XXS / IQ3_S GEMV; push adds ty + table word offset.
@@ -425,6 +426,7 @@ impl FwdKernels {
             gemv_q6k_r2: vk.create_kernel(shaders::GEMV_Q6K_R2, Some(32), 3, 12)?,
             gemv_q6k: vk.create_kernel(shaders::GEMV_Q6_K, Some(32), 3, 12)?,
             gemv_q8k0: vk.create_kernel(shaders::GEMV_Q8_0, Some(32), 3, 12)?,
+            gemm_q8_0_n64: vk.create_kernel(shaders::GEMM_Q8_0_N64, None, 3, 16)?,
             gemv_q5k: vk.create_kernel(shaders::GEMV_Q5K, Some(32), 3, 12)?,
         gemv_iq: vk.create_kernel(shaders::GEMV_IQ, Some(32), 3, 20)?,
         gemv_iq3_soa: vk.create_kernel(shaders::GEMV_IQ3_SOA, Some(32), 3, 16)?,
