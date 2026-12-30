@@ -1713,6 +1713,19 @@ mod tests {
 
     #[test]
     fn ptq1_0_layout_and_all_zero_trits() {
+        assert_eq!(GgmlType::MXFP4.block_layout(), Some((32, 17)));
+        // One MXFP4 block: e8m0=127 -> scale 1.0; nibbles [0,1,2,3,4,5,6,7, 8..15].
+        let mut blk = vec![0u8; 17];
+        for i in 0..16 { blk[i] = (((2 * i + 1) & 15) as u8) << 4 | ((2 * i) & 15) as u8; }
+        blk[16] = 127;
+        let mut out = vec![0f32; 32];
+        dequantize_row(GgmlType::MXFP4, &blk, &mut out).unwrap();
+        let e2m1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        for i in 0..32 {
+            let nib = i & 15;
+            let expected = if nib >= 8 { -e2m1[nib & 7] } else { e2m1[nib] };
+            assert_eq!(out[i], expected, "mxfp4 element {i}");
+        }
         assert_eq!(GgmlType::PTQ1_0.block_layout(), Some((128, 28)));
         // All-zero trits: qs bytes 128 (xi=1 packs to Q=121 or 40), qh 127.
         let trits = [0i8; 128];

@@ -382,10 +382,10 @@ fn parse_deepseek4<M: Meta>(g: &M, block_count: u32) -> Result<Deepseek4Config, 
     let hd = u32_or("attention.key_length", 512);
     let qk_rope = u32_or("rope.dimension_count", 64);
     let u32_arr = |k: &str| -> Vec<u32> {
-        g.get_array(k).unwrap_or_default().iter().filter_map(|v| v.as_u64().map(|x| x as u32)).collect()
+        g.get_array(&p(k)).unwrap_or_default().iter().filter_map(|v| v.as_u64().map(|x| x as u32)).collect()
     };
     let f32_arr = |k: &str| -> Vec<f32> {
-        g.get_array(k).unwrap_or_default().iter().filter_map(|v| v.as_f32()).collect()
+        g.get_array(&p(k)).unwrap_or_default().iter().filter_map(|v| v.as_f32()).collect()
     };
     Ok(Deepseek4Config {
         hc_count: u32_or("hyper_connection.count", 4),
@@ -1777,5 +1777,24 @@ mod tests {
             d.virtual_layers(4),
             d.n_kv_slots(4)
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn deepseek4_real_gguf_parses() {
+        let path = r"S:\qwen4\deepseek v4 flash\DeepSeek-V4-Flash-0731-UD-Q2_K_XL-00001-of-00003.gguf";
+        let g = inferdna2_gguf::GgufSet::open(std::path::Path::new(path))
+            .expect("open deepseek4 split gguf");
+        let cfg = ModelConfig::from_gguf_set(&g).expect("parse deepseek4 config");
+        assert_eq!(cfg.arch, "deepseek4");
+        assert_eq!((cfg.n_layers, cfg.hidden, cfg.ffn), (43, 4096, 2048));
+        assert_eq!((cfg.n_heads, cfg.n_kv_heads, cfg.head_dim), (64, 1, 512));
+        assert_eq!((cfg.vocab, cfg.n_experts, cfg.n_experts_used), (129280, 256, 6));
+        let d = cfg.deepseek4.as_ref().expect("deepseek4 config");
+        assert_eq!(d.hc_count, 4);
+        assert_eq!(d.q_lora_rank, 1024);
+        assert_eq!(d.indexer_top_k, 512);
+        assert_eq!(d.compress_ratios.len(), 46);
+        assert_eq!(d.swiglu_clamp_exp.len(), 43);
     }
 }
