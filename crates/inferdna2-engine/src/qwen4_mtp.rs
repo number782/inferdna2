@@ -355,6 +355,8 @@ pub struct Qwen4Mtp {
     st: MtpState,
     #[cfg(feature = "qwen4-mtp")]
     pub last_attn_mix: Vec<f32>,
+    /// Lazily dequantized f32 Q8_0 expert rows (Arc avoids data clone).
+    expert_cache: std::sync::Mutex<std::collections::HashMap<usize, (std::sync::Arc<Vec<f32>>, std::sync::Arc<Vec<f32>>, std::sync::Arc<Vec<f32>>)>>,
 }
 
 impl Qwen4Mtp {
@@ -470,6 +472,7 @@ impl Qwen4Mtp {
             st,
             #[cfg(feature = "qwen4-mtp")]
             last_attn_mix: Vec::new(),
+            expert_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             g,
         };
         eprintln!(
@@ -629,6 +632,26 @@ impl Qwen4Mtp {
         o
     }
 
+    fn dequant_expert(
+        &self, e: usize,
+    ) -> Result<(std::sync::Arc<Vec<f32>>, std::sync::Arc<Vec<f32>>, std::sync::Arc<Vec<f32>>), String> {
+        let deq = |rm: &RawMat| -> Result<std::sync::Arc<Vec<f32>>, String> {
+            let d = rm.data(&self.g)?;
+            let off = e * rm.out_dim * rm.row_bytes;
+            let slice = &d[off..off + rm.out_dim * rm.row_bytes];
+            let mut out = vec![0f32; rm.out_dim * rm.in_dim];
+            for r in 0..rm.out_dim {
+                dequantize_row(
+                    rm.ty,
+                    &slice[r * rm.row_bytes..(r + 1) * rm.row_bytes],
+                    &mut out[r * rm.in_dim..(r + 1) * rm.in_dim],
+                )?;
+            }
+            Ok(std::sync::Arc::new(out))
+        };
+        Ok((deq(&self.gate_exps)?, deq(&self.up_exps)?, deq(&self.down_exps)?))
+    }
+
     fn moe(&self, x: &[f32]) -> Result<Vec<f32>, String> {
         let (hidden, ff, n_experts, n_used) = (self.hidden, self.ff, self.n_experts, self.n_used);
         let nt = qwen4_threads();
@@ -641,13 +664,36 @@ impl Qwen4Mtp {
             for (k, &e) in ids.iter().enumerate() {
                 let wk = ws[k];
                 hs.push(s.spawn(move || -> Result<(usize, Vec<f32>), String> {
-                    let gv = self.gate_exps.matvec(&self.g, Some(e), x, 1)?;
-                    let uv = self.up_exps.matvec(&self.g, Some(e), x, 1)?;
-                    let mut h = vec![0f32; ff];
-                    for j in 0..ff {
-                        h[j] = (gv[j] / (1.0 + (-gv[j]).exp())) * uv[j];
-                    }
-                    let d = self.down_exps.matvec(&self.g, Some(e), &h, 1)?;
+                    let cached = if std::env::var("INF_QWEN4_MTP_EXPERT_CACHE")
+                        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                        .unwrap_or(true)
+                    {
+                        if !self.expert_cache.lock().unwrap().contains_key(&e) {
+                            let w = self.dequant_expert(e)?;
+                            self.expert_cache.lock().unwrap().insert(e, w);
+                        }
+                        Some(self.expert_cache.lock().unwrap().get(&e).unwrap().clone())
+                    } else {
+                        None
+                    };
+                    let (gv, d) = if let Some((gw, uw, dw)) = cached {
+                        let gv = matvec_f32_par(&gw, ff, hidden, x, 1);
+                        let uv = matvec_f32_par(&uw, ff, hidden, x, 1);
+                        let mut h = vec![0f32; ff];
+                        for j in 0..ff {
+                            h[j] = (gv[j] / (1.0 + (-gv[j]).exp())) * uv[j];
+                        }
+                        (gv, matvec_f32_par(&dw, hidden, ff, &h, 1))
+                    } else {
+                        let gv = self.gate_exps.matvec(&self.g, Some(e), x, 1)?;
+                        let uv = self.up_exps.matvec(&self.g, Some(e), x, 1)?;
+                        let mut h = vec![0f32; ff];
+                        for j in 0..ff {
+                            h[j] = (gv[j] / (1.0 + (-gv[j]).exp())) * uv[j];
+                        }
+                        let d = self.down_exps.matvec(&self.g, Some(e), &h, 1)?;
+                        (gv, d)
+                    };
                     let mut acc = vec![0f32; hidden];
                     for i in 0..hidden {
                         acc[i] = wk * d[i];
