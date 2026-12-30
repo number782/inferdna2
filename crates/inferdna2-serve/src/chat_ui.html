@@ -43,6 +43,10 @@ label{font-size:11px;color:var(--dim);font-family:var(--mono);display:flex;align
 .msg.assistant .bubble{border-left:3px solid var(--cyan)}
 .bubble .imgprev{max-width:240px;border-radius:6px;display:block;margin:6px 0}
 .bubble .err{color:var(--red)}
+.think{margin:0 0 10px;border:1px solid var(--line);border-radius:7px;background:rgba(79,214,200,.05)}
+.think summary{cursor:pointer;padding:6px 10px;font-family:var(--mono);font-size:11px;letter-spacing:1px;text-transform:uppercase;color:var(--dim)}
+.think summary:hover{color:var(--cyan)}
+.thinkbody{padding:0 10px 8px;color:var(--dim);font-size:12.5px;line-height:1.5;white-space:pre-wrap;border-top:1px solid var(--line);padding-top:7px}
 .role{font-family:var(--mono);font-size:10px;letter-spacing:1.5px;text-transform:uppercase;color:var(--dim);margin-bottom:5px}
 .msg.user .role{color:var(--amber)}
 .msg.assistant .role{color:var(--cyan)}
@@ -118,7 +122,42 @@ function addMsg(role, text, img) {
   const t = document.createElement('div'); t.textContent = text || '';
   body.appendChild(t);
   el.append(av, body); stream.appendChild(el); stream.scrollTop = stream.scrollHeight;
-  return {el, t, body};
+  return {el, t, body, raw: text || ''};
+}
+// Inkling/femto chat template emits <|message_model|><|content_thinking|>...
+// <|end_message|><|message_model|><|content_text|>...<|end_message|>.
+// Parse the accumulated stream (markers can split across deltas) and render
+// thinking separately from the answer; strip all other <|...|> control tokens.
+function parseMarked(raw) {
+  const parts = raw.split(/<\|content_(thinking|text)\|>/);
+  let think = '', answer = '';
+  for (let i = 1; i + 1 < parts.length; i += 2) {
+    const seg = parts[i + 1].replace(/<\|[^|]*\|>/g, '').trim();
+    if (parts[i] === 'thinking') think += (think ? '\n' : '') + seg;
+    else answer += (answer ? '\n' : '') + seg;
+  }
+  if (!think && !answer) {
+    const plain = raw.replace(/<\|[^|]*\|>/g, '').trim();
+    return {think: '', answer: plain};
+  }
+  return {think: think.trim(), answer: answer.trim()};
+}
+function renderAssistant(msg, raw) {
+  msg.raw = raw;
+  const p = parseMarked(raw);
+  msg.body.innerHTML = '';
+  const r = document.createElement('div'); r.className = 'role'; r.textContent = 'inferdna2';
+  msg.body.appendChild(r);
+  if (p.think) {
+    const d = document.createElement('details'); d.className = 'think';
+    const s = document.createElement('summary'); s.textContent = '▸ thinking';
+    const b = document.createElement('div'); b.className = 'thinkbody'; b.textContent = p.think;
+    d.append(s, b); msg.body.appendChild(d);
+  }
+  const t = document.createElement('div'); t.className = 'answer'; t.textContent = p.answer;
+  msg.body.appendChild(t);
+  msg.t = t;
+  stream.scrollTop = stream.scrollHeight;
 }
 function setHealth(ok, msg) {
   $('dot').classList.toggle('off', !ok);
@@ -205,18 +244,19 @@ async function send() {
         try {
           const j = JSON.parse(data);
           const d = j.choices && j.choices[0] && j.choices[0].delta;
-          if (d && d.content) { full += d.content; reply.t.textContent = full; stream.scrollTop = stream.scrollHeight; }
+          if (d && d.content) { full += d.content; renderAssistant(reply, full); }
         } catch (_) {}
       }
     }
+    renderAssistant(reply, full);
     history.push({role:'assistant', content: full});
     const dt = (performance.now() - t0) / 1000;
     const n = full.trim() ? full.trim().split(/\s+/).length : 0;
     $('stats').textContent = full ? `${n} words / ${dt.toFixed(1)} s` : '';
     if (!full) reply.t.textContent = '(empty response)';
   } catch (e) {
-    if (e.name === 'AbortError') reply.t.textContent += '\n[stopped]';
-    else { reply.t.className = 'err'; reply.t.textContent = 'Error: ' + e.message; }
+    if (e.name === 'AbortError') renderAssistant(reply, reply.raw + '\n[stopped]');
+    else { renderAssistant(reply, ''); reply.t.className = 'err'; reply.t.textContent = 'Error: ' + e.message; }
   }
   setBusy(false);
 }
