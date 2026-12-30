@@ -2,6 +2,7 @@
 //! `serve`.
 
 mod m0;
+mod ds4_bench;
 
 use inferdna2_engine::{
     argmax, evaluate_mtp, expand_femto_image_placeholders, expand_image_placeholders, FemtoVision,
@@ -63,6 +64,7 @@ fn main() {
         "chat" => cmd_chat(rest),
         "bench" | "profile" => cmd_bench(rest),
         "mtpcheck" | "q4mtp" => cmd_mtpcheck(rest),
+        "deepseek4-bench" => ds4_bench::cmd_deepseek4_bench(&rest.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
         "calibrate" => cmd_calibrate(rest),
         "serve" => cmd_serve(rest),
         _ => {
@@ -1083,6 +1085,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if cfg.arch == "muse-glimmer" || cfg.arch == "muse_glimmer" {
         eprintln!(
         "[inferdna2] muse-glimmer backend (mmap weights, Q8_K AVX2 GEMV; shared-decode many-token IQ3_XXS prefill; Vulkan layer offload via --ngl; prompt-lookup / DFlash2 spec via --spec prompt|draft)"
+        );
+    }
+    if cfg.arch == "deepseek4" {
+        eprintln!(
+            "[inferdna2] deepseek4 CPU reference backend (mmap split GGUF, on-demand row dequantization, mHC + absorbed MLA + MoE; INF_DS4_PROF=1 for layer timings)"
         );
     }
     if dump_logits {

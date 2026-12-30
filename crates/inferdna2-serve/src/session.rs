@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use inferdna2_engine::{
-    Dory2Backend, Dory2Cpu, Dory2Gpu, Engine, EngineOpts, FemtoCpu, KvFormat, MoeEngine, MoeOpts,
+    Deepseek4Cpu, Dory2Backend, Dory2Cpu, Dory2Gpu, Engine, EngineOpts, FemtoCpu, KvFormat, MoeEngine, MoeOpts,
     MoeProfile, RopeScale, Runner,
     Sampler, SamplingParams, argmax, build_dist, prob_of, residual_dist, yarn_params, MuseCpu,
     Qwen35Cpu, Qwen35Engine, Qwen35MoeEngine, Qwen4Cpu, MuseDraft, DFLASH_TAP_ROW,
@@ -733,7 +733,7 @@ fn snap_max_entries() -> usize {
 /// Stateful engines whose `set_pos` cannot rewind recurrent state must replay
 /// the prompt from position 0 unless full-state snapshots are available.
 fn engine_requires_full_prefix_replay(arch: &str, supports_snapshot: bool) -> bool {
-    matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp" | "dory2")
+    matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp" | "dory2" | "deepseek4")
         && !supports_snapshot
 }
 
@@ -1096,12 +1096,60 @@ impl Session {
         Ok(s)
     }
 
+    /// DeepSeek-V4-Flash (`deepseek4`, split GGUF): CPU f32 reference over
+    /// mmap'd quantized weights (mHC + absorbed MLA + top-6 MoE). No Vulkan
+    /// device, no state snapshots, no speculative decoding.
+    fn open_deepseek4(
+        model: &str,
+        o: &ModelConfigOpts,
+        tok: Arc<Tokenizer>,
+        cfg: ModelConfig,
+    ) -> Result<Self, String> {
+        if !matches!(o.spec_mode, SpecMode::Off | SpecMode::Auto) {
+            return Err("deepseek4 CPU supports --spec off only".into());
+        }
+        let native_ctx = cfg.context_length.max(1);
+        let ctx = o.ctx.unwrap_or(4096).max(1).min(native_ctx);
+        let eng = Deepseek4Cpu::open(model, ctx as usize)?;
+        srv_log!(
+            "[inferdna2] deepseek4 CPU reference (mmap weights, on-demand row dequant); ctx={}; no snapshots/spec",
+            ctx
+        );
+        let mut s = Self {
+            model: model.to_string(),
+            runner: Runner::Deepseek4Cpu(eng),
+            cfg,
+            tok,
+            kv: KvFormat::F16,
+            ctx,
+            yarn: RopeScale::default(),
+            profile_loaded: None,
+            kv_tokens: Vec::new(),
+            snapshots: Vec::new(),
+            snap_clock: 0,
+            snap_dir: snap_dir_from_env(),
+            snap_model_key: snap_model_key(model),
+            draft: None,
+            muse_draft: None,
+            spec_mode: SpecMode::Off,
+            spec_k: 1,
+            spec_k_cur: 1,
+            spec_ngram: o.spec_ngram.max(1),
+            json_token_bytes: None,
+        };
+        s.load_persisted_snapshots();
+        Ok(s)
+    }
+
     pub fn open(model: &str, o: &ModelConfigOpts) -> Result<Self, String> {
         let g = Gguf::open(model)?;
         let tok = Arc::new(Tokenizer::from_gguf(&g)?);
         let cfg0 = ModelConfig::from_gguf(&g)?;
         if cfg0.arch == "qwen4exp" {
             return Self::open_qwen4(model, o, tok, cfg0);
+        }
+        if cfg0.arch == "deepseek4" {
+            return Self::open_deepseek4(model, o, tok, cfg0);
         }
         if cfg0.arch == "inkling2_loop" || cfg0.arch == "inkling2" {
             return Self::open_femto(model, o, tok, cfg0, g);

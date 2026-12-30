@@ -4,8 +4,8 @@
 use inferdna2_model::ModelConfig;
 
 use crate::{
-    Dory2Cpu, Dory2Gpu, Engine, FemtoCpu, KvFormat, MoeEngine, MoeStats, MuseCpu, Qwen35Cpu, Qwen35Engine,
-    Qwen35MoeEngine, Qwen4Cpu,
+    Deepseek4Cpu, Dory2Cpu, Dory2Gpu, Engine, FemtoCpu, KvFormat, MoeEngine, MoeStats, MuseCpu,
+    Qwen35Cpu, Qwen35Engine, Qwen35MoeEngine, Qwen4Cpu,
 };
 
 /// Calibrated routing profile: per-layer expert order from hottest to coldest.
@@ -61,6 +61,9 @@ pub enum Runner<'a> {
     /// CPU f32 reference. Session/chat/serve backend (GPU full-state snapshots
     /// + prompt-prefix reuse; no speculation).
     Dory2(Dory2Backend),
+    /// DeepSeek-V4-Flash (`deepseek4`) CPU f32 reference (mmap'd split GGUF,
+    /// on-demand row dequantization; mHC + absorbed MLA + sparse MoE).
+    Deepseek4Cpu(Deepseek4Cpu),
 }
 
 /// Dory 2.0 backend behind [`Runner`]: Vulkan GPU engine (default) or the
@@ -141,6 +144,7 @@ impl Runner<'_> {
             Runner::Qwen4(e) => &e.cfg,
             Runner::FemtoCpu(e) => &e.cfg,
             Runner::Dory2(e) => e.config(),
+            Runner::Deepseek4Cpu(e) => e.config(),
         }
     }
     pub fn kv_format(&self) -> KvFormat {
@@ -154,6 +158,7 @@ impl Runner<'_> {
             Runner::Qwen4(_) => KvFormat::F16,
             Runner::FemtoCpu(_) => KvFormat::F16,
             Runner::Dory2(_) => KvFormat::F16,
+            Runner::Deepseek4Cpu(_) => KvFormat::F16,
         }
     }
     pub fn max_ctx(&self) -> u32 {
@@ -167,6 +172,7 @@ impl Runner<'_> {
             Runner::Qwen4(e) => e.max_ctx(),
             Runner::FemtoCpu(e) => e.max_ctx(),
             Runner::Dory2(e) => e.max_ctx(),
+            Runner::Deepseek4Cpu(e) => e.max_ctx() as u32,
         }
     }
     pub fn chunk_size(&self) -> u32 {
@@ -182,6 +188,7 @@ impl Runner<'_> {
             Runner::Qwen4(_) => 1,
             Runner::FemtoCpu(_) => 1,
             Runner::Dory2(_) => 1,
+            Runner::Deepseek4Cpu(_) => 1,
         }
     }
     pub fn prefill(&mut self, ids: &[u32]) -> Result<(), String> {
@@ -195,6 +202,7 @@ impl Runner<'_> {
             Runner::Qwen4(e) => e.prefill(ids),
             Runner::FemtoCpu(e) => e.prefill(ids),
             Runner::Dory2(e) => e.prefill(ids),
+            Runner::Deepseek4Cpu(e) => e.prefill(ids),
         }
     }
     /// Prefill and capture full-state snapshots after the given token counts
@@ -212,6 +220,10 @@ impl Runner<'_> {
             Runner::Qwen4(e) => e.prefill_with_snapshots(ids, snap_after),
             Runner::FemtoCpu(e) => e.prefill_with_snapshots(ids, snap_after),
             Runner::Dory2(Dory2Backend::Gpu(e)) => e.prefill_with_snapshots(ids, snap_after),
+            Runner::Deepseek4Cpu(_) => {
+                self.prefill(ids)?;
+                Ok(Vec::new())
+            }
             _ => {
                 self.prefill(ids)?;
                 Ok(Vec::new())
@@ -229,6 +241,7 @@ impl Runner<'_> {
             Runner::Qwen4(e) => e.decode_token(t),
             Runner::FemtoCpu(e) => e.decode_token(t),
             Runner::Dory2(e) => e.decode_token(t),
+            Runner::Deepseek4Cpu(e) => e.decode_token(t),
         }
     }
     /// Round 138 greedy fast path: forward `t` and return the argmax token
@@ -282,6 +295,9 @@ impl Runner<'_> {
             }
             Runner::Dory2(_) => {
                 Err("speculative decoding is not supported with the dory2 backend".into())
+            }
+            Runner::Deepseek4Cpu(_) => {
+                Err("speculative decoding is not supported with the deepseek4 CPU reference".into())
             }
         }
     }
@@ -382,6 +398,7 @@ impl Runner<'_> {
             Runner::Qwen4(e) => e.logits(),
             Runner::FemtoCpu(e) => e.logits(),
             Runner::Dory2(e) => e.logits(),
+            Runner::Deepseek4Cpu(e) => e.logits(),
         }
     }
     pub fn stats(&self) -> Option<MoeStats> {
@@ -394,7 +411,8 @@ impl Runner<'_> {
             | Runner::MuseCpu(_)
             | Runner::Qwen4(_)
             | Runner::FemtoCpu(_)
-            | Runner::Dory2(_) => None,
+            | Runner::Dory2(_)
+            | Runner::Deepseek4Cpu(_) => None,
         }
     }
     pub fn reset(&mut self) {
@@ -408,6 +426,7 @@ impl Runner<'_> {
             Runner::Qwen4(e) => e.reset(),
             Runner::FemtoCpu(e) => e.reset(),
             Runner::Dory2(e) => e.reset(),
+            Runner::Deepseek4Cpu(e) => e.reset(),
         }
     }
     /// Current KV sequence position (tokens already in the KV cache).
@@ -422,6 +441,7 @@ impl Runner<'_> {
             Runner::Qwen4(e) => e.pos(),
             Runner::FemtoCpu(e) => e.pos(),
             Runner::Dory2(e) => e.pos(),
+            Runner::Deepseek4Cpu(e) => e.pos() as u32,
         }
     }
     /// Move the sequence position (resume prefill from a cached prefix).
@@ -436,6 +456,7 @@ impl Runner<'_> {
             Runner::Qwen4(e) => e.set_pos(pos),
             Runner::FemtoCpu(e) => e.set_pos(pos),
             Runner::Dory2(e) => e.set_pos(pos),
+            Runner::Deepseek4Cpu(e) => e.set_pos(pos),
         }
     }
     /// Qwen4 MTP rollback: capture/restore full stateful GDN/QSA/PLE/mHC
@@ -477,7 +498,8 @@ impl Runner<'_> {
             | Runner::MuseCpu(_)
             | Runner::Qwen4(_)
             | Runner::FemtoCpu(_)
-            | Runner::Dory2(_) => None,
+            | Runner::Dory2(_)
+            | Runner::Deepseek4Cpu(_) => None,
         }
     }
     /// Apply a calibrated hot-set profile; returns true if it was applied (MoE only).
@@ -494,7 +516,8 @@ impl Runner<'_> {
             | Runner::MuseCpu(_)
             | Runner::Qwen4(_)
             | Runner::FemtoCpu(_)
-            | Runner::Dory2(_) => Ok(false),
+            | Runner::Dory2(_)
+            | Runner::Deepseek4Cpu(_) => Ok(false),
         }
     }
 
@@ -510,13 +533,20 @@ impl Runner<'_> {
             | Runner::MuseCpu(_)
             | Runner::Qwen4(_)
             | Runner::FemtoCpu(_)
-            | Runner::Dory2(_) => Ok(0),
+            | Runner::Dory2(_)
+            | Runner::Deepseek4Cpu(_) => Ok(0),
         }
     }
 
     /// Whether this backend can save/restore full hybrid state (KV + conv +
     /// delta state) for prompt-prefix reuse. Legacy dense/MoE backends use
     /// `set_pos` rollback instead.
+    pub fn config_mut(&mut self) -> Option<&mut ModelConfig> {
+        match self {
+            Runner::Deepseek4Cpu(e) => Some(&mut e.cfg),
+            _ => None,
+        }
+    }
     pub fn supports_state_snapshot(&self) -> bool {
         match self {
             Runner::Qwen35(e) => e.supports_state_snapshot(),
