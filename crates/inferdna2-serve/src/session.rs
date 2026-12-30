@@ -2638,8 +2638,13 @@ impl Session {
                 // block length (batched verify cost is nearly flat for blocks up
                 // to 16 and MTP acceptance can recover on the next token).
                 if matches!(self.spec_mode, SpecMode::Mtp) {
-                    if r == k {
+                    let adaptive = std::env::var("INF_MTP_ADAPTIVE")
+                        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                        .unwrap_or(false);
+                    if adaptive && r == k {
                         self.spec_k_cur = (self.spec_k_cur + 1).min(MTP_MAX_DRAFTS as u32).max(1);
+                    } else {
+                        self.spec_k_cur = self.spec_k;
                     }
                 } else if r == k {
                     self.spec_k_cur = (self.spec_k_cur + 1).min(SPEC_MAX_DRAFTS as u32).max(1);
