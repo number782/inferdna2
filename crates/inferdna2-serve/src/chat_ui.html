@@ -32,6 +32,7 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 header{padding:14px 22px;border-bottom:1px solid var(--line);background:rgba(20,25,35,.85);display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 header h1{margin:0;font-size:15px;font-weight:600;letter-spacing:.3px}
 select,input[type=number]{background:var(--panel2);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:6px 9px;font-family:var(--mono);font-size:12px}
+#model{display:inline-block;background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:6px 9px;font-family:var(--mono);font-size:12px;color:var(--cyan)}
 label{font-size:11px;color:var(--dim);font-family:var(--mono);display:flex;align-items:center;gap:6px}
 #stream{flex:1;overflow-y:auto;padding:22px 24px 14px 22px;scroll-behavior:smooth}
 .msg{display:flex;gap:12px;margin:0 24px 22px 0;max-width:920px;text-align:left}
@@ -84,7 +85,7 @@ button.send:hover:not(:disabled){background:#ffcb5c;color:#11151d}
 <main>
   <header>
     <h1>Console</h1>
-    <label>model <select id="model"></select></label>
+    <label>model <code id="model">—</code></label>
     <label title="Sampling temperature: 0 = greedy/deterministic, 0.7 = balanced, higher = more random">temp <input id="temp" type="number" min="0" max="2" step="0.1" value="0.7" style="width:62px"></label>
     <label title="Maximum generated tokens per reply (caps answer length)">max_tokens <input id="maxtok" type="number" min="1" max="8192" step="16" value="2048" style="width:74px"></label>
     <span class="hint" id="stats"></span>
@@ -172,12 +173,10 @@ async function refresh() {
   try {
     const h = await fetch('/health').then(r => r.json());
     setHealth(true, h.status === 'ok' ? 'online' : h.status);
-    const ms = await fetch('/v1/models').then(r => r.json());
-    const sel = $('model'); sel.innerHTML = '';
-    for (const m of (ms.data || [])) {
-      const o = document.createElement('option'); o.value = m.id; o.textContent = m.id; sel.appendChild(o);
-    }
-    $('sideModel').textContent = sel.value || h.model || '—';
+    const ms = await fetch('/v1/models').then(r => r.json()).catch(() => ({data: []}));
+    const id = (ms.data && ms.data[0] && ms.data[0].id) || h.model || '—';
+    $('model').textContent = id;
+    $('sideModel').textContent = id;
     const sl = await fetch('/slots').then(r => r.json()).catch(() => null);
     if (sl) {
       const s = Array.isArray(sl) ? sl[0] : (sl.slots && sl.slots[0]);
@@ -185,7 +184,6 @@ async function refresh() {
     }
   } catch (e) { setHealth(false, 'offline'); }
 }
-$('model').addEventListener('change', () => { $('sideModel').textContent = $('model').value; });
 $('clear').onclick = () => {
   history = []; stream.innerHTML = ''; attached = null;
   $('file').value = ''; $('attachName').textContent = '';
@@ -222,7 +220,7 @@ async function send() {
     const res = await fetch('/v1/chat/completions', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({
-        model: $('model').value, messages: history,
+        model: $('model').textContent, messages: history,
         temperature: parseFloat($('temp').value),
         max_tokens: parseInt($('maxtok').value, 10),
         stream: true
