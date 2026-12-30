@@ -43,6 +43,7 @@ COMMANDS
   serve    OpenAI-compatible HTTP server (logs to stdout)
   tok      tokenizer round-trip (--file for long text)
   calibrate  collect MoE routing histogram
+  deepseek4-bench  DeepSeek-V4 expert top-k speed/agreement sweep
 
 VISION (--image / image_url)
 ----------------------------
