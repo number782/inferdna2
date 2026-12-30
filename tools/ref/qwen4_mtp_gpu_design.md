@@ -225,3 +225,15 @@ from ~53 to ~32–36 ms for 2 drafts. Greedy-exact A/B at 36 slots, 32 tokens:
 + verify ~85 ms (2 sequential target steps) + rest ~40 ms ≈ 160 ms per 3
 tokens (~53 ms/token vs non-spec 50 ms/token); the remaining gap is cold
 start, rejection rounds, and the extra draft/next-feed compute.
+
+## Round 60–61 update: early-exit verify; long-run measurement
+
+`c6156fa`: `verify_drafts_with_snaps` stops verifying the rejected suffix as
+soon as `argmax(lg)` disagrees with the next drafted token (saves ~40 ms on
+anchor-rejection rounds). Greedy-exact A/B over 64 tokens: Germany 15.2 →
+**15.9 tok/s**, `"2+2"` 12.3 → **12.7 tok/s**.
+
+Long-run 256-token Germany A/B (36 slots, k=1, tuned env, exact greedy ids):
+MTP **17.3 tok/s** (95.5% accepted) vs non-spec **23.3 tok/s**. Non-spec
+benefits more from warm GPU expert caching over long answers. **Still ~25%
+below our own non-spec baseline and ~54% below Strata's 37.9 tok/s.**
