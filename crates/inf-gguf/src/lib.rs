@@ -1071,11 +1071,14 @@ fn dequant_mxfp4(data: &[u8], out: &mut [f32]) -> Result<(), String> {
         // GGUF MXFP4 block: e8m0 shared scale byte first, then 16 packed nibbles.
         let scale = if blk[0] == 0 { 0.0 } else { 2f32.powi(blk[0] as i32 - 127) };
         let o = &mut out[b * 32..(b + 1) * 32];
-        for i in 0..32 {
-            let byte = blk[1 + (i >> 1)];
-            let nib = if (i & 1) == 0 { byte & 0x0F } else { byte >> 4 };
-            let s = (nib >> 3) as usize;
-            o[i] = if s != 0 { -E2M1[(nib & 7) as usize] } else { E2M1[(nib & 7) as usize] } * scale;
+        // llama.cpp dequantize_row_mxfp4: low nibbles -> first 16 elements,
+        // high nibbles -> next 16 (NOT interleaved).
+        for j in 0..16 {
+            let byte = blk[1 + j];
+            let lo = byte & 0x0F;
+            let hi = byte >> 4;
+            o[j] = (if lo & 8 != 0 { -E2M1[(lo & 7) as usize] } else { E2M1[(lo & 7) as usize] }) * scale;
+            o[j + 16] = (if hi & 8 != 0 { -E2M1[(hi & 7) as usize] } else { E2M1[(hi & 7) as usize] }) * scale;
         }
     }
     Ok(())
@@ -1722,10 +1725,11 @@ mod tests {
         let mut out = vec![0f32; 32];
         dequantize_row(GgmlType::MXFP4, &blk, &mut out).unwrap();
         let e2m1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
-        for i in 0..32 {
-            let nib = i & 15;
-            let expected = if nib >= 8 { -e2m1[nib & 7] } else { e2m1[nib] };
-            assert_eq!(out[i], expected, "mxfp4 element {i}");
+        for i in 0..16 {
+            let lo = (2 * i) & 15;
+            let hi = (2 * i + 1) & 15;
+            assert_eq!(out[i], if lo >= 8 { -e2m1[lo & 7] } else { e2m1[lo] }, "mxfp4 low {i}");
+            assert_eq!(out[i + 16], if hi >= 8 { -e2m1[hi & 7] } else { e2m1[hi] }, "mxfp4 high {i}");
         }
         assert_eq!(GgmlType::PTQ1_0.block_layout(), Some((128, 28)));
         // All-zero trits: qs bytes 128 (xi=1 packs to Q=121 or 40), qh 127.
