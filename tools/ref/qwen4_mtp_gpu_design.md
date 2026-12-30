@@ -237,3 +237,10 @@ Long-run 256-token Germany A/B (36 slots, k=1, tuned env, exact greedy ids):
 MTP **17.3 tok/s** (95.5% accepted) vs non-spec **23.3 tok/s**. Non-spec
 benefits more from warm GPU expert caching over long answers. **Still ~25%
 below our own non-spec baseline and ~54% below Strata's 37.9 tok/s.**
+
+Round 67 final 512-token Germany A/B (36 slots, k=1, tuned env, exact greedy
+ids): MTP **15.4 tok/s** (92.7% accepted) vs non-spec **20.7 tok/s**; k=1
+remains best (k=2 13.9, k=3 12.5 over 256 tokens). The ~25% gap persists on
+long answers. Beating non-spec requires reducing target steps per emitted
+token below 1 via a fused GPU verify+head pipeline; no incremental flag or
+cache changes can do that.
