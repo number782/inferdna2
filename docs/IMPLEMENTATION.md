@@ -71,12 +71,13 @@ MTP math probe (host reference, no GPU draft):
 .\target\release\inferdna2.exe mtpcheck $q6 --mtp 'c:\llm\mtp-Qwen4-35B-A3B-Q8_0.gguf' --prompt "The capital of Germany is" --max-new 32 --draft-k 3
 ```
 
-Speculative run with the `qwen4-mtp` feature:
+Best measured MTP invocation (tuned, 36 slots, feature build):
 
 ```powershell
 $env:INF_QWEN4_CACHE_SLOTS = '36'
-$env:INF_QWEN4_MTP_GPU_ARGMAX = '1'
-.\target\release\inferdna2.exe run $q6 --spec mtp --mtp 'c:\llm\mtp-Qwen4-35B-A3B-Q8_0.gguf' --spec-k 2 --prompt "The answer to 2+2 is" --raw --max-new 16 --token-ids
+$env:INF_QWEN4_BATCH = '1'
+$env:INF_QWEN4_MTP_GPU_DRAFT = '1'
+.\target\release\inferdna2.exe run $q6 --spec mtp --mtp 'c:\llm\mtp-Qwen4-35B-A3B-Q8_0.gguf' --spec-k 1 --prompt "The capital of Germany is" --raw --max-new 32 --token-ids
 ```
 
 MTP implementation steps (in `crates/inferdna2-engine/src/qwen4_gpu.rs`,
@@ -105,7 +106,11 @@ MTP implementation steps (in `crates/inferdna2-engine/src/qwen4_gpu.rs`,
    from 34.8% to 55.0% on `"2+2"`.
 7. `session.rs` verifies the draft block with `Qwen4Cpu::verify_drafts`,
    enforces greedy argmax acceptance, and rolls back via `Q4SN`
-   `snapshot_state`/`restore_state` + accepted-token decode.
+   `snapshot_state`/`restore_state` + accepted-token decode. On full acceptance
+   (`keep_drafts == k`), restore and replay are skipped because verify already
+   fed every accepted draft in order. MTP adaptive draft-window growth is off
+   by default (`INF_MTP_ADAPTIVE=1` restores it). When `INF_QWEN4_MTP` is set,
+   the expert cache is capped at 36 slots so the 515 MiB MTP GPU head fits.
 
 Diagnostics: `INF_QWEN4_MTP_GPU_HEAD=0` (host head),
 `INF_QWEN4_MTP_GPU_ARGMAX=1` (8 B argmax readback),
@@ -113,20 +118,14 @@ Diagnostics: `INF_QWEN4_MTP_GPU_HEAD=0` (host head),
 `INF_QWEN4_MTP_GPU_COMPARE=1` (host-vs-GPU draft residual diff),
 `INF_SPEC_DEBUG=1` (per-round draft/verify ms).
 
-Known incomplete: `qsa_prep` (q/gate/K/V) and `eh_proj` now match host
-bit-for-bit under `INF_QWEN4_MTP_GPU_COMPARE`; remaining residual diff (~9)
-comes from MTP QSA history/rounding. `INF_QWEN4_MTP_BATCH_VERIFY=1` enables a
-greedy-exact batched target verify (`finish_head_row` for rows 0..n-2); A/B
-at 36 slots `"2+2"` showed **4.6 tok/s batched vs 5.8 tok/s sequential**
-(3×248k logits readback dominates), so it stays opt-in/off by default.
-At 36 slots, `"2+2"` (32 tokens, GPU draft + prompt catch-up) A/B over
-`--spec-k`: **k=1: 6.5 tok/s (61.1% accepted)**, k=2: 6.3 tok/s (59.5%),
-k=3: 5.6 tok/s (47.8%); non-spec baseline 15.6 tok/s. Per-round cost at k=3:
-draft ~128 ms (4 drafts ≈ 32 ms each), verify ~246–393 ms (sequential target
-steps), rollback/replay ~124–139 ms (`Q4SN` restore + accepted-token decode,
-each triggering `mtp_qsa_advance`). To beat non-spec, draft+rollback must drop
-by ~3.5× (GPU MoE for `blk.40` + incremental snapshot avoiding replay).
-`--spec mtp` therefore stays feature-gated.
+Known status (greedy-exact on Germany/France/`"2+2"` at 36 slots, 32 tokens,
+k=1, tuned env above): **12.4 / 12.2 / 10.4 tok/s** vs **20.0 / 19.9 / 15.6**
+non-spec and **37.9 tok/s Strata** reference. Plain invocation (default 32
+slots, no env tuning) gives 6.0 tok/s. Per-round at k=1: draft ~40–60 ms,
+verify ~90–130 ms (2 sequential target steps), `decode_token(next)` ~50 ms,
+rejection-path restore+replay ~90–130 ms (~5–40% of rounds). `--spec mtp`
+therefore stays feature-gated. To beat non-spec/approach Strata needs a fused
+GPU verify + replay-free device-resident checkpoints.
 
 Additional opt-in experiments (all greedy-exact, all measured slower on this
 hardware, off by default):
@@ -136,6 +135,9 @@ hardware, off by default):
 - `INF_QWEN4_MTP_VERIFY_SNAPS=1`: capture `snapshot_state()` after each verify
   token and restore the accepted prefix directly; 4.9 vs 6.6 tok/s because each
   full recurrent-state snapshot costs ~40 ms, more than the replay it saves.
+- `INF_QWEN4_MTP_GPU_MOE=1` / `INF_QWEN4_MTP_BATCH_VERIFY=1` /
+  `INF_MTP_PIPELINE=1` / coalesced snapshot staging / on-device verify argmax:
+  all measured slower or parity-broken; see `tools/ref/qwen4_mtp_gpu_design.md`.
 
 ## 5. Long prompts and >32k
 
