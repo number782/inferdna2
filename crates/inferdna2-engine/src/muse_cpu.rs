@@ -2852,7 +2852,7 @@ impl MuseCpu {
         let threads = std::env::var("INF_MUSE_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(avail.clamp(1, 16))
+            .unwrap_or(avail.clamp(1, 32))
             .clamp(1, 32);
         let pool = MusePool::new(threads)?;
         let kv_len = n_layers
