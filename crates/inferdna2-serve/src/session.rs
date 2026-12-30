@@ -2205,7 +2205,7 @@ impl Session {
                         && matches!(self.runner, Runner::Qwen4(_))
                     {
                         Some(if q4_dev_snap {
-                            self.runner.qwen4_snapshot_dev()?
+                            self.runner.qwen4_snapshot_dev(0)?
                         } else {
                             self.runner.qwen4_snapshot()?
                         })
@@ -2762,7 +2762,7 @@ impl Session {
                 if !snap_hit && !skip_restore {
                     if let Some(snap) = q4_snap {
                         let res = if q4_dev_snap {
-                            self.runner.qwen4_restore_dev(&snap)
+                            self.runner.qwen4_restore_dev(&snap, 0)
                         } else {
                             self.runner.qwen4_restore(&snap)
                         };

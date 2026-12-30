@@ -1132,14 +1132,14 @@ impl Qwen4Cpu {
     /// Capture the full sequence state at `self.tokens.len()` (GDN conv/delta,
     /// PLE conv history, QSA K/V history + pool, token sequence).
     #[cfg(feature = "qwen4-mtp")]
-    pub fn snapshot_dev(&mut self) -> Result<Vec<u8>, String> {
+    pub fn snapshot_dev(&mut self, slot: usize) -> Result<Vec<u8>, String> {
         let tokens = self.tokens.clone();
-        self.gpu.as_mut().ok_or("Qwen4 snapshot_dev: GPU missing")?.snapshot_dev(&tokens)
+        self.gpu.as_mut().ok_or("Qwen4 snapshot_dev: GPU missing")?.snapshot_dev(&tokens, slot)
     }
     #[cfg(feature = "qwen4-mtp")]
-    pub fn restore_dev(&mut self, hdr: &[u8]) -> Result<(), String> {
+    pub fn restore_dev(&mut self, hdr: &[u8], slot: usize) -> Result<(), String> {
         let gpu = self.gpu.as_mut().ok_or("Qwen4 restore_dev: GPU missing")?;
-        self.tokens = gpu.restore_dev(hdr)?;
+        self.tokens = gpu.restore_dev(hdr, slot)?;
         Ok(())
     }
 

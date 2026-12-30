@@ -533,7 +533,7 @@ pub struct Qwen4Gpu {
     qsa_attempted: std::cell::Cell<usize>,
     /// Reusable host-visible staging buffer for full-state snapshots/restores.
     snap_buf: Option<Buffer>,
-    snap_dev: Option<Buffer>,
+    snap_dev: Vec<Buffer>,
     snap_cmd: vk::CommandBuffer,
     snap_pool: vk::CommandPool,
     wo_qsa_sets: std::cell::RefCell<std::collections::HashMap<u8, vk::DescriptorSet>>,
@@ -3459,7 +3459,7 @@ impl Qwen4Gpu {
             qsa_ctx: std::cell::Cell::new(0),
             qsa_attempted: std::cell::Cell::new(0),
             snap_buf: None,
-            snap_dev: None,
+            snap_dev: Vec::new(),
             snap_cmd,
             snap_pool,
             wo_qsa_sets: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -6678,7 +6678,7 @@ impl Qwen4Gpu {
     /// written back via the staging buffer and fenced before returning.
     /// Device-resident Q4SN checkpoint: all recurrent-state regions copied in
     /// one submit into a device-local buffer (no host round-trip).
-    pub fn snapshot_dev(&mut self, tokens: &[u32]) -> Result<Vec<u8>, String> {
+    pub fn snapshot_dev(&mut self, tokens: &[u32], slot: usize) -> Result<Vec<u8>, String> {
         if !self.supports_snapshot() {
             return Err("Qwen4 snapshot_dev requires GPU MoE + GPU QSA".into());
         }
@@ -6704,20 +6704,19 @@ impl Qwen4Gpu {
         // Fixed generous capacity (worst-case ctx=4096) so pos growth never
         // triggers a second device allocation.
         let need = align_up(total.max(128 * 1024 * 1024), 4096);
-        if let Some(b) = &self.snap_dev {
-            if b.size < need { self.snap_dev = None; }
+        if self.snap_dev.len() <= slot {
+            while self.snap_dev.len() <= slot {
+                self.snap_dev.push(self.vk.create_buffer(
+                    need,
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                )?);
+            }
+            eprintln!("[qwen4-mtp] device snapshot slots: {} x {:.1} MiB", self.snap_dev.len(), need as f64 / 1048576.0);
         }
-        if self.snap_dev.is_none() {
-            self.snap_dev = Some(self.vk.create_buffer(
-                need,
-                vk::BufferUsageFlags::STORAGE_BUFFER
-                    | vk::BufferUsageFlags::TRANSFER_SRC
-                    | vk::BufferUsageFlags::TRANSFER_DST,
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            )?);
-            eprintln!("[qwen4-mtp] device snapshot buffer {:.1} MiB", need as f64 / 1048576.0);
-        }
-        let dev = self.snap_dev.as_ref().unwrap();
+        let dev = &self.snap_dev[slot];
         let st = self.qsa_state.borrow();
         let q = st.as_ref().unwrap();
         let mut groups: Vec<(&Buffer, Vec<(u64, u64)>)> = Vec::new();
@@ -6772,8 +6771,8 @@ impl Qwen4Gpu {
     }
 
     /// Restore a `snapshot_dev` checkpoint via one device->device submit.
-    pub fn restore_dev(&mut self, hdr: &[u8]) -> Result<Vec<u32>, String> {
-        if hdr.len() < 16 || self.snap_dev.is_none() {
+    pub fn restore_dev(&mut self, hdr: &[u8], slot: usize) -> Result<Vec<u32>, String> {
+        if hdr.len() < 16 || slot >= self.snap_dev.len() {
             return Err("Qwen4 restore_dev: missing device snapshot".into());
         }
         let rd = |i: usize| -> u32 { u32::from_le_bytes(hdr[i * 4..i * 4 + 4].try_into().unwrap()) };
@@ -6798,7 +6797,7 @@ impl Qwen4Gpu {
         let kv_used = pos as u64 * kvw as u64 * 4;
         let pool_used = (pos / QSA_KPOOL) as u64 * QSA_IDX_DIM as u64 * 4;
         let raw_b = (QSA_KPOOL * QSA_IDX_DIM * 4) as u64;
-        let dev = self.snap_dev.as_ref().unwrap();
+        let dev = &self.snap_dev[slot];
         let st = self.qsa_state.borrow();
         let q = st.as_ref().unwrap();
         let mut groups: Vec<(&Buffer, Vec<(u64, u64)>)> = Vec::new();
@@ -6809,7 +6808,7 @@ impl Qwen4Gpu {
         if ple_bytes > 0 { groups.push((&self.ple.as_ref().unwrap().hist, vec![(0, ple_bytes)])); }
         if kv_used > 0 {
             let cell_bytes = ctx as u64 * kvw as u64 * 4;
-            let kregions: Vec<(u64, u64)> = qsa_layers.iter().map(|&slot| (slot as u64 * cell_bytes, kv_used)).collect();
+            let kregions: Vec<(u64, u64)> = qsa_layers.iter().map(|&s| (s as u64 * cell_bytes, kv_used)).collect();
             groups.push((&q.khist, kregions.clone()));
             groups.push((&q.vhist, kregions));
         }
