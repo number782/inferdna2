@@ -186,3 +186,27 @@ drafted tokens in one GPU layer-major pass, compute target argmaxes on device
 without 248k logits readback, and keep device-resident checkpoints so
 accepted drafts are never recomputed. That is a large rewrite beyond the
 opt-in `qwen4-mtp` work landed here. The feature stays opt-in/off by default.
+
+## Round 54–56 update: device-resident Q4SN checkpoints landed
+
+`d6fed3a` implemented `Qwen4Gpu::snapshot_dev`/`restore_dev`: all recurrent
+state regions copied into a fixed 128 MiB device-local buffer in **one submit
+on a dedicated command buffer**, with no host round-trip (~40 ms saved per
+rejection rollback). `0e37afc` converted it to a slot vector (slot 0 =
+pre-verify base, slot `i+1` = per-draft verify snapshot). Enabled by default
+for MTP (`INF_QWEN4_MTP_DEV_SNAP=0` restores host snapshots).
+
+Greedy-exact A/B at 36 slots, 32 tokens, k=1, tuned env:
+- Germany: **12.2 → 13.9 tok/s**
+- France: **12.2 → 13.8 tok/s**
+- `"2+2"`: **10.4 → 11.6 tok/s**
+
+`INF_QWEN4_MTP_VERIFY_SNAPS=1` (capture a device snapshot after every verify
+step to skip rejection replay) is now greedy-exact with the slot vector, but
+**slower** (9.9 vs 14.3 Germany, 8.8 vs 11.5 `"2+2"`): copying 63 MiB on
+every round costs more than the ~10–40% rejection replays it saves; kept off.
+
+**Still fails the goal:** 13.9 / 13.8 / 11.6 tok/s vs 20.0 / 19.9 / 15.6
+non-spec and 37.9 Strata. The remaining gap is the host-orchestrated target
+verify (3 target steps + 1 draft per ~2 emitted tokens) and 63 MiB Q4SN
+state copies; beating non-spec requires a fused GPU verify+head pipeline.
