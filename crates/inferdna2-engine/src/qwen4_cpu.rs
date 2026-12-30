@@ -2310,11 +2310,22 @@ impl Qwen4Cpu {
         }
         let mut out = Vec::with_capacity(drafts.len());
         let mut snaps = Vec::with_capacity(drafts.len());
-        for &d in drafts {
+        let early = std::env::var("INF_MTP_EARLY_EXIT")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(true);
+        for (i, &d) in drafts.iter().enumerate() {
             let lg = self.step(d)?;
+            let reject_next = early && i + 1 < drafts.len() && argmax(&lg) != drafts[i + 1];
             out.push(lg);
             if want_snaps && self.gpu.is_some() {
                 snaps.push(self.snapshot_state()?);
+            }
+            if reject_next {
+                // Remaining drafts cannot be accepted; avoid verifying them.
+                while out.len() < drafts.len() {
+                    out.push(Vec::new());
+                }
+                break;
             }
         }
         Ok((out, snaps))
