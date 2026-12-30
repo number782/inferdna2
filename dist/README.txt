@@ -13,6 +13,13 @@ QUICK START (PowerShell in this folder)
   .\inferdna2.exe serve C:\path\to\model.gguf --port 8080
   .\inferdna2.exe --help
 
+SERVE
+-----
+  Open http://127.0.0.1:8080 in a browser for the built-in chat console
+  (streaming replies, model selector, image attach for vision mmproj models).
+  OpenAI-compatible API: /health, /v1/models, /v1/chat/completions,
+  /v1/completions, /slots, /metrics.
+
 HELP BY CATEGORY
 ----------------
   .\inferdna2.exe --help muse      Muse-Glimmer / DFlash2 / vision options

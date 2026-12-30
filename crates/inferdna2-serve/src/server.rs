@@ -656,6 +656,9 @@ fn handle_conn(mut stream: TcpStream, sh: &Shared) -> Result<(), String> {
         return Ok(());
     };
     match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => {
+            send_text(&mut stream, 200, "text/html; charset=utf-8", include_str!("chat_ui.html"))
+        }
         ("GET", "/health") => send_json(
             &mut stream,
             200,

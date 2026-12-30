@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>inferdna2 · console</title>
+<style>
+:root{
+  --bg:#0d1017; --panel:#141923; --panel2:#1b2230; --line:#283246;
+  --ink:#e6ecf7; --dim:#8794ac; --amber:#f5b942; --cyan:#4fd6c8; --red:#ef6b6b;
+  --mono:ui-monospace,'Cascadia Code',Consolas,monospace;
+  --sans:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font-family:var(--sans)}
+body{display:flex;overflow:hidden;background-image:radial-gradient(circle at 12% 0%,rgba(245,185,66,.07),transparent 42%),radial-gradient(circle at 88% 100%,rgba(79,214,200,.06),transparent 40%)}
+aside{width:244px;flex:none;background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column}
+.brand{padding:20px 18px 16px;border-bottom:1px solid var(--line)}
+.brand b{display:block;font-family:var(--mono);font-size:17px;letter-spacing:1.2px;color:var(--amber)}
+.brand span{font-size:11px;color:var(--dim);letter-spacing:2px;text-transform:uppercase}
+.status{display:flex;align-items:center;gap:8px;margin-top:12px;font-family:var(--mono);font-size:11px;color:var(--dim)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--cyan);box-shadow:0 0 9px var(--cyan)}
+.dot.off{background:var(--red);box-shadow:0 0 9px var(--red)}
+.newbtn{margin:14px 14px 6px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--panel2);color:var(--ink);cursor:pointer;font-size:13px;text-align:left}
+.newbtn:hover{border-color:var(--amber);color:var(--amber)}
+.meta{padding:6px 16px;font-size:11px;color:var(--dim);font-family:var(--mono);line-height:1.7}
+.meta a{color:var(--cyan);text-decoration:none}
+.meta a:hover{text-decoration:underline}
+.spacer{flex:1}
+.sidefoot{padding:12px 16px;border-top:1px solid var(--line);font-size:11px;color:var(--dim);font-family:var(--mono)}
+main{flex:1;display:flex;flex-direction:column;min-width:0}
+header{padding:14px 22px;border-bottom:1px solid var(--line);background:rgba(20,25,35,.85);display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header h1{margin:0;font-size:15px;font-weight:600;letter-spacing:.3px}
+select,input[type=number]{background:var(--panel2);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:6px 9px;font-family:var(--mono);font-size:12px}
+label{font-size:11px;color:var(--dim);font-family:var(--mono);display:flex;align-items:center;gap:6px}
+#stream{flex:1;overflow-y:auto;padding:26px 8vw 14px;scroll-behavior:smooth}
+.msg{display:flex;gap:12px;margin:0 0 22px;max-width:920px;margin-left:auto;margin-right:auto}
+.avatar{width:30px;height:30px;border-radius:7px;flex:none;display:grid;place-items:center;font-family:var(--mono);font-size:12px;font-weight:700;border:1px solid var(--line);background:var(--panel2)}
+.msg.user .avatar{color:var(--amber);border-color:rgba(245,185,66,.45)}
+.msg.assistant .avatar{color:var(--cyan);border-color:rgba(79,214,200,.45)}
+.bubble{flex:1;min-width:0;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 15px;line-height:1.55;white-space:pre-wrap;word-break:break-word;font-size:14px}
+.msg.user .bubble{background:#1a202c;border-color:rgba(245,185,66,.28)}
+.msg.assistant .bubble{border-left:3px solid var(--cyan)}
+.bubble .imgprev{max-width:240px;border-radius:6px;display:block;margin:6px 0}
+.bubble .err{color:var(--red)}
+.role{font-family:var(--mono);font-size:10px;letter-spacing:1.5px;text-transform:uppercase;color:var(--dim);margin-bottom:5px}
+.msg.user .role{color:var(--amber)}
+.msg.assistant .role{color:var(--cyan)}
+footer{padding:12px 8vw 18px;border-top:1px solid var(--line);background:rgba(13,16,23,.92)}
+.composer{max-width:920px;margin:0 auto;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+.composer:focus-within{border-color:var(--cyan)}
+textarea{width:100%;min-height:52px;max-height:190px;resize:vertical;background:transparent;border:0;color:var(--ink);font-family:var(--sans);font-size:14px;outline:none}
+.bar{display:flex;align-items:center;gap:10px}
+button{background:var(--panel2);color:var(--ink);border:1px solid var(--line);border-radius:7px;padding:7px 12px;font-size:12px;cursor:pointer;font-family:var(--mono)}
+button:hover:not(:disabled){border-color:var(--amber);color:var(--amber)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button.send{background:var(--amber);color:#11151d;border-color:var(--amber);font-weight:700;margin-left:auto}
+button.send:hover:not(:disabled){background:#ffcb5c;color:#11151d}
+.hint{font-family:var(--mono);font-size:10px;color:var(--dim)}
+#file{display:none}
+#attachName{font-family:var(--mono);font-size:11px;color:var(--cyan);max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+</style>
+</head>
+<body>
+<aside>
+  <div class="brand"><b>inferdna2</b><span>local inference console</span>
+    <div class="status"><span class="dot" id="dot"></span><span id="health">connecting…</span></div>
+  </div>
+  <button class="newbtn" id="clear">＋ New conversation</button>
+  <div class="meta">
+    <div>model: <span id="sideModel">—</span></div>
+    <div>ctx: <span id="sideCtx">—</span></div>
+    <div>endpoints</div>
+    <div><a href="/health">/health</a> · <a href="/v1/models">/v1/models</a></div>
+    <div><a href="/slots">/slots</a> · <a href="/metrics">/metrics</a></div>
+  </div>
+  <div class="spacer"></div>
+  <div class="sidefoot">Windows · Vulkan · GGUF</div>
+</aside>
+<main>
+  <header>
+    <h1>Console</h1>
+    <label>model <select id="model"></select></label>
+    <label>temp <input id="temp" type="number" min="0" max="2" step="0.1" value="0.7" style="width:62px"></label>
+    <label>max_tokens <input id="maxtok" type="number" min="1" max="8192" step="16" value="256" style="width:74px"></label>
+    <span class="hint" id="stats"></span>
+  </header>
+  <div id="stream"></div>
+  <footer>
+    <div class="composer">
+      <textarea id="input" placeholder="Ask anything…  (Enter = send, Shift+Enter = newline)" rows="2"></textarea>
+      <div class="bar">
+        <button id="attach" title="Attach image (vision mmproj)">🖼 image</button>
+        <input type="file" id="file" accept="image/png,image/jpeg,image/webp">
+        <span id="attachName"></span>
+        <span class="hint" id="hint"></span>
+        <button id="stop" disabled>stop</button>
+        <button class="send" id="send">send ▸</button>
+      </div>
+    </div>
+  </footer>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const stream = $('stream'), input = $('input'), sendBtn = $('send'), stopBtn = $('stop');
+let history = [], busy = false, controller = null, attached = null;
+
+function addMsg(role, text, img) {
+  const el = document.createElement('div');
+  el.className = 'msg ' + role;
+  const av = document.createElement('div'); av.className = 'avatar';
+  av.textContent = role === 'user' ? 'YOU' : 'AI';
+  const body = document.createElement('div'); body.className = 'bubble';
+  const r = document.createElement('div'); r.className = 'role';
+  r.textContent = role === 'user' ? 'you' : 'inferdna2';
+  body.appendChild(r);
+  if (img) { const im = document.createElement('img'); im.className='imgprev'; im.src=img; body.appendChild(im); }
+  const t = document.createElement('div'); t.textContent = text || '';
+  body.appendChild(t);
+  el.append(av, body); stream.appendChild(el); stream.scrollTop = stream.scrollHeight;
+  return {el, t, body};
+}
+function setHealth(ok, msg) {
+  $('dot').classList.toggle('off', !ok);
+  $('health').textContent = msg;
+}
+async function refresh() {
+  try {
+    const h = await fetch('/health').then(r => r.json());
+    setHealth(true, h.status === 'ok' ? 'online' : h.status);
+    const ms = await fetch('/v1/models').then(r => r.json());
+    const sel = $('model'); sel.innerHTML = '';
+    for (const m of (ms.data || [])) {
+      const o = document.createElement('option'); o.value = m.id; o.textContent = m.id; sel.appendChild(o);
+    }
+    $('sideModel').textContent = sel.value || h.model || '—';
+    const sl = await fetch('/slots').then(r => r.json()).catch(() => null);
+    if (sl) {
+      const s = Array.isArray(sl) ? sl[0] : (sl.slots && sl.slots[0]);
+      if (s) $('sideCtx').textContent = (s.n_ctx || s.ctx || '?') + ' tokens';
+    }
+  } catch (e) { setHealth(false, 'offline'); }
+}
+$('model').addEventListener('change', () => { $('sideModel').textContent = $('model').value; });
+$('clear').onclick = () => {
+  history = []; stream.innerHTML = ''; attached = null;
+  $('file').value = ''; $('attachName').textContent = '';
+};
+$('attach').onclick = () => $('file').click();
+$('file').onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  const rd = new FileReader();
+  rd.onload = () => { attached = rd.result; $('attachName').textContent = f.name; };
+  rd.readAsDataURL(f);
+};
+function setBusy(v) {
+  busy = v; sendBtn.disabled = v; stopBtn.disabled = !v;
+  $('hint').textContent = v ? 'generating…' : '';
+}
+stopBtn.onclick = () => { if (controller) controller.abort(); };
+async function send() {
+  if (busy) return;
+  const text = input.value.trim();
+  if (!text && !attached) return;
+  input.value = '';
+  let content = [];
+  if (text) content.push({type:'text', text});
+  if (attached) content.push({type:'image_url', image_url:{url:attached}});
+  history.push({role:'user', content});
+  addMsg('user', text, attached);
+  attached = null; $('file').value = ''; $('attachName').textContent = '';
+
+  const reply = addMsg('assistant', '');
+  setBusy(true);
+  controller = new AbortController();
+  const t0 = performance.now();
+  try {
+    const res = await fetch('/v1/chat/completions', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        model: $('model').value, messages: history,
+        temperature: parseFloat($('temp').value),
+        max_tokens: parseInt($('maxtok').value, 10),
+        stream: true
+      }),
+      signal: controller.signal
+    });
+    if (!res.ok) {
+      const err = await res.text();
+      reply.t.className = 'err'; reply.t.textContent = 'Error ' + res.status + ': ' + err;
+      setBusy(false); return;
+    }
+    const reader = res.body.getReader(), dec = new TextDecoder();
+    let buf = '', full = '';
+    while (true) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream:true});
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).trim(); buf = buf.slice(idx + 1);
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (data === '[DONE]') continue;
+        try {
+          const j = JSON.parse(data);
+          const d = j.choices && j.choices[0] && j.choices[0].delta;
+          if (d && d.content) { full += d.content; reply.t.textContent = full; stream.scrollTop = stream.scrollHeight; }
+        } catch (_) {}
+      }
+    }
+    history.push({role:'assistant', content: full});
+    const dt = (performance.now() - t0) / 1000;
+    const n = full.trim() ? full.trim().split(/\s+/).length : 0;
+    $('stats').textContent = full ? `${n} words / ${dt.toFixed(1)} s` : '';
+    if (!full) reply.t.textContent = '(empty response)';
+  } catch (e) {
+    if (e.name === 'AbortError') reply.t.textContent += '\n[stopped]';
+    else { reply.t.className = 'err'; reply.t.textContent = 'Error: ' + e.message; }
+  }
+  setBusy(false);
+}
+sendBtn.onclick = send;
+input.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+});
+addMsg('assistant', 'Ready. Send a message to start, or attach an image for vision models.');
+refresh();
+setInterval(refresh, 30000);
+</script>
+</body>
+</html>
