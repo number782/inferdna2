@@ -176,6 +176,8 @@ impl GgmlType {
             Self::IQ3_S => (256, 110),
             Self::IQ4_XS => (256, 136),
             Self::IQ4_NL => (32, 18),
+            // MXFP4: 32 packed 4-bit nibbles (16 B) + 1 e8m0 shared scale
+            Self::MXFP4 => (32, 17),
             // ternary, group 128: qs[24] + qh[2] + d(f16) = 28 bytes
             Self::PTQ1_0 => (128, 28),
             _ => return None,
@@ -1050,7 +1052,30 @@ pub fn dequantize_row(ty: GgmlType, data: &[u8], out: &mut [f32]) -> Result<(), 
         GgmlType::IQ4_XS => return dequant_iq4_xs(data, out),
         GgmlType::IQ4_NL => return dequant_iq4_nl(data, out),
         GgmlType::PTQ1_0 => return dequant_ptq1_0(data, out),
+        GgmlType::MXFP4 => return dequant_mxfp4(data, out),
         other => return Err(format!("dequantize_row: unsupported type {}", other.name())),
+    }
+    Ok(())
+}
+
+/// MXFP4 (OCP microscaling, E2M1): 32 elements per 17-byte block —
+/// 16 bytes of packed 4-bit values (low nibble first) + 1 e8m0 exponent.
+fn dequant_mxfp4(data: &[u8], out: &mut [f32]) -> Result<(), String> {
+    const E2M1: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let nb = out.len() / 32;
+    if data.len() < nb * 17 || out.len() % 32 != 0 {
+        return Err("MXFP4 row size mismatch".into());
+    }
+    for b in 0..nb {
+        let blk = &data[b * 17..(b + 1) * 17];
+        let scale = if blk[16] == 0 { 0.0 } else { 2f32.powi(blk[16] as i32 - 127) };
+        let o = &mut out[b * 32..(b + 1) * 32];
+        for i in 0..32 {
+            let byte = blk[i >> 1];
+            let nib = if (i & 1) == 0 { byte & 0x0F } else { byte >> 4 };
+            let s = (nib >> 3) as usize;
+            o[i] = if s != 0 { -E2M1[(nib & 7) as usize] } else { E2M1[(nib & 7) as usize] } * scale;
+        }
     }
     Ok(())
 }

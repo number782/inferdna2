@@ -341,8 +341,76 @@ pub struct ModelConfig {
     pub inkling2: Option<Inkling2Config>,
     /// Dory 2.0 4B architecture parameters (None for other architectures).
     pub dory: Option<Dory2Config>,
+    /// DeepSeek-V4-Flash architecture parameters (None for other architectures).
+    pub deepseek4: Option<Deepseek4Config>,
     /// `prism.hadamard` folded-weight metadata, when the model uses it.
     pub prism: Option<PrismConfig>,
+}
+
+/// DeepSeek-V4-Flash (`deepseek4`) geometry: hyper-connections, MLA-style
+/// low-rank Q/KV projections with attention sinks, and sparse MoE.
+#[derive(Debug, Clone)]
+pub struct Deepseek4Config {
+    pub hc_count: u32,
+    pub hc_sinkhorn_iterations: u32,
+    pub hc_epsilon: f32,
+    pub q_lora_rank: u32,
+    pub kv_lora_rank: u32,
+    pub qk_rope_head_dim: u32,
+    pub qk_nope_head_dim: u32,
+    pub v_head_dim: u32,
+    pub output_group_count: u32,
+    pub output_lora_rank: u32,
+    pub indexer_head_count: u32,
+    pub indexer_key_len: u32,
+    pub indexer_top_k: u32,
+    pub sliding_window: u32,
+    pub expert_shared_count: u32,
+    pub expert_weights_scale: f32,
+    pub expert_weights_norm: bool,
+    pub expert_gating_func: u32,
+    pub hash_layer_count: u32,
+    pub compress_ratios: Vec<u32>,
+    pub swiglu_clamp_exp: Vec<f32>,
+    pub swiglu_clamp_shexp: Vec<f32>,
+}
+
+fn parse_deepseek4<M: Meta>(g: &M, block_count: u32) -> Result<Deepseek4Config, String> {
+    let p = |k: &str| format!("deepseek4.{k}");
+    let u32_or = |k: &str, d: u32| g.get_u32(&p(k)).unwrap_or(d);
+    let f32_or = |k: &str, d: f32| g.get_f32(&p(k)).unwrap_or(d);
+    let hd = u32_or("attention.key_length", 512);
+    let qk_rope = u32_or("rope.dimension_count", 64);
+    let u32_arr = |k: &str| -> Vec<u32> {
+        g.get_array(k).unwrap_or_default().iter().filter_map(|v| v.as_u64().map(|x| x as u32)).collect()
+    };
+    let f32_arr = |k: &str| -> Vec<f32> {
+        g.get_array(k).unwrap_or_default().iter().filter_map(|v| v.as_f32()).collect()
+    };
+    Ok(Deepseek4Config {
+        hc_count: u32_or("hyper_connection.count", 4),
+        hc_sinkhorn_iterations: u32_or("hyper_connection.sinkhorn_iterations", 20),
+        hc_epsilon: f32_or("hyper_connection.epsilon", 1e-6),
+        q_lora_rank: u32_or("attention.q_lora_rank", 1024),
+        kv_lora_rank: hd,
+        qk_rope_head_dim: qk_rope,
+        qk_nope_head_dim: hd.saturating_sub(qk_rope),
+        v_head_dim: u32_or("attention.value_length", hd),
+        output_group_count: u32_or("attention.output_group_count", 8),
+        output_lora_rank: u32_or("attention.output_lora_rank", 1024),
+        indexer_head_count: u32_or("attention.indexer.head_count", 64),
+        indexer_key_len: u32_or("attention.indexer.key_length", 128),
+        indexer_top_k: u32_or("attention.indexer.top_k", 512),
+        sliding_window: u32_or("attention.sliding_window", 128),
+        expert_shared_count: u32_or("expert_shared_count", 1),
+        expert_weights_scale: f32_or("expert_weights_scale", 1.5),
+        expert_weights_norm: g.get_bool(&p("expert_weights_norm")).unwrap_or(true),
+        expert_gating_func: u32_or("expert_gating_func", 4),
+        hash_layer_count: u32_or("hash_layer_count", 3),
+        compress_ratios: u32_arr("attention.compress_ratios"),
+        swiglu_clamp_exp: f32_arr("swiglu_clamp_exp"),
+        swiglu_clamp_shexp: f32_arr("swiglu_clamp_shexp"),
+    })
 }
 
 fn val_u32(v: &Value) -> Option<u32> {
@@ -760,6 +828,7 @@ fn parse_inkling2<M: Meta>(g: &M, arch: &str) -> Result<ModelConfig, String> {
         muse: None,
         inkling2: Some(inkling2),
         dory: None,
+        deepseek4: None,
         prism,
     })
 }
@@ -785,12 +854,13 @@ impl ModelConfig {
         let is_muse = arch == "muse-glimmer" || arch == "muse_glimmer";
         let is_inkling2 = arch == "inkling2_loop" || arch == "inkling2";
         let is_dory = arch == "dory2";
+        let is_deepseek4 = arch == "deepseek4";
         if is_inkling2 {
             return parse_inkling2(g, &arch);
         }
-        if !arch.starts_with("qwen3") && !is_ernie && !is_qwen35 && !is_qwen4 && !is_muse && !is_dory {
+        if !arch.starts_with("qwen3") && !is_ernie && !is_qwen35 && !is_qwen4 && !is_muse && !is_dory && !is_deepseek4 {
             return Err(format!(
-                "unsupported architecture '{arch}' (this engine targets qwen3 / qwen3moe / qwen35 / qwen4exp / ernie4_5-moe / muse-glimmer / inkling2_loop / dory2)"
+                "unsupported architecture '{arch}' (this engine targets qwen3 / qwen3moe / qwen35 / qwen4exp / ernie4_5-moe / muse-glimmer / inkling2_loop / dory2 / deepseek4)"
             ));
         }
         let key = |k: &str| format!("{arch}.{k}");
@@ -1078,6 +1148,7 @@ impl ModelConfig {
             muse,
             inkling2: None,
             dory,
+            deepseek4: if is_deepseek4 { Some(parse_deepseek4(g, block_count)?) } else { None },
             prism: None,
         })
     }

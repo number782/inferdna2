@@ -131,9 +131,10 @@ impl Tokenizer {
             && pre != "llama4"
             && pre != "inkling2"
             && pre != "pixtral"
+            && pre != "joyai-llm"
         {
             return Err(format!(
-                "unsupported tokenizer.ggml.pre '{pre}' (expected qwen2, qwen3, qwen35, qwen4, llama4, inkling2 or pixtral)"
+                "unsupported tokenizer.ggml.pre '{pre}' (expected qwen2, qwen3, qwen35, qwen4, llama4, inkling2, pixtral or joyai-llm)"
             ));
         }
         let ignore_merges = pre == "inkling2" || pre == "pixtral";
