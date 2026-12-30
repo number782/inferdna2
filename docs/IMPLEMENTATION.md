@@ -20,8 +20,8 @@ cargo build --release -p inferdna2-cli --features qwen4-mtp -j 4
 cargo test --release --workspace --features inferdna2-cli/qwen4-mtp -j 4
 ```
 
-Packaged end-user binary + README: `enduser/inferdna2.exe` and
-`enduser/README.txt`.
+Packaged end-user binary + README: `dist/inferdna2.exe` and
+`dist/README.txt`.
 
 ## 2. Inspect GPU and model
 
