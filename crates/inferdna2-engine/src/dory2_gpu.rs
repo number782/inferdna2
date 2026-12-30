@@ -460,12 +460,41 @@ impl Dory2Gpu {
         let convert_q8 = std::env::var("INF_DORY_Q8_TO_Q6K")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
-        let to_q6k = convert_q8 && g.tensors.iter().any(|t| t.ty == GgmlType::Q8_0);
-        if to_q6k {
-            eprintln!("[dory2-gpu] converting Q8_0 weights to Q6_K (32-bit offset limit)");
+        // Only the tail of a >4 GiB Q8_0 pack needs conversion to bring the
+        // weight arena under the 32-bit GLSL byte-offset limit. Mark Q8_0
+        // tensors from the back until the converted total fits with margin,
+        // avoiding a full 4.4 GB conversion (~30 s -> ~1 s).
+        let mut raw_total = 0u64;
+        for t in &g.tensors {
+            if matches!(t.ty, GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0) {
+                raw_total = align_up(raw_total, 256) + t.byte_size;
+            }
         }
-        let q6k_bytes: Vec<Vec<u8>> = g.tensors.iter().map(|t| {
-            if !to_q6k || t.ty != GgmlType::Q8_0 {
+        let limit = (u32::MAX as u64) - 256 * 1024 * 1024;
+        let mut do_conv = vec![false; g.tensors.len()];
+        let convert_all = std::env::var("INF_DORY_Q8_CONVERT_ALL")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if convert_all {
+            do_conv = g.tensors.iter().map(|t| t.ty == GgmlType::Q8_0).collect();
+            eprintln!("[dory2-gpu] converting all Q8_0 tensors to Q6_K (INF_DORY_Q8_CONVERT_ALL)");
+        } else if convert_q8 && raw_total > limit {
+            let mut total = raw_total;
+            for ti in (0..g.tensors.len()).rev() {
+                if total <= limit { break; }
+                let t = &g.tensors[ti];
+                if t.ty == GgmlType::Q8_0 {
+                    let in_dim = t.dims[0] as usize;
+                    let q6 = ((t.n_elements as usize) / in_dim) * (in_dim / 256) * 210;
+                    total = total.saturating_sub(t.byte_size as u64).saturating_add(q6 as u64);
+                    do_conv[ti] = true;
+                }
+            }
+            eprintln!("[dory2-gpu] converting {} Q8_0 tensors to Q6_K (32-bit offset limit)",
+                do_conv.iter().filter(|&&b| b).count());
+        }
+        let q6k_bytes: Vec<Vec<u8>> = g.tensors.iter().enumerate().map(|(ti, t)| {
+            if !do_conv[ti] || t.ty != GgmlType::Q8_0 {
                 return Vec::new();
             }
             let raw = g.tensor_bytes(&t.name).unwrap_or(&[]);
@@ -489,7 +518,7 @@ impl Dory2Gpu {
                     v_total += t.byte_size;
                 }
                 GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0 => {
-                    let bytes = if to_q6k && t.ty == GgmlType::Q8_0 { q6k_bytes[ti].len() as u64 } else { t.byte_size };
+                    let bytes = if do_conv[ti] && t.ty == GgmlType::Q8_0 { q6k_bytes[ti].len() as u64 } else { t.byte_size };
                     q_total = align_up(q_total, 256);
                     if t.dims.len() < 2 {
                         return Err(format!("dory2 GPU: quantized tensor {} is not 2-D", t.name));
@@ -501,7 +530,7 @@ impl Dory2Gpu {
                         t.name.clone(),
                         Mat {
                             off: q_total as u32,
-                            ty: if to_q6k && t.ty == GgmlType::Q8_0 { GgmlType::Q6_K } else { t.ty },
+                            ty: if do_conv[ti] && t.ty == GgmlType::Q8_0 { GgmlType::Q6_K } else { t.ty },
                             in_dim: t.dims[0] as u32,
                             out_dim: t.dims[1] as u32,
                         },
@@ -522,7 +551,7 @@ impl Dory2Gpu {
         let weights = crate::alloc_bytes(&vk, q_total.max(4))?;
         let vecs = crate::alloc_bytes(&vk, v_total.max(4))?;
         for (ti, t) in g.tensors.iter().enumerate() {
-            let bytes: &[u8] = if to_q6k && t.ty == GgmlType::Q8_0 {
+            let bytes: &[u8] = if do_conv[ti] && t.ty == GgmlType::Q8_0 {
                 &q6k_bytes[ti]
             } else {
                 g.tensor_bytes(&t.name)
