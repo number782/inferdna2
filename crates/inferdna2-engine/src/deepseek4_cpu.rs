@@ -3,68 +3,77 @@
 //! Mmap-only bring-up backend: all quantized weights stay in the shard memory
 //! maps ([`GgufSet::tensor_bytes`]); rows are dequantized on demand with
 //! [`inferdna2_gguf::dequantize_row`] (including `MXFP4` for layers 26/42 down
-//! experts). No full-model f32 copy is made; only small F32/BF16 control tensors
+//! experts, mapped through [`dequant_row_fixed`] because llama.cpp packs MXFP4
+//! low/high nibbles as first/second 16-element halves rather than interleaved).
+//! No full-model f32 copy is made; only small F32/BF16 control tensors
 //! (norms, mHC projections, router matrices, sinks, biases) are cached as f32.
 //!
 //! Architecture implemented (43 layers, hidden 4096, 64 Q heads, 1 MLA KV
-//! latent, hc=4 hyper-connection streams, top-6/256 MoE + 1 shared expert):
+//! latent, hc=4 hyper-connection streams, top-6/256 MoE + 1 shared expert),
+//! following llama.cpp b13729 `src/models/deepseek4.cpp`:
 //!
 //! * **mHC (manifold-constrained hyper-connections)** — per sublayer the
-//!   flattened `hc*hidden` residual vector is projected by `*_hc_fn` and offset
-//!   by `*_hc_base` to `hc^2 + 2*hc = 24` logits: `hc` `H_pre` logits, `hc`
-//!   `H_post` logits and `hc*hc` residual-map logits. `H_res` is projected to
-//!   the Birkhoff polytope with `hc_sinkhorn_iterations` (20) Sinkhorn-Knopp
-//!   iterations. `H_pre = sigmoid`, `H_post = 2*sigmoid`, and `*_hc_scale`
-//!   (`hc-1` scalars) scales the residual mixing delta of auxiliary streams
-//!   1..hc-1 relative to stream 0. The sublayer input is
-//!   `sum_s H_pre[s] * x[s]`; the output is scattered back with `H_post[s]`.
-//!   At the head, `output_hc_fn`/`base` produces 4 sigmoid weights and
-//!   `output_hc_scale[0]` scales auxiliary stream contributions.
-//!   *Assumption*: the exact partition of the 24 logits is inferred from the
-//!   trained `*_hc_base` values (the last 16 form an identity-like 4x4 matrix,
-//!   the first 8 are pre/post gates); `*_hc_scale` is interpreted as an
-//!   auxiliary-stream residual mixing strength.
+//!   flattened `hc*hidden` residual vector is RMSNorm'd (over all `hc*hidden`
+//!   dims) then projected by `*_hc_fn` and offset by `*_hc_base` to
+//!   `hc^2 + 2*hc = 24` mixes: `hc` pre gates (`sigmoid(mix*scale[0]+base)+eps`),
+//!   `hc` post gates (`2*sigmoid(mix*scale[1]+base)`), and `hc*hc` residual-map
+//!   logits (`mix*scale[2]+base`) projected onto the Birkhoff polytope by
+//!   softmax + 20 Sinkhorn iterations. The sublayer input is
+//!   `sum_s pre[s] * x[s]`; `hc_post` replaces the streams by
+//!   `res[dst] = post[dst]*out + sum_src comb[dst][src]*res[src]`.
+//!   At the head, `output_hc_fn`/`base` (with `output_hc_scale[0]`) produces
+//!   `pre` gates for `sum_s pre[s]*res[s]`.
 //!
 //! * **MLA attention with sinks** — `attn_norm` RMSNorm -> `attn_q_a`
-//!   (4096->1024) -> `attn_q_a_norm` -> `attn_q_b` (1024->64*512), partial
-//!   YaRN-RoPE on the last `rope.dimension_count=64` dims of each head.
-//!   Compressed KV latent `c = RMSNorm(attn_kv @ x, attn_kv_a_norm)` (512),
-//!   with YaRN-RoPE on its last 64 dims. In absorbed-MLA form each head scores
-//!   `q_nope[h]·c_nope + q_rope[h]·c_rope` scaled by `1/sqrt(512)`, plus a
-//!   per-head `attn_sinks[h]` logit with zero value. Value vectors are `c`
-//!   (512); the 64 head outputs are averaged within `output_group_count=8`
-//!   groups to form 8*512=4096 and passed through `attn_output_a` (4096->8192)
-//!   -> SiLU -> `attn_output_b` (8192->4096).
-//!   *Assumption*: the grouped value reduction and 2-layer output projection
-//!   are inferred from `output_group_count`, `v_head_dim`, and the two
-//!   `attn_output_{a,b}` shapes; no separate per-head value projection tensor
-//!   exists in the GGUF.
+//!   (4096->1024) -> `attn_q_a_norm` -> `attn_q_b` (1024->64*512) -> per-head
+//!   RMSNorm -> interleaved-pair RoPE on the last `rope.dimension_count=64`
+//!   dims (base 10000 for ratio=0 layers, base 160000 + YaRN factor 16 for
+//!   compressed layers). Compressed KV latent
+//!   `c = RMSNorm(attn_kv @ x, attn_kv_a_norm)` (512) with the same RoPE.
+//!   Each head scores `q[h]·c` scaled by `1/sqrt(512)` plus the per-head
+//!   `attn_sinks[h]` logit (zero value); values are `c`. Inverse RoPE is
+//!   applied to the 64 head outputs, which are then concatenated in groups of
+//!   `64/8=8` heads (8*512=4096 per group) and passed through
+//!   `attn_output_a` (per-group 4096->1024, no activation) and
+//!   `attn_output_b` (8192->4096). The orthonormal Hadamard rotation applied
+//!   to q/k and inversely to the attention output by llama.cpp cancels
+//!   algebraically (H^2 = I).
 //!
 //! * **Compressed KV / indexer** — `compress_ratios[layer]` is 0 for layers
-//!   0,1,42 (raw sliding window 128), 4 for even layers 2..40 (CSA, with
-//!   `indexer.*` and `indexer_compressor_*`), 128 for odd layers 3..41 (HCA).
-//!   Compressor layers compute
-//!   `RMSNorm(attn_compressor_kv @ x + ape[pos] * sigmoid(attn_compressor_gate @ x),
-//!   attn_compressor_norm)` per raw token, mean-pool each ratio-sized block,
-//!   and apply RoPE with `compress_rope_freq_base=160000` at the compressed
-//!   block index. Attention covers the last `sliding_window` raw latents plus
-//!   all compressed blocks older than the raw window (indexer top-k=512
-//!   selection is exact whenever fewer than 512 older blocks exist; for longer
-//!   contexts all blocks are attended to, i.e. the indexer is approximated by
-//!   full compressed attention).
+//!   0,1 (raw sliding window 128), 4 for even layers 2..42 (CSA), 128 for odd
+//!   layers 3..41 (HCA). Compressor layers produce per-token
+//!   `state_kv` and `state_score = attn_compressor_gate @ x + ape[pos % ratio]`;
+//!   each completed block softmax-pools `state_kv` over `state_score` per
+//!   channel, applies `attn_compressor_norm` and RoPE at the block's first
+//!   raw position (compress base 160000 + YaRN). CSA uses overlapping
+//!   previous+current 4-token windows; HCA uses a single 128-token window.
+//!   Attention covers the last `sliding_window` raw latents plus all visible
+//!   compressed blocks (the lightning-indexer top-512 selection is exact for
+//!   fewer than 512 compressed blocks).
 //!
-//! * **MoE** — `ffn_norm` RMSNorm -> `ffn_gate_inp` (4096->256) router;
-//!   `exp_probs_b.bias` (layers 3..42) added before `sigmoid`; first 3 layers
-//!   use `ffn_gate_tid2eid` (token-id -> 6 expert ids) instead of top-6.
-//!   Selected expert weights are renormalized to sum 1 and scaled by
-//!   `expert_weights_scale=1.5`. Each active expert runs
-//!   `down(SiLU(clamp(gate)) * clamp(up))` with `swiglu_clamp_exp[layer]`,
-//!   dequantized one row/slice at a time from the mmap (IQ2_XS/IQ3_XXS/MXFP4).
-//!   The shared expert (`ffn_gate/up/down_shexp`, clamp `swiglu_clamp_shexp`)
-//!   is added unconditionally.
+//! * **MoE** — `ffn_norm` RMSNorm -> `ffn_gate_inp` (4096->256) router with
+//!   `sqrt(softplus(logits))` gating; `exp_probs_b.bias` (layers 3..42) is
+//!   added to the probs for expert selection only; first 3 layers use
+//!   `ffn_gate_tid2eid` (token-id -> 6 expert ids). Selected weights are
+//!   renormalized to sum 1 and scaled by `expert_weights_scale=1.5`. Each
+//!   active expert runs `down(swiglu_clamp(gate, up, limit))` with
+//!   `gate=min(gate,limit)`, `up=clamp(up,-limit,limit)`,
+//!   `limit = swiglu_clamp_exp[layer]`; the shared expert is added
+//!   unconditionally with `swiglu_clamp_shexp[layer]`.
 //!
 //! * **Head** — mHC output mix -> `output_norm` RMSNorm -> `output.weight`
 //!   (row `tid` of `[4096, 129280]` Q4_K) -> logits.
+//!
+//! **Fidelity notes** — this is an f32 reference; llama.cpp's CPU/GPU backends
+//! run quantized matmuls with Q8_K/Q8_0-quantized activations, F16 KV caches and
+//! F16 flash-attention operands, so logits differ at the ~1e-3..1e-2 level and
+//! deeper layers can flip near-tied expert selections. Verified against
+//! llama.cpp b13729 first-token greedy parity on the local
+//! DeepSeek-V4-Flash-0731-UD-Q2_K_XL oracle (`"Hi"` -> 201,
+//! `"The capital of France is"` -> 11111, `"2+2 ="` -> 223); for the latter two
+//! the top-6 token ordering also matches the oracle. The lightning indexer is
+//! exact below 512 compressed blocks and approximated by full compressed
+//! attention above it.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -73,7 +82,37 @@ use std::time::Instant;
 use inferdna2_gguf::{GgmlType, GgufSet, dequantize_row};
 use inferdna2_model::{Deepseek4Config, ModelConfig};
 
-use crate::{RopeScale, yarn_params};
+/// MXFP4 dequantization matching llama.cpp `dequantize_row_mxfp4`:
+/// 32 elements per 17-byte block (E8M0 scale byte + 16 packed nibbles).
+/// Low nibbles hold the first 16 elements, high nibbles the next 16
+/// (`inf-gguf`'s generic helper interleaves them, which scrambles rows).
+fn dequant_row_fixed(ty: GgmlType, data: &[u8], out: &mut [f32]) -> Result<(), String> {
+    if ty != GgmlType::MXFP4 {
+        return dequantize_row(ty, data, out);
+    }
+    const E2M1: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let nb = out.len() / 32;
+    if data.len() < nb * 17 || out.len() % 32 != 0 {
+        return Err("MXFP4 row size mismatch".into());
+    }
+    let val = |nib: u8| -> f32 {
+        let v = E2M1[(nib & 7) as usize];
+        if nib & 8 != 0 { -v } else { v }
+    };
+    for b in 0..nb {
+        let blk = &data[b * 17..(b + 1) * 17];
+        // GGML_E8M0_TO_FP32_HALF: 2^(e-128), with doubled kvalues_fp4 table
+        // folded into E2M1, giving E2M1 * 2^(e-127).
+        let scale = 2f32.powi(blk[0] as i32 - 127);
+        let o = &mut out[b * 32..(b + 1) * 32];
+        for j in 0..16 {
+            let byte = blk[1 + j];
+            o[j] = val(byte & 0x0F) * scale;
+            o[j + 16] = val(byte >> 4) * scale;
+        }
+    }
+    Ok(())
+}
 
 fn sigmoid(x: f32) -> f32 {
     if x >= 0.0 {
@@ -81,6 +120,14 @@ fn sigmoid(x: f32) -> f32 {
     } else {
         let e = x.exp();
         e / (1.0 + e)
+    }
+}
+
+fn softplus(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else {
+        x.max(0.0) + (-x.abs()).exp().ln_1p()
     }
 }
 
@@ -181,7 +228,7 @@ impl TRef {
                 data.len()
             ));
         }
-        dequantize_row(self.ty, &data[off..off + rb], out)
+        dequant_row_fixed(self.ty, &data[off..off + rb], out)
     }
 
     /// Full 1-D F32 vector (norm weight, sink, bias, base, scale).
@@ -229,7 +276,7 @@ impl TRef {
             return Err(format!("{}: f32_mat tensor bytes too short", self.name));
         }
         for r in 0..rows {
-            dequantize_row(
+            dequant_row_fixed(
                 self.ty,
                 &d[r * rb..(r + 1) * rb],
                 &mut out[r * inc..(r + 1) * inc],
@@ -275,7 +322,7 @@ impl TRef {
                     for (k, o) in co.iter_mut().enumerate() {
                         let r = base + k;
                         let off = r * rb;
-                        if let Err(e) = dequantize_row(sr.ty, &dd[off..off + rb], &mut row) {
+                        if let Err(e) = dequant_row_fixed(sr.ty, &dd[off..off + rb], &mut row) {
                             let mut guard = ee.lock().unwrap();
                             if guard.is_none() {
                                 *guard = Some(format!("{} row {r}: {e}", sr.name));
@@ -343,7 +390,7 @@ impl TRef {
                     for (k, o) in co.iter_mut().enumerate() {
                         let r = base + k;
                         let off = r * rb;
-                        if let Err(e) = dequantize_row(sr.ty, &dd[off..off + rb], &mut row) {
+                        if let Err(e) = dequant_row_fixed(sr.ty, &dd[off..off + rb], &mut row) {
                             let mut guard = ee.lock().unwrap();
                             if guard.is_none() {
                                 *guard = Some(format!("{} expert {e} row {r}: {e}", sr.name));
@@ -392,27 +439,59 @@ fn matvec_f32(w: &[f32], inc: usize, rows: usize, x: &[f32], nt: usize) -> Vec<f
     out
 }
 
-/// Sinkhorn-Knopp projection to the Birkhoff polytope (row+col stochastic).
-fn sinkhorn(m: &mut [Vec<f32>], iters: u32, eps: f32) {
-    let n = m.len();
-    for _ in 0..iters {
-        for row in m.iter_mut() {
-            let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let s: f32 = row
-                .iter()
-                .map(|&v| (v - mx).exp())
-                .sum::<f32>()
-                .max(eps);
-            for v in row.iter_mut() {
-                *v = (*v - mx).exp() / s;
+/// Birkhoff projection matching `ggml_compute_forward_dsv4_hc_comb_f32`.
+/// `comb[dst + hc*src]` stores the [dst][src] mixing matrix; row-softmax is
+/// over `dst` for each `src`, followed by `eps` and alternating column/row
+/// normalization with `eps`.
+fn hc_sinkhorn(comb: &mut [f32], hc: usize, iters: u32, eps: f32) {
+    for src in 0..hc {
+        let off = src * hc;
+        let mx = comb[off..off + hc]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        let mut s = 0f32;
+        for dst in 0..hc {
+            let v = (comb[off + dst] - mx).exp();
+            comb[off + dst] = v;
+            s += v;
+        }
+        let inv = 1.0 / s;
+        for dst in 0..hc {
+            comb[off + dst] = comb[off + dst] * inv + eps;
+        }
+    }
+    // norm_cols: for each dst, sum over src and divide
+    let norm_cols = |c: &mut [f32]| {
+        for dst in 0..hc {
+            let mut s = eps;
+            for src in 0..hc {
+                s += c[dst + hc * src];
+            }
+            let inv = 1.0 / s;
+            for src in 0..hc {
+                c[dst + hc * src] *= inv;
             }
         }
-        for c in 0..n {
-            let s: f32 = (0..n).map(|r| m[r][c]).sum::<f32>().max(eps);
-            for r in 0..n {
-                m[r][c] /= s;
+    };
+    // norm_rows: for each src, sum over dst and divide
+    let norm_rows = |c: &mut [f32]| {
+        for src in 0..hc {
+            let off = src * hc;
+            let mut s = eps;
+            for dst in 0..hc {
+                s += c[off + dst];
+            }
+            let inv = 1.0 / s;
+            for dst in 0..hc {
+                c[off + dst] *= inv;
             }
         }
+    };
+    norm_cols(comb);
+    for _ in 1..iters {
+        norm_rows(comb);
+        norm_cols(comb);
     }
 }
 
@@ -435,35 +514,60 @@ fn softmax(v: &mut [f32]) {
     }
 }
 
-/// YaRN inverse frequencies for rotate-half RoPE (`d_rot` dims -> d_rot/2 pairs).
-fn yarn_inv_freq(theta: f32, d_rot: usize, yarn: RopeScale) -> Vec<f32> {
+/// Per-pair RoPE angles for ggml `GGML_ROPE_TYPE_NORMAL` (interleaved pairs).
+/// ggml's `rotate_pairs(..., src + n_offs, ...)` shifts the data pointer by
+/// `n_offs` but indexes the cache from 0 (`cache[i0]` for i0 in 0..n_dims), so
+/// the rotated last-`n_dims` dims use pair indices `j = 0..n_dims/2` and YaRN's
+/// `rope_yarn_ramp` uses those same pair indices.
+fn rope_angles(
+    theta: f32,
+    d_rot: usize,
+    ext_factor: f32,
+    beta_fast: f32,
+    beta_slow: f32,
+    n_ctx_orig: u32,
+) -> Vec<f32> {
     let half = d_rot / 2;
-    let mut inv = Vec::with_capacity(half);
+    let inv_base = theta.ln();
+    let corr = |beta: f32| -> f32 {
+        (d_rot as f32 * (n_ctx_orig as f32 / (2.0 * std::f32::consts::PI * beta)).ln())
+            / (2.0 * inv_base)
+    };
+    let (low, high) = if ext_factor != 0.0 {
+        (corr(beta_fast), corr(beta_slow))
+    } else {
+        (0.0, 1.0)
+    };
+    let freq_scale = if ext_factor != 0.0 { 1.0 / ext_factor } else { 1.0 };
+    let mut angles = Vec::with_capacity(half);
     for j in 0..half {
-        let mut f = theta.powf(-2.0 * j as f32 / d_rot as f32);
-        if yarn.is_on() {
-            if (j as f32) < yarn.low {
-                f /= yarn.factor;
-            } else if (j as f32) < yarn.high {
-                let ramp = (j as f32 - yarn.low) / (yarn.high - yarn.low).max(1e-6);
-                f = f * ((1.0 - ramp) / yarn.factor + ramp);
-            }
-        }
-        inv.push(f);
+        let f = theta.powf(-2.0 * j as f32 / d_rot as f32);
+        let a = if ext_factor != 0.0 {
+            let y = (j as f32 - low) / (high - low).max(0.001);
+            let ramp = 1.0 - y.clamp(0.0, 1.0);
+            let mix = ramp * ext_factor;
+            f * (freq_scale * (1.0 - mix) + mix)
+        } else {
+            f
+        };
+        angles.push(a);
     }
-    inv
+    angles
 }
 
-/// Apply rotate-half RoPE to the first `inv.len()*2` elements of `v`.
-fn rope_half(v: &mut [f32], inv: &[f32], pos: u32, attn_factor: f32) {
-    let half = inv.len();
-    for j in 0..half {
-        let ang = pos as f32 * inv[j];
-        let (c, s) = (ang.cos() * attn_factor, ang.sin() * attn_factor);
-        let a = v[j];
-        let b = v[j + half];
-        v[j] = a * c - b * s;
-        v[j + half] = b * c + a * s;
+/// Apply interleaved-pair RoPE to the last `inv.len()*2` elements of `v`
+/// (`off = v.len() - 2*inv.len()` is the first rotated dim).
+fn rope_norm(v: &mut [f32], inv: &[f32], pos: u32, inverse: bool) {
+    let off = v.len().saturating_sub(inv.len() * 2);
+    let sign = if inverse { -1.0f32 } else { 1.0f32 };
+    for (j, &f) in inv.iter().enumerate() {
+        let ang = pos as f32 * f;
+        let c = ang.cos();
+        let s = ang.sin() * sign;
+        let a = v[off + 2 * j];
+        let b = v[off + 2 * j + 1];
+        v[off + 2 * j] = a * c - b * s;
+        v[off + 2 * j + 1] = b * c + a * s;
     }
 }
 
@@ -472,6 +576,8 @@ struct Layer {
     ratio: u32,
     clamp_exp: f32,
     clamp_shexp: f32,
+    raw_angles: Vec<f32>,
+    comp_angles: Vec<f32>,
     // mHC (small matrices cached as f32)
     hc_attn_fn: Vec<f32>,
     hc_attn_base: Vec<f32>,
@@ -509,11 +615,13 @@ struct Layer {
 
 /// Per-layer compressed KV state. `raw` holds the last `sliding_window`
 /// uncompressed 512-dim MLA latents with their absolute token positions;
-/// `blocks` holds pooled compressed latents for ratio > 0 layers.
+/// `state_kv`/`state_score` hold the per-token compressor state rows (needed
+/// for CSA's overlapping previous+current windows) and `blocks` holds the
+/// softmax-pooled compressed latents for ratio > 0 layers.
 struct KvLayer {
     raw: Vec<(u32, Vec<f32>)>,
-    pending: Vec<f32>,
-    pending_n: usize,
+    state_kv: Vec<Vec<f32>>,
+    state_score: Vec<Vec<f32>>,
     blocks: Vec<(u32, Vec<f32>)>, // (compressed position, latent)
 }
 
@@ -521,20 +629,20 @@ impl KvLayer {
     fn new() -> Self {
         Self {
             raw: Vec::new(),
-            pending: Vec::new(),
-            pending_n: 0,
+            state_kv: Vec::new(),
+            state_score: Vec::new(),
             blocks: Vec::new(),
         }
     }
     fn clear(&mut self) {
         self.raw.clear();
-        self.pending.clear();
-        self.pending_n = 0;
+        self.state_kv.clear();
+        self.state_score.clear();
         self.blocks.clear();
     }
 }
 
-/// mHC read for one sublayer: `(sublayer_input[H], residual_out[hc][H], post[hc])`.
+/// mHC read for one sublayer: `(sublayer_input[H], post[hc], comb[hc*hc])`.
 fn mhc_read(
     x: &[f32],
     fn_w: &[f32],
@@ -547,26 +655,28 @@ fn mhc_read(
     nt: usize,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let dim = hc * hidden;
-    let h: Vec<f32> = matvec_f32(fn_w, dim, hc * hc + 2 * hc, x, nt)
-        .iter()
-        .zip(base.iter())
-        .map(|(&a, &b)| a + b)
-        .collect();
+    // `build_hc_mixes`: RMSNorm the flattened hc*hidden residual (across all
+    // streams), then project to the 24 raw mixes.
+    let flat_norm = rmsnorm(x, &vec![1.0; dim], eps);
+    let raw_mixes = matvec_f32(fn_w, dim, hc * hc + 2 * hc, &flat_norm, nt);
     let mut pre = vec![0f32; hc];
     let mut post = vec![0f32; hc];
+    let sp = scale.first().copied().unwrap_or(1.0);
+    let spo = scale.get(1).copied().unwrap_or(1.0);
+    let sc = scale.get(2).copied().unwrap_or(1.0);
     for s in 0..hc {
-        pre[s] = sigmoid(safe(h[s]));
-        post[s] = 2.0 * sigmoid(safe(h[hc + s]));
+        pre[s] = sigmoid(safe(raw_mixes[s] * sp + base[s])) + eps;
+        post[s] = 2.0 * sigmoid(safe(raw_mixes[hc + s] * spo + base[hc + s]));
     }
-    let mut res_log = vec![vec![0f32; hc]; hc];
+    let mut comb = vec![0f32; hc * hc];
     for s in 0..hc {
         for c in 0..hc {
-            res_log[s][c] = safe(h[2 * hc + s * hc + c]);
+            let j = s + c * hc;
+            comb[j] = safe(raw_mixes[2 * hc + j] * sc + base[2 * hc + j]);
         }
     }
-    sinkhorn(&mut res_log, iters, eps);
+    hc_sinkhorn(&mut comb, hc, iters, eps);
 
-    // H_pre x_l: single-stream sublayer input.
     let mut sub = vec![0f32; hidden];
     for s in 0..hc {
         let off = s * hidden;
@@ -575,70 +685,63 @@ fn mhc_read(
             sub[i] += w * x[off + i];
         }
     }
-    // H_res x_l with auxiliary-stream mixing strength controlled by hc_scale.
-    let mut res = vec![0f32; dim];
-    for s in 0..hc {
-        let alpha = if s == 0 {
-            1.0
-        } else {
-            scale.get(s - 1).copied().unwrap_or(1.0)
-        };
-        let off = s * hidden;
-        for i in 0..hidden {
-            let xv = x[off + i];
-            let mut mix = 0f32;
-            for c in 0..hc {
-                mix += res_log[s][c] * x[c * hidden + i];
-            }
-            res[off + i] = xv + alpha * (mix - xv);
-        }
-    }
-    (sub, res, post)
+    (sub, post, comb)
 }
 
 /// Scatter sublayer output back into the hc residual streams.
-fn mhc_combine(res: &mut [f32], out: &[f32], post: &[f32], hc: usize, hidden: usize) {
+fn mhc_combine(
+    res: &mut [f32],
+    out: &[f32],
+    post: &[f32],
+    comb: &[f32],
+    hc: usize,
+    hidden: usize,
+) {
+    let old = res.to_vec();
     for s in 0..hc {
         let off = s * hidden;
-        let w = safe(post[s]);
+        let pv = safe(post[s]);
         for i in 0..hidden {
-            res[off + i] += w * out[i];
+            let mut acc = pv * out[i];
+            for c in 0..hc {
+                acc += comb[s + c * hc] * old[c * hidden + i];
+            }
+            res[off + i] = acc;
         }
     }
 }
 
-/// Compressed KV latent for one raw token (post RMSNorm, YaRN-RoPE'd tail).
+/// Compressed KV latent for one raw token (post RMSNorm, RoPE'd tail).
 fn compute_compressed_raw(
     g: &GgufSet,
     l: &Layer,
     xn: &[f32],
     pos: u32,
     eps: f32,
-    inv_freq: &[f32],
-    attn_factor: f32,
+    angles: &[f32],
     nt: usize,
 ) -> Result<Vec<f32>, String> {
     let mut c = l.attn_kv.matvec(g, xn, nt)?;
     c = rmsnorm(&c, &l.attn_kv_a_norm, eps);
-    rope_half(&mut c, inv_freq, pos, attn_factor);
+    rope_norm(&mut c, angles, pos, false);
     Ok(c)
 }
 
-/// One compression-block row from the compressor branch of ratio > 0 layers.
-fn compute_compressor_row(
+/// Per-token compressor state `(kv, score)` for ratio > 0 layers:
+/// `kv = attn_compressor_kv @ xn`, `score = attn_compressor_gate @ xn + ape[pos%ratio]`.
+fn compute_compressor_rows(
     g: &GgufSet,
     l: &Layer,
     xn: &[f32],
     subpos: usize,
-    eps: f32,
     nt: usize,
-) -> Result<Vec<f32>, String> {
-    let kv = l
+) -> Result<(Vec<f32>, Vec<f32>), String> {
+    let mut kv = l
         .comp_kv
         .as_ref()
         .ok_or("compressor_kv missing")?
         .matvec(g, xn, nt)?;
-    let gate = l
+    let mut score = l
         .comp_gate
         .as_ref()
         .ok_or("compressor_gate missing")?
@@ -646,21 +749,41 @@ fn compute_compressor_row(
     let ape = l.comp_ape.as_ref().ok_or("compressor_ape missing")?;
     let ape_data = ape.bytes(g);
     let ape_rows = ape.rows();
-    let mut row = vec![0f32; kv.len()];
-    let sp = subpos.min(ape_rows.saturating_sub(1));
-    if sp < ape_rows {
+    let sp = subpos % ape_rows.max(1);
+    if sp < ape_rows && ape.in_dim() == kv.len() {
+        let mut row = vec![0f32; kv.len()];
         ape.dequant_row(ape_data, sp, &mut row)?;
-    }
-    let mut out = Vec::with_capacity(kv.len());
-    for i in 0..kv.len() {
-        out.push((kv[i] + row[i]) * sigmoid(safe(gate[i])));
-    }
-    if let Some(norm) = &l.comp_norm {
-        if norm.len() == out.len() {
-            out = rmsnorm(&out, norm, eps);
+        for (v, &a) in score.iter_mut().zip(row.iter()) {
+            *v += a;
         }
     }
-    Ok(out)
+    Ok((kv, score))
+}
+
+/// Softmax-pool `values` over `scores` per channel (each row has `rank` values
+/// and `rank` scores): `out[d] = sum_r softmax_r(scores[r][d]) * values[r][d]`.
+fn compress_pool(values: &[&[f32]], scores: &[&[f32]], rank: usize) -> Vec<f32> {
+    let mut out = vec![0f32; rank];
+    for d in 0..rank {
+        let mut mx = f32::NEG_INFINITY;
+        for s in scores {
+            mx = mx.max(safe(s[d]));
+        }
+        let mut sum = 0f32;
+        let mut ws = Vec::with_capacity(values.len());
+        for s in scores {
+            let w = (safe(s[d]) - mx).exp();
+            ws.push(w);
+            sum += w;
+        }
+        let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+        let mut acc = 0f32;
+        for (r, w) in ws.iter().enumerate() {
+            acc += (*w * inv) * safe(values[r][d]);
+        }
+        out[d] = acc;
+    }
+    out
 }
 
 /// Append the current token's KV state and build compressed blocks.
@@ -674,13 +797,12 @@ fn append_kv(
     eps: f32,
     sliding_window: usize,
     max_ctx: usize,
-    inv_freq: &[f32],
-    attn_factor: f32,
-    comp_inv_freq: &[f32],
+    angles: &[f32],
+    comp_angles: &[f32],
     rank: usize,
     nt: usize,
 ) -> Result<(), String> {
-    let c = compute_compressed_raw(g, l, xn, pos, eps, inv_freq, attn_factor, nt)?;
+    let c = compute_compressed_raw(g, l, xn, pos, eps, angles, nt)?;
     kv.raw.push((pos, c));
     if kv.raw.len() > sliding_window {
         let drop = kv.raw.len() - sliding_window;
@@ -689,36 +811,67 @@ fn append_kv(
     if l.ratio == 0 {
         return Ok(());
     }
-    let crow = compute_compressor_row(g, l, xn, kv.pending_n, eps, nt)?;
-    if crow.len() == rank {
-        if kv.pending.len() != rank {
-            kv.pending = vec![0f32; rank];
-        }
-        for i in 0..rank {
-            kv.pending[i] += crow[i];
-        }
-        kv.pending_n += 1;
-        if kv.pending_n >= l.ratio as usize {
-            let mut block = kv.pending.clone();
-            for v in &mut block {
-                *v /= kv.pending_n as f32;
+    let (skv, sscore) = compute_compressor_rows(g, l, xn, (pos % l.ratio) as usize, nt)?;
+    kv.state_kv.push(skv);
+    kv.state_score.push(sscore);
+    let ratio = l.ratio as usize;
+    if (pos + 1) % l.ratio == 0 && kv.state_kv.len() >= ratio {
+        let n = kv.state_kv.len();
+        let src_start = n - ratio;
+        let mut vals: Vec<&[f32]> = Vec::new();
+        let mut scs: Vec<&[f32]> = Vec::new();
+        if l.ratio == 4 && n >= 2 * ratio {
+            let prev_start = src_start - ratio;
+            for j in 0..ratio {
+                vals.push(&kv.state_kv[prev_start + j][..rank]);
+                scs.push(&kv.state_score[prev_start + j][..rank]);
             }
-            rope_half(&mut block, comp_inv_freq, pos / l.ratio, 1.0);
-            kv.blocks.push((pos / l.ratio, block));
-            let max_blocks = max_ctx / l.ratio as usize;
-            if kv.blocks.len() > max_blocks {
-                let drop = kv.blocks.len() - max_blocks;
-                kv.blocks.drain(0..drop);
+            for j in 0..ratio {
+                vals.push(&kv.state_kv[src_start + j][rank..2 * rank]);
+                scs.push(&kv.state_score[src_start + j][rank..2 * rank]);
             }
-            kv.pending.fill(0.0);
-            kv.pending_n = 0;
+        } else if l.ratio == 4 {
+            // First CSA block: the previous window is the zero/-inf padded row
+            // (softmax excludes it), so only the current-window (second) half
+            // of each state row participates.
+            for j in 0..ratio {
+                vals.push(&kv.state_kv[src_start + j][rank..2 * rank]);
+                scs.push(&kv.state_score[src_start + j][rank..2 * rank]);
+            }
+        } else {
+            for j in 0..ratio {
+                vals.push(&kv.state_kv[src_start + j][..rank]);
+                scs.push(&kv.state_score[src_start + j][..rank]);
+            }
+        }
+        let mut block = compress_pool(&vals, &scs, rank);
+        if let Some(norm) = &l.comp_norm {
+            if norm.len() == rank {
+                block = rmsnorm(&block, norm, eps);
+            }
+        }
+        rope_norm(&mut block, comp_angles, pos + 1 - l.ratio, false);
+        kv.blocks.push((pos / l.ratio, block));
+        let max_blocks = max_ctx / l.ratio as usize;
+        if kv.blocks.len() > max_blocks {
+            let drop = kv.blocks.len() - max_blocks;
+            kv.blocks.drain(0..drop);
+        }
+        // Keep `2*ratio` state rows for CSA's overlapping previous window,
+        // `ratio` for HCA (matching llama_dsv4_comp_state::state_size).
+        let keep = if l.ratio == 4 { 2 * ratio } else { ratio };
+        if kv.state_kv.len() > keep {
+            let drop = kv.state_kv.len() - keep;
+            kv.state_kv.drain(0..drop);
+            kv.state_score.drain(0..drop);
         }
     }
     Ok(())
 }
 
 /// One MLA attention sublayer: Q projection, absorbed-MLA scoring with
-/// attention sinks, grouped value reduction and 2-layer output projection.
+/// attention sinks, RoPE-back, grouped head concatenation and 2-layer output
+/// projection.
 #[allow(clippy::too_many_arguments)]
 fn attention(
     g: &GgufSet,
@@ -731,24 +884,20 @@ fn attention(
     eps: f32,
     sliding_window: usize,
     max_ctx: usize,
-    inv_freq: &[f32],
-    attn_factor: f32,
-    comp_inv_freq: &[f32],
+    angles: &[f32],
+    comp_angles: &[f32],
     nt: usize,
 ) -> Result<Vec<f32>, String> {
     let hidden = cfg.hidden as usize;
     let nh = cfg.n_heads as usize;
     let rank = ds4.kv_lora_rank as usize;
-    let rope = ds4.qk_rope_head_dim as usize;
-    let nope = rank - rope;
     let vdim = ds4.v_head_dim as usize;
     let groups = ds4.output_group_count as usize;
     let q_lora = ds4.q_lora_rank as usize;
 
     let xn = rmsnorm(sub, &l.attn_norm, eps);
     append_kv(
-        g, kv, l, &xn, pos, eps, sliding_window, max_ctx, inv_freq, attn_factor, comp_inv_freq,
-        rank, nt,
+        g, kv, l, &xn, pos, eps, sliding_window, max_ctx, angles, comp_angles, rank, nt,
     )?;
 
     let qa = l.attn_q_a.matvec(g, &xn, nt)?;
@@ -763,58 +912,37 @@ fn attention(
     let scale = 1.0 / (rank as f32).sqrt();
     for h in 0..nh {
         let off = h * vdim;
-        rope_half(
-            &mut q[off + nope..off + vdim],
-            inv_freq,
-            pos,
-            attn_factor,
-        );
+        let mut qh = q[off..off + vdim].to_vec();
+        // Per-head RMSNorm over the 512-dim head (`q_norm`, no weight).
+        let qrms = (qh.iter().map(|v| v * v).sum::<f32>() / vdim as f32 + eps).sqrt().recip();
+        for v in &mut qh {
+            *v *= qrms;
+        }
+        rope_norm(&mut qh, angles, pos, false);
         for i in off..off + vdim {
-            q[i] *= scale;
+            q[i] = qh[i - off] * scale;
         }
     }
 
-    // Candidate KV entries: raw sliding window + compressed blocks older than it.
-    let mut cands: Vec<(u32, &[f32])> = Vec::new();
-    for (p, c) in &kv.raw {
-        cands.push((*p, c.as_slice()));
+    // Candidate KV entries: raw sliding window + all visible compressed blocks.
+    // Indexer top-512 selection on CSA layers is exact below 512 blocks.
+    let mut cands: Vec<&[f32]> = Vec::with_capacity(kv.raw.len() + kv.blocks.len());
+    for (_, c) in &kv.raw {
+        cands.push(c.as_slice());
     }
-    if l.ratio > 0 {
-        let window_start = pos.saturating_sub(sliding_window as u32);
-        for (bp, bc) in &kv.blocks {
-            // Block covers token range [bp*ratio, (bp+1)*ratio).
-            if (bp + 1) as u32 * l.ratio <= window_start {
-                cands.push((*bp, bc.as_slice()));
-            }
-        }
+    for (_, bc) in &kv.blocks {
+        cands.push(bc.as_slice());
     }
-    let mut partial: Option<Vec<f32>> = None;
-    if l.ratio > 0 && kv.pending_n > 0 {
-        let mut b = kv.pending.clone();
-        for v in &mut b {
-            *v /= kv.pending_n as f32;
-        }
-        rope_half(&mut b, comp_inv_freq, pos / l.ratio, 1.0);
-        partial = Some(b);
-    }
-    let partial_ref = partial.as_deref();
-    let n_cand = cands.len() + usize::from(partial_ref.is_some());
+    let n_cand = cands.len();
 
     let mut heads_out = vec![0f32; nh * rank];
     for h in 0..nh {
         let qh = &q[h * vdim..h * vdim + rank];
         let mut scores = Vec::with_capacity(n_cand + 1);
-        for (_, c) in &cands {
+        for c in &cands {
             let mut dot = 0f32;
             for i in 0..rank {
                 dot += qh[i] * c[i];
-            }
-            scores.push(safe(dot));
-        }
-        if let Some(b) = partial_ref {
-            let mut dot = 0f32;
-            for i in 0..rank {
-                dot += qh[i] * b[i];
             }
             scores.push(safe(dot));
         }
@@ -822,42 +950,54 @@ fn attention(
         scores.push(safe(l.attn_sinks[h]));
         softmax(&mut scores);
         let ho = &mut heads_out[h * rank..(h + 1) * rank];
-        for (ci, (_, c)) in cands.iter().enumerate() {
+        for (ci, c) in cands.iter().enumerate() {
             let p = scores[ci];
             for i in 0..rank {
                 ho[i] += p * c[i];
             }
         }
-        if let Some(b) = partial_ref {
-            let p = scores[n_cand - 1];
-            for i in 0..rank {
-                ho[i] += p * b[i];
-            }
-        }
+        rope_norm(ho, angles, pos, true);
     }
 
-    // Group the 64 head outputs into `groups` (8) x 512 = 4096.
+    // Concatenate `nh/groups` (8) head outputs per output group (8*512=4096).
     let hpg = nh / groups;
-    let mut grouped = vec![0f32; groups * rank];
+    let o_group_dim = hpg * rank;
+    let mut grouped = vec![0f32; groups * o_group_dim];
     for g in 0..groups {
-        let out = &mut grouped[g * rank..(g + 1) * rank];
+        let out = &mut grouped[g * o_group_dim..(g + 1) * o_group_dim];
         for h in g * hpg..(g + 1) * hpg {
             let ho = &heads_out[h * rank..(h + 1) * rank];
-            for i in 0..rank {
-                out[i] += ho[i] / hpg as f32;
-            }
+            let dst = (h - g * hpg) * rank;
+            out[dst..dst + rank].copy_from_slice(ho);
         }
     }
-    if grouped.len() != hidden {
+    if grouped.len() != groups * o_group_dim {
         return Err(format!(
             "grouped attention {} != hidden {hidden}",
             grouped.len()
         ));
     }
-    // 2-layer low-rank output projection (4096 -> 8192 -> 4096).
-    let mut mid = l.attn_output_a.matvec(g, &grouped, nt)?;
-    for v in &mut mid {
-        *v = *v / (1.0 + (-v.clamp(-30.0, 30.0)).exp());
+    // Per-group low-rank output projection (4096 -> 8*1024 -> 4096), no act.
+    let o_lora = ds4.output_lora_rank as usize;
+    let aw = l.attn_output_a.bytes(g);
+    let arb = l.attn_output_a.row_bytes()?;
+    let mut mid = vec![0f32; groups * o_lora];
+    let mut row = vec![0f32; o_group_dim];
+    for g in 0..groups {
+        let gx = &grouped[g * o_group_dim..(g + 1) * o_group_dim];
+        for j in 0..o_lora {
+            let r = g * o_lora + j;
+            let off = r * arb;
+            if off + arb > aw.len() {
+                return Err("attn_output_a row out of range".into());
+            }
+            dequant_row_fixed(l.attn_output_a.ty, &aw[off..off + arb], &mut row)?;
+            let mut acc = 0f32;
+            for i in 0..o_group_dim {
+                acc += row[i] * gx[i];
+            }
+            mid[r] = acc;
+        }
     }
     l.attn_output_b.matvec(g, &mid, nt)
 }
@@ -879,12 +1019,20 @@ fn moe(
     let xn = rmsnorm(sub, &l.ffn_norm, cfg.rms_eps);
 
     let mut logits = matvec_f32(&l.ffn_gate_inp, hidden, n_experts, &xn, nt);
-    if let Some(b) = &l.exp_bias {
-        for (v, &bv) in logits.iter_mut().zip(b.iter()) {
-            *v += bv;
-        }
-    }
-    let probs: Vec<f32> = logits.iter().map(|&v| sigmoid(safe(v))).collect();
+    // DeepSeek-V4 uses sqrt(softplus(logit)) scoring; exp_probs_b is added to
+    // the probs (not logits) for expert selection only.
+    let probs: Vec<f32> = logits
+        .iter()
+        .map(|&v| softplus(safe(v)).max(0.0).sqrt())
+        .collect();
+    let selection: Vec<f32> = match &l.exp_bias {
+        Some(b) => probs
+            .iter()
+            .zip(b.iter())
+            .map(|(&p, &bv)| p + bv)
+            .collect(),
+        None => probs.clone(),
+    };
 
     let (ids, mut weights): (Vec<usize>, Vec<f32>) = if let Some(t2e) = &l.tid2eid {
         let d = t2e.bytes(g);
@@ -912,8 +1060,8 @@ fn moe(
     } else {
         let mut order: Vec<usize> = (0..n_experts).collect();
         order.sort_by(|&a, &b| {
-            probs[b]
-                .partial_cmp(&probs[a])
+            selection[b]
+                .partial_cmp(&selection[a])
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(a.cmp(&b))
         });
@@ -937,7 +1085,8 @@ fn moe(
             return Err(format!("expert {e}: gate/up dim mismatch"));
         }
         for (g, u) in gate.iter_mut().zip(up.iter()) {
-            let gc = g.clamp(-clamp, clamp);
+            // ggml_swiglu_clamp: gate = min(gate, limit), up = clamp(up, -limit, limit)
+            let gc = (*g).min(clamp);
             let uc = u.clamp(-clamp, clamp);
             *g = (gc * sigmoid(gc)) * uc;
         }
@@ -956,7 +1105,7 @@ fn moe(
     let cs = l.clamp_shexp.clamp(0.1, 100.0);
     let mut sh = Vec::with_capacity(sg.len());
     for (&gv, &uv) in sg.iter().zip(su.iter()) {
-        let gc = gv.clamp(-cs, cs);
+        let gc = gv.min(cs);
         let uc = uv.clamp(-cs, cs);
         sh.push((gc * sigmoid(gc)) * uc);
     }
@@ -980,9 +1129,6 @@ pub struct Deepseek4Cpu {
     out_hc_base: Vec<f32>,
     out_hc_scale: Vec<f32>,
     out_norm: Vec<f32>,
-    yarn: RopeScale,
-    inv_freq: Vec<f32>,
-    comp_inv_freq: Vec<f32>,
     nthreads: usize,
     max_ctx: usize,
     sliding_window: usize,
@@ -1015,8 +1161,10 @@ impl Deepseek4Cpu {
             .unwrap_or(8)
             .clamp(1, 16);
 
-        // YaRN scaling: factor 16 / original 65536 / beta_fast 32 / beta_slow 1,
-        // mscale defaults to 1.0 (not present in GGUF metadata).
+        // YaRN: factor 16 / original 65536 / beta_fast 32 / beta_slow 1.
+        // DeepSeek-V4 cancels ggml's rope mscale (`dsv4_rope_attn_factor`), so
+        // effective mscale is 1.0. Raw layers (ratio=0) use base 10000 without
+        // YaRN; compressed layers use base 160000 with YaRN ext_factor=factor.
         let factor = g.get_f32("deepseek4.rope.scaling.factor").unwrap_or(1.0);
         let orig = g
             .get_u32("deepseek4.rope.scaling.original_context_length")
@@ -1027,16 +1175,12 @@ impl Deepseek4Cpu {
         let bs = g
             .get_f32("deepseek4.rope.scaling.yarn_beta_slow")
             .unwrap_or(1.0);
-        let yarn = yarn_params(factor, orig, bf, bs, 1.0, cfg.rope_theta, ds4.qk_rope_head_dim);
-        let inv_freq = yarn_inv_freq(cfg.rope_theta, ds4.qk_rope_head_dim as usize, yarn);
+        let rope_dims = ds4.qk_rope_head_dim as usize;
+        let raw_angles = rope_angles(cfg.rope_theta, rope_dims, 0.0, 0.0, 0.0, orig);
         let comp_theta = g
             .get_f32("deepseek4.attention.compress_rope_freq_base")
             .unwrap_or(160_000.0);
-        let comp_inv_freq = yarn_inv_freq(
-            comp_theta,
-            ds4.qk_rope_head_dim as usize,
-            RopeScale::default(),
-        );
+        let comp_angles = rope_angles(comp_theta, rope_dims, factor, bf, bs, orig);
 
         let mut layers = Vec::with_capacity(n_layer);
         for l in 0..n_layer {
@@ -1057,14 +1201,16 @@ impl Deepseek4Cpu {
                 ratio,
                 clamp_exp,
                 clamp_shexp,
+                raw_angles: raw_angles.clone(),
+                comp_angles: comp_angles.clone(),
                 hc_attn_fn: TRef::get(&g, &p("hc_attn_fn.weight"))?.f32_mat(&g)?,
                 hc_attn_base: TRef::get(&g, &p("hc_attn_base.weight"))?
                     .f32_vec(&g, hc * hc + 2 * hc)?,
-                hc_attn_scale: TRef::get(&g, &p("hc_attn_scale.weight"))?.f32_vec(&g, hc - 1)?,
+                hc_attn_scale: TRef::get(&g, &p("hc_attn_scale.weight"))?.f32_vec(&g, 3)?,
                 hc_ffn_fn: TRef::get(&g, &p("hc_ffn_fn.weight"))?.f32_mat(&g)?,
                 hc_ffn_base: TRef::get(&g, &p("hc_ffn_base.weight"))?
                     .f32_vec(&g, hc * hc + 2 * hc)?,
-                hc_ffn_scale: TRef::get(&g, &p("hc_ffn_scale.weight"))?.f32_vec(&g, hc - 1)?,
+                hc_ffn_scale: TRef::get(&g, &p("hc_ffn_scale.weight"))?.f32_vec(&g, 3)?,
                 attn_norm: TRef::get(&g, &p("attn_norm.weight"))?.f32_vec(&g, hidden)?,
                 attn_q_a: TRef::get(&g, &p("attn_q_a.weight"))?,
                 attn_q_a_norm: TRef::get(&g, &p("attn_q_a_norm.weight"))?
@@ -1125,9 +1271,6 @@ impl Deepseek4Cpu {
             out_hc_base,
             out_hc_scale,
             out_norm,
-            yarn,
-            inv_freq,
-            comp_inv_freq,
             nthreads,
             max_ctx: max_ctx.max(1),
             sliding_window,
@@ -1224,7 +1367,7 @@ impl Deepseek4Cpu {
             let tl = Instant::now();
             let l = &self.layers[i];
             let kv = &mut self.kvs[i];
-            let (sub1, mut r1, post1) = mhc_read(
+            let (sub1, post1, comb1) = mhc_read(
                 &res,
                 &l.hc_attn_fn,
                 &l.hc_attn_base,
@@ -1237,12 +1380,12 @@ impl Deepseek4Cpu {
             );
             let att = attention(
                 &self.g, kv, l, &sub1, pos, &cfg, &ds4, eps, self.sliding_window, self.max_ctx,
-                &self.inv_freq, self.yarn.attn_factor, &self.comp_inv_freq, nt,
+                &l.raw_angles, &l.comp_angles, nt,
             )?;
-            mhc_combine(&mut r1, &att, &post1, hc, hidden);
+            mhc_combine(&mut res, &att, &post1, &comb1, hc, hidden);
 
-            let (sub2, mut r2, post2) = mhc_read(
-                &r1,
+            let (sub2, post2, comb2) = mhc_read(
+                &res,
                 &l.hc_ffn_fn,
                 &l.hc_ffn_base,
                 &l.hc_ffn_scale,
@@ -1253,8 +1396,7 @@ impl Deepseek4Cpu {
                 nt,
             );
             let ffn_out = moe(&self.g, l, &sub2, tid, &cfg, &ds4, nt)?;
-            mhc_combine(&mut r2, &ffn_out, &post2, hc, hidden);
-            res = r2;
+            mhc_combine(&mut res, &ffn_out, &post2, &comb2, hc, hidden);
             if self.trace {
                 let nrm: f32 = res.iter().map(|v| v * v).sum::<f32>().sqrt();
                 eprintln!(
@@ -1267,22 +1409,19 @@ impl Deepseek4Cpu {
             }
         }
         // Output hyper-connection mix -> RMSNorm -> vocabulary head.
-        let out_h = matvec_f32(&self.out_hc_fn, dim, hc, &res, nt);
+        let flat_norm = rmsnorm(&res, &vec![1.0; dim], eps);
+        let out_h = matvec_f32(&self.out_hc_fn, dim, hc, &flat_norm, nt);
+        let sc = self.out_hc_scale.first().copied().unwrap_or(1.0);
         let w: Vec<f32> = out_h
             .iter()
             .zip(self.out_hc_base.iter())
-            .map(|(&a, &b)| sigmoid(safe(a + b)))
+            .map(|(&a, &b)| sigmoid(safe(a * sc + b)) + eps)
             .collect();
         let mut mixed = vec![0f32; hidden];
         for s in 0..hc {
-            let alpha = if s == 0 {
-                1.0
-            } else {
-                self.out_hc_scale.first().copied().unwrap_or(1.0)
-            };
             let off = s * hidden;
             for i in 0..hidden {
-                mixed[i] += alpha * w[s] * res[off + i];
+                mixed[i] += w[s] * res[off + i];
             }
         }
         let h = rmsnorm(&mixed, &self.out_norm, eps);
@@ -1297,6 +1436,30 @@ impl Deepseek4Cpu {
         for v in &logits {
             if !v.is_finite() {
                 return Err("non-finite logit produced by deepseek4 forward".into());
+            }
+        }
+        // `INF_DS4_LOGITS=1` prints the top-10 logits/logprobs of each
+        // processed position for oracle parity debugging.
+        if std::env::var_os("INF_DS4_LOGITS").is_some() {
+            let mut order: Vec<usize> = (0..logits.len()).collect();
+            order.sort_by(|&a, &b| {
+                logits[b]
+                    .partial_cmp(&logits[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let mx = logits[order[0]];
+            let mut z = 0f32;
+            for &i in &order {
+                z += (logits[i] - mx).exp();
+            }
+            eprintln!("[ds4] top logits (pos={}, tid={}):", self.pos, tid);
+            for &i in order.iter().take(10) {
+                eprintln!(
+                    "  {:6}  {:10.5}  lp={:9.5}",
+                    i,
+                    logits[i],
+                    (logits[i] - mx) - z.ln()
+                );
             }
         }
         Ok(logits)
